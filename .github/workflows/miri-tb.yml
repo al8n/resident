@@ -13,11 +13,8 @@ name: Miri (Tree Borrows)
 # releases. There is no `schedule`: re-interpreting unchanged code re-proves what the push did.
 #
 # Every cell runs on `ubuntu-latest`. Miri interprets a TARGET, and the host only has to build for
-# it. No apple target is in the matrix, and that is deliberate: criterion depends on `alloca`,
-# whose build script compiles C, and a Linux host cannot do that for an apple target. A crate that
-# moves its benches into a workspace member, so that criterion is out of `cargo miri test`'s graph,
-# can add `x86_64-apple-darwin` and `aarch64-apple-darwin` as rows; one that keeps criterion in the
-# root package can run `aarch64-apple-darwin` on `macos-latest`, at the price of a macOS queue here.
+# it. One Linux target: the crate holds no `unsafe`, and what Miri reads here is `fairlane`'s ring,
+# driven through a team's own use of it. `fairlane` runs its ring under Miri on eight targets.
 #
 # `-Dwarnings` is not set, unlike `ci.yml`: this lane runs on nightly, whose lint set moves under
 # an unchanged crate, and what it reports is undefined behaviour and not lints.
@@ -59,11 +56,6 @@ jobs:
       matrix:
         target:
           - x86_64-unknown-linux-gnu
-          - aarch64-unknown-linux-gnu
-          - i686-unknown-linux-gnu
-          - powerpc64-unknown-linux-gnu
-          - s390x-unknown-linux-gnu
-          - riscv64gc-unknown-linux-gnu
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

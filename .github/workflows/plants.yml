@@ -1,0 +1,54 @@
+name: plants
+
+# ── THE PLANTS ──────────────────────────────────────────────────────────────────────────────
+#
+# Each named law's plant, applied alone: `ci/plants.sh` applies one patch of `ci/plants`, runs the
+# one test the manifest names for it, and takes the patch back out. A line passes only where
+# libtest printed that test as FAILED, since a law whose plant was never seen red is no law. A
+# patch that no longer applies, or that does not compile, is a red line.
+#
+# It runs on a pull request labelled `plants`, at the moment the label is added, and by hand; not
+# on every push. Label a part's last push, or run it from Actions > plants > Run workflow.
+#
+# No `-Dwarnings`, unlike `ci.yml`: a plant may leave a name unused, and that must not keep its law
+# from running.
+
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+
+# Keyed on the label too: another label added to the pull request starts a run that does nothing,
+# and must not cancel this one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event.label.name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  plants:
+    name: plants
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'plants'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-plants-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-plants-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: ci/plants.sh
+        run: bash ci/plants.sh
