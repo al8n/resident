@@ -1,0 +1,168 @@
+//! Where a member's outputs go.
+
+use core::{
+  convert::Infallible,
+  fmt,
+  task::{Context, Poll},
+};
+
+/// Where a member's outputs go: one clone for each generation that serves.
+///
+/// No door blocks, and neither does `clone` or a clone's drop. A clone starts with nothing
+/// pending. An output that [`send`](Self::send) took is never one clone's alone: a clone that is
+/// dropped while another lives loses none of them.
+pub trait Downstream<Origin, O>: Clone + Send + 'static {
+  /// Whether one output filed under `parent` can be sent without waiting.
+  ///
+  /// `Pending`: what it has taken so far rests in `self`, and `cx`'s waker is woken when it can go
+  /// on. The next call goes on from there, with the same `parent`. Dropping `self` lets go of what
+  /// it took. It is drivable by any waker, on any thread.
+  fn poll_ready(
+    &mut self,
+    cx: &mut Context<'_>,
+    parent: Parent<'_, Origin>,
+  ) -> Poll<Result<(), fairlane::Closed>>;
+
+  /// Sends `output`, filed under `parent`. It never waits: `poll_ready` answered `Ready` for
+  /// `parent` just before, with no call between.
+  ///
+  /// # Errors
+  ///
+  /// [`DownstreamClosed`], with `output`, where the downstream took its queue away.
+  fn send(&mut self, parent: Parent<'_, Origin>, output: O) -> Result<(), DownstreamClosed<O>>;
+
+  /// The item `parent` names is in a member's hands now.
+  fn begun(&mut self, parent: Parent<'_, Origin>) {
+    let _ = parent;
+  }
+
+  /// The item left those hands unsettled, and waits to be taken again.
+  fn requeued(&mut self, parent: Parent<'_, Origin>) {
+    let _ = parent;
+  }
+
+  /// The item emits nothing more.
+  fn settled(&mut self, parent: Parent<'_, Origin>) {
+    let _ = parent;
+  }
+
+  /// Moves on whatever is ready to go.
+  ///
+  /// `Pending`: it has taken nothing out that it did not send. What it waits on is the
+  /// downstream's, and not one clone's: any clone's next poll goes on from it.
+  fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    let _ = cx;
+    Poll::Ready(())
+  }
+}
+
+/// A team that only replies: it sends nothing downstream, since no output can be made.
+impl<Origin> Downstream<Origin, Infallible> for () {
+  fn poll_ready(
+    &mut self,
+    _: &mut Context<'_>,
+    _: Parent<'_, Origin>,
+  ) -> Poll<Result<(), fairlane::Closed>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn send(
+    &mut self,
+    _: Parent<'_, Origin>,
+    output: Infallible,
+  ) -> Result<(), DownstreamClosed<Infallible>> {
+    match output {}
+  }
+}
+
+/// The item an output was made from: its origin, its lane, its ordinal in that lane, and whether
+/// it ends its stream.
+#[derive(Debug)]
+pub struct Parent<'a, Origin> {
+  origin: &'a Origin,
+  lane: usize,
+  ordinal: u64,
+  last: bool,
+  tail: bool,
+}
+
+impl<'a, Origin> Parent<'a, Origin> {
+  /// What the item's claim files its outputs under.
+  pub const fn origin(&self) -> &'a Origin {
+    self.origin
+  }
+
+  /// The index of the item's lane, in the order of its vocabulary.
+  pub const fn lane_index(&self) -> usize {
+    self.lane
+  }
+
+  /// The item's ordinal in its lane: the order it was committed in.
+  pub const fn ordinal(&self) -> u64 {
+    self.ordinal
+  }
+
+  /// Whether the item ends its stream.
+  pub const fn is_last(&self) -> bool {
+    self.last
+  }
+
+  /// Whether the output is sent from a [`finish`](crate::Work::finish), after the stream's last
+  /// item.
+  pub const fn is_tail(&self) -> bool {
+    self.tail
+  }
+
+  /// The parent `ordinal` of `lane`, filed under `origin`.
+  #[allow(dead_code, reason = "used from part 1b")]
+  pub(crate) const fn new(
+    origin: &'a Origin,
+    lane: usize,
+    ordinal: u64,
+    last: bool,
+    tail: bool,
+  ) -> Self {
+    Self {
+      origin,
+      lane,
+      ordinal,
+      last,
+      tail,
+    }
+  }
+}
+
+// By hand: a parent holds its origin by reference, so it is `Copy` whatever the origin is.
+impl<Origin> Clone for Parent<'_, Origin> {
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<Origin> Copy for Parent<'_, Origin> {}
+
+/// The downstream took its queue away: the output that was not sent, handed back.
+///
+/// A downstream's [`send`](Downstream::send) answers `Err(DownstreamClosed(output))`.
+pub struct DownstreamClosed<O>(pub O);
+
+impl<O> DownstreamClosed<O> {
+  /// The output that was not sent.
+  pub fn into_inner(self) -> O {
+    self.0
+  }
+}
+
+impl<O> fmt::Debug for DownstreamClosed<O> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("DownstreamClosed").finish_non_exhaustive()
+  }
+}
+
+impl<O> fmt::Display for DownstreamClosed<O> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("the downstream is closed")
+  }
+}
+
+impl<O> std::error::Error for DownstreamClosed<O> {}

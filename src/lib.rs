@@ -11,7 +11,44 @@ compile_error!("`--cfg loom` builds fairlane on loom, which needs resident's `lo
 /// its derive is pointed here with `#[fairlane(crate = "resident::fairlane")]`.
 pub use ::fairlane;
 
+pub use build::{AsyncBuild, Build, Unbuilt};
+pub use claim::Claim;
+pub use downstream::{Downstream, DownstreamClosed, Parent};
+pub use event::{
+  Built, CallbackPanic, Death, Defect, Event, Loss, LossKind, Observer, Reassignment, Retirement,
+  ShutdownReport, Stall, Stopping, Watch,
+};
+pub use member::{Generation, Member, MemberIndex};
+pub use options::{
+  AboveCeiling, DEFAULT_BACKOFF, DEFAULT_BATCH, DEFAULT_MAX_BACKOFF, DEFAULT_QUARANTINE,
+  DEFAULT_RESTART_LIMIT, DEFAULT_SAMPLE_PERIOD, DEFAULT_STALL_NOTICE, Effective, Limit, Machine,
+  Override, ParseLimitError, Priority, ResolveError, Share, TeamLane, TeamOptions, Tier, Tiered,
+  Width,
+};
+pub use outcome::{Displacement, Outcome, Unanswered};
+pub use permit::{Refused, Returned, TryRefused};
+pub use requests::{Calls, RequestError, Service};
+pub use team::{BuildFailure, LaunchFailure, MemberFailure, Unstaffed};
+pub use work::{
+  AlreadySettled, AsyncTail, AsyncTurn, AsyncWork, EmitError, Fault, Fingerprint, Tail, Turn, Work,
+};
+
+pub mod keyed;
+pub mod pipelined;
+pub mod pooled;
 pub mod runtime;
+
+mod build;
+mod claim;
+mod downstream;
+mod event;
+mod member;
+mod options;
+mod outcome;
+mod permit;
+mod requests;
+mod team;
+mod work;
 
 #[cfg(all(test, loom))]
 mod models;

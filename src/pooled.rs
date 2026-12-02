@@ -1,0 +1,292 @@
+//! A pooled team: interchangeable members over one shared queue.
+
+use core::{
+  num::{NonZeroU32, NonZeroUsize},
+  time::Duration,
+};
+
+use fairlane::{Lane, LaneOptions, Malformed, PerLane};
+
+use crate::{
+  AboveCeiling, DEFAULT_BATCH, Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions,
+};
+
+/// A pooled team's options: what every team has, the lanes of its queue, and each lane's batch cap
+/// and ceiling, pass limit, and longest wait.
+#[derive(Debug, Clone)]
+pub struct Options<L: TeamLane> {
+  team: TeamOptions,
+  lanes: fairlane::Options<L>,
+  batch: PerLane<NonZeroUsize, L>,
+  ceiling: PerLane<Option<NonZeroUsize>, L>,
+  pass_limit: PerLane<Option<NonZeroU32>, L>,
+  max_wait: PerLane<Option<Duration>, L>,
+}
+
+impl<L: TeamLane> Options<L> {
+  /// A pooled team's options: `team`, and the `lanes` of its queue, each with its capacity, which
+  /// is required.
+  ///
+  /// Each lane's batch cap is [`DEFAULT_BATCH`], with no ceiling written. Its pass limit and its
+  /// longest wait are `fairlane`'s own defaults.
+  pub fn new(team: TeamOptions, lanes: fairlane::Options<L>) -> Self {
+    Self {
+      team,
+      lanes,
+      batch: PerLane::from_fn(|_| DEFAULT_BATCH),
+      ceiling: PerLane::from_fn(|_| None),
+      pass_limit: PerLane::from_fn(|_| Some(fairlane::DEFAULT_PASS_LIMIT)),
+      max_wait: PerLane::from_fn(|_| Some(fairlane::DEFAULT_MAX_WAIT)),
+    }
+  }
+
+  /// These options, resolved against `machine`: the width is read once, and the team's queue is
+  /// made once, for an item of no size, and let go.
+  ///
+  /// # Errors
+  ///
+  /// [`ResolveError`], by name: a lane's batch cap above its ceiling; the lanes as `fairlane`
+  /// refuses them, in this vocabulary's own indices, and more than 254 lanes; and a suspects lane,
+  /// the width times the largest batch ceiling, too large for a ring.
+  pub fn resolve(&self, machine: &Machine) -> Result<Resolved<L>, ResolveError> {
+    let width = self.team.width().resolve(machine);
+    let mut largest = NonZeroUsize::MIN;
+    for (lane, &batch) in self.batch.iter() {
+      let ceiling = self.batch_ceiling(lane);
+      if batch > ceiling {
+        return Err(ResolveError::AboveCeiling(AboveCeiling::new(
+          lane.index(),
+          batch,
+          ceiling,
+        )));
+      }
+      largest = largest.max(ceiling);
+    }
+    let suspects = width
+      .checked_mul(largest)
+      .ok_or(ResolveError::SuspectsTooLarge)?;
+    let bands = fairlane::Options::<Band<L>>::from_fn(|band| match band {
+      Band::Wake => LaneOptions::new(NonZeroUsize::MIN),
+      Band::Suspect => LaneOptions::new(suspects),
+      Band::Work(lane) => *self.lanes.lane(lane),
+    });
+    fairlane::channel::<(), Band<L>>(bands.clone()).map_err(band_refusal)?;
+    Ok(Resolved {
+      options: self.clone(),
+      width,
+      bands,
+    })
+  }
+
+  /// What the team has as every team does.
+  pub const fn team(&self) -> &TeamOptions {
+    &self.team
+  }
+
+  /// The lanes of the team's queue.
+  pub const fn lanes(&self) -> &fairlane::Options<L> {
+    &self.lanes
+  }
+
+  /// The most items of one batch that `lane` gives: its batch cap.
+  pub fn batch(&self, lane: L) -> NonZeroUsize {
+    *self.batch.get(lane)
+  }
+
+  /// The same options, with `batch` as `lane`'s batch cap.
+  #[must_use]
+  pub fn with_batch(mut self, lane: L, batch: NonZeroUsize) -> Self {
+    *self.batch.get_mut(lane) = batch;
+    self
+  }
+
+  /// The most `lane`'s batch cap may ever be raised to, live: the ceiling that was written, and
+  /// the lane's cap where none was.
+  pub fn batch_ceiling(&self, lane: L) -> NonZeroUsize {
+    let cap = self.batch(lane);
+    self.ceiling.get(lane).unwrap_or(cap)
+  }
+
+  /// The same options, with `ceiling` as `lane`'s batch ceiling.
+  #[must_use]
+  pub fn with_batch_ceiling(mut self, lane: L, ceiling: NonZeroUsize) -> Self {
+    *self.ceiling.get_mut(lane) = Some(ceiling);
+    self
+  }
+
+  /// How many times `lane` may be passed over before it is owed service; `None`: it may starve.
+  pub fn pass_limit(&self, lane: L) -> Option<NonZeroU32> {
+    *self.pass_limit.get(lane)
+  }
+
+  /// The same options, with `pass_limit` for `lane`. `None` takes that rule off the lane, as
+  /// `fairlane`'s `PassLimit::with_lane` does.
+  #[must_use]
+  pub fn with_pass_limit(mut self, lane: L, pass_limit: Option<NonZeroU32>) -> Self {
+    *self.pass_limit.get_mut(lane) = pass_limit;
+    self
+  }
+
+  /// How long `lane`'s oldest item may wait before the lane is owed service; `None`: it may
+  /// starve.
+  pub fn max_wait(&self, lane: L) -> Option<Duration> {
+    *self.max_wait.get(lane)
+  }
+
+  /// The same options, with `max_wait` for `lane`. `None` takes that rule off the lane, as
+  /// `fairlane`'s `Elapsed::with_lane` does.
+  #[must_use]
+  pub fn with_max_wait(mut self, lane: L, max_wait: Option<Duration>) -> Self {
+    *self.max_wait.get_mut(lane) = max_wait;
+    self
+  }
+}
+
+/// `fairlane`'s refusal of a pooled team's channel, in the caller's own lane indices.
+///
+/// The suspects band's capacity is the team's own number. A refusal of the wake band, or of a
+/// table that spans every lane, is carried as `fairlane` gives it: index 0.
+fn band_refusal(refused: Malformed) -> ResolveError {
+  match refused {
+    Malformed::Capacity(1) => ResolveError::SuspectsTooLarge,
+    Malformed::Indices(band) if band >= 2 => {
+      ResolveError::Lanes(Malformed::Indices(caller_lane(band)))
+    }
+    Malformed::ExpressBehind(band) if band >= 2 => {
+      ResolveError::Lanes(Malformed::ExpressBehind(caller_lane(band)))
+    }
+    Malformed::Capacity(band) if band >= 2 => {
+      ResolveError::Lanes(Malformed::Capacity(caller_lane(band)))
+    }
+    other => ResolveError::Lanes(other),
+  }
+}
+
+/// The caller's own index of the band at `band`, which is 2 or more: the team's two bands come
+/// first.
+const fn caller_lane(band: usize) -> usize {
+  band - 2
+}
+
+/// A pooled team's options, resolved against a machine: a machine's fact. Its constructor takes
+/// it, and no other kind's.
+#[derive(Debug, Clone)]
+pub struct Resolved<L: TeamLane> {
+  options: Options<L>,
+  width: NonZeroUsize,
+  bands: fairlane::Options<Band<L>>,
+}
+
+impl<L: TeamLane> Resolved<L> {
+  /// The stall timeout in force, with the tier it came from: the same as its options answer.
+  pub fn stall_timeout(&self) -> Effective<Limit> {
+    self.options.team.stall_timeout().effective()
+  }
+
+  /// The build timeout in force, with the tier it came from: the same as its options answer.
+  pub fn build_timeout(&self) -> Effective<Limit> {
+    self.options.team.build_timeout().effective()
+  }
+
+  /// The numbers every team has, as they will be used.
+  #[allow(dead_code, reason = "used from part 1c")]
+  pub(crate) const fn team(&self) -> &TeamOptions {
+    &self.options.team
+  }
+
+  /// How many members the team has, on this machine.
+  #[allow(dead_code, reason = "used from part 1b")]
+  pub(crate) const fn width(&self) -> NonZeroUsize {
+    self.width
+  }
+
+  /// `lane`'s batch cap.
+  #[allow(dead_code, reason = "used from part 1b")]
+  pub(crate) fn batch(&self, lane: L) -> NonZeroUsize {
+    self.options.batch(lane)
+  }
+
+  /// `lane`'s batch ceiling: the one written, or its cap.
+  #[allow(dead_code, reason = "used from part 1b")]
+  pub(crate) fn batch_ceiling(&self, lane: L) -> NonZeroUsize {
+    self.options.batch_ceiling(lane)
+  }
+
+  /// How many blamed fingerprints the team remembers.
+  #[allow(dead_code, reason = "used from part 1b")]
+  pub(crate) const fn quarantine(&self) -> usize {
+    self.options.team.quarantine()
+  }
+
+  /// `lane`'s pass limit.
+  #[allow(dead_code, reason = "used from part 1e")]
+  pub(crate) fn pass_limit(&self, lane: L) -> Option<NonZeroU32> {
+    self.options.pass_limit(lane)
+  }
+
+  /// `lane`'s longest wait.
+  #[allow(dead_code, reason = "used from part 1e")]
+  pub(crate) fn max_wait(&self, lane: L) -> Option<Duration> {
+    self.options.max_wait(lane)
+  }
+
+  /// The lanes of the team's channel, as `resolve` made it: the two bands, and the caller's lanes.
+  #[allow(dead_code, reason = "used from part 1e")]
+  pub(crate) const fn bands(&self) -> &fairlane::Options<Band<L>> {
+    &self.bands
+  }
+}
+
+/// The lanes of a pooled team's channel: the team's own two bands, both express, in front of the
+/// caller's lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Band<L> {
+  /// Wakes a member: a lane of capacity one.
+  Wake,
+  /// The suspects of a lost batch, offered again one at a time: the width times the largest batch
+  /// ceiling.
+  Suspect,
+  /// One of the caller's own lanes, two places further on.
+  Work(L),
+}
+
+impl<L: TeamLane> Lane for Band<L> {
+  type N = L::Bands;
+
+  #[inline]
+  fn index(self) -> usize {
+    match self {
+      Self::Wake => 0,
+      Self::Suspect => 1,
+      // Saturating, so that an index a broken vocabulary answers out of its range stays out of
+      // this one, where `fairlane` refuses it, and never wraps onto a band.
+      Self::Work(lane) => lane.index().saturating_add(2),
+    }
+  }
+
+  #[inline]
+  fn from_index(index: usize) -> Option<Self> {
+    match index {
+      0 => Some(Self::Wake),
+      1 => Some(Self::Suspect),
+      _ => L::from_index(index - 2).map(Self::Work),
+    }
+  }
+
+  #[inline]
+  fn as_str(self) -> &'static str {
+    match self {
+      Self::Wake => "wake",
+      Self::Suspect => "suspect",
+      Self::Work(lane) => lane.as_str(),
+    }
+  }
+
+  #[inline]
+  fn is_express(self) -> bool {
+    match self {
+      Self::Wake | Self::Suspect => true,
+      Self::Work(lane) => lane.is_express(),
+    }
+  }
+}
