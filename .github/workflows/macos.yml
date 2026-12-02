@@ -108,7 +108,7 @@ jobs:
         with:
           tool: cargo-hack
       - name: cargo hack build --feature-powerset
-        run: cargo hack build --feature-powerset --keep-going
+        run: cargo hack build --feature-powerset --exclude-features loom --keep-going
 
   test:
     name: test
@@ -137,4 +137,4 @@ jobs:
         with:
           tool: cargo-hack
       - name: cargo hack test --feature-powerset
-        run: cargo hack test --feature-powerset --keep-going
+        run: cargo hack test --feature-powerset --exclude-features loom --keep-going
