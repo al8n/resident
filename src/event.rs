@@ -1,0 +1,459 @@
+//! Who hears a team's own facts, and what each fact carries.
+
+use core::{fmt, time::Duration};
+
+use smol_bytes::Utf8Bytes;
+
+use crate::{Effective, Limit, Member};
+
+/// Who hears a team's own facts, as they happen.
+pub trait Observer: Send + Sync + 'static {
+  /// Hears one fact. It must not block.
+  fn observe(&self, event: &Event) {
+    let _ = event;
+  }
+}
+
+/// An observer that hears nothing.
+impl Observer for () {}
+
+/// One fact of a team.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Event {
+  /// The team's two effective timeouts, each with the tier it came from. It is the first fact a
+  /// team tells, at the launch, before any build starts, and it is told again at each live change
+  /// of either timeout.
+  Watched(Watch),
+  /// A member's state stands.
+  Built(Built),
+  /// A member's state was lost.
+  Lost(Loss),
+  /// A member will not be built again.
+  Retired(Retirement),
+  /// A member has been silent for longer than the stall notice, or its turn has worked for
+  /// longer. A notice changes nothing.
+  Slow(Stall),
+  /// A thread was taken out of service at its stall timeout.
+  OutOfService(Stall),
+  /// A lost member's streams were dealt with: handed off, or displaced.
+  Reassigned(Reassignment),
+  /// The team is dead: no member is left to serve it.
+  Died(Death),
+  /// A thread was left behind: at a stop, or at its build's timeout.
+  Detached(Member),
+  /// One of the caller's own calls panicked, and the team caught it.
+  CallbackPanicked(CallbackPanic),
+  /// A defect of the crate's own was met, where the design says that it cannot come.
+  Defect(Defect),
+  /// The team stopped.
+  Stopped(ShutdownReport),
+}
+
+/// One lost state: the member, how it was lost, the member's consecutive losses after it, how many
+/// items it held, when, and what was said.
+///
+/// It is an error, so a caller files it as a failure's reason. Its `Display` reads
+/// ``member 2 of `decode` lost its state: …``.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loss {
+  label: Utf8Bytes,
+  member: Member,
+  kind: LossKind,
+  consecutive_losses: u32,
+  in_hand: usize,
+  at: fairlane::Moment,
+  reason: Utf8Bytes,
+}
+
+impl Loss {
+  /// The member whose state was lost.
+  pub const fn member(&self) -> Member {
+    self.member
+  }
+
+  /// How the state was lost.
+  pub const fn kind(&self) -> LossKind {
+    self.kind
+  }
+
+  /// The member's consecutive losses, this one included: what the restart limit reads.
+  pub const fn consecutive_losses(&self) -> u32 {
+    self.consecutive_losses
+  }
+
+  /// How many items the member held when its state was lost.
+  pub const fn in_hand(&self) -> usize {
+    self.in_hand
+  }
+
+  /// When the state was lost, by the team's clock.
+  pub const fn at(&self) -> fairlane::Moment {
+    self.at
+  }
+
+  /// What was said: a panic's message, the body's fault, or a build's error, as text. Empty where
+  /// nothing was.
+  pub const fn reason(&self) -> &Utf8Bytes {
+    &self.reason
+  }
+
+  /// The state of `member`, of the team `label`, lost.
+  #[allow(dead_code, reason = "used from part 1b")]
+  pub(crate) const fn new(
+    label: Utf8Bytes,
+    member: Member,
+    kind: LossKind,
+    consecutive_losses: u32,
+    in_hand: usize,
+    at: fairlane::Moment,
+    reason: Utf8Bytes,
+  ) -> Self {
+    Self {
+      label,
+      member,
+      kind,
+      consecutive_losses,
+      in_hand,
+      at,
+      reason,
+    }
+  }
+}
+
+impl fmt::Display for Loss {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(
+      f,
+      "member {} of `{}` lost its state: {}",
+      self.member.index(),
+      self.label,
+      self.kind.phrase()
+    )?;
+    if self.reason.as_str().is_empty() {
+      Ok(())
+    } else {
+      write!(f, ": {}", self.reason)
+    }
+  }
+}
+
+impl std::error::Error for Loss {}
+
+/// How a state was lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LossKind {
+  /// The body panicked, and the panic was caught at the turn.
+  Panicked,
+  /// The body said its state is lost: it answered [`Fault::Fatal`](crate::Fault::Fatal).
+  Declared,
+  /// The member unwound past every catch.
+  Crashed,
+  /// A rebuild answered [`Unbuilt::Later`](crate::Unbuilt::Later).
+  Unbuilt,
+  /// The system gave no thread for a rebuild.
+  Unspawned,
+  /// The member was silent in its own code past its stall timeout.
+  Stalled,
+  /// The member was woken in a wait, and not run, past its stall timeout.
+  Starved,
+  /// A thread returned after it was taken out of service.
+  Late,
+  /// A rebuild ran past the team's build timeout.
+  BuildTimedOut,
+}
+
+impl LossKind {
+  /// What happened, as `Loss`'s `Display` says it.
+  const fn phrase(self) -> &'static str {
+    match self {
+      Self::Panicked => "its body panicked",
+      Self::Declared => "its body declared it lost",
+      Self::Crashed => "it unwound past every catch",
+      Self::Unbuilt => "its rebuild answered `Later`",
+      Self::Unspawned => "the system gave no thread for its rebuild",
+      Self::Stalled => "it was silent past its stall timeout",
+      Self::Starved => "it was woken, and not run, past its stall timeout",
+      Self::Late => "its thread returned after it was taken out of service",
+      Self::BuildTimedOut => "its rebuild ran past the build timeout",
+    }
+  }
+}
+
+/// Which stop is under way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Stopping {
+  /// A graceful stop: what is queued is served first, until the stop's deadline.
+  Graceful,
+  /// An aborting stop: what is queued is let go.
+  Aborting,
+}
+
+/// The team's two effective timeouts, each with the tier it came from.
+///
+/// Its `Display` reads `stall timeout: unlimited (from the deployment document); build timeout:
+/// 3m (from the team kind's default)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Watch {
+  stall_timeout: Effective<Limit>,
+  build_timeout: Effective<Limit>,
+}
+
+impl Watch {
+  /// How long a member may be silent before it is acted on, and the tier that wrote it.
+  pub const fn stall_timeout(&self) -> Effective<Limit> {
+    self.stall_timeout
+  }
+
+  /// How long one build of a member may take, and the tier that wrote it.
+  pub const fn build_timeout(&self) -> Effective<Limit> {
+    self.build_timeout
+  }
+
+  /// The two timeouts in force.
+  #[allow(dead_code, reason = "used from part 1c")]
+  pub(crate) const fn new(
+    stall_timeout: Effective<Limit>,
+    build_timeout: Effective<Limit>,
+  ) -> Self {
+    Self {
+      stall_timeout,
+      build_timeout,
+    }
+  }
+}
+
+impl fmt::Display for Watch {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(
+      f,
+      "stall timeout: {}; build timeout: {}",
+      self.stall_timeout, self.build_timeout
+    )
+  }
+}
+
+/// A state that stands: the member, and how long its build took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Built {
+  member: Member,
+  took: Duration,
+}
+
+impl Built {
+  /// The member whose state stands.
+  pub const fn member(&self) -> Member {
+    self.member
+  }
+
+  /// How long its build took, by the supervisor's clock.
+  pub const fn took(&self) -> Duration {
+    self.took
+  }
+
+  /// The state of `member`, built in `took`.
+  #[allow(dead_code, reason = "used from part 1c")]
+  pub(crate) const fn new(member: Member, took: Duration) -> Self {
+    Self { member, took }
+  }
+}
+
+/// A member that is silent, or whose turn has worked long: what was read of it at one sample.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stall {
+  member: Member,
+  silence: Duration,
+  busy_duration: Duration,
+  in_hand: usize,
+  starved: bool,
+  in_poll: bool,
+}
+
+impl Stall {
+  /// The member.
+  pub const fn member(&self) -> Member {
+    self.member
+  }
+
+  /// How long the member has been silent: its own time since its last progress.
+  pub const fn silence(&self) -> Duration {
+    self.silence
+  }
+
+  /// How long its turn has worked, its waits left out.
+  pub const fn busy_duration(&self) -> Duration {
+    self.busy_duration
+  }
+
+  /// How many items it holds.
+  pub const fn in_hand(&self) -> usize {
+    self.in_hand
+  }
+
+  /// Whether the silence is a wait that was woken, and not run.
+  pub const fn is_starved(&self) -> bool {
+    self.starved
+  }
+
+  /// Whether the silence is one poll that does not return.
+  pub const fn is_in_poll(&self) -> bool {
+    self.in_poll
+  }
+
+  /// What one sample read of `member`.
+  #[allow(dead_code, reason = "used from part 1c")]
+  pub(crate) const fn new(
+    member: Member,
+    silence: Duration,
+    busy_duration: Duration,
+    in_hand: usize,
+    starved: bool,
+    in_poll: bool,
+  ) -> Self {
+    Self {
+      member,
+      silence,
+      busy_duration,
+      in_hand,
+      starved,
+      in_poll,
+    }
+  }
+}
+
+/// What was done with a lost member's streams: how many were handed off, and how many displaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reassignment {
+  member: Member,
+  handed_off: usize,
+  displaced: usize,
+}
+
+impl Reassignment {
+  /// The lost member.
+  pub const fn member(&self) -> Member {
+    self.member
+  }
+
+  /// How many of its streams were handed off to another member.
+  pub const fn handed_off(&self) -> usize {
+    self.handed_off
+  }
+
+  /// How many of its streams were displaced.
+  pub const fn displaced(&self) -> usize {
+    self.displaced
+  }
+
+  /// `member`'s streams, dealt with.
+  #[allow(dead_code, reason = "used from part 1c")]
+  pub(crate) const fn new(member: Member, handed_off: usize, displaced: usize) -> Self {
+    Self {
+      member,
+      handed_off,
+      displaced,
+    }
+  }
+}
+
+/// Why a member will not be built again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Retirement {
+  member: Member,
+}
+
+impl Retirement {
+  /// The member that retired.
+  pub const fn member(&self) -> Member {
+    self.member
+  }
+
+  /// `member`, retired.
+  #[allow(dead_code, reason = "used from part 1c")]
+  pub(crate) const fn new(member: Member) -> Self {
+    Self { member }
+  }
+}
+
+/// Why the team died.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Death {
+  member: Member,
+}
+
+impl Death {
+  /// The member that left last.
+  pub const fn member(&self) -> Member {
+    self.member
+  }
+
+  /// The team, dead with `member`.
+  #[allow(dead_code, reason = "used from part 1c")]
+  pub(crate) const fn new(member: Member) -> Self {
+    Self { member }
+  }
+}
+
+/// One of the caller's own calls that panicked, and the team caught.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallbackPanic {
+  reason: Utf8Bytes,
+}
+
+impl CallbackPanic {
+  /// The panic's own message, as text.
+  pub const fn reason(&self) -> &Utf8Bytes {
+    &self.reason
+  }
+
+  /// A caught panic, which said `reason`.
+  #[allow(dead_code, reason = "used from part 1c")]
+  pub(crate) const fn new(reason: Utf8Bytes) -> Self {
+    Self { reason }
+  }
+}
+
+/// A defect of the crate's own, met where the design says that it cannot come.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Defect {
+  what: &'static str,
+}
+
+impl Defect {
+  /// What of the crate's own went wrong.
+  pub const fn what(&self) -> &'static str {
+    self.what
+  }
+
+  /// The defect `what`.
+  #[allow(dead_code, reason = "used from part 1c")]
+  pub(crate) const fn new(what: &'static str) -> Self {
+    Self { what }
+  }
+}
+
+/// What a stop did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShutdownReport {
+  finished: usize,
+  detached: usize,
+}
+
+impl ShutdownReport {
+  /// How many streams' [`finish`](crate::Work::finish) hooks ran.
+  pub const fn finished(&self) -> usize {
+    self.finished
+  }
+
+  /// How many threads were left behind.
+  pub const fn detached(&self) -> usize {
+    self.detached
+  }
+
+  /// A stop that finished `finished` streams, and left `detached` threads behind.
+  #[allow(dead_code, reason = "used from part 1c")]
+  pub(crate) const fn new(finished: usize, detached: usize) -> Self {
+    Self { finished, detached }
+  }
+}

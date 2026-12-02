@@ -1,0 +1,125 @@
+//! Why a team's launch was refused.
+
+use core::{fmt, time::Duration};
+
+use smol_bytes::Utf8Bytes;
+
+use crate::{Limit, MemberIndex};
+
+/// A team's launch, refused: its cause keeps the build's error typed.
+#[derive(Debug)]
+pub struct Unstaffed<E> {
+  cause: LaunchFailure<E>,
+}
+
+impl<E> Unstaffed<E> {
+  /// Why the launch was refused.
+  pub const fn cause(&self) -> &LaunchFailure<E> {
+    &self.cause
+  }
+
+  /// The launch, refused for `cause`.
+  #[allow(dead_code, reason = "used from step 2")]
+  pub(crate) const fn new(cause: LaunchFailure<E>) -> Self {
+    Self { cause }
+  }
+}
+
+impl<E: fmt::Display> fmt::Display for Unstaffed<E> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "the launch was refused: {}", self.cause)
+  }
+}
+
+impl<E: fmt::Debug + fmt::Display> std::error::Error for Unstaffed<E> {}
+
+/// Why a launch was refused: one member's build, or the team's own queue.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum LaunchFailure<E> {
+  /// The lowest member whose first state did not stand, and why.
+  Member(MemberFailure<E>),
+  /// The team's queue could not be made: its capacity cannot be laid out for the real item, or
+  /// allocated. No member was started. It names no lane: what `fairlane` names there is one of the
+  /// team's own bands, or a table that spans every lane.
+  Queue,
+}
+
+impl<E: fmt::Display> fmt::Display for LaunchFailure<E> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Member(failure) => fmt::Display::fmt(failure, f),
+      Self::Queue => f.write_str("the team's queue could not be made"),
+    }
+  }
+}
+
+impl<E: fmt::Debug + fmt::Display> std::error::Error for LaunchFailure<E> {}
+
+/// One member's failed first build: which member, and why.
+#[derive(Debug)]
+pub struct MemberFailure<E> {
+  member: MemberIndex,
+  cause: BuildFailure<E>,
+}
+
+impl<E> MemberFailure<E> {
+  /// The member whose first state did not stand.
+  pub const fn member(&self) -> MemberIndex {
+    self.member
+  }
+
+  /// Why its build failed.
+  pub const fn cause(&self) -> &BuildFailure<E> {
+    &self.cause
+  }
+
+  /// The first build of `member`, failed for `cause`.
+  #[allow(dead_code, reason = "used from step 2")]
+  pub(crate) const fn new(member: MemberIndex, cause: BuildFailure<E>) -> Self {
+    Self { member, cause }
+  }
+}
+
+impl<E: fmt::Display> fmt::Display for MemberFailure<E> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(
+      f,
+      "member {}'s first build failed: {}",
+      self.member, self.cause
+    )
+  }
+}
+
+impl<E: fmt::Debug + fmt::Display> std::error::Error for MemberFailure<E> {}
+
+/// Why one build of one member failed.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum BuildFailure<E> {
+  /// The build said no.
+  Refused(E),
+  /// The build panicked: the panic's own message.
+  Panicked(Utf8Bytes),
+  /// The system gave no thread.
+  Thread(std::io::Error),
+  /// The build ran past the team's build timeout, which it carries.
+  TimedOut(Duration),
+}
+
+impl<E: fmt::Display> fmt::Display for BuildFailure<E> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Refused(error) => write!(f, "the build said no: {error}"),
+      Self::Panicked(message) => write!(f, "the build panicked: {message}"),
+      Self::Thread(error) => write!(f, "the system gave no thread: {error}"),
+      Self::TimedOut(timeout) => write!(
+        f,
+        "the build ran past the build timeout of {}",
+        Limit::After(*timeout)
+      ),
+    }
+  }
+}
+
+impl<E: fmt::Debug + fmt::Display> std::error::Error for BuildFailure<E> {}
