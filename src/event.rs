@@ -457,3 +457,6 @@ impl ShutdownReport {
     Self { finished, detached }
   }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,13 @@
+diff --git a/src/options.rs b/src/options.rs
+index 8c37d28..7d1acc4 100644
+--- a/src/options.rs
++++ b/src/options.rs
+@@ -404,7 +404,7 @@ impl TeamOptions {
+       backoff: DEFAULT_BACKOFF,
+       max_backoff: DEFAULT_MAX_BACKOFF,
+       stall_notice: Some(DEFAULT_STALL_NOTICE),
+-      stall_timeout: Tiered::new(stall_timeout),
++      stall_timeout: Tiered::new(stall_timeout).with(Tier::Document, Limit::Unlimited),
+       build_timeout: Tiered::new(build_timeout),
+       sample_period: DEFAULT_SAMPLE_PERIOD,
+       quarantine: DEFAULT_QUARANTINE,

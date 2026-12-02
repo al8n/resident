@@ -1,0 +1,14 @@
+# One plant per line: a patch of this directory, and the full path of the one unit test it must
+# turn red. `ci/plants.sh` applies each patch alone to a clean tree, runs that one test with every
+# feature on, and takes the patch back out.
+o1-the-last-word-decides.patch options::tests::o1_a_declaration_written_after_the_document_does_not_decide
+o2-a-silent-tier-reads-unlimited.patch options::tests::o2_a_silent_document_leaves_the_declaration_in_force
+o2-none-reads-as-unlimited.patch options::tests::o2_none_is_refused_by_name
+round-trip-drops-the-units-below-a-second.patch options::tests::limit_text_keeps_the_units_below_a_second
+o5-resolve-keeps-the-value-alone.patch options::tests::o5_resolve_keeps_the_tiers
+resolve-no-ceiling-check.patch options::tests::resolve_refuses_a_batch_cap_above_its_ceiling
+resolve-no-band-index-mapping.patch options::tests::resolve_names_the_callers_own_lane_in_a_pooled_team
+resolve-a-wrapping-suspects-product.patch options::tests::resolve_refuses_a_suspects_lane_whose_size_overflows
+resolve-pooled-probes-the-callers-lanes-alone.patch options::tests::resolve_refuses_255_lanes_in_a_pooled_team
+resolve-keyed-no-channel-of-the-callers-lanes.patch options::tests::resolve_refuses_257_lanes_in_a_keyed_team
+resolve-the-queue-refusal-as-fairlane-gives-it.patch options::tests::resolve_names_the_lane_whose_depth_no_ring_can_hold

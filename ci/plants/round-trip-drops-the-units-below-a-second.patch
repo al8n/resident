@@ -1,0 +1,13 @@
+diff --git a/src/options.rs b/src/options.rs
+index 8c37d28..cf3baa8 100644
+--- a/src/options.rs
++++ b/src/options.rs
+@@ -128,7 +128,7 @@ impl fmt::Display for Limit {
+   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+     match self {
+       Self::After(duration) => SpanPrinter::new()
+-        .print_unsigned_duration(duration, StdFmtWrite(f))
++        .print_unsigned_duration(&Duration::from_secs(duration.as_secs()), StdFmtWrite(f))
+         .map_err(|_| fmt::Error),
+       Self::Unlimited => f.write_str(UNLIMITED),
+     }
