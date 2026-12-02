@@ -1,0 +1,13 @@
+diff --git a/src/keyed.rs b/src/keyed.rs
+index 3395793..3cefb95 100644
+--- a/src/keyed.rs
++++ b/src/keyed.rs
+@@ -112,7 +112,7 @@ impl<L: TeamLane> Options<L> {
+ /// one lane, which `fairlane` names 0.
+ fn depth_refusal<L: Lane>(lane: L, refused: Malformed) -> Malformed {
+   match refused {
+-    Malformed::Capacity(_) => Malformed::Capacity(lane.index()),
++    Malformed::Capacity(index) => Malformed::Capacity(index),
+     other => other,
+   }
+ }

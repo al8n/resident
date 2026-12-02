@@ -290,3 +290,6 @@ impl<L: TeamLane> Lane for Band<L> {
     }
   }
 }
+
+#[cfg(test)]
+mod tests;

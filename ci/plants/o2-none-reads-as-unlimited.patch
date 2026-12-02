@@ -1,0 +1,13 @@
+diff --git a/src/options.rs b/src/options.rs
+index 8c37d28..0fd9070 100644
+--- a/src/options.rs
++++ b/src/options.rs
+@@ -141,7 +141,7 @@ impl FromStr for Limit {
+   fn from_str(text: &str) -> Result<Self, Self::Err> {
+     match text {
+       UNLIMITED => Ok(Self::Unlimited),
+-      "none" => Err(ParseLimitError::word_none()),
++      "none" => Ok(Self::Unlimited),
+       "" => Err(ParseLimitError::empty()),
+       "null" => Err(ParseLimitError::word_null()),
+       _ => SpanParser::new()

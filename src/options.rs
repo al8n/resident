@@ -638,3 +638,6 @@ pub enum Priority {
 
 #[cfg(feature = "serde")]
 mod serde_impls;
+
+#[cfg(test)]
+mod tests;

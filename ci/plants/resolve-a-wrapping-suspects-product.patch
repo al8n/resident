@@ -1,0 +1,14 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 1634153..c3ceef9 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -62,8 +62,7 @@ impl<L: TeamLane> Options<L> {
+       }
+       largest = largest.max(ceiling);
+     }
+-    let suspects = width
+-      .checked_mul(largest)
++    let suspects = NonZeroUsize::new(width.get().wrapping_mul(largest.get()))
+       .ok_or(ResolveError::SuspectsTooLarge)?;
+     let bands = fairlane::Options::<Band<L>>::from_fn(|band| match band {
+       Band::Wake => LaneOptions::new(NonZeroUsize::MIN),
