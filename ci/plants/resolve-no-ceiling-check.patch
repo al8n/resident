@@ -1,0 +1,18 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 1634153..d8af0d9 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -53,13 +53,6 @@ impl<L: TeamLane> Options<L> {
+     let mut largest = NonZeroUsize::MIN;
+     for (lane, &batch) in self.batch.iter() {
+       let ceiling = self.batch_ceiling(lane);
+-      if batch > ceiling {
+-        return Err(ResolveError::AboveCeiling(AboveCeiling::new(
+-          lane.index(),
+-          batch,
+-          ceiling,
+-        )));
+-      }
+       largest = largest.max(ceiling);
+     }
+     let suspects = width

@@ -70,3 +70,6 @@ impl Member {
     Self { index, generation }
   }
 }
+
+#[cfg(test)]
+mod tests;

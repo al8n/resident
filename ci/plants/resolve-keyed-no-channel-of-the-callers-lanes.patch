@@ -1,0 +1,14 @@
+diff --git a/src/keyed.rs b/src/keyed.rs
+index 3395793..d29afc3 100644
+--- a/src/keyed.rs
++++ b/src/keyed.rs
+@@ -45,9 +45,6 @@ impl<L: TeamLane> Options<L> {
+   /// lanes; and a depth that no ring can hold, under the index of the lane whose depth it is.
+   pub fn resolve(&self, machine: &Machine) -> Result<Resolved<L>, ResolveError> {
+     let width = self.team.width().resolve(machine);
+-    // A stream's queue has one lane, and never reads the vocabulary: a channel of its lanes does.
+-    let vocabulary = fairlane::Options::<L>::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN));
+-    fairlane::channel::<(), L>(vocabulary).map_err(ResolveError::Lanes)?;
+     for (lane, &depth) in self.depth.iter() {
+       fairlane::bounded::<()>(depth)
+         .map_err(|refused| ResolveError::Lanes(depth_refusal(lane, refused)))?;

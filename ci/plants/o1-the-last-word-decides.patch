@@ -1,0 +1,14 @@
+diff --git a/src/options.rs b/src/options.rs
+index 8c37d28..948a36f 100644
+--- a/src/options.rs
++++ b/src/options.rs
+@@ -323,6 +323,9 @@ impl<T: Copy> Tiered<T> {
+ 
+   /// The same words, with `tier`'s word now `value`.
+   pub(crate) const fn with(mut self, tier: Tier, value: T) -> Self {
++    self.declaration = None;
++    self.document = None;
++    self.live = None;
+     match tier {
+       Tier::Default => self.default = value,
+       Tier::Declaration => self.declaration = Some(value),

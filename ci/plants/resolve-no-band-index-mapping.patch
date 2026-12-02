@@ -1,0 +1,13 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 1634153..21e0879 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -165,7 +165,7 @@ fn band_refusal(refused: Malformed) -> ResolveError {
+ /// The caller's own index of the band at `band`, which is 2 or more: the team's two bands come
+ /// first.
+ const fn caller_lane(band: usize) -> usize {
+-  band - 2
++  band
+ }
+ 
+ /// A pooled team's options, resolved against a machine: a machine's fact. Its constructor takes
