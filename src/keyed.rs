@@ -1,0 +1,173 @@
+//! A keyed team: each stream belongs to one member at a time.
+
+use core::{
+  num::{NonZeroU32, NonZeroUsize},
+  time::Duration,
+};
+
+use fairlane::{Lane, LaneOptions, Malformed, PerLane};
+
+use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions};
+
+/// A keyed team's options: what every team has, how many items one stream may hold in each lane,
+/// how many streams may hold a queue at once, and each lane's pass limit and longest wait.
+#[derive(Debug, Clone)]
+pub struct Options<L: TeamLane> {
+  team: TeamOptions,
+  depth: PerLane<NonZeroUsize, L>,
+  max_streams: Option<NonZeroUsize>,
+  pass_limit: PerLane<Option<NonZeroU32>, L>,
+  max_wait: PerLane<Option<Duration>, L>,
+}
+
+impl<L: TeamLane> Options<L> {
+  /// A keyed team's options: `team`, and each lane's `depth`, which is required.
+  ///
+  /// No most streams is written. Each lane's pass limit and longest wait are `fairlane`'s own
+  /// defaults.
+  pub fn new(team: TeamOptions, depth: PerLane<NonZeroUsize, L>) -> Self {
+    Self {
+      team,
+      depth,
+      max_streams: None,
+      pass_limit: PerLane::from_fn(|_| Some(fairlane::DEFAULT_PASS_LIMIT)),
+      max_wait: PerLane::from_fn(|_| Some(fairlane::DEFAULT_MAX_WAIT)),
+    }
+  }
+
+  /// These options, resolved against `machine`: the width is read once; the vocabulary is checked
+  /// as `fairlane` checks a channel's, with a channel of this vocabulary's lanes, one unit each;
+  /// and each lane's stream queue is made once, at its depth, for an item of no size, and let go.
+  ///
+  /// # Errors
+  ///
+  /// [`ResolveError::Lanes`], by name: the vocabulary as `fairlane` refuses it, and more than 256
+  /// lanes; and a depth that no ring can hold, under the index of the lane whose depth it is.
+  pub fn resolve(&self, machine: &Machine) -> Result<Resolved<L>, ResolveError> {
+    let width = self.team.width().resolve(machine);
+    // A stream's queue has one lane, and never reads the vocabulary: a channel of its lanes does.
+    let vocabulary = fairlane::Options::<L>::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN));
+    fairlane::channel::<(), L>(vocabulary).map_err(ResolveError::Lanes)?;
+    for (lane, &depth) in self.depth.iter() {
+      fairlane::bounded::<()>(depth)
+        .map_err(|refused| ResolveError::Lanes(depth_refusal(lane, refused)))?;
+    }
+    Ok(Resolved {
+      options: self.clone(),
+      width,
+    })
+  }
+
+  /// What the team has as every team does.
+  pub const fn team(&self) -> &TeamOptions {
+    &self.team
+  }
+
+  /// How many items one stream may hold in `lane`.
+  pub fn depth(&self, lane: L) -> NonZeroUsize {
+    *self.depth.get(lane)
+  }
+
+  /// How many streams may hold a queue at once; `None`, the default, sets no most.
+  pub const fn max_streams(&self) -> Option<NonZeroUsize> {
+    self.max_streams
+  }
+
+  /// The same options, with `max_streams` streams at most; `None` sets no most.
+  #[must_use]
+  pub fn with_max_streams(mut self, max_streams: Option<NonZeroUsize>) -> Self {
+    self.max_streams = max_streams;
+    self
+  }
+
+  /// How many times `lane` may be passed over before it is owed service; `None`: it may starve.
+  pub fn pass_limit(&self, lane: L) -> Option<NonZeroU32> {
+    *self.pass_limit.get(lane)
+  }
+
+  /// The same options, with `pass_limit` for `lane`. `None` takes that rule off the lane, as
+  /// `fairlane`'s `PassLimit::with_lane` does.
+  #[must_use]
+  pub fn with_pass_limit(mut self, lane: L, pass_limit: Option<NonZeroU32>) -> Self {
+    *self.pass_limit.get_mut(lane) = pass_limit;
+    self
+  }
+
+  /// How long `lane`'s oldest ready stream may wait before the lane is owed service; `None`: it
+  /// may starve.
+  pub fn max_wait(&self, lane: L) -> Option<Duration> {
+    *self.max_wait.get(lane)
+  }
+
+  /// The same options, with `max_wait` for `lane`. `None` takes that rule off the lane, as
+  /// `fairlane`'s `Elapsed::with_lane` does.
+  #[must_use]
+  pub fn with_max_wait(mut self, lane: L, max_wait: Option<Duration>) -> Self {
+    *self.max_wait.get_mut(lane) = max_wait;
+    self
+  }
+}
+
+/// `fairlane`'s refusal of the queue of `lane`'s depth, under that lane's own index: the queue has
+/// one lane, which `fairlane` names 0.
+fn depth_refusal<L: Lane>(lane: L, refused: Malformed) -> Malformed {
+  match refused {
+    Malformed::Capacity(_) => Malformed::Capacity(lane.index()),
+    other => other,
+  }
+}
+
+/// A keyed team's options, resolved against a machine: a machine's fact. Its constructor takes
+/// it, and no other kind's.
+#[derive(Debug, Clone)]
+pub struct Resolved<L: TeamLane> {
+  options: Options<L>,
+  width: NonZeroUsize,
+}
+
+impl<L: TeamLane> Resolved<L> {
+  /// The stall timeout in force, with the tier it came from: the same as its options answer.
+  pub fn stall_timeout(&self) -> Effective<Limit> {
+    self.options.team.stall_timeout().effective()
+  }
+
+  /// The build timeout in force, with the tier it came from: the same as its options answer.
+  pub fn build_timeout(&self) -> Effective<Limit> {
+    self.options.team.build_timeout().effective()
+  }
+
+  /// The numbers every team has, as they will be used.
+  #[allow(dead_code, reason = "used from part 1c")]
+  pub(crate) const fn team(&self) -> &TeamOptions {
+    &self.options.team
+  }
+
+  /// How many members the team has, on this machine.
+  pub(crate) const fn width(&self) -> NonZeroUsize {
+    self.width
+  }
+
+  /// How many items one stream may hold in `lane`.
+  #[allow(dead_code, reason = "used from part 1d")]
+  pub(crate) fn depth(&self, lane: L) -> NonZeroUsize {
+    self.options.depth(lane)
+  }
+
+  /// How many streams may hold a queue at once, where a most is set.
+  #[allow(dead_code, reason = "used from part 1d")]
+  pub(crate) const fn max_streams(&self) -> Option<NonZeroUsize> {
+    self.options.max_streams
+  }
+
+  /// `lane`'s pass limit.
+  #[allow(dead_code, reason = "used from part 1d")]
+  pub(crate) fn pass_limit(&self, lane: L) -> Option<NonZeroU32> {
+    self.options.pass_limit(lane)
+  }
+
+  /// `lane`'s longest wait.
+  #[allow(dead_code, reason = "used from part 1d")]
+  pub(crate) fn max_wait(&self, lane: L) -> Option<Duration> {
+    self.options.max_wait(lane)
+  }
+}
