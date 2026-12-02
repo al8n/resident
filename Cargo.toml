@@ -1,47 +1,66 @@
 [package]
-name = "template-rs"
-version = "0.0.0"
+name = "resident"
+version = "0.1.0"
 edition = "2024"
-repository = "https://github.com/al8n/template-rs"
-homepage = "https://github.com/al8n/template-rs"
-documentation = "https://docs.rs/template-rs"
-description = "A template for creating Rust open-source repo on GitHub"
+repository = "https://github.com/al8n/resident"
+homepage = "https://github.com/al8n/resident"
+documentation = "https://docs.rs/resident"
+description = "One node's workers: a team of resident threads, or of tasks, that serves the items of a bounded queue of several lanes, under one rule for a member whose state is lost."
 license = "MIT OR Apache-2.0"
-rust-version = "1.85"
+# smol-bytes' floor. `fairlane`'s own is 1.85.
+rust-version = "1.95"
 readme = "README.md"
-keywords = ["template"]
-categories = ["no-std", "no-std::no-alloc"]
+keywords = ["workers", "supervisor", "threads", "lanes", "async"]
+categories = ["concurrency", "asynchronous"]
 exclude = ["/.github/", "/ci/", "/.codecov.yml", "/deny.toml"]
 
-# The tiers. With no feature the crate is `no_std` and allocates nothing; `alloc` adds the heap
-# types and `std` the standard library, and the two are independent: `std` does not imply `alloc`.
-# All four combinations are valid builds, and `ci.yml` builds and tests each of them. A feature
-# for an optional dependency turns that dependency on and nothing else (`x = ["dep:x"]`), and each
-# tier forwards to it weakly (`std = ["x?/std"]`, `alloc = ["x?/alloc"]`).
+# The crate is std-only: it starts threads, so it has no `alloc` or `no_std` tier.
 [features]
-default = ["std"]
-std = []
-alloc = []
+default = []
+# The runtime 0.1 is tested on: `resident::runtime::TokioRuntime`.
+tokio = ["dep:tokio", "agnostic-lite/tokio"]
+tracing = ["dep:tracing"]
+serde = ["dep:serde", "smol-bytes/serde", "fairlane/serde", "jiff/serde"]
+# The `Tape`.
+replay = ["dep:serde", "smol-bytes/serde"]
+# The test tools; a team's `ManualClock`.
+test-util = ["tokio", "tokio/test-util", "fairlane/test-util"]
+# Builds `fairlane` on loom, for the models. It takes effect only under `--cfg loom`.
+loom = ["dep:loom", "fairlane/loom"]
 
 [dependencies]
+fairlane = { git = "https://github.com/al8n/fairlane", rev = "22e703760871503159b8ed364e803abefeda2f75", features = ["derive"] }
+agnostic-lite = { version = "0.7", default-features = false, features = ["std", "time"] }
+futures-channel = { version = "0.3", default-features = false, features = ["std"] }
+# `Utf8Bytes`: the crate's one text carrier. No `String` in a public type.
+smol-bytes = "0.2"
+# `TeamLane::Bands`.
+hybrid-array = "0.4"
+typenum = "1"
+hashbrown = { version = "0.16", default-features = false }
+# A duration's text: `fmt::friendly`.
+jiff = { version = "1", default-features = false, features = ["std"] }
+tracing = { version = "0.1", optional = true, default-features = false }
+# `std`, so that a refusal's message survives in `serde::de::value::Error`.
+serde = { version = "1", optional = true, default-features = false, features = ["derive", "std"] }
+tokio = { version = "1", optional = true, default-features = false, features = ["rt"] }
+
+[target.'cfg(loom)'.dependencies]
+loom = { version = "0.7", optional = true }
 
 [dev-dependencies]
-criterion = "0.8"
+agnostic-lite = { version = "0.7", features = ["tokio", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util"] }
+proptest = "1"
 
 [lints.rust]
 rust_2018_idioms = "warn"
 single_use_lifetimes = "warn"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)', 'cfg(loom)'] }
 
-# Without `bench = false`, `cargo bench` also builds the lib under libtest's bench harness, which
-# is not what the `[[bench]]` target below, or `-- --test` in `perf.yml`, is for.
+# Without `bench = false`, `cargo bench` also builds the lib under libtest's bench harness.
 [lib]
 bench = false
-
-[[bench]]
-path = "benches/foo.rs"
-name = "foo"
-harness = false
 
 [profile.bench]
 opt-level = 3

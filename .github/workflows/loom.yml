@@ -1,0 +1,67 @@
+name: loom
+
+# ── THE MODEL CHECKER ───────────────────────────────────────────────────────────────────────
+#
+# The loom models of the crate's `models` module: every interleaving of two or three threads over
+# a team's shared cells, within a preemption bound of 3, with `fairlane` built on loom beside them.
+# A workflow of its own because `--cfg loom` rebuilds the whole graph, and a model's state space
+# sets its own clock, so it does not share a verdict with the merge gate. While the module holds
+# no model, the filter matches no test, and the job passes once the crate builds under the cfg.
+#
+# `--release`, as loom asks: the models run far faster optimised. `-Dwarnings` is not set: lints
+# are `ci.yml`'s business, and this lane reports interleavings.
+
+# Triggers, `paths-ignore` and the concurrency group are `ci.yml`'s; its comments say why.
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+      - '**.txt'
+  pull_request:
+    paths-ignore:
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+      - '**.txt'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RUSTFLAGS: --cfg loom
+  LOOM_MAX_PREEMPTIONS: 3
+
+jobs:
+  # One model at a time (`--test-threads=1`): a model's state space is its own clock and its own
+  # memory, so a large one neither starves the others nor hides their verdicts.
+  loom:
+    name: loom
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-loom-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-loom-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      # `--lib`: the other unit tests compile under `--cfg loom` too, but they run outside a loom
+      # model, where loom's atomics refuse to be used; the filter keeps to the models.
+      - name: cargo test --features loom --release --lib models
+        run: cargo test --features loom --release --lib models -- --nocapture --test-threads=1

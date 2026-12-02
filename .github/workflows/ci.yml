@@ -10,13 +10,14 @@ name: CI
 #
 #   macos.yml, windows.yml    the `macos-latest` and `windows-latest` legs of clippy, build and test
 #   miri-tb.yml, miri-sb.yml  Miri under Tree Borrows and under Stacked Borrows
-#   perf.yml                  the criterion benches, run once as a smoke check
+#   loom.yml                  the loom models of a team's shared cells
+#   plants.yml                each named law's plant, applied alone: on a label or by hand
 #   coverage.yml              cargo-llvm-cov, uploaded to codecov; never a required check
 #
 # Each can be paused alone (Actions > the workflow > ... > Disable workflow) while you work, and
 # turned back on before a release. Adding a `runs-on:` other than `ubuntu-latest` to this file, or
-# a Miri, perf or coverage job, gives the contract up. No job has a `needs:`, so no failure delays
-# another job's verdict.
+# a Miri, loom, plants or coverage job, gives the contract up. No job has a `needs:`, so no failure
+# delays another job's verdict.
 
 on:
   push:
@@ -65,9 +66,8 @@ jobs:
       - name: cargo +stable fmt --all -- --check
         run: cargo +stable fmt --all -- --check
 
-  # Every feature alone, plus none and all. With today's tiers that is `no features`, `alloc`, `std`
-  # and `std + alloc`. `--tests` lints test code as well; examples and benches have no feature
-  # matrix of their own and are linted once, with everything on, by the second step.
+  # Every feature alone, plus none and all. `--tests` lints test code as well; the second step lints
+  # every target once, with everything on.
   #
   # The single-entry `os` matrix keeps the check named `clippy (ubuntu-latest)`, as it was while
   # the macOS and Windows legs were rows of it. The same goes for `build` and `test`.
@@ -105,9 +105,8 @@ jobs:
 
   # The library as a consumer builds it: no dev-dependencies, so no feature one of them would
   # switch on. `--feature-powerset` builds every combination of the crate's features, the empty one
-  # included. With today's tiers that is `no features`, `alloc`, `std` and `std + alloc`, the four
-  # builds the house tier rules ask for. A crate with many features makes the powerset large:
-  # change it to `--each-feature`, or bound it with `--depth 2`.
+  # included. `loom` is left out: without `--cfg loom` it only names dependencies that are not
+  # built, and `loom.yml` builds it with the cfg.
   build:
     name: build
     strategy:
@@ -134,7 +133,7 @@ jobs:
         with:
           tool: cargo-hack
       - name: cargo hack build --feature-powerset
-        run: cargo hack build --feature-powerset --keep-going
+        run: cargo hack build --feature-powerset --exclude-features loom --keep-going
 
   test:
     name: test
@@ -162,46 +161,11 @@ jobs:
         with:
           tool: cargo-hack
       - name: cargo hack test --feature-powerset
-        run: cargo hack test --feature-powerset --keep-going
+        run: cargo hack test --feature-powerset --exclude-features loom --keep-going
       # The profile users ship. `debug_assertions` and overflow checks are what separate the two
       # profiles, and a suite that only runs in debug cannot see a divergence between them.
       - name: cargo test --release --all-features
         run: cargo test --release --all-features
-
-  # A host build cannot show that a crate is `no_std`: `std` is linkable on the host whether or
-  # not the crate reaches for it. These targets have no `std`, so a crate that links it does not
-  # build. Two cores, because they differ where it matters: `thumbv6m-none-eabi` has no atomic
-  # compare-and-swap, so an `Arc` fails there, and `thumbv7em-none-eabihf` has it. The core tier
-  # and the `alloc` tier are built; the `std` tier has no bare-metal build to make.
-  no-std:
-    name: no-std
-    strategy:
-      fail-fast: false
-      matrix:
-        target:
-          - thumbv6m-none-eabi
-          - thumbv7em-none-eabihf
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-nostd-${{ matrix.target }}-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-nostd-${{ matrix.target }}-
-      - name: Install Rust
-        run: rustup update stable --no-self-update && rustup default stable
-      - name: rustup target add ${{ matrix.target }}
-        run: rustup target add ${{ matrix.target }}
-      - name: cargo build --target ${{ matrix.target }} --no-default-features
-        run: cargo build --target ${{ matrix.target }} --no-default-features
-      - name: cargo build --target ${{ matrix.target }} --no-default-features --features alloc
-        run: cargo build --target ${{ matrix.target }} --no-default-features --features alloc
 
   # Every other job runs `rustup update stable`, so without this one the declared MSRV is never
   # exercised and drifts upward unnoticed. The toolchain is READ from Cargo.toml: to move the
@@ -258,14 +222,10 @@ jobs:
               exit 1
               ;;
           esac
-      # `--lib` because the floor is a promise to consumers, who never build dev-dependencies. The
-      # last line covers every feature a crate adds later.
-      - name: cargo +${{ steps.msrv.outputs.version }} check --lib, each tier
-        run: |
-          cargo "+$MSRV" check --lib --no-default-features
-          cargo "+$MSRV" check --lib --no-default-features --features alloc
-          cargo "+$MSRV" check --lib --no-default-features --features std
-          cargo "+$MSRV" check --lib --all-features
+      # `--lib` because the floor is a promise to consumers, who never build dev-dependencies.
+      # `--all-features` covers every feature the crate adds later.
+      - name: cargo +${{ steps.msrv.outputs.version }} check --lib
+        run: cargo "+$MSRV" check --lib --all-features
 
   doc:
     name: doc
@@ -374,29 +334,8 @@ jobs:
       - name: ci/sanitizer.sh
         run: bash ci/sanitizer.sh x86_64-unknown-linux-gnu ${{ matrix.san }}
 
-  # Worth a job on a small crate, because most of what it checks is metadata, and metadata is what
-  # a repository template leaves behind: `cargo publish` refuses a package with no description, no
-  # license or no repository, and a package whose declared files are not in the tarball. The dry
-  # run builds the packaged copy, which is a different tree from the checkout.
-  publish-dry-run:
-    name: publish-dry-run
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-publish-dry-run-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-publish-dry-run-
-      - name: Install Rust
-        run: rustup update stable --no-self-update && rustup default stable
-      - name: cargo publish --dry-run
-        run: cargo publish --dry-run
+  # No `publish-dry-run` yet: `cargo publish` refuses a dependency with no version, and `fairlane`
+  # is a git dependency until its 0.1 is on crates.io. The job comes back with that swap.
 
   # Seconds, no toolchain. The self-test runs first and is not optional: a checker that cannot fail
   # is not a check, and a green from it means nothing until it has been seen to go red.
