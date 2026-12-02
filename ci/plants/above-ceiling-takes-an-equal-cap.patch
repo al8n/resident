@@ -1,0 +1,13 @@
+diff --git a/src/options.rs b/src/options.rs
+index 52d5392..e1e6f12 100644
+--- a/src/options.rs
++++ b/src/options.rs
+@@ -602,7 +602,7 @@ pub struct AboveCeiling {
+ impl AboveCeiling {
+   /// Lane `lane`'s batch `cap` above its `ceiling`; `None` where the cap is not above it.
+   pub(crate) const fn new(lane: usize, cap: NonZeroUsize, ceiling: NonZeroUsize) -> Option<Self> {
+-    if cap.get() > ceiling.get() {
++    if cap.get() >= ceiling.get() {
+       Some(Self { lane, cap, ceiling })
+     } else {
+       None

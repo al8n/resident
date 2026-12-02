@@ -1,0 +1,14 @@
+diff --git a/src/options.rs b/src/options.rs
+index 52d5392..236e9f9 100644
+--- a/src/options.rs
++++ b/src/options.rs
+@@ -57,9 +57,6 @@ impl Width {
+         share.at_most.map_or(width, |at_most| width.min(at_most))
+       }
+     };
+-    if u32::try_from(width.get() - 1).is_err() {
+-      return Err(ResolveError::WidthTooLarge);
+-    }
+     Ok(width)
+   }
+ }

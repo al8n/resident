@@ -13,6 +13,11 @@ use crate::{
 
 /// A pooled team's options: what every team has, the lanes of its queue, and each lane's batch cap
 /// and ceiling, pass limit, and longest wait.
+///
+/// A door that takes a lane reads its table at the lane's index, as `fairlane`'s `PerLane` does:
+/// with a hand-written vocabulary whose index is not below its count, which breaks `Lane`'s
+/// contract, it panics. [`resolve`](Self::resolve) reads no table before it has refused such a
+/// vocabulary by name.
 #[derive(Debug, Clone)]
 pub struct Options<L: TeamLane> {
   team: TeamOptions,
@@ -40,25 +45,30 @@ impl<L: TeamLane> Options<L> {
     }
   }
 
-  /// These options, resolved against `machine`: the width is read once, and the team's queue is
-  /// made once, for an item of no size, and let go.
+  /// These options, resolved against `machine`: the width is read once; the vocabulary is checked
+  /// as `fairlane` checks a channel's, before any table is read at a lane's index; and the team's
+  /// queue is made once, for an item of no size, and let go.
   ///
   /// # Errors
   ///
-  /// [`ResolveError`], by name: a lane's batch cap above its ceiling; the lanes as `fairlane`
-  /// refuses them, in this vocabulary's own indices, and more than 254 lanes; and a suspects lane,
-  /// the width times the largest batch ceiling, too large for a ring.
+  /// [`ResolveError`], by name: a width past the most members a team can number; the vocabulary
+  /// as `fairlane` refuses it, with no lane, an index that does not round-trip, or more than 254
+  /// lanes; a lane's batch cap above its ceiling; the lanes' express order and capacities as
+  /// `fairlane` refuses them, each in this vocabulary's own indices; and a suspects lane, the width
+  /// times the largest batch ceiling, too large for a ring.
   pub fn resolve(&self, machine: &Machine) -> Result<Resolved<L>, ResolveError> {
-    let width = self.team.width().resolve(machine);
+    let width = self.team.width().resolve(machine)?;
+    // The vocabulary, as `fairlane` refuses it, before any table below is read at a lane's index:
+    // the team's two bands would hide a vocabulary of no lane. Every lane is express here, so that
+    // the express order is judged once, by the team's channel, with the caller's own words for it.
+    let vocabulary =
+      fairlane::Options::<L>::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN).with_express(true));
+    fairlane::channel::<(), L>(vocabulary).map_err(ResolveError::Lanes)?;
     let mut largest = NonZeroUsize::MIN;
     for (lane, &batch) in self.batch.iter() {
       let ceiling = self.batch_ceiling(lane);
-      if batch > ceiling {
-        return Err(ResolveError::AboveCeiling(AboveCeiling::new(
-          lane.index(),
-          batch,
-          ceiling,
-        )));
+      if let Some(above) = AboveCeiling::new(lane.index(), batch, ceiling) {
+        return Err(ResolveError::AboveCeiling(above));
       }
       largest = largest.max(ceiling);
     }
