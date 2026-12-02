@@ -9,13 +9,14 @@
 yanked = "deny"
 
 [licenses]
-# The template's own licenses, and the one criterion's tree needs besides: `unicode-ident` is
+# The crate's own licenses, and the one its tree needs besides: `unicode-ident` is
 # "(MIT OR Apache-2.0) AND Unicode-3.0". The list is derived from `cargo metadata`: each package's
 # `license` field, read as an SPDX expression. Every other package in the tree is MIT, Apache-2.0,
-# or an OR that includes one of the two. A crate adds the licenses its own dependencies need.
+# or an OR that includes one of the two: `jiff` is "Unlicense OR MIT". A crate adds the licenses
+# its own dependencies need.
 allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
-# criterion is a dev-dependency, which the tool skips by default because no consumer receives it.
-# Contributors and CI build it, so its tree is checked as well.
+# The dev-dependencies, which the tool skips by default because no consumer receives them.
+# Contributors and CI build them, so their tree is checked as well.
 include-dev = true
 
 [bans]
@@ -23,8 +24,9 @@ include-dev = true
 multiple-versions = "warn"
 
 [sources]
-# crates.io only: no other registry and no git dependency.
+# crates.io, and `fairlane` by git until its 0.1 is on crates.io: no other registry, and no other
+# git dependency.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+allow-git = ["https://github.com/al8n/fairlane"]
