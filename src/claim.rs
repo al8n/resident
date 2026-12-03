@@ -1,6 +1,12 @@
-//! One item's obligation.
+//! One item's obligation, and how the crate holds the claims it keeps.
 
-use crate::Outcome;
+use core::{any::Any, convert::Infallible, fmt, mem, panic::AssertUnwindSafe};
+use std::panic::{catch_unwind, resume_unwind};
+
+use crate::{
+  Outcome, Unanswered,
+  sync::{Mutex, lock},
+};
 
 /// One item's obligation, which the caller implements: it is consumed by the item's one outcome.
 pub trait Claim: Send + 'static {
@@ -23,3 +29,257 @@ pub trait Claim: Send + 'static {
   /// Reports the item's one outcome. It must not block.
   fn settle(self, outcome: Outcome<Self::Answer, Self::Fault>);
 }
+
+/// Drops a caught panic's payload, and each payload that its drop panics with in turn, each under
+/// a catch of its own, until one drop ends without a panic.
+///
+/// A payload whose drop panics hands over a payload of its own, which may own something that only
+/// its drop gives back: so none is forgotten, however long the chain.
+#[allow(dead_code, reason = "driven from part 1e")]
+pub(crate) fn dispose(payload: Box<dyn Any + Send>) {
+  let mut payload = payload;
+  while let Err(again) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+    payload = again;
+  }
+}
+
+/// A claim that reads `Dropped` if it is let go: the backstop. Every claim the crate holds rests in
+/// one.
+#[allow(dead_code, reason = "driven from part 1e")]
+pub(crate) struct Guarded<G: Claim>(Option<G>);
+
+#[allow(dead_code, reason = "driven from part 1e")]
+impl<G: Claim> Guarded<G> {
+  /// Guards `claim`.
+  pub(crate) fn new(claim: G) -> Self {
+    Self(Some(claim))
+  }
+
+  /// The claim, for a reading: what its outputs are filed under, or whether its caller let go.
+  pub(crate) fn claim(&self) -> &G {
+    self
+      .0
+      .as_ref()
+      .expect("a guarded claim leaves its guard only inside its settle and inside its drop")
+  }
+
+  /// Settles the claim with `outcome`. A panic of the caller's `settle` is caught here, and handed
+  /// back to whoever tells the observer.
+  pub(crate) fn settle(
+    mut self,
+    outcome: Outcome<G::Answer, G::Fault>,
+  ) -> Result<(), Box<dyn Any + Send>> {
+    let claim = self.0.take().expect("a guarded claim is settled once");
+    catch_unwind(AssertUnwindSafe(move || claim.settle(outcome)))
+  }
+}
+
+impl<G: Claim> Drop for Guarded<G> {
+  fn drop(&mut self) {
+    if let Some(claim) = self.0.take()
+      && let Err(caught) = catch_unwind(AssertUnwindSafe(move || {
+        claim.settle(Outcome::Unanswered(Unanswered::Dropped));
+      }))
+    {
+      dispose(caught);
+    }
+  }
+}
+
+/// One turn's claims, one place for each item, shared by a member and its supervisor's driver.
+///
+/// No code of a caller's runs under its lock: a claim's `settle`, `origin`, `is_withdrawn` and
+/// destructor all run after the lock is let go.
+#[allow(dead_code, reason = "driven from part 1e")]
+pub(crate) struct Claims<G: Claim> {
+  book: Mutex<Book<G>>,
+}
+
+/// The claims' two states: open, with a place for each item of the turn; or closed by a
+/// settlement, with the outcome that closed them.
+#[allow(dead_code, reason = "driven from part 1e")]
+enum Book<G: Claim> {
+  Open(Vec<Spot<G>>),
+  Closed(Unanswered<Infallible>),
+}
+
+/// One item's place.
+#[allow(dead_code, reason = "driven from part 1e")]
+enum Spot<G: Claim> {
+  /// The claim rests here.
+  Resting(Guarded<G>),
+  /// Its member has it out, for a reading.
+  Out,
+  /// It was taken: whoever took it settles it.
+  Taken,
+}
+
+#[allow(dead_code, reason = "driven from part 1e")]
+impl<G: Claim> Claims<G> {
+  /// Claims that are open, and empty.
+  pub(crate) fn new() -> Self {
+    Self {
+      book: Mutex::new(Book::Open(Vec::new())),
+    }
+  }
+
+  /// Lends `claims` to the cell. Open: the places of the turn before give way, the claims are
+  /// moved out of `claims` to rest in places 0 to n − 1, and it answers `None`. Closed: `claims`
+  /// is left as it is, and it answers the outcome that closed the cell, by which whoever brought
+  /// the claims settles each.
+  pub(crate) fn lend(&self, claims: &mut Vec<Guarded<G>>) -> Option<Unanswered<Infallible>> {
+    let before = {
+      let mut book = lock(&self.book);
+      match &mut *book {
+        Book::Open(spots) => Ok(mem::replace(
+          spots,
+          claims.drain(..).map(Spot::Resting).collect(),
+        )),
+        Book::Closed(outcome) => Err(outcome.clone()),
+      }
+    };
+    match before {
+      Ok(before) => {
+        debug_assert!(
+          before.iter().all(|spot| matches!(spot, Spot::Taken)),
+          "the turn before settled every claim it was lent"
+        );
+        drop(before);
+        None
+      }
+      Err(outcome) => Some(outcome),
+    }
+  }
+
+  /// The claim that rests at `at`, which leaves its place taken. `None` where none rests there:
+  /// its place is out for a reading, or taken, or past the end, or the cell is closed. The first
+  /// to take a claim settles it.
+  pub(crate) fn take(&self, at: usize) -> Option<Guarded<G>> {
+    let mut book = lock(&self.book);
+    let Book::Open(spots) = &mut *book else {
+      return None;
+    };
+    let spot = spots.get_mut(at)?;
+    match mem::replace(spot, Spot::Taken) {
+      Spot::Resting(claim) => Some(claim),
+      other => {
+        *spot = other;
+        None
+      }
+    }
+  }
+
+  /// Whether the claim at `at` is still unsettled: it rests there, or is out for a reading. `false`
+  /// in a closed cell.
+  pub(crate) fn holds(&self, at: usize) -> bool {
+    let book = lock(&self.book);
+    match &*book {
+      Book::Open(spots) => matches!(spots.get(at), Some(Spot::Resting(_) | Spot::Out)),
+      Book::Closed(_) => false,
+    }
+  }
+
+  /// Reads the claim at `at` with `reading`, outside the lock: the claim is out for the reading,
+  /// and its place is marked so. `None` where no claim rests at `at`.
+  ///
+  /// The claim comes back whatever `reading` does. A claim that comes back to a closed cell is
+  /// settled at once, by the outcome that closed it, and what that `settle` panicked with goes
+  /// into `caught`. A panic of `reading` is raised again once the claim is back.
+  pub(crate) fn read<R>(
+    &self,
+    at: usize,
+    caught: &mut Vec<Box<dyn Any + Send>>,
+    reading: impl FnOnce(&G) -> R,
+  ) -> Option<R> {
+    let claim = {
+      let mut book = lock(&self.book);
+      let Book::Open(spots) = &mut *book else {
+        return None;
+      };
+      let spot = spots.get_mut(at)?;
+      match mem::replace(spot, Spot::Out) {
+        Spot::Resting(claim) => claim,
+        other => {
+          *spot = other;
+          return None;
+        }
+      }
+    };
+    let answer = catch_unwind(AssertUnwindSafe(|| reading(claim.claim())));
+    let (displaced, closed) = {
+      let mut book = lock(&self.book);
+      match &mut *book {
+        Book::Open(spots) => match spots.get_mut(at) {
+          Some(spot) => (Some(mem::replace(spot, Spot::Resting(claim))), None),
+          None => (Some(Spot::Resting(claim)), None),
+        },
+        Book::Closed(outcome) => (None, Some((claim, outcome.clone()))),
+      }
+    };
+    if let Some(displaced) = displaced {
+      debug_assert!(
+        matches!(displaced, Spot::Out),
+        "a claim out for a reading comes back to its own place"
+      );
+      drop(displaced);
+    }
+    if let Some((claim, outcome)) = closed
+      && let Err(panic) = claim.settle(Outcome::Unanswered(outcome.cast()))
+    {
+      caught.push(panic);
+    }
+    match answer {
+      Ok(answer) => Some(answer),
+      Err(panic) => resume_unwind(panic),
+    }
+  }
+
+  /// Drops the places that were taken: the claims left take positions 0, 1, … in their order. In
+  /// a closed cell it does nothing.
+  pub(crate) fn compact(&self) {
+    let mut book = lock(&self.book);
+    if let Book::Open(spots) = &mut *book {
+      spots.retain(|spot| !matches!(spot, Spot::Taken));
+    }
+  }
+
+  /// Takes every claim that rests, and closes the cell with `outcome`, which settles a claim that
+  /// is out, and one lent later. A cell that is closed already answers nothing, and keeps its
+  /// first outcome.
+  pub(crate) fn close(&self, outcome: Unanswered<Infallible>) -> Vec<Guarded<G>> {
+    let mut book = lock(&self.book);
+    let Book::Open(spots) = &mut *book else {
+      return Vec::new();
+    };
+    let resting = mem::take(spots)
+      .into_iter()
+      .filter_map(|spot| match spot {
+        Spot::Resting(claim) => Some(claim),
+        Spot::Out | Spot::Taken => None,
+      })
+      .collect();
+    *book = Book::Closed(outcome);
+    resting
+  }
+
+  /// How many claims are unsettled: at rest, or out for a reading. 0 in a closed cell.
+  pub(crate) fn in_hand(&self) -> usize {
+    let book = lock(&self.book);
+    match &*book {
+      Book::Open(spots) => spots
+        .iter()
+        .filter(|spot| !matches!(spot, Spot::Taken))
+        .count(),
+      Book::Closed(_) => 0,
+    }
+  }
+}
+
+impl<G: Claim> fmt::Debug for Claims<G> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Claims").finish_non_exhaustive()
+  }
+}
+
+#[cfg(test)]
+mod tests;
