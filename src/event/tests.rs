@@ -33,7 +33,7 @@ fn a_loss_where_nothing_was_said_ends_with_its_kind() {
   let loss = loss("decode", LossKind::Starved, "");
   assert_eq!(
     loss.to_string(),
-    "member 2 of `decode` lost its state: it was woken, and not run, past its stall timeout"
+    "member 2 of `decode` lost its state: it was woken, and not run, when its stall timeout was reached"
   );
 }
 

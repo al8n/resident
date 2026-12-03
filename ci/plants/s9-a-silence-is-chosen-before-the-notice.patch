@@ -1,0 +1,30 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index b738eee..f157370 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -850,18 +850,14 @@ impl Supervisor {
+     if let Some(notice) = self.numbers.stall_notice {
+       // The highest-ranked silence that has reached the notice: one woken and not run, then a
+       // poll's, then a call's. One below the notice hides none ranked after it.
+-      let silence = [
+-        (Measure::Woken, starved),
+-        (Measure::InPoll, stood),
+-        (Measure::Call, call),
+-      ]
+-      .into_iter()
+-      .find_map(|(measure, silence)| {
+-        silence
+-          .filter(|&silence| silence >= notice)
+-          .map(|silence| (measure, silence))
+-      });
++      let silence = match (starved, stood, call) {
++        (Some(silence), _, _) => Some((Measure::Woken, silence)),
++        (None, Some(silence), _) => Some((Measure::InPoll, silence)),
++        (None, None, Some(silence)) => Some((Measure::Call, silence)),
++        (None, None, None) => None,
++      };
+       if let Some((measure, silence)) = silence
++        && silence >= notice
+         && !watching.told(measure)
+       {
+         watching.tell(measure);
