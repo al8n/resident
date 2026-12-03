@@ -2,10 +2,370 @@
 //! A member's ledger: what each claim of a turn reads, and what the suspects of one lost turn
 //! share.
 
+use core::mem;
+
+use smol_bytes::Utf8Bytes;
+
 use crate::{
-  Member,
+  Fault, LossKind, Member, OutcomeKind,
+  driver::Fact,
   sync::{AtomicBool, Ordering},
 };
+
+/// The kind of a turn: which of the body's calls it is, and whose item it works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TurnKind {
+  /// A pooled team's batch, fresh from its queue.
+  Fresh,
+  /// One suspect of a lost batch, asked again alone.
+  Suspect,
+  /// One item of a keyed team's stream.
+  Stream,
+  /// A pipelined team's `prepare` of one item.
+  Prepare,
+  /// A pipelined team's `advance` of one item.
+  Advance,
+}
+
+impl TurnKind {
+  /// The stage the turn calls: `Prepare` and `Advance` are their own; the other three are `Work`.
+  pub(crate) const fn stage(self) -> Stage {
+    match self {
+      Self::Fresh | Self::Suspect | Self::Stream => Stage::Work,
+      Self::Prepare => Stage::Prepare,
+      Self::Advance => Stage::Advance,
+    }
+  }
+
+  /// Whether the turn works an item of a stream, a keyed team's or a pipelined team's: a refusal
+  /// of it interrupts the stream.
+  const fn in_a_stream(self) -> bool {
+    matches!(self, Self::Stream | Self::Prepare | Self::Advance)
+  }
+}
+
+/// A stage of the body: what a loss is counted on, and what a recovery names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Stage {
+  /// `work`: a pooled team's, a suspect's, or a keyed team's.
+  Work,
+  /// A pipelined team's `prepare`.
+  Prepare,
+  /// A pipelined team's `advance`.
+  Advance,
+}
+
+impl Stage {
+  /// The stage's place among the three.
+  const fn slot(self) -> usize {
+    match self {
+      Self::Work => 0,
+      Self::Prepare => 1,
+      Self::Advance => 2,
+    }
+  }
+}
+
+/// What a ledger is told: a fact, in the past tense.
+#[derive(Debug)]
+pub(crate) enum Input {
+  /// A receive brought these entries, and a turn begins. For each entry, in the order it was
+  /// received: `None`, nothing stands against it; `Some(Withdrawn)` or `Some(Quarantined)`, it is
+  /// refused. `second`: this `prepare` is its item's second.
+  Began {
+    kind: TurnKind,
+    second: bool,
+    entries: Vec<Option<OutcomeKind>>,
+  },
+  /// The body sent an output for the entry at this position.
+  Emitted(usize),
+  /// The body answered the entry at this position.
+  Answered(usize),
+  /// The call returned, with the body's own words.
+  CallReturned(Result<(), Fault<()>>),
+  /// The call panicked.
+  Panicked,
+}
+
+/// What a ledger answers: a verb, for its driver to do, in order.
+///
+/// A position in `Refuse` is an entry's place in the batch, as it was received. From `Lend` on, a
+/// position is a place among the entries that were lent, in their order, from 0: the index a body
+/// passes to a door, and the index into the turn's items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Action {
+  /// Settle the claim at this position so, with no call into the body.
+  Refuse(usize, OutcomeKind),
+  /// Keyed and pipelined: the stream is interrupted, since its item was refused so.
+  Interrupt(OutcomeKind),
+  /// Lend what is left to the body. Whoever runs it compacts the claims.
+  Lend,
+  /// Take the claim at this position, if it is still there, and settle it so.
+  Settle(usize, OutcomeKind),
+  /// Pooled: ask the item at this position again, alone. Pipelined: prepare it again.
+  Isolate(usize),
+  /// Quarantine the fingerprint of the item at this position.
+  Quarantine(usize),
+  /// Pipelined: what `prepare` made rests in its window, with the claim.
+  Rest,
+  /// Drop the state.
+  DropState,
+  /// Set the lost batch's bit, and write into the fact whether it was clear.
+  Explain,
+  /// Tell the supervisor this fact.
+  Report(Fact),
+  /// End the member.
+  Exit,
+}
+
+/// One built state's ledger. Told what happened in a turn, it answers what its driver does, in
+/// order. It holds no claim, calls nothing and reads no clock: the same inputs give the same
+/// actions.
+#[derive(Debug)]
+pub(crate) struct Ledger {
+  member: Member,
+  /// Whether each stage has returned `Ok` since the build, at its slot.
+  returned_ok: [bool; 3],
+  /// The turn in flight, from its `Lend` to the end of its call.
+  turn: Option<InFlight>,
+  /// Whether it answered `Exit`: it is told nothing more.
+  exited: bool,
+}
+
+/// A turn in flight.
+#[derive(Debug)]
+struct InFlight {
+  kind: TurnKind,
+  /// Whether this `prepare` is its item's second.
+  second: bool,
+  /// The entries that were lent, at their positions.
+  lent: Vec<Lent>,
+}
+
+/// What the body did with one entry that was lent.
+#[derive(Debug, Clone, Copy, Default)]
+struct Lent {
+  emitted: bool,
+  answered: bool,
+}
+
+impl Ledger {
+  /// The ledger of `member`'s state, as it was built.
+  pub(crate) const fn new(member: Member) -> Self {
+    Self {
+      member,
+      returned_ok: [false; 3],
+      turn: None,
+      exited: false,
+    }
+  }
+
+  /// Takes `input` in, and answers what it calls for, in order. An input out of order is a defect
+  /// of whoever feeds it: it answers nothing.
+  pub(crate) fn handle(&mut self, input: Input) -> Vec<Action> {
+    debug_assert!(!self.exited, "a ledger is told nothing after `Exit`");
+    if self.exited {
+      return Vec::new();
+    }
+    match input {
+      Input::Began {
+        kind,
+        second,
+        entries,
+      } => self.began(kind, second, entries),
+      Input::Emitted(at) => self.record(at, |lent| lent.emitted = true),
+      Input::Answered(at) => self.record(at, |lent| lent.answered = true),
+      Input::CallReturned(Ok(())) => self.returned(true),
+      Input::CallReturned(Err(Fault::Recoverable(()))) => self.returned(false),
+      Input::CallReturned(Err(Fault::Fatal(()))) => self.lost(LossKind::Declared),
+      Input::Panicked => self.lost(LossKind::Panicked),
+    }
+  }
+
+  /// A turn begins: each refused entry is settled with no call, and what is left is lent.
+  fn began(
+    &mut self,
+    kind: TurnKind,
+    second: bool,
+    entries: Vec<Option<OutcomeKind>>,
+  ) -> Vec<Action> {
+    debug_assert!(
+      self.turn.is_none(),
+      "a turn begins once the one before it has ended"
+    );
+    if self.turn.is_some() {
+      return Vec::new();
+    }
+    debug_assert!(
+      !entries.is_empty() && (kind == TurnKind::Fresh || entries.len() == 1),
+      "a turn works one item, or a fresh batch of them"
+    );
+    let mut actions = Vec::new();
+    let mut lent = Vec::new();
+    for (at, against) in entries.into_iter().enumerate() {
+      match against {
+        None => lent.push(Lent::default()),
+        Some(why) => {
+          debug_assert!(
+            matches!(why, OutcomeKind::Withdrawn | OutcomeKind::Quarantined),
+            "an entry is refused as withdrawn, or as quarantined"
+          );
+          actions.push(Action::Refuse(at, why));
+          if kind.in_a_stream() {
+            actions.push(Action::Interrupt(why));
+          }
+        }
+      }
+    }
+    if !lent.is_empty() {
+      actions.push(Action::Lend);
+      self.turn = Some(InFlight { kind, second, lent });
+    }
+    actions
+  }
+
+  /// The body emitted for the entry at `at`, or answered it: the ledger marks it, and answers
+  /// nothing. A `prepare` is handed no door, and is told of no entry.
+  fn record(&mut self, at: usize, mark: impl FnOnce(&mut Lent)) -> Vec<Action> {
+    let entry = self
+      .turn
+      .as_mut()
+      .filter(|turn| turn.kind != TurnKind::Prepare)
+      .and_then(|turn| turn.lent.get_mut(at));
+    debug_assert!(
+      entry.is_some(),
+      "a door names an entry that was lent to the turn in flight"
+    );
+    if let Some(entry) = entry {
+      mark(entry);
+    }
+    Vec::new()
+  }
+
+  /// The call returned `Ok`, or `Recoverable`, and the state stands. What a `prepare` made rests;
+  /// what any other turn left reads `Forgotten`, or `Faulted`. A stage's first `Ok` since the build
+  /// is reported, where the build followed a loss.
+  fn returned(&mut self, ok: bool) -> Vec<Action> {
+    let Some(turn) = self.end() else {
+      return Vec::new();
+    };
+    let mut actions = Vec::new();
+    if turn.kind == TurnKind::Prepare {
+      actions.push(Action::Rest);
+    } else {
+      let read = if ok {
+        OutcomeKind::Forgotten
+      } else {
+        OutcomeKind::Faulted
+      };
+      actions.extend(
+        turn
+          .left()
+          .into_iter()
+          .map(|(at, _)| Action::Settle(at, read)),
+      );
+    }
+    if ok && let Some(fact) = self.recovered(turn.kind) {
+      actions.push(Action::Report(fact));
+    }
+    actions
+  }
+
+  /// The state is lost, by a panic or by the body's own word. The claims left are dealt with
+  /// first; then the state is dropped; then a suspect that was blamed explains its batch's loss;
+  /// then the fact is told, and the member ends.
+  fn lost(&mut self, kind: LossKind) -> Vec<Action> {
+    let Some(turn) = self.end() else {
+      return Vec::new();
+    };
+    let left = turn.left();
+    let mut actions = Vec::new();
+    let blamed = match (kind, left.as_slice()) {
+      (LossKind::Panicked, &[]) => false,
+      (LossKind::Panicked, &[(at, _)]) => {
+        actions.push(Action::Quarantine(at));
+        actions.push(Action::Settle(at, OutcomeKind::Blamed));
+        true
+      }
+      _ => {
+        turn.ask_again_or_displace(&left, &mut actions);
+        false
+      }
+    };
+    actions.push(Action::DropState);
+    if blamed && turn.kind == TurnKind::Suspect {
+      actions.push(Action::Explain);
+    }
+    actions.push(Action::Report(Fact::Lost {
+      member: self.member,
+      kind,
+      turn: turn.kind,
+      left: left.len(),
+      blamed,
+      explains: None,
+      reason: Utf8Bytes::new(),
+    }));
+    actions.push(Action::Exit);
+    self.exited = true;
+    actions
+  }
+
+  /// The turn in flight, taken out, since its call ended. A call that ends with no turn in flight
+  /// is a defect of whoever feeds the ledger: `None`.
+  fn end(&mut self) -> Option<InFlight> {
+    let turn = self.turn.take();
+    debug_assert!(turn.is_some(), "a call ends in a turn that was lent");
+    turn
+  }
+
+  /// The fact of a stage's first `Ok` since the build, where the build followed a loss. A
+  /// suspect's `Ok` recovers nothing: `work` is proved by a fresh turn's, or by a stream's.
+  fn recovered(&mut self, kind: TurnKind) -> Option<Fact> {
+    if kind == TurnKind::Suspect {
+      return None;
+    }
+    let stage = kind.stage();
+    let seen = mem::replace(&mut self.returned_ok[stage.slot()], true);
+    if seen || self.member.generation().is_first() {
+      return None;
+    }
+    Some(Fact::Recovered {
+      member: self.member,
+      stage,
+    })
+  }
+}
+
+impl InFlight {
+  /// The entries the body did not answer, at their positions, in order.
+  fn left(&self) -> Vec<(usize, Lent)> {
+    self
+      .lent
+      .iter()
+      .copied()
+      .enumerate()
+      .filter(|(_, lent)| !lent.answered)
+      .collect()
+  }
+
+  /// After a loss, each entry left is asked again where it can be, and reads `Displaced` where it
+  /// cannot. A fresh entry is isolated where it emitted nothing, and a first `prepare` is made
+  /// again. A suspect, a stream's item and an `advance` are never asked again: nothing is.
+  fn ask_again_or_displace(&self, left: &[(usize, Lent)], actions: &mut Vec<Action>) {
+    for &(at, lent) in left {
+      let again = match self.kind {
+        TurnKind::Fresh => !lent.emitted,
+        TurnKind::Prepare => !self.second,
+        TurnKind::Suspect | TurnKind::Stream | TurnKind::Advance => false,
+      };
+      actions.push(if again {
+        Action::Isolate(at)
+      } else {
+        Action::Settle(at, OutcomeKind::Displaced)
+      });
+    }
+  }
+}
 
 /// What the suspects of one lost turn share: which state was lost, and whether one of them has
 /// been blamed alone, which explains the loss.
@@ -34,3 +394,6 @@ impl LostBatch {
     !self.explained.swap(true, Ordering::AcqRel)
   }
 }
+
+#[cfg(test)]
+mod tests;
