@@ -843,14 +843,20 @@ impl Supervisor {
 
     // Rows S9 and S9b: a notice for a silence, and one for a turn's working time.
     if let Some(notice) = self.numbers.stall_notice {
-      let silence = match (starved, stood, call) {
-        (Some(silence), _, _) => Some((Measure::Woken, silence)),
-        (None, Some(silence), _) => Some((Measure::InPoll, silence)),
-        (None, None, Some(silence)) => Some((Measure::Call, silence)),
-        (None, None, None) => None,
-      };
+      // The highest-ranked silence that has reached the notice: one woken and not run, then a
+      // poll's, then a call's. One below the notice hides none ranked after it.
+      let silence = [
+        (Measure::Woken, starved),
+        (Measure::InPoll, stood),
+        (Measure::Call, call),
+      ]
+      .into_iter()
+      .find_map(|(measure, silence)| {
+        silence
+          .filter(|&silence| silence >= notice)
+          .map(|silence| (measure, silence))
+      });
       if let Some((measure, silence)) = silence
-        && silence >= notice
         && !watching.told(measure)
       {
         watching.tell(measure);

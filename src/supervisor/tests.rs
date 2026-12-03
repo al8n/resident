@@ -1508,6 +1508,36 @@ fn s9_a_member_woken_and_not_run_past_the_notice_is_told_starved() {
 }
 
 #[test]
+fn s9_a_call_woken_on_every_count_is_told_at_its_notice() {
+  let team = team().with_stall_notice(Some(Duration::from_secs(3)));
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  let woken = |polls| sampled(vec![read(member(0, 0), CALL, run(true, false, polls), 1)]);
+  assert!(supervisor.handle(secs(10), woken(1)).is_empty());
+  assert!(supervisor.handle(secs(11), woken(2)).is_empty());
+  let turn = Stall::in_call(
+    member(0, 0),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+    1,
+  );
+  assert_eq!(
+    supervisor.handle(secs(12), woken(3)),
+    [Action::Tell(Event::Slow(turn))]
+  );
+  let call = Stall::in_call(
+    member(0, 0),
+    Duration::from_secs(3),
+    Duration::from_secs(4),
+    1,
+  );
+  assert_eq!(
+    supervisor.handle(secs(13), woken(4)),
+    [Action::Tell(Event::Slow(call))]
+  );
+  assert!(supervisor.handle(secs(14), woken(5)).is_empty());
+}
+
+#[test]
 fn s9b_a_turn_that_works_past_the_notice_is_told_once() {
   let team = team().with_stall_notice(Some(Duration::from_secs(3)));
   let mut supervisor = running(&team, 1, MemberKind::Task);
