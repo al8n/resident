@@ -88,10 +88,14 @@ impl<G: Claim> Drop for Guarded<G> {
 
 /// One turn's claims, one place for each item, shared by a member and its supervisor's driver.
 ///
-/// No code of a caller's runs under its lock: a claim's `settle`, `origin`, `is_withdrawn` and
-/// destructor all run after the lock is let go, where a door unwinds too. Under the lock no door
-/// allocates, or can unwind, while a claim it moved is held by anything but its own locals, which
-/// an unwind drops after the lock.
+/// No code of a caller's runs under its lock, where a door unwinds too. A caller's code is a
+/// claim's `settle`, `origin`, `is_withdrawn` and destructor, a payload's destructor, and a body's:
+/// here, a claim's four. So under the lock no door can unwind while a claim it moved is held by
+/// anything but its own locals, which an unwind drops after the lock.
+///
+/// The global allocator is not a caller's code. A door may allocate under the lock, as std's own
+/// collections do: an allocation that fails aborts, and never unwinds (`fairlane`'s ruling 63).
+/// Cloning the outcome that closed the cell allocates there, for one.
 #[allow(dead_code, reason = "driven from part 1e")]
 pub(crate) struct Claims<G: Claim> {
   book: Mutex<Book<G>>,
@@ -130,9 +134,14 @@ impl<G: Claim> Claims<G> {
   /// is left as it is, and it answers the outcome that closed the cell, by which whoever brought
   /// the claims settles each.
   pub(crate) fn lend(&self, claims: &mut Vec<Guarded<G>>) -> Option<Unanswered<Infallible>> {
-    // The room for the places is made before the lock: an allocation that fails there unwinds
-    // with every claim still in `claims`. Under the lock the claims move into room that is
-    // already there, which neither allocates nor unwinds.
+    // A closed cell answers before any room is made, so that its `lend` cannot fail, whatever the
+    // count of the claims it leaves where they are.
+    if let Some(outcome) = self.closing_outcome() {
+      return Some(outcome);
+    }
+    // The room is made outside the lock: a reservation that panics unwinds with every claim
+    // still in `claims`. Under the lock the claims move into room that is already there, which
+    // neither allocates nor unwinds.
     let mut places = Vec::with_capacity(claims.len());
     let before = {
       let mut book = lock(&self.book);
@@ -141,6 +150,7 @@ impl<G: Claim> Claims<G> {
           places.extend(claims.drain(..).map(Spot::Resting));
           Ok(mem::replace(spots, places))
         }
+        // A close that landed between the two looks.
         Book::Closed(outcome) => Err(outcome.clone()),
       }
     };
@@ -154,6 +164,15 @@ impl<G: Claim> Claims<G> {
         None
       }
       Err(outcome) => Some(outcome),
+    }
+  }
+
+  /// The outcome that closed the cell; `None` where it is open.
+  fn closing_outcome(&self) -> Option<Unanswered<Infallible>> {
+    let book = lock(&self.book);
+    match &*book {
+      Book::Open(_) => None,
+      Book::Closed(outcome) => Some(outcome.clone()),
     }
   }
 
