@@ -1,11 +1,11 @@
 diff --git a/src/claim.rs b/src/claim.rs
-index 5740e40..6bdc3b6 100644
+index a87bf02..2707966 100644
 --- a/src/claim.rs
 +++ b/src/claim.rs
-@@ -135,7 +135,7 @@ impl<G: Claim> Claims<G> {
-           spots,
-           claims.drain(..).map(Spot::Resting).collect(),
-         )),
+@@ -141,7 +141,7 @@ impl<G: Claim> Claims<G> {
+           places.extend(claims.drain(..).map(Spot::Resting));
+           Ok(mem::replace(spots, places))
+         }
 -        Book::Closed(outcome) => Err(outcome.clone()),
 +        Book::Closed(_) => Ok(claims.drain(..).map(Spot::Resting).collect()),
        }

@@ -2,7 +2,7 @@ use core::time::Duration;
 use std::{
   panic::panic_any,
   sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicUsize, Ordering},
     mpsc::{self, RecvTimeoutError},
   },
@@ -16,10 +16,11 @@ use crate::{OutcomeKind, Stopping};
 type Log = Arc<std::sync::Mutex<Vec<OutcomeKind>>>;
 
 /// A claim that keeps the name of each outcome it is settled with, and whose `settle` panics where
-/// it is asked to.
+/// it is asked to. Given its cell, its `settle` first reads that cell, from another thread.
 struct Kept {
   log: Log,
   panics: bool,
+  cell: Option<Weak<Claims<Kept>>>,
 }
 
 impl Claim for Kept {
@@ -30,6 +31,12 @@ impl Claim for Kept {
   fn origin(&self) {}
 
   fn settle(self, outcome: Outcome<(), ()>) {
+    if let Some(cell) = self.cell.as_ref().and_then(Weak::upgrade) {
+      assert!(
+        elsewhere(&cell, Claims::in_hand).is_ok(),
+        "a settle that reads its cell waited on the cell's lock"
+      );
+    }
     self.log.lock().unwrap().push(outcome.kind());
     if self.panics {
       panic!("a settle that panics");
@@ -42,6 +49,18 @@ fn kept(panics: bool) -> (Guarded<Kept>, Log) {
   let claim = Guarded::new(Kept {
     log: Arc::clone(&log),
     panics,
+    cell: None,
+  });
+  (claim, log)
+}
+
+/// A claim whose `settle` reads `cell`, the cell it is lent to.
+fn reading_its_cell(cell: &Arc<Claims<Kept>>) -> (Guarded<Kept>, Log) {
+  let log = Log::default();
+  let claim = Guarded::new(Kept {
+    log: Arc::clone(&log),
+    panics: false,
+    cell: Some(Arc::downgrade(cell)),
   });
   (claim, log)
 }
@@ -239,4 +258,44 @@ fn compact_renumbers_the_claims_left() {
   assert!(second.settle(Outcome::Answered(())).is_ok());
   assert_eq!(names(&second_log), [OutcomeKind::Answered]);
   assert!(names(&first_log).is_empty());
+}
+
+#[test]
+fn a_claim_that_a_reading_settles_reads_its_cell_with_the_lock_let_go() {
+  let claims = Arc::new(Claims::new());
+  let (claim, log) = reading_its_cell(&claims);
+  assert!(claims.lend(&mut vec![claim]).is_none());
+  let mut caught = Vec::new();
+  let closed = claims.read(0, &mut caught, |_| elsewhere(&claims, close));
+  assert_eq!(closed, Some(Ok(0)));
+  assert!(caught.is_empty());
+  assert_eq!(names(&log), [OutcomeKind::Stopped]);
+}
+
+/// Compacts `claims`, and answers whether the compaction was refused as a defect: by its
+/// `debug_assert!`, in a build that has them.
+fn compact_or_refuse(claims: &Claims<Kept>) -> bool {
+  catch_unwind(AssertUnwindSafe(|| claims.compact())).is_err()
+}
+
+#[test]
+fn compact_leaves_every_place_as_it_is_while_a_claim_is_out() {
+  let claims = Arc::new(Claims::new());
+  let (first, first_log) = kept(false);
+  let (second, second_log) = kept(false);
+  assert!(claims.lend(&mut vec![first, second]).is_none());
+  let first = claims.take(0).expect("the first claim rests");
+  let mut caught = Vec::new();
+  let refused = claims.read(1, &mut caught, |_| elsewhere(&claims, compact_or_refuse));
+  assert_eq!(refused, Some(Ok(cfg!(debug_assertions))));
+  assert!(caught.is_empty());
+  assert!(!claims.holds(0));
+  assert!(claims.holds(1));
+  assert!(names(&second_log).is_empty());
+
+  claims.compact();
+  assert!(claims.holds(0));
+  assert!(!claims.holds(1));
+  assert!(first.settle(Outcome::Answered(())).is_ok());
+  assert_eq!(names(&first_log), [OutcomeKind::Answered]);
 }
