@@ -1,12 +1,12 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 843f4ea..0cfde8b 100644
+index 7c3647e..f1453ab 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -438,7 +438,6 @@ impl Supervisor {
+@@ -542,7 +542,6 @@ impl Supervisor {
        Err(message) => {
          self.builds = false;
          self.retire(at, RetirementCause::Panicked(message), actions);
 -        self.poison(actions);
        }
      }
-   }
+     true

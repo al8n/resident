@@ -1,12 +1,12 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 78462cc..cbaafc8 100644
+index 7c3647e..45693aa 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -1154,7 +1154,6 @@ impl Supervisor {
+@@ -1294,7 +1294,6 @@ impl Supervisor {
      self.reclaim(at, outcome, actions);
      self.members[at].state = MemberState::Exited;
      self.finished = self.finished.saturating_add(finished);
 -    self.last_exit(leaving, actions);
+     true
    }
  
-   /// Row T3: a member, `Leaving` where `leaving`, has just become `Exited`, by its own `Exited` or
