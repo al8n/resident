@@ -173,7 +173,7 @@ impl<A> AlreadySettled<A> {
   }
 
   /// `answer`, handed back.
-  #[allow(dead_code, reason = "used from part 1b")]
+  #[allow(dead_code, reason = "called from `MemberDoors`, which part 1e drives")]
   pub(crate) const fn new(answer: A) -> Self {
     Self(answer)
   }
@@ -209,10 +209,102 @@ impl Fingerprint {
   }
 }
 
+/// A turn's doors, with the claim's and the downstream's types erased: what a [`Turn`] calls into.
+#[allow(dead_code, reason = "driven from part 1e")]
+pub(crate) trait Doors<O, A> {
+  /// Whether the item at `at` is settled.
+  fn is_answered(&self, at: usize) -> bool;
+  /// Whether the caller of the item at `at` let go since it was received.
+  fn is_withdrawn(&self, at: usize) -> bool;
+  /// Settles the item at `at` with `answer`, or hands `answer` back where it was settled before.
+  fn answer(&mut self, at: usize, answer: A) -> Result<(), AlreadySettled<A>>;
+}
+
 /// One turn of a member, lent to [`Work::work`]: the items it lends the body, and the doors
 /// through which the body answers each, emits what it makes, and asks another team.
+///
+/// A door that takes a position takes an index into [`items`](Self::items). A position past its
+/// end is the body's defect, and the door panics, as an index does.
 pub struct Turn<'t, W: Work + ?Sized> {
-  _marker: PhantomData<fn() -> (&'t (), *const W)>,
+  items: &'t [W::Item],
+  /// Whether the turn's one item ends its stream: `false` in a pooled team.
+  last: bool,
+  doors: &'t mut dyn Doors<W::Output, W::Answer>,
+}
+
+impl<'t, W: Work + ?Sized> Turn<'t, W> {
+  /// The turn that lends `items` through `doors`. `last`: its one item ends its stream.
+  #[allow(dead_code, reason = "driven from part 1e")]
+  pub(crate) fn new(
+    items: &'t [W::Item],
+    last: bool,
+    doors: &'t mut dyn Doors<W::Output, W::Answer>,
+  ) -> Self {
+    Self { items, last, doors }
+  }
+
+  /// The items the turn lends, in the order they left the team's queue. The slice outlives a
+  /// borrow of the turn.
+  pub fn items(&self) -> &'t [W::Item] {
+    self.items
+  }
+
+  /// Whether the item at `at` is settled: by its answer, or by the supervisor, which gave it up.
+  ///
+  /// # Panics
+  ///
+  /// Where `at` is past the end of [`items`](Self::items).
+  pub fn is_answered(&self, at: usize) -> bool {
+    self.assert_lent(at);
+    self.doors.is_answered(at)
+  }
+
+  /// Whether the caller of the item at `at` let go of it since it was received. `false` once the
+  /// item is settled.
+  ///
+  /// # Panics
+  ///
+  /// Where `at` is past the end of [`items`](Self::items).
+  pub fn is_withdrawn(&self, at: usize) -> bool {
+    self.assert_lent(at);
+    self.doors.is_withdrawn(at)
+  }
+
+  /// Whether the item at `at` ends its stream. `false` in a pooled team, whose items belong to no
+  /// stream.
+  ///
+  /// # Panics
+  ///
+  /// Where `at` is past the end of [`items`](Self::items).
+  pub fn is_last(&self, at: usize) -> bool {
+    self.assert_lent(at);
+    self.last
+  }
+
+  /// Settles the item at `at` with the body's own word, at once: its caller has its reply while
+  /// the rest of the turn is still worked. An item is answered once.
+  ///
+  /// # Errors
+  ///
+  /// [`AlreadySettled`], with `answer` handed back, where the item was settled before: by an
+  /// earlier answer, or by the supervisor, which gave it up. Nothing is settled again.
+  ///
+  /// # Panics
+  ///
+  /// Where `at` is past the end of [`items`](Self::items).
+  pub fn answer(&mut self, at: usize, answer: W::Answer) -> Result<(), AlreadySettled<W::Answer>> {
+    self.assert_lent(at);
+    self.doors.answer(at, answer)
+  }
+
+  /// Panics where `at` names no item of the turn.
+  fn assert_lent(&self, at: usize) {
+    let len = self.items.len();
+    assert!(
+      at < len,
+      "the turn lends {len} items, and has none at position {at}"
+    );
+  }
 }
 
 impl<W: Work + ?Sized> fmt::Debug for Turn<'_, W> {
@@ -256,3 +348,6 @@ impl<O> fmt::Debug for AsyncTail<'_, O> {
     f.debug_struct("AsyncTail").finish_non_exhaustive()
   }
 }
+
+#[cfg(test)]
+mod tests;
