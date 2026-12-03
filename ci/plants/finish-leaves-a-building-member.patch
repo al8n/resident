@@ -1,0 +1,16 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 6fe5c6d..603aedf 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1041,10 +1041,7 @@ impl Supervisor {
+     let building: Vec<usize> = (0..self.members.len())
+       .filter(|&at| self.members[at].state == MemberState::Building)
+       .collect();
+-    for at in building {
+-      self.reclaim(at, None, actions);
+-      self.cancel_or_detach(at, actions);
+-    }
++    drop(building);
+     let mut armed: Vec<Timer> = self.armed.drain(..).map(|(timer, _)| timer).collect();
+     armed.sort_by_key(|timer| timer.order());
+     actions.extend(armed.into_iter().map(Action::Disarm));

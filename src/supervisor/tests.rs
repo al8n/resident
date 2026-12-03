@@ -426,6 +426,26 @@ fn l4_a_stop_in_launching_signals_every_member_and_finishes() {
 }
 
 #[test]
+fn l4_a_thread_still_building_at_a_stop_in_launching_is_left_behind() {
+  let (mut supervisor, _) = Supervisor::launch(&team(), width(2), MemberKind::Thread, secs(0));
+  assert!(supervisor.handle(secs(1), built(member(0, 0))).is_empty());
+  assert_eq!(
+    supervisor.handle(secs(2), stop(Stopping::Aborting, None)),
+    [
+      never_enlisted(member(0, 0)),
+      Action::Signal(member(0, 0)),
+      never_enlisted(member(1, 0)),
+      Action::Signal(member(1, 0)),
+      Action::Tell(Event::Detached(member(1, 0))),
+      Action::Disarm(Timer::Sample),
+      finish(0, 1),
+    ]
+  );
+  assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Exited);
+  assert_eq!(supervisor.state(MemberIndex::new(1)), MemberState::Detached);
+}
+
+#[test]
 fn s0_a_fact_of_a_generation_that_is_done_with_is_dropped() {
   let mut supervisor = running(&team(), 1, MemberKind::Task);
   supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 1, None));
@@ -1255,4 +1275,29 @@ fn o4_a_clear_lets_the_tier_below_decide_again() {
     Limit::After(Duration::from_secs(90))
   );
   assert_eq!(watch.stall_timeout().tier(), Tier::Document);
+}
+
+#[test]
+fn no_member_reads_building_once_finish_is_answered() {
+  for kind in [MemberKind::Task, MemberKind::Thread] {
+    let mut supervisor = running(&team(), 2, kind);
+    supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 1, None));
+    supervisor.handle(secs(5), fired(Timer::Rebuild(MemberIndex::new(0))));
+    supervisor.handle(secs(6), stop(Stopping::Graceful, None));
+    supervisor.handle(secs(7), exited(member(1, 0), 0));
+    let (closed, detached) = match kind {
+      MemberKind::Task => (Action::Cancel(member(0, 1)), 0),
+      MemberKind::Thread => (Action::Tell(Event::Detached(member(0, 1))), 1),
+    };
+    assert_eq!(
+      supervisor.handle(secs(8), Input::Fact(Fact::Flushed)),
+      [
+        never_enlisted(member(0, 1)),
+        closed,
+        Action::Disarm(Timer::Sample),
+        finish(0, detached),
+      ]
+    );
+    assert!((0..2).all(|index| supervisor.state(MemberIndex::new(index)) != MemberState::Building));
+  }
 }
