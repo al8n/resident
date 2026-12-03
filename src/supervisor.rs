@@ -2,17 +2,17 @@
 //! A team's supervisor: the pure machine that is told what happened to the team's members, and
 //! answers what its driver does.
 
-use core::{convert::Infallible, num::NonZeroUsize, time::Duration};
+use core::{convert::Infallible, mem, num::NonZeroUsize, time::Duration};
 
 use fairlane::Moment;
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  Built, Death, DeathCause, Defect, Displacement, Event, Generation, Limit, Loss, LossKind,
-  LossReport, Member, MemberIndex, MemberState, Phase, Retirement, RetirementCause, Stopping,
-  TeamOptions, Tier, Tiered, Unanswered, Unbuilt, Watch,
+  Activity, Built, Death, DeathCause, Defect, Displacement, Event, Generation, Limit, Loss,
+  LossKind, LossReport, Member, MemberIndex, MemberState, Phase, Retirement, RetirementCause,
+  Stall, Stopping, TeamOptions, Tier, Tiered, Unanswered, Unbuilt, Watch,
   driver::Fact,
-  heartbeat::{Reading, Run, Sample, Standing},
+  heartbeat::{Reading, Run, Sample, Seen, Standing},
   ledger::Stage,
 };
 
@@ -171,6 +171,8 @@ pub(crate) struct Supervisor {
   finished: usize,
   /// The threads told `Detached`.
   detached: usize,
+  /// What each `Fence` of the last answer proved: the next input is its `Fenced`, or drops it.
+  proofs: Vec<Proof>,
 }
 
 /// The team's live numbers, each limit as its tiers wrote it.
@@ -210,6 +212,10 @@ struct Record {
   built: Option<Moment>,
   /// What the last sample of this generation read in its claims; 0 where none was read.
   in_hand: usize,
+  /// What the samples of the generation it is at have read.
+  watch: Watching,
+  /// What a fence that won decided, until this generation's end.
+  judged: Option<Judged>,
 }
 
 impl Record {
@@ -259,6 +265,8 @@ impl Supervisor {
         spawned: now,
         built: None,
         in_hand: 0,
+        watch: Watching::default(),
+        judged: None,
       })
       .collect();
     let mut supervisor = Self {
@@ -273,6 +281,7 @@ impl Supervisor {
       last_flush: false,
       finished: 0,
       detached: 0,
+      proofs: Vec::new(),
     };
     let mut actions = vec![Action::Tell(Event::Watched(supervisor.numbers.watch()))];
     for at in 0..width.get() {
@@ -292,16 +301,18 @@ impl Supervisor {
     if self.phase == Phase::Stopped {
       return actions;
     }
+    // A proof lives to the next input: where that is its `Fenced`, its row acts.
+    let proofs = mem::take(&mut self.proofs);
     match input {
       Input::Fact(fact) => self.fact(now, fact, &mut actions),
       Input::Unspawned { member, reason } => self.unspawned(now, member, reason, &mut actions),
       Input::Sampled { members, flusher } => {
-        self.sampled(&members);
+        self.sampled(now, &members, &mut actions);
         if let Some((generation, run)) = flusher {
           self.flusher_sampled(now, generation, run, &mut actions);
         }
       }
-      Input::Fenced(_) => {}
+      Input::Fenced(member) => self.fenced(now, member, proofs, &mut actions),
       Input::Fired(timer) => {
         if self.take_timer(timer) {
           self.fired(now, timer, &mut actions);
@@ -336,6 +347,33 @@ impl Supervisor {
 
   /// A fact of a member's, or of the flusher's.
   fn fact(&mut self, now: Moment, fact: Fact, actions: &mut Vec<Action>) {
+    // A fenced generation's end, whatever its kind: rows S11, S13 and S13b. Any other fact of it is
+    // dropped (row S0). A `Lost` read so still explains the loss it names (row S5a), and an
+    // `Exited` still counts the streams whose hook ran.
+    if let Some((member, end)) = ending(&fact)
+      && let Some(at) = self.current(member)
+      && matches!(
+        self.members[at].state,
+        MemberState::Cancelling | MemberState::OutOfService
+      )
+    {
+      let explains = match fact {
+        Fact::Lost { explains, .. } => explains,
+        Fact::Exited { finished, .. } => {
+          self.finished = self.finished.saturating_add(finished);
+          None
+        }
+        Fact::Built(_)
+        | Fact::Unbuilt(..)
+        | Fact::Crashed(_)
+        | Fact::Recovered { .. }
+        | Fact::Late(_)
+        | Fact::Flushed
+        | Fact::FlusherEnded(_) => None,
+      };
+      self.fenced_end(now, at, end, explains, actions);
+      return;
+    }
     match fact {
       Fact::Built(member) => self.built(now, member, actions),
       Fact::Unbuilt(member, unbuilt) => self.unbuilt(now, member, unbuilt, actions),
@@ -637,7 +675,26 @@ impl Supervisor {
           self.grace_over(actions);
         }
       }
-      Timer::BuildTimeout(_) => {}
+      // Row B1: the build's limit fences the word that build started with.
+      Timer::BuildTimeout(member) => {
+        if let Some(at) = self.building(member) {
+          let took = now.saturating_since(self.members[at].spawned);
+          self.proofs.push(Proof {
+            member,
+            heartbeat: Reading::BUILD,
+            standing: Standing::Running,
+            in_hand: 0,
+            silence: took,
+            busy: took,
+            limit: took,
+            build: true,
+          });
+          actions.push(Action::Fence {
+            member,
+            from: Reading::BUILD,
+          });
+        }
+      }
     }
   }
 
@@ -663,18 +720,378 @@ impl Supervisor {
     record.spawned = now;
     record.built = None;
     record.in_hand = 0;
+    record.judged = None;
     let member = record.member();
     actions.push(Action::Spawn(member));
     self.arm_build_timeout(now, member, actions);
   }
 
-  /// What one sample read of each member.
-  fn sampled(&mut self, members: &[Sample]) {
-    for sample in members {
-      if let Some(at) = self.current(sample.member) {
-        self.members[at].in_hand = sample.in_hand;
+  /// What one sample read of each member, walked by index: the stall watch of each one in
+  /// service, and row S11's second line of each one cancelled. A sample of a member in any other
+  /// state is dropped.
+  fn sampled(&mut self, now: Moment, members: &[Sample], actions: &mut Vec<Action>) {
+    for at in 0..self.members.len() {
+      let index = self.members[at].index;
+      let Some(sample) = members.iter().find(|sample| sample.member.index() == index) else {
+        continue;
+      };
+      if self.current(sample.member) != Some(at) {
+        continue;
+      }
+      match self.members[at].state {
+        MemberState::Serving | MemberState::Leaving => self.watch(now, at, sample, actions),
+        MemberState::Cancelling => self.never_yields(now, at, actions),
+        MemberState::Building
+        | MemberState::Backoff
+        | MemberState::OutOfService
+        | MemberState::Retired
+        | MemberState::Exited
+        | MemberState::Detached => {}
       }
     }
+  }
+
+  /// One sample of the member at `at`, which is `Serving` or `Leaving`: row S9, S9b, S9d, then one
+  /// fence at most, S9c under `Working`, and S9e or S9f under a wait's word.
+  fn watch(&mut self, now: Moment, at: usize, sample: &Sample, actions: &mut Vec<Action>) {
+    let member = sample.member;
+    let period = self.numbers.sample_period;
+    let mut watching = self.members[at].watch;
+    // A sample of another generation starts every measure again.
+    if watching
+      .seen
+      .is_none_or(|seen| seen.generation != member.generation())
+    {
+      watching = Watching::default();
+    }
+    let seen = match watching.seen {
+      Some(seen) if seen.heartbeat == sample.heartbeat => seen,
+      _ => {
+        watching.told_call = false;
+        Seen {
+          generation: member.generation(),
+          heartbeat: sample.heartbeat,
+          at: now,
+        }
+      }
+    };
+    watching.seen = Some(seen);
+    let run = sample.run;
+    let before = watching.run;
+    let same = before.is_some_and(|before| before.polls == run.polls);
+    let working = sample.heartbeat.activity == Activity::Working;
+    let parked = !run.woken && !run.in_poll && working && sample.heartbeat.door && sample.parked;
+    let (woken, restarted) = since(watching.woken, run.woken && !run.in_poll, same, now);
+    watching.woken = woken;
+    if restarted {
+      watching.told_woken = false;
+    }
+    let (in_poll, restarted) = since(watching.in_poll, run.in_poll, same, now);
+    watching.in_poll = in_poll;
+    if restarted {
+      watching.told_in_poll = false;
+    }
+    watching.parked = since(watching.parked, parked, same, now).0;
+    watching.run = Some(run);
+    if watching.turns != Some(sample.turns) {
+      watching.turns = Some(sample.turns);
+      watching.working = 0;
+      watching.told_turn = false;
+    }
+    if working {
+      watching.working = watching.working.saturating_add(1);
+    }
+
+    let busy = period.saturating_mul(u32::try_from(watching.working).unwrap_or(u32::MAX));
+    let call = working.then(|| now.saturating_since(seen.at));
+    let starved = watching.woken.map(|first| now.saturating_since(first));
+    let stood = if working {
+      None
+    } else {
+      watching.in_poll.map(|first| now.saturating_since(first))
+    };
+    let in_hand = sample.in_hand;
+
+    // Rows S9 and S9b: a notice for a silence, and one for a turn's working time.
+    if let Some(notice) = self.numbers.stall_notice {
+      let silence = match (starved, stood, call) {
+        (Some(silence), _, _) => Some((Measure::Woken, silence)),
+        (None, Some(silence), _) => Some((Measure::InPoll, silence)),
+        (None, None, Some(silence)) => Some((Measure::Call, silence)),
+        (None, None, None) => None,
+      };
+      if let Some((measure, silence)) = silence
+        && silence >= notice
+        && !watching.told(measure)
+      {
+        watching.tell(measure);
+        let stall = measure.stall(member, silence, busy, in_hand);
+        actions.push(Action::Tell(Event::Slow(stall)));
+      }
+      if busy >= notice && !watching.told_turn {
+        watching.told_turn = true;
+        let stall = Stall::in_call(member, call.unwrap_or(Duration::ZERO), busy, in_hand);
+        actions.push(Action::Tell(Event::Slow(stall)));
+      }
+    }
+
+    // Row S9d: what this generation's waits had parked is passed on, once for a count of polls.
+    if watching.passed_on != Some(run.polls) {
+      let a_period =
+        |first: Option<Moment>| first.is_some_and(|first| now.saturating_since(first) >= period);
+      let standing = if a_period(watching.woken) {
+        Some(Standing::Woken)
+      } else if sample.heartbeat.door && a_period(watching.in_poll) {
+        Some(Standing::InPoll)
+      } else if a_period(watching.parked) {
+        Some(Standing::Parked)
+      } else {
+        None
+      };
+      if let Some(standing) = standing {
+        watching.passed_on = Some(run.polls);
+        actions.push(Action::PassOn { member, standing });
+      }
+    }
+    self.members[at].watch = watching;
+    self.members[at].in_hand = in_hand;
+
+    // One fence at most, where the stall timeout is a time.
+    let Limit::After(limit) = self.numbers.stall_timeout.effective().value() else {
+      return;
+    };
+    let one_heartbeat =
+      |first: Option<Moment>| first.map(|first| now.saturating_since(first.max(seen.at)));
+    let proof = if working {
+      call.filter(|&silence| silence >= limit).map(|silence| {
+        let standing = before.map_or(Standing::Running, |before| Standing::between(before, run));
+        (standing, silence)
+      })
+    } else if let Some(silence) = one_heartbeat(watching.woken).filter(|&silence| silence >= limit)
+    {
+      Some((Standing::Woken, silence))
+    } else {
+      one_heartbeat(watching.in_poll)
+        .filter(|&silence| silence >= limit)
+        .map(|silence| (Standing::InPoll, silence))
+    };
+    if let Some((standing, silence)) = proof {
+      self.proofs.push(Proof {
+        member,
+        heartbeat: sample.heartbeat,
+        standing,
+        in_hand,
+        silence,
+        busy,
+        limit,
+        build: false,
+      });
+      actions.push(Action::Fence {
+        member,
+        from: sample.heartbeat,
+      });
+    }
+  }
+
+  /// Row S11's second line: a task that was fenced and cancelled, and whose future is still there
+  /// once its limit has passed again, never yields. It goes out of service, and row D1 judges the
+  /// team. At the launch nothing is told: the launch is refused instead, and row L3 takes it.
+  fn never_yields(&mut self, now: Moment, at: usize, actions: &mut Vec<Action>) {
+    if self.phase == Phase::Launching {
+      return;
+    }
+    let Some(judged) = &self.members[at].judged else {
+      return;
+    };
+    if now.saturating_since(judged.at) < judged.limit {
+      return;
+    }
+    let stall = judged.stall.clone();
+    let member = self.members[at].member();
+    self.members[at].state = MemberState::OutOfService;
+    actions.push(Action::Tell(Event::OutOfService(stall.clone())));
+    self.died(member, DeathCause::OutOfService(stall), actions);
+  }
+
+  /// A `Fenced`: the driver's swap won. Where a proof of the last answer asked for it, rows B2, B3,
+  /// S10 or S12 act, and the other proofs wait for their own `Fenced`. A `Fenced` that no proof
+  /// asked for is dropped, with every proof.
+  fn fenced(
+    &mut self,
+    now: Moment,
+    member: Member,
+    mut proofs: Vec<Proof>,
+    actions: &mut Vec<Action>,
+  ) {
+    let Some(position) = proofs.iter().position(|proof| proof.member == member) else {
+      return;
+    };
+    let proof = proofs.remove(position);
+    self.proofs = proofs;
+    let Some(at) = self.current(member) else {
+      return;
+    };
+    match self.members[at].state {
+      MemberState::Building if proof.build => self.build_fenced(now, at, &proof, actions),
+      MemberState::Serving | MemberState::Leaving if !proof.build => {
+        self.stall_fenced(now, at, &proof, actions);
+      }
+      MemberState::Building
+      | MemberState::Serving
+      | MemberState::Leaving
+      | MemberState::Backoff
+      | MemberState::Cancelling
+      | MemberState::OutOfService
+      | MemberState::Retired
+      | MemberState::Exited
+      | MemberState::Detached => {}
+    }
+  }
+
+  /// Rows B2 and B3: a build fenced at its limit. Its generation never stood, and its reclaim has
+  /// nothing to settle. At the launch it is a report, not built; at a rebuild, a loss in no stage,
+  /// told now and counted at its end.
+  fn build_fenced(&mut self, now: Moment, at: usize, proof: &Proof, actions: &mut Vec<Action>) {
+    let member = proof.member;
+    let stall = proof.stall();
+    let launching = self.phase == Phase::Launching;
+    self.reclaim(at, None, actions);
+    // Its end is still to come: row S11 or S13 takes it.
+    self.members[at].done = false;
+    if self.kind == MemberKind::Task {
+      actions.push(Action::Cancel(member));
+    }
+    if !launching {
+      let loss = Loss::new(
+        self.label.clone(),
+        member,
+        LossKind::BuildTimedOut,
+        0,
+        Utf8Bytes::new(),
+      );
+      let count = self.will_stand(at, None);
+      actions.push(Action::Tell(Event::Lost(LossReport::new(loss, count, now))));
+    }
+    self.members[at].judged = Some(Judged {
+      stage: None,
+      told: !launching,
+      limit: proof.limit,
+      at: now,
+      stall: stall.clone(),
+    });
+    match self.kind {
+      MemberKind::Task => self.members[at].state = MemberState::Cancelling,
+      MemberKind::Thread => {
+        self.members[at].state = MemberState::OutOfService;
+        if !launching {
+          actions.push(Action::Tell(Event::OutOfService(stall.clone())));
+          self.died(member, DeathCause::OutOfService(stall), actions);
+        }
+      }
+    }
+    if launching {
+      self.launched(actions);
+    }
+  }
+
+  /// Rows S10 and S12: a member fenced at its stall timeout. Its claims settle by whom the fence
+  /// blames. A task is cancelled, and its loss told now; a thread goes out of service, and its
+  /// loss is told at its late return.
+  fn stall_fenced(&mut self, now: Moment, at: usize, proof: &Proof, actions: &mut Vec<Action>) {
+    let member = proof.member;
+    let (kind, stage, blames) = blame(proof.heartbeat, proof.standing);
+    let loss = Loss::new(
+      self.label.clone(),
+      member,
+      kind,
+      proof.in_hand,
+      Utf8Bytes::new(),
+    );
+    let outcome = if blames && proof.in_hand == 1 {
+      Unanswered::Blamed(loss.clone())
+    } else {
+      displaced(&loss)
+    };
+    let stall = proof.stall();
+    self.reclaim(at, Some(outcome), actions);
+    // Its end is still to come: row S11, S13 or S13b takes it.
+    self.members[at].done = false;
+    match self.kind {
+      MemberKind::Task => {
+        actions.push(Action::Cancel(member));
+        let count = self.will_stand(at, stage);
+        actions.push(Action::Tell(Event::Lost(LossReport::new(loss, count, now))));
+        self.members[at].state = MemberState::Cancelling;
+        self.members[at].judged = Some(Judged {
+          stage,
+          told: true,
+          limit: proof.limit,
+          at: now,
+          stall,
+        });
+      }
+      MemberKind::Thread => {
+        actions.push(Action::Tell(Event::OutOfService(stall.clone())));
+        self.members[at].state = MemberState::OutOfService;
+        self.members[at].judged = Some(Judged {
+          stage,
+          told: false,
+          limit: proof.limit,
+          at: now,
+          stall: stall.clone(),
+        });
+        self.died(member, DeathCause::OutOfService(stall), actions);
+      }
+    }
+  }
+
+  /// The member's consecutive losses as the loss a fence proved will bring them at the
+  /// generation's end: in `Running` alone, and not where that loss was forgiven.
+  fn will_stand(&self, at: usize, stage: Option<Stage>) -> u32 {
+    let record = &self.members[at];
+    let mut losses = record.losses.clone();
+    if self.phase == Phase::Running && !losses.is_forgiven(record.generation) {
+      losses.add(stage);
+    }
+    losses.total()
+  }
+
+  /// The end of a generation that a fence took out: rows S11, S13 and S13b, which an end fact of
+  /// another kind reaches too. The loss the fence proved is counted once, in `Running` alone; row
+  /// S5a, where the fact explains a loss; the loss is told where the fence did not tell it; then
+  /// row S7.
+  fn fenced_end(
+    &mut self,
+    now: Moment,
+    at: usize,
+    end: End,
+    explains: Option<Member>,
+    actions: &mut Vec<Action>,
+  ) {
+    let Some(judged) = self.members[at].judged.clone() else {
+      return;
+    };
+    let member = self.members[at].member();
+    self.members[at].done = true;
+    let running = self.phase == Phase::Running;
+    let forgiven = self.members[at].losses.is_forgiven(member.generation());
+    let counted = running && !forgiven;
+    if counted {
+      self.members[at].losses.add(judged.stage);
+    }
+    if let Some(lost) = explains {
+      self.explain(lost);
+    }
+    if running && !judged.told {
+      let kind = match end {
+        End::Crashed => LossKind::Crashed,
+        End::Late | End::Other => LossKind::Late,
+      };
+      let loss = Loss::new(self.label.clone(), member, kind, 0, Utf8Bytes::new());
+      let count = self.members[at].losses.total();
+      actions.push(Action::Tell(Event::Lost(LossReport::new(loss, count, now))));
+    }
+    self.after_loss(now, at, counted, actions);
   }
 
   /// A member ended as it was told, in a stop: its generation is reclaimed, and it leaves.
@@ -1010,6 +1427,7 @@ impl Supervisor {
       actions.push(Action::Signal(self.members[at].member()));
       self.members[at].state = MemberState::Exited;
     }
+    self.fenced_at_the_launch(actions);
     if let Some(failed) = failed {
       actions.push(Action::Unstaff(failed));
     }
@@ -1032,7 +1450,30 @@ impl Supervisor {
         self.members[at].state = MemberState::Exited;
       }
     }
+    self.fenced_at_the_launch(actions);
     self.finish(actions);
+  }
+
+  /// Rows L3 and L4: a thread fenced in its build at the launch is left behind, and told
+  /// `Detached`, which nothing told it before; a task fenced there was cancelled, and is `Exited`.
+  fn fenced_at_the_launch(&mut self, actions: &mut Vec<Action>) {
+    for at in 0..self.members.len() {
+      match self.members[at].state {
+        MemberState::OutOfService => {
+          actions.push(Action::Tell(Event::Detached(self.members[at].member())));
+          self.detached = self.detached.saturating_add(1);
+          self.members[at].state = MemberState::Detached;
+        }
+        MemberState::Cancelling => self.members[at].state = MemberState::Exited,
+        MemberState::Building
+        | MemberState::Serving
+        | MemberState::Backoff
+        | MemberState::Retired
+        | MemberState::Leaving
+        | MemberState::Exited
+        | MemberState::Detached => {}
+      }
+    }
   }
 
   /// `Finish`, last. A member still building is reclaimed before it, and is cancelled, or, a
@@ -1128,6 +1569,191 @@ impl Supervisor {
       .current(member)
       .filter(|&at| self.members[at].state == MemberState::Building)
   }
+}
+
+/// One generation's measures of silence: what the samples of the generation a member is at have
+/// read. A sample of another generation starts all of it again.
+#[derive(Debug, Clone, Copy, Default)]
+struct Watching {
+  /// The last heartbeat sampled, and when it was first seen.
+  seen: Option<Seen>,
+  /// The run word of the sample before.
+  run: Option<Run>,
+  /// When a sample first read this count of polls woken, and outside a poll.
+  woken: Option<Moment>,
+  /// When a sample first read it inside a poll.
+  in_poll: Option<Moment>,
+  /// When a sample first read it parked, under `Working` with the door bit set, and with a door's
+  /// wait parked in a cell.
+  parked: Option<Moment>,
+  /// The count of polls that `PassOn` was answered for.
+  passed_on: Option<u64>,
+  /// The count of turns last sampled.
+  turns: Option<u64>,
+  /// How many samples have read `Working` since that count moved.
+  working: u64,
+  /// Whether row S9 told its notice of a call's silence.
+  told_call: bool,
+  /// Whether row S9 told its notice of a silence woken and not run.
+  told_woken: bool,
+  /// Whether row S9 told its notice of a poll's silence.
+  told_in_poll: bool,
+  /// Whether row S9b told its notice for this turn.
+  told_turn: bool,
+}
+
+impl Watching {
+  /// Whether row S9's notice was told for `measure`.
+  const fn told(&self, measure: Measure) -> bool {
+    match measure {
+      Measure::Call => self.told_call,
+      Measure::Woken => self.told_woken,
+      Measure::InPoll => self.told_in_poll,
+    }
+  }
+
+  /// Row S9's notice is told for `measure`.
+  const fn tell(&mut self, measure: Measure) {
+    match measure {
+      Measure::Call => self.told_call = true,
+      Measure::Woken => self.told_woken = true,
+      Measure::InPoll => self.told_in_poll = true,
+    }
+  }
+}
+
+/// Which of the three silences a measure is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Measure {
+  /// A call's own.
+  Call,
+  /// A member's that is woken, and not run.
+  Woken,
+  /// A poll's that does not return, under a wait's word.
+  InPoll,
+}
+
+impl Measure {
+  /// The `Stall` of this silence.
+  const fn stall(self, member: Member, silence: Duration, busy: Duration, in_hand: usize) -> Stall {
+    match self {
+      Self::Call => Stall::in_call(member, silence, busy, in_hand),
+      Self::Woken => Stall::starved(member, silence, busy, in_hand),
+      Self::InPoll => Stall::in_poll(member, silence, busy, in_hand),
+    }
+  }
+}
+
+/// What a fence proved: the heartbeat it is set on, where the run word stood, what the claims
+/// held, the silence that crossed the limit, and that limit. It lives from its `Fence` to the next
+/// input.
+#[derive(Debug, Clone, Copy)]
+struct Proof {
+  member: Member,
+  heartbeat: Reading,
+  standing: Standing,
+  in_hand: usize,
+  silence: Duration,
+  busy: Duration,
+  /// The limit it was fenced at: the stall timeout, or the time a build had taken when its limit
+  /// fired.
+  limit: Duration,
+  /// Whether it is a build's limit (row B1), and not a stall.
+  build: bool,
+}
+
+impl Proof {
+  /// What `Tell(OutOfService)` says of the member: chosen as row S9 chooses.
+  const fn stall(&self) -> Stall {
+    let measure = match (self.standing, self.heartbeat.activity) {
+      (Standing::Woken, _) => Measure::Woken,
+      (Standing::InPoll, Activity::Idle | Activity::Emitting | Activity::Requesting) => {
+        Measure::InPoll
+      }
+      (Standing::InPoll, Activity::Working) | (Standing::Parked | Standing::Running, _) => {
+        Measure::Call
+      }
+    };
+    measure.stall(self.member, self.silence, self.busy, self.in_hand)
+  }
+}
+
+/// What a fence that won decided, kept until its generation's end: rows S11, S13 and S13b.
+#[derive(Debug, Clone)]
+struct Judged {
+  /// The stage the loss is counted on, at the end.
+  stage: Option<Stage>,
+  /// Whether the fence told the loss: the end tells nothing again.
+  told: bool,
+  /// The limit the member was fenced at: row S11's second line.
+  limit: Duration,
+  /// When it was fenced.
+  at: Moment,
+  /// What `Tell(OutOfService)` says of it.
+  stall: Stall,
+}
+
+/// How a fenced generation ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+  /// A thread returned late.
+  Late,
+  /// It ended, and stated no end.
+  Crashed,
+  /// An end fact of another kind, read as its end.
+  Other,
+}
+
+/// The member and the kind of an end fact: what a fenced generation's end can be.
+fn ending(fact: &Fact) -> Option<(Member, End)> {
+  match *fact {
+    Fact::Crashed(member) => Some((member, End::Crashed)),
+    Fact::Late(member) => Some((member, End::Late)),
+    Fact::Lost { member, .. } | Fact::Unbuilt(member, _) | Fact::Exited { member, .. } => {
+      Some((member, End::Other))
+    }
+    Fact::Built(_) | Fact::Recovered { .. } | Fact::Flushed | Fact::FlusherEnded(_) => None,
+  }
+}
+
+/// Whom a fence blames, by the heartbeat it was set on and where the run word stood through the
+/// proof's last period: the loss's kind, the stage it is counted on, and whether a lone item in
+/// hand is blamed.
+const fn blame(heartbeat: Reading, standing: Standing) -> (LossKind, Option<Stage>, bool) {
+  match (heartbeat.activity, standing) {
+    (_, Standing::Woken) => (LossKind::Starved, None, false),
+    (Activity::Working, Standing::InPoll) if heartbeat.call => {
+      (LossKind::Stalled, heartbeat.stage, true)
+    }
+    (Activity::Working, Standing::Parked | Standing::Running) if heartbeat.call => {
+      if heartbeat.door {
+        (LossKind::Stalled, None, false)
+      } else {
+        (LossKind::Stalled, heartbeat.stage, true)
+      }
+    }
+    (Activity::Working, Standing::InPoll | Standing::Parked | Standing::Running) => {
+      (LossKind::Stalled, heartbeat.stage, false)
+    }
+    (Activity::Idle | Activity::Emitting | Activity::Requesting, _) => {
+      (LossKind::Stalled, None, false)
+    }
+  }
+}
+
+/// A measure that runs while `holds`, on one count of polls: kept where it ran already, started
+/// at `now` where it did not, and none where it does not hold. It answers whether it was not kept:
+/// a notice told for it is then told again once it runs long enough.
+fn since(first: Option<Moment>, holds: bool, same: bool, now: Moment) -> (Option<Moment>, bool) {
+  let kept = holds && same && first.is_some();
+  let next = if kept {
+    first
+  } else if holds {
+    Some(now)
+  } else {
+    None
+  };
+  (next, !kept)
 }
 
 /// `tiered`, with `limit` as its live word; `None` takes the live word away.
