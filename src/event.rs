@@ -27,8 +27,8 @@ pub enum Event {
   Watched(Watch),
   /// A member's state stands.
   Built(Built),
-  /// A member's state was lost.
-  Lost(Loss),
+  /// A member's state was lost, with the supervisor's account of it.
+  Lost(LossReport),
   /// A member will not be built again.
   Retired(Retirement),
   /// A member has been silent for longer than the stall notice, or its turn has worked for
@@ -50,19 +50,17 @@ pub enum Event {
   Stopped(ShutdownReport),
 }
 
-/// One lost state: the member, how it was lost, the member's consecutive losses after it, how many
-/// items it held, when, and what was said.
+/// One lost state: the member, how it was lost, how many items it held, and what was said.
 ///
 /// It is an error, so a caller files it as a failure's reason. Its `Display` reads
-/// ``member 2 of `decode` lost its state: …``.
+/// ``member 2 of `decode` lost its state: …``. An item's outcome carries it, and the observer hears
+/// the same loss inside the supervisor's [`LossReport`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Loss {
   label: Utf8Bytes,
   member: Member,
   kind: LossKind,
-  consecutive_losses: u32,
   in_hand: usize,
-  at: fairlane::Moment,
   reason: Utf8Bytes,
 }
 
@@ -77,22 +75,9 @@ impl Loss {
     self.kind
   }
 
-  /// The member's consecutive losses after this loss was taken in: what the restart limit reads.
-  ///
-  /// It is not always one more than the last loss's count: the supervision rule may leave out a
-  /// loss that an earlier one already explained.
-  pub const fn consecutive_losses(&self) -> u32 {
-    self.consecutive_losses
-  }
-
   /// How many items the member held when its state was lost.
   pub const fn in_hand(&self) -> usize {
     self.in_hand
-  }
-
-  /// When the state was lost, by the team's clock.
-  pub const fn at(&self) -> fairlane::Moment {
-    self.at
   }
 
   /// What was said: a panic's message, the body's fault, or a build's error, as text. Empty where
@@ -102,23 +87,19 @@ impl Loss {
   }
 
   /// The state of `member`, of the team `label`, lost.
-  #[allow(dead_code, reason = "used from part 1c")]
+  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
   pub(crate) const fn new(
     label: Utf8Bytes,
     member: Member,
     kind: LossKind,
-    consecutive_losses: u32,
     in_hand: usize,
-    at: fairlane::Moment,
     reason: Utf8Bytes,
   ) -> Self {
     Self {
       label,
       member,
       kind,
-      consecutive_losses,
       in_hand,
-      at,
       reason,
     }
   }
@@ -142,6 +123,46 @@ impl fmt::Display for Loss {
 }
 
 impl std::error::Error for Loss {}
+
+/// The supervisor's account of one loss: the loss, the member's consecutive losses once it is taken
+/// in, and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LossReport {
+  loss: Loss,
+  consecutive_losses: u32,
+  at: fairlane::Moment,
+}
+
+impl LossReport {
+  /// The loss.
+  pub const fn loss(&self) -> &Loss {
+    &self.loss
+  }
+
+  /// The member's consecutive losses after this loss was taken in: what the restart limit reads.
+  ///
+  /// It is not always one more than the last loss's count: the supervision rule may leave out a
+  /// loss that an earlier one already explained.
+  pub const fn consecutive_losses(&self) -> u32 {
+    self.consecutive_losses
+  }
+
+  /// When the state was lost, by the team's clock.
+  pub const fn at(&self) -> fairlane::Moment {
+    self.at
+  }
+
+  /// The account of `loss`, after which the member's consecutive losses read `consecutive_losses`,
+  /// told at `at`.
+  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
+  pub(crate) const fn new(loss: Loss, consecutive_losses: u32, at: fairlane::Moment) -> Self {
+    Self {
+      loss,
+      consecutive_losses,
+      at,
+    }
+  }
+}
 
 /// How a state was lost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -215,7 +236,7 @@ impl Watch {
   }
 
   /// The two timeouts in force.
-  #[allow(dead_code, reason = "used from part 1c")]
+  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
   pub(crate) const fn new(
     stall_timeout: Effective<Limit>,
     build_timeout: Effective<Limit>,
@@ -256,7 +277,7 @@ impl Built {
   }
 
   /// The state of `member`, built in `took`.
-  #[allow(dead_code, reason = "used from part 1c")]
+  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
   pub(crate) const fn new(member: Member, took: Duration) -> Self {
     Self { member, took }
   }
@@ -273,7 +294,7 @@ pub struct Stall {
 }
 
 /// What a member's silence is: one of three.
-#[allow(dead_code, reason = "used from part 1c")]
+#[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SilenceKind {
   /// A call's own: the code that stands is its body's.
@@ -316,7 +337,7 @@ impl Stall {
   }
 
   /// A silence of `member`'s in a call of its own, as one sample read it.
-  #[allow(dead_code, reason = "used from part 1c")]
+  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
   pub(crate) const fn in_call(
     member: Member,
     silence: Duration,
@@ -333,7 +354,7 @@ impl Stall {
   }
 
   /// A silence of `member`'s in a wait that was woken and not run, as one sample read it.
-  #[allow(dead_code, reason = "used from part 1c")]
+  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
   pub(crate) const fn starved(
     member: Member,
     silence: Duration,
@@ -350,7 +371,7 @@ impl Stall {
   }
 
   /// A silence of `member`'s inside one poll that does not return, as one sample read it.
-  #[allow(dead_code, reason = "used from part 1c")]
+  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
   pub(crate) const fn in_poll(
     member: Member,
     silence: Duration,
@@ -392,7 +413,7 @@ impl Reassignment {
   }
 
   /// `member`'s streams, dealt with.
-  #[allow(dead_code, reason = "used from part 1c")]
+  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
   pub(crate) const fn new(member: Member, handed_off: usize, displaced: usize) -> Self {
     Self {
       member,
@@ -406,6 +427,7 @@ impl Reassignment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Retirement {
   member: Member,
+  cause: RetirementCause,
 }
 
 impl Retirement {
@@ -414,17 +436,38 @@ impl Retirement {
     self.member
   }
 
-  /// `member`, retired.
-  #[allow(dead_code, reason = "used from part 1c")]
-  pub(crate) const fn new(member: Member) -> Self {
-    Self { member }
+  /// Why it will not be built again.
+  pub const fn cause(&self) -> &RetirementCause {
+    &self.cause
   }
+
+  /// `member`, retired for `cause`.
+  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
+  pub(crate) const fn new(member: Member, cause: RetirementCause) -> Self {
+    Self { member, cause }
+  }
+}
+
+/// Why a member will not be built again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RetirementCause {
+  /// Its consecutive losses reached the restart limit.
+  RestartLimit,
+  /// A rebuild answered [`Unbuilt::Never`](crate::Unbuilt::Never): the build's error, as its
+  /// `Display` wrote it.
+  Never(Utf8Bytes),
+  /// A rebuild panicked: the panic's own message.
+  Panicked(Utf8Bytes),
+  /// A build had panicked before, so the team builds no more, and this member was lost.
+  Poisoned,
 }
 
 /// Why the team died.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Death {
   member: Member,
+  cause: DeathCause,
 }
 
 impl Death {
@@ -433,30 +476,69 @@ impl Death {
     self.member
   }
 
-  /// The team, dead with `member`.
-  #[allow(dead_code, reason = "used from part 1c")]
-  pub(crate) const fn new(member: Member) -> Self {
-    Self { member }
+  /// Why that member left: the team had no other.
+  pub const fn cause(&self) -> &DeathCause {
+    &self.cause
   }
+
+  /// The team, dead with `member`, which left for `cause`.
+  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
+  pub(crate) const fn new(member: Member, cause: DeathCause) -> Self {
+    Self { member, cause }
+  }
+}
+
+/// Why the team died: how its last member left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DeathCause {
+  /// The last member retired.
+  Retired(Retirement),
+  /// The last member was a thread, and went out of service.
+  OutOfService(Stall),
 }
 
 /// One of the caller's own calls that panicked, and the team caught.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallbackPanic {
+  call: CallbackKind,
   reason: Utf8Bytes,
 }
 
 impl CallbackPanic {
+  /// Which call panicked.
+  pub const fn call(&self) -> CallbackKind {
+    self.call
+  }
+
   /// The panic's own message, as text.
   pub const fn reason(&self) -> &Utf8Bytes {
     &self.reason
   }
 
-  /// A caught panic, which said `reason`.
-  #[allow(dead_code, reason = "used from part 1c")]
-  pub(crate) const fn new(reason: Utf8Bytes) -> Self {
-    Self { reason }
+  /// A caught panic of `call`, which said `reason`.
+  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
+  pub(crate) const fn new(call: CallbackKind, reason: Utf8Bytes) -> Self {
+    Self { call, reason }
   }
+}
+
+/// Which of the caller's own calls panicked: each is named for the call that was caught.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CallbackKind {
+  /// [`Claim::settle`](crate::Claim::settle).
+  Settle,
+  /// [`Claim::is_withdrawn`](crate::Claim::is_withdrawn).
+  IsWithdrawn,
+  /// [`Observer::observe`].
+  Observe,
+  /// [`Downstream::poll_flush`](crate::Downstream::poll_flush).
+  PollFlush,
+  /// Another party's waker, where the team runs it.
+  Waker,
+  /// A destructor of a value the team lets go.
+  Drop,
 }
 
 /// A defect of the crate's own, met where the design says that it cannot come.
@@ -472,7 +554,7 @@ impl Defect {
   }
 
   /// The defect `what`.
-  #[allow(dead_code, reason = "used from part 1c")]
+  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
   pub(crate) const fn new(what: &'static str) -> Self {
     Self { what }
   }
@@ -497,7 +579,7 @@ impl ShutdownReport {
   }
 
   /// A stop that finished `finished` streams, and left `detached` threads behind.
-  #[allow(dead_code, reason = "used from part 1c")]
+  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
   pub(crate) const fn new(finished: usize, detached: usize) -> Self {
     Self { finished, detached }
   }

@@ -15,8 +15,6 @@ fn loss(label: &str, kind: LossKind, reason: &str) -> Loss {
     member(2),
     kind,
     1,
-    1,
-    Moment::from_nanos(0),
     Utf8Bytes::from(reason),
   )
 }
@@ -45,17 +43,47 @@ fn a_loss_reads_back_what_it_was_made_of() {
     Utf8Bytes::from("decode"),
     member(3),
     LossKind::Declared,
-    4,
     2,
-    Moment::from_nanos(7),
     Utf8Bytes::from("corrupt"),
   );
   assert_eq!(loss.member(), member(3));
   assert_eq!(loss.kind(), LossKind::Declared);
-  assert_eq!(loss.consecutive_losses(), 4);
   assert_eq!(loss.in_hand(), 2);
-  assert_eq!(loss.at(), Moment::from_nanos(7));
   assert_eq!(loss.reason().as_str(), "corrupt");
+}
+
+#[test]
+fn a_loss_report_reads_back_its_loss_its_count_and_its_moment() {
+  let loss = loss("decode", LossKind::Panicked, "index out of bounds");
+  let report = LossReport::new(loss.clone(), 4, Moment::from_nanos(7));
+  assert_eq!(report.loss(), &loss);
+  assert_eq!(report.consecutive_losses(), 4);
+  assert_eq!(report.at(), Moment::from_nanos(7));
+}
+
+#[test]
+fn a_retirement_and_a_death_read_back_their_causes() {
+  let retirement = Retirement::new(member(1), RetirementCause::Never(Utf8Bytes::from("gone")));
+  assert_eq!(retirement.member(), member(1));
+  assert_eq!(
+    retirement.cause(),
+    &RetirementCause::Never(Utf8Bytes::from("gone"))
+  );
+
+  let death = Death::new(member(1), DeathCause::Retired(retirement.clone()));
+  assert_eq!(death.member(), member(1));
+  assert_eq!(death.cause(), &DeathCause::Retired(retirement));
+
+  let stall = Stall::in_call(member(0), Duration::from_secs(3), Duration::from_secs(3), 0);
+  let death = Death::new(member(0), DeathCause::OutOfService(stall.clone()));
+  assert_eq!(death.cause(), &DeathCause::OutOfService(stall));
+}
+
+#[test]
+fn a_callback_panic_names_the_call_that_panicked() {
+  let panic = CallbackPanic::new(CallbackKind::IsWithdrawn, Utf8Bytes::from("poisoned"));
+  assert_eq!(panic.call(), CallbackKind::IsWithdrawn);
+  assert_eq!(panic.reason().as_str(), "poisoned");
 }
 
 #[test]
