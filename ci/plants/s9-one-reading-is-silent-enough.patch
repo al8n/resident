@@ -1,0 +1,18 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 3701757..6575333 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -871,11 +871,8 @@ impl Supervisor {
+       // poll's, then a call's. One below the notice hides none ranked after it. The first two need
+       // a sample before this one that read the same, as row S9d's do.
+       let silence = [
+-        (Measure::Woken, starved.filter(|_| !woken_anew)),
+-        (
+-          Measure::InPoll,
+-          stood.filter(|_| !in_poll_anew && seen_before),
+-        ),
++        (Measure::Woken, starved),
++        (Measure::InPoll, stood),
+         (Measure::Call, call),
+       ]
+       .into_iter()

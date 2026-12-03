@@ -1,14 +1,17 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index b738eee..f157370 100644
+index 3701757..c1d0e2c 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -850,18 +850,14 @@ impl Supervisor {
-     if let Some(notice) = self.numbers.stall_notice {
+@@ -870,21 +870,14 @@ impl Supervisor {
        // The highest-ranked silence that has reached the notice: one woken and not run, then a
-       // poll's, then a call's. One below the notice hides none ranked after it.
+       // poll's, then a call's. One below the notice hides none ranked after it. The first two need
+       // a sample before this one that read the same, as row S9d's do.
 -      let silence = [
--        (Measure::Woken, starved),
--        (Measure::InPoll, stood),
+-        (Measure::Woken, starved.filter(|_| !woken_anew)),
+-        (
+-          Measure::InPoll,
+-          stood.filter(|_| !in_poll_anew && seen_before),
+-        ),
 -        (Measure::Call, call),
 -      ]
 -      .into_iter()
