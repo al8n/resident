@@ -1271,6 +1271,32 @@ fn f2_a_flusher_that_ends_after_the_last_flush_was_asked_ends_the_stop() {
 }
 
 #[test]
+fn f3_a_flusher_whose_generations_are_spent_is_not_replaced() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  supervisor.flusher.spawned = u64::MAX;
+  supervisor.handle(secs(2), flusher(0, true, 4));
+  assert_eq!(
+    supervisor.handle(secs(3), flusher(0, true, 4)),
+    [Action::SpawnFlusher, Action::Flush { last: false }]
+  );
+  supervisor.handle(secs(4), flusher(u64::MAX, true, 4));
+  assert!(
+    supervisor
+      .handle(secs(5), flusher(u64::MAX, true, 4))
+      .is_empty()
+  );
+  assert_eq!(
+    supervisor.handle(secs(6), Input::Fact(Fact::FlusherEnded(u64::MAX))),
+    [defect()]
+  );
+  assert!(
+    supervisor
+      .handle(secs(7), Input::Fact(Fact::FlusherEnded(u64::MAX)))
+      .is_empty()
+  );
+}
+
+#[test]
 fn f3_a_flusher_woken_and_not_run_for_a_sample_period_is_replaced() {
   let mut supervisor = running(&team(), 1, MemberKind::Task);
   assert!(supervisor.handle(secs(2), flusher(0, true, 4)).is_empty());

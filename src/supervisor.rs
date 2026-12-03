@@ -235,6 +235,8 @@ struct Flusher {
   generation: Option<u64>,
   /// How many were spawned: the next one's generation.
   spawned: u64,
+  /// Whether the last generation, `u64::MAX`, was spawned: no flusher is spawned after it.
+  spent: bool,
   /// Its count of polls, as last sampled.
   polls: Option<u64>,
   /// When a sample first read that count woken, and outside a poll.
@@ -1370,7 +1372,8 @@ impl Supervisor {
     }
   }
 
-  /// Rows F1 and F2: the flusher ended, and stated no end.
+  /// Rows F1 and F2: the flusher ended, and stated no end. Where every generation is spent, it is
+  /// not replaced, and no flusher runs from then on.
   fn flusher_ended(&mut self, generation: u64, actions: &mut Vec<Action>) {
     if self.flusher.generation != Some(generation) {
       return;
@@ -1378,8 +1381,11 @@ impl Supervisor {
     let defect = Action::Tell(Event::Defect(Defect::new(FLUSHER_ENDED)));
     match self.phase {
       Phase::Running | Phase::Graceful | Phase::Dead if !self.last_flush => {
-        self.spawn_flusher(actions);
-        actions.push(Action::Flush { last: false });
+        if self.spawn_flusher(actions) {
+          actions.push(Action::Flush { last: false });
+        } else {
+          self.flusher.generation = None;
+        }
         actions.push(defect);
       }
       // That end is read as `Flushed`.
@@ -1392,7 +1398,7 @@ impl Supervisor {
   }
 
   /// Row F3: a flusher that stands woken and not run, on one count of its polls, for a whole
-  /// sample period is replaced.
+  /// sample period is replaced; where every generation is spent, it is kept.
   fn flusher_sampled(&mut self, now: Moment, generation: u64, run: Run, actions: &mut Vec<Action>) {
     if self.flusher.generation != Some(generation)
       || !matches!(self.phase, Phase::Running | Phase::Graceful | Phase::Dead)
@@ -1410,10 +1416,11 @@ impl Supervisor {
     match self.flusher.woken {
       None => self.flusher.woken = Some(now),
       Some(since) if now.saturating_since(since) >= self.numbers.sample_period => {
-        self.spawn_flusher(actions);
-        actions.push(Action::Flush {
-          last: self.last_flush,
-        });
+        if self.spawn_flusher(actions) {
+          actions.push(Action::Flush {
+            last: self.last_flush,
+          });
+        }
       }
       Some(_) => {}
     }
@@ -1587,13 +1594,22 @@ impl Supervisor {
     self.phase = Phase::Stopped;
   }
 
-  /// Starts the team's flusher, one generation on.
-  fn spawn_flusher(&mut self, actions: &mut Vec<Action>) {
-    self.flusher.generation = Some(self.flusher.spawned);
-    self.flusher.spawned = self.flusher.spawned.saturating_add(1);
+  /// Starts the team's flusher, one generation on, and answers whether it did. Where every
+  /// generation is spent, none is started: a generation is never named twice.
+  fn spawn_flusher(&mut self, actions: &mut Vec<Action>) -> bool {
+    if self.flusher.spent {
+      return false;
+    }
+    let generation = self.flusher.spawned;
+    match generation.checked_add(1) {
+      Some(next) => self.flusher.spawned = next,
+      None => self.flusher.spent = true,
+    }
+    self.flusher.generation = Some(generation);
     self.flusher.polls = None;
     self.flusher.woken = None;
     actions.push(Action::SpawnFlusher);
+    true
   }
 
   /// Closes every cell of the generation at `at`, which leaves `Building`, `Serving` or
