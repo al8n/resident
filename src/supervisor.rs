@@ -19,6 +19,11 @@ use crate::{
 /// What a `Defect` says where the flusher ended with no stated end: rows F1 and F2.
 pub(crate) const FLUSHER_ENDED: &str = "the flusher's guard was dropped, and no end was stated";
 
+/// What a `Defect` says where the flusher must be replaced, and every generation is spent: rows F1
+/// and F3. The team cannot flush again, so it stops.
+pub(crate) const FLUSHERS_SPENT: &str =
+  "every flusher generation is spent: the flusher is not replaced, and the team stops";
+
 /// Whether a team's members are threads or tasks: rows B2 and B3, S10 and S12 differ by it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum MemberKind {
@@ -428,7 +433,7 @@ impl Supervisor {
           self.finish(actions);
         }
       }
-      Fact::FlusherEnded(generation) => self.flusher_ended(generation, actions),
+      Fact::FlusherEnded(generation) => self.flusher_ended(now, generation, actions),
       Fact::Late(_) => {}
     }
   }
@@ -1379,8 +1384,8 @@ impl Supervisor {
   }
 
   /// Rows F1 and F2: the flusher ended, and stated no end. Where every generation is spent, it is
-  /// not replaced, and no flusher runs from then on.
-  fn flusher_ended(&mut self, generation: u64, actions: &mut Vec<Action>) {
+  /// not replaced, and the team stops.
+  fn flusher_ended(&mut self, now: Moment, generation: u64, actions: &mut Vec<Action>) {
     if self.flusher.generation != Some(generation) {
       return;
     }
@@ -1389,10 +1394,11 @@ impl Supervisor {
       Phase::Running | Phase::Graceful | Phase::Dead if !self.last_flush => {
         if self.spawn_flusher(actions) {
           actions.push(Action::Flush { last: false });
+          actions.push(defect);
         } else {
-          self.flusher.generation = None;
+          actions.push(defect);
+          self.flushers_spent(now, actions);
         }
-        actions.push(defect);
       }
       // That end is read as `Flushed`.
       Phase::Graceful | Phase::Dead => {
@@ -1404,7 +1410,7 @@ impl Supervisor {
   }
 
   /// Row F3: a flusher that stands woken and not run, on one count of its polls, for a whole
-  /// sample period is replaced; where every generation is spent, it is kept.
+  /// sample period is replaced. Where every generation is spent, the team stops.
   fn flusher_sampled(&mut self, now: Moment, generation: u64, run: Run, actions: &mut Vec<Action>) {
     if self.flusher.generation != Some(generation)
       || !matches!(self.phase, Phase::Running | Phase::Graceful | Phase::Dead)
@@ -1426,9 +1432,23 @@ impl Supervisor {
           actions.push(Action::Flush {
             last: self.last_flush,
           });
+        } else {
+          self.flushers_spent(now, actions);
         }
       }
       Some(_) => {}
+    }
+  }
+
+  /// The flusher must be replaced, and every generation is spent: the team can flush no more, so
+  /// it stops at once. It tells why, then ends as an aborting stop with no grace ends it (rows T5
+  /// and T6); a dead team finishes (row T8).
+  fn flushers_spent(&mut self, now: Moment, actions: &mut Vec<Action>) {
+    actions.push(Action::Tell(Event::Defect(Defect::new(FLUSHERS_SPENT))));
+    match self.phase {
+      Phase::Running | Phase::Graceful => self.abort(now, None, actions),
+      Phase::Dead => self.finish(actions),
+      Phase::Launching | Phase::Aborting | Phase::Stopped => {}
     }
   }
 

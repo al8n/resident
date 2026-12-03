@@ -194,6 +194,10 @@ fn defect() -> Action {
   Action::Tell(Event::Defect(Defect::new(FLUSHER_ENDED)))
 }
 
+fn spent() -> Action {
+  Action::Tell(Event::Defect(Defect::new(FLUSHERS_SPENT)))
+}
+
 const fn flusher(generation: u64, woken: bool, polls: u64) -> Input {
   Input::Sampled {
     members: Vec::new(),
@@ -1271,7 +1275,41 @@ fn f2_a_flusher_that_ends_after_the_last_flush_was_asked_ends_the_stop() {
 }
 
 #[test]
-fn f3_a_flusher_whose_generations_are_spent_is_not_replaced() {
+fn f1_a_flusher_that_ends_with_no_generation_left_stops_the_team() {
+  let mut supervisor = running(&team(), 2, MemberKind::Task);
+  supervisor.flusher.spawned = u64::MAX;
+  assert_eq!(
+    supervisor.handle(secs(5), Input::Fact(Fact::FlusherEnded(0))),
+    [
+      Action::SpawnFlusher,
+      Action::Flush { last: false },
+      defect()
+    ]
+  );
+  let aborted = Unanswered::Stopped(Stopping::Aborting);
+  assert_eq!(
+    supervisor.handle(secs(6), Input::Fact(Fact::FlusherEnded(u64::MAX))),
+    [
+      defect(),
+      spent(),
+      Action::Refuse(aborted.clone()),
+      Action::Close,
+      Action::Sweep(aborted),
+      Action::Signal(member(0, 0)),
+      Action::Signal(member(1, 0)),
+      stopped(member(0, 0), Stopping::Aborting),
+      Action::Cancel(member(0, 0)),
+      stopped(member(1, 0), Stopping::Aborting),
+      Action::Cancel(member(1, 0)),
+      Action::Disarm(Timer::Sample),
+      finish(0, 0),
+    ]
+  );
+  assert_eq!(supervisor.phase(), Phase::Stopped);
+}
+
+#[test]
+fn f3_a_flusher_that_stands_with_no_generation_left_stops_the_team() {
   let mut supervisor = running(&team(), 1, MemberKind::Task);
   supervisor.flusher.spawned = u64::MAX;
   supervisor.handle(secs(2), flusher(0, true, 4));
@@ -1280,19 +1318,20 @@ fn f3_a_flusher_whose_generations_are_spent_is_not_replaced() {
     [Action::SpawnFlusher, Action::Flush { last: false }]
   );
   supervisor.handle(secs(4), flusher(u64::MAX, true, 4));
-  assert!(
-    supervisor
-      .handle(secs(5), flusher(u64::MAX, true, 4))
-      .is_empty()
-  );
+  let aborted = Unanswered::Stopped(Stopping::Aborting);
   assert_eq!(
-    supervisor.handle(secs(6), Input::Fact(Fact::FlusherEnded(u64::MAX))),
-    [defect()]
-  );
-  assert!(
-    supervisor
-      .handle(secs(7), Input::Fact(Fact::FlusherEnded(u64::MAX)))
-      .is_empty()
+    supervisor.handle(secs(5), flusher(u64::MAX, true, 4)),
+    [
+      spent(),
+      Action::Refuse(aborted.clone()),
+      Action::Close,
+      Action::Sweep(aborted),
+      Action::Signal(member(0, 0)),
+      stopped(member(0, 0), Stopping::Aborting),
+      Action::Cancel(member(0, 0)),
+      Action::Disarm(Timer::Sample),
+      finish(0, 0),
+    ]
   );
 }
 
