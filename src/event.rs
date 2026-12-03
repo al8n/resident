@@ -180,7 +180,8 @@ pub enum LossKind {
   Unbuilt,
   /// The system gave no thread for a rebuild.
   Unspawned,
-  /// The member was silent in its own code past its stall timeout.
+  /// The member was silent past its stall timeout: in its own code, or inside one poll under a
+  /// wait's word, where the code that stands may be its downstream's or its service's.
   Stalled,
   /// The member was woken, and not run: in a wait, past its stall timeout; or in a call whose
   /// silence reached its stall timeout while its last sample period read it woken and not run.
@@ -578,7 +579,9 @@ impl ShutdownReport {
     self.finished
   }
 
-  /// How many threads were left behind.
+  /// How many threads were told [`Detached`](Event::Detached): left behind in their build, or at
+  /// the grace's end. A thread told [`OutOfService`](Event::OutOfService) before is not counted,
+  /// and may still run.
   pub const fn detached(&self) -> usize {
     self.detached
   }
