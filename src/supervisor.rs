@@ -438,6 +438,7 @@ impl Supervisor {
       Err(message) => {
         self.builds = false;
         self.retire(at, RetirementCause::Panicked(message), actions);
+        self.poison(actions);
       }
     }
   }
@@ -545,6 +546,19 @@ impl Supervisor {
       record.losses.explain(lost.generation());
     } else if lost.generation() == record.generation {
       record.losses.forgive(lost.generation());
+    }
+  }
+
+  /// Row S4's second half: the team builds no more, so a member that waits for its rebuild has
+  /// nobody coming. Each one, lowest index first, has its rebuild disarmed and retires, and row D1
+  /// judges the team after each. Row S8 keeps the same check, as a guard.
+  fn poison(&mut self, actions: &mut Vec<Action>) {
+    let waiting: Vec<usize> = (0..self.members.len())
+      .filter(|&at| self.members[at].state == MemberState::Backoff)
+      .collect();
+    for at in waiting {
+      self.disarm(Timer::Rebuild(self.members[at].index), actions);
+      self.retire(at, RetirementCause::Poisoned, actions);
     }
   }
 

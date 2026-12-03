@@ -540,6 +540,31 @@ fn s4_a_rebuild_that_panics_retires_its_member() {
 }
 
 #[test]
+fn s4_a_poisoned_team_dies_at_the_panic_and_not_at_a_later_backoff() {
+  let mut supervisor = rebuilding(2);
+  supervisor.handle(secs(6), lost(member(1, 0), TurnKind::Fresh, 1, None));
+  assert_eq!(supervisor.state(MemberIndex::new(1)), MemberState::Backoff);
+  let panicked_build = retired(
+    member(0, 1),
+    RetirementCause::Panicked(Utf8Bytes::from("boom")),
+  );
+  let poisoned = retired(member(1, 0), RetirementCause::Poisoned);
+  let death = Death::new(member(1, 0), DeathCause::Retired(poisoned.clone()));
+  let mut expected = vec![
+    never_enlisted(member(0, 1)),
+    told_retired(&panicked_build),
+    Action::Disarm(Timer::Rebuild(MemberIndex::new(1))),
+    told_retired(&poisoned),
+  ];
+  expected.extend(died(&death));
+  assert_eq!(
+    supervisor.handle(secs(7), unbuilt(member(0, 1), Err(Utf8Bytes::from("boom")))),
+    expected
+  );
+  assert_eq!(supervisor.phase(), Phase::Dead);
+}
+
+#[test]
 fn s5_a_lost_state_is_reclaimed_counted_and_told() {
   let mut supervisor = running(&team(), 1, MemberKind::Task);
   let loss = panicked(member(0, 0), 3);
