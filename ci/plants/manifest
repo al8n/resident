@@ -42,6 +42,7 @@ p7-a-stop-after-finish-finishes-again.patch supervisor::tests::p7_finish_happens
 p10-finish-leaves-its-timers-armed.patch supervisor::tests::p10_every_armed_timer_is_fired_or_disarmed
 o3-watched-is-told-with-the-first-built.patch supervisor::tests::o3_the_first_event_is_watched
 o4-a-clear-writes-the-default-as-a-live-word.patch supervisor::tests::o4_a_clear_lets_the_tier_below_decide_again
+s4-a-waiting-member-retires-at-its-rebuild-alone.patch supervisor::tests::s4_a_poisoned_team_dies_at_the_panic_and_not_at_a_later_backoff
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom
