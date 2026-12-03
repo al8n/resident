@@ -28,7 +28,7 @@ test-util = ["tokio", "tokio/test-util", "fairlane/test-util"]
 loom = ["dep:loom", "fairlane/loom"]
 
 [dependencies]
-fairlane = { git = "https://github.com/al8n/fairlane", rev = "22e703760871503159b8ed364e803abefeda2f75", features = ["derive"] }
+fairlane = { git = "https://github.com/al8n/fairlane", rev = "e3b1c363e7516116e3b8a0ef57e7bf851d01a017", features = ["derive"] }
 agnostic-lite = { version = "0.7", default-features = false, features = ["std", "time"] }
 futures-channel = { version = "0.3", default-features = false, features = ["std"] }
 # `Utf8Bytes`: the crate's one text carrier. No `String` in a public type.
