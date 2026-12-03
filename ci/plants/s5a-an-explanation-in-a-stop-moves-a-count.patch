@@ -1,0 +1,14 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index a59c48a..b2186ab 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -581,9 +581,6 @@ impl Supervisor {
+   /// Row S5a: a suspect blamed alone explains the loss of `lost`. Outside `Running` it moves no
+   /// count, as no loss does there (D.101).
+   fn explain(&mut self, lost: Member) {
+-    if self.phase != Phase::Running {
+-      return;
+-    }
+     let Some(record) = self.members.get_mut(lost.index().get() as usize) else {
+       return;
+     };

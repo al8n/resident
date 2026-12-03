@@ -1,8 +1,8 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 67dfdd1..1fa4db4 100644
+index a59c48a..d2187b7 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -762,7 +762,10 @@ impl Supervisor {
+@@ -779,7 +779,10 @@ impl Supervisor {
        .seen
        .is_none_or(|seen| seen.generation != member.generation())
      {
@@ -12,5 +12,5 @@ index 67dfdd1..1fa4db4 100644
 +        ..Watching::default()
 +      };
      }
-     let seen = match watching.seen {
-       Some(seen) if seen.heartbeat == sample.heartbeat => seen,
+     // Whether a sample before this one read this heartbeat too: one sample never fences.
+     let seen_before = watching

@@ -1,0 +1,29 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index a59c48a..6fa3033 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -884,9 +884,6 @@ impl Supervisor {
+     let Limit::After(limit) = self.numbers.stall_timeout.effective().value() else {
+       return;
+     };
+-    if !seen_before {
+-      return;
+-    }
+     let one_heartbeat =
+       |first: Option<Moment>| first.map(|first| now.saturating_since(first.max(seen.at)));
+     let proof = if working {
+@@ -901,12 +898,12 @@ impl Supervisor {
+         (standing, reported)
+       })
+     } else if let Some(silence) =
+-      one_heartbeat(watching.woken).filter(|&silence| !woken_anew && silence >= limit)
++      one_heartbeat(watching.woken).filter(|&silence| silence >= limit)
+     {
+       Some((Standing::Woken, silence))
+     } else {
+       one_heartbeat(watching.in_poll)
+-        .filter(|&silence| !in_poll_anew && silence >= limit)
++        .filter(|&silence| silence >= limit)
+         .map(|silence| (Standing::InPoll, silence))
+     };
+     if let Some((standing, silence)) = proof {

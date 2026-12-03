@@ -133,9 +133,10 @@ pub enum MemberState {
   Serving,
   /// It waits for its rebuild.
   Backoff,
-  /// A task was told to stop at its stall timeout, and has not yet.
+  /// A task was told to stop at its stall timeout or its build timeout, and has not yet.
   Cancelling,
-  /// A thread was silent past its stall timeout: nothing is built in its place.
+  /// A thread silent past its stall timeout or its build timeout, or a task that did not yield
+  /// once it was cancelled: nothing is built in its place until it ends.
   OutOfService,
   /// It will not be built again in this process.
   Retired,

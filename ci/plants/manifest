@@ -49,6 +49,16 @@ p16-a-seen-heartbeat-outlives-its-generation.patch supervisor::tests::p16_a_proo
 p26-no-timer-for-a-build.patch supervisor::tests::p26_a_build_that_never_returns_is_refused_at_its_limit
 p31-a-refused-build-is-not-reclaimed.patch supervisor::tests::p31_the_cells_follow_the_state
 s7-a-dead-team-rebuilds-after-a-loss.patch supervisor::tests::s7_a_loss_in_a_dead_team_moves_no_count_and_arms_nothing
+t3-the-last-exit-waits-for-a-cancelling-peer.patch supervisor::tests::t3_the_last_leaving_member_to_exit_flushes_last_beside_a_cancelling_peer
+t5-an-aborting-stop-leaves-a-fenced-member-unsignalled.patch supervisor::tests::t5_an_aborting_stop_signals_a_fenced_member_too
+l4-the-fenced-are-left-after-the-building.patch supervisor::tests::l4_a_thread_fenced_in_its_build_at_a_stop_in_launching_is_left_behind
+t11-a-replaced-flushers-flushed-finishes.patch supervisor::tests::t11_the_last_flush_of_a_replaced_flusher_is_dropped
+s5a-an-explanation-in-a-stop-moves-a-count.patch supervisor::tests::s5a_an_explanation_in_a_stop_moves_no_count
+s11-a-late-build-fence-waits-its-elapsed-time.patch supervisor::tests::s11_a_build_fenced_late_waits_its_build_timeout_once_more
+s9c-one-sample-fences.patch supervisor::tests::s9c_one_sample_never_fences_even_at_a_zero_stall_timeout
+s9d-a-poll-counts-its-period-before-its-door-opened.patch supervisor::tests::s9d_a_poll_counts_its_period_from_when_its_door_opened
+s9b-an-idle-wait-tells-slow.patch supervisor::tests::s9b_an_idle_wait_never_tells_slow
+s12-a-woken-call-reports-its-whole-silence-starved.patch supervisor::tests::s12_a_call_woken_and_not_run_reports_the_time_it_was_woken
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom
