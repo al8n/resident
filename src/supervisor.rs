@@ -375,26 +375,40 @@ impl Supervisor {
       {
         return;
       }
-      // What the end fact explains, and its own text: the reason of the loss its end tells.
-      let (explains, reason) = match fact {
+      // What the end fact explains, its own text, the reason of the loss its end tells, and what a
+      // `Lost` left in hand.
+      let fact = match fact {
         Fact::Lost {
-          explains, reason, ..
-        } => (explains, reason),
+          explains,
+          reason,
+          left,
+          ..
+        } => EndFact {
+          end,
+          explains,
+          reason,
+          left: Some(left),
+        },
         Fact::Unbuilt(_, Ok(Unbuilt::Later(reason) | Unbuilt::Never(reason)) | Err(reason)) => {
-          (None, reason)
+          EndFact {
+            end,
+            explains: None,
+            reason,
+            left: None,
+          }
         }
         Fact::Exited { finished, .. } => {
           self.finished = self.finished.saturating_add(finished);
-          (None, Utf8Bytes::new())
+          EndFact::bare(end)
         }
         Fact::Built(_)
         | Fact::Crashed(_)
         | Fact::Recovered { .. }
         | Fact::Late(_)
         | Fact::Flushed(_)
-        | Fact::FlusherEnded(_) => (None, Utf8Bytes::new()),
+        | Fact::FlusherEnded(_) => EndFact::bare(end),
       };
-      self.fenced_end(now, at, end, explains, reason, actions);
+      self.fenced_end(now, at, fact, actions);
       return;
     }
     match fact {
@@ -1155,20 +1169,21 @@ impl Supervisor {
   /// The end of a generation that a fence took out: rows S11, S13 and S13b, which an end fact of
   /// another kind reaches too. The loss the fence proved is counted once, in `Running` alone, and
   /// not where the fact explains another loss (rule r3); row S5a, where it does; the loss is told
-  /// where the fence did not tell it, with the end fact's own text as its reason; then row S7. A
-  /// fenced build that answered `Never`, or panicked, retires as an unfenced one does (rows S3 and
-  /// S4), in every phase but the launch, which row L3 takes; its reclaim and its loss were the
+  /// where the fence did not tell it, with the end fact's own text as its reason; then row S7. What
+  /// its claims held is a `Lost`'s own count, the fence's last reading at a crash, and 0 for a
+  /// `Late`, for any other end, and for a build.
+  ///
+  /// A fenced build that answered `Never`, or panicked, retires as an unfenced one does (rows S3
+  /// and S4), in every phase but the launch, which row L3 takes; its reclaim and its loss were the
   /// fence's, and are not answered again. Such an end of a generation fenced in service is no
   /// build's outcome, and goes on to row S7.
-  fn fenced_end(
-    &mut self,
-    now: Moment,
-    at: usize,
-    end: End,
-    explains: Option<Member>,
-    reason: Utf8Bytes,
-    actions: &mut Vec<Action>,
-  ) {
+  fn fenced_end(&mut self, now: Moment, at: usize, fact: EndFact, actions: &mut Vec<Action>) {
+    let EndFact {
+      end,
+      explains,
+      reason,
+      left,
+    } = fact;
     let Some(judged) = self.members[at].judged.clone() else {
       return;
     };
@@ -1188,7 +1203,13 @@ impl Supervisor {
         End::Crashed => LossKind::Crashed,
         End::Late | End::Never | End::Panicked | End::Other => LossKind::Late,
       };
-      let loss = Loss::new(self.label.clone(), member, kind, 0, reason.clone());
+      let in_hand = match (left, end) {
+        _ if judged.build => 0,
+        (Some(left), _) => left,
+        (None, End::Crashed) => judged.stall.in_hand(),
+        (None, End::Late | End::Never | End::Panicked | End::Other) => 0,
+      };
+      let loss = Loss::new(self.label.clone(), member, kind, in_hand, reason.clone());
       let count = self.members[at].losses.total();
       actions.push(Action::Tell(Event::Lost(LossReport::new(loss, count, now))));
     }
@@ -1896,6 +1917,28 @@ enum End {
   /// An end fact of another kind, read as its end: a `Lost`, an `Exited`, or a build that answered
   /// `Unbuilt::Later`.
   Other,
+}
+
+/// An end fact of a fenced generation, as its end reads it: its kind, the loss it explains, its own
+/// text, and what a `Lost` left in hand.
+#[derive(Debug)]
+struct EndFact {
+  end: End,
+  explains: Option<Member>,
+  reason: Utf8Bytes,
+  left: Option<usize>,
+}
+
+impl EndFact {
+  /// An end that brought nothing but its kind.
+  fn bare(end: End) -> Self {
+    Self {
+      end,
+      explains: None,
+      reason: Utf8Bytes::new(),
+      left: None,
+    }
+  }
 }
 
 /// The member and the kind of an end fact: what a fenced generation's end can be. A build's

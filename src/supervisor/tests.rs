@@ -2147,6 +2147,26 @@ fn s13_a_lost_read_as_the_end_keeps_its_reason() {
 }
 
 #[test]
+fn s13b_an_end_tells_what_the_fenced_claims_held() {
+  let mut supervisor = fenced_in_a_call(2, MemberKind::Thread, 2);
+  assert_eq!(
+    supervisor.handle(secs(80), Input::Fact(Fact::Crashed(member(0, 0)))),
+    [
+      told_lost(loss(member(0, 0), LossKind::Crashed, 2, ""), 1, secs(80)),
+      rebuild_at(0, secs(80)),
+    ]
+  );
+  let mut supervisor = fenced_in_a_call(2, MemberKind::Thread, 2);
+  assert_eq!(
+    supervisor.handle(secs(80), lost(member(0, 0), TurnKind::Fresh, 3, None)),
+    [
+      told_lost(loss(member(0, 0), LossKind::Late, 3, "oops"), 1, secs(80)),
+      rebuild_at(0, secs(80)),
+    ]
+  );
+}
+
+#[test]
 fn s13_a_late_return_is_a_threads_alone() {
   let mut supervisor = fenced_in_a_call(2, MemberKind::Task, 1);
   supervisor.handle(secs(130), calling(member(0, 0), 1));
@@ -2184,7 +2204,7 @@ fn s13b_a_thread_out_of_service_that_dies_is_its_loss() {
   assert_eq!(
     supervisor.handle(secs(80), Input::Fact(Fact::Crashed(member(0, 0)))),
     [
-      told_lost(loss(member(0, 0), LossKind::Crashed, 0, ""), 1, secs(80)),
+      told_lost(loss(member(0, 0), LossKind::Crashed, 1, ""), 1, secs(80)),
       rebuild_at(0, secs(80)),
     ]
   );
@@ -2677,7 +2697,7 @@ fn s13_an_end_that_explains_a_loss_is_not_counted() {
   assert_eq!(
     supervisor.handle(secs(80), suspect),
     [
-      told_lost(loss(fenced, LossKind::Late, 0, "oops"), 1, secs(80)),
+      told_lost(loss(fenced, LossKind::Late, 1, "oops"), 1, secs(80)),
       rebuild_at(0, secs(80)),
     ]
   );
