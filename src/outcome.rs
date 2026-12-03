@@ -1,5 +1,6 @@
 //! What happened to one item.
 
+use core::convert::Infallible;
 use std::sync::Arc;
 
 use crate::{Death, Loss, Stopping};
@@ -38,7 +39,7 @@ pub enum Unanswered<F> {
 }
 
 /// Why an item was displaced.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Displacement {
   /// A state was lost: its member's, or the one that held an earlier item of its stream.
@@ -57,4 +58,94 @@ pub enum Displacement {
   Capped,
   /// Its stream could not be opened: its queue or its state could not be made.
   Unopened,
+}
+
+/// One outcome's name: [`Outcome::Answered`], and each way of [`Unanswered`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum OutcomeKind {
+  /// [`Outcome::Answered`]: the body answered the item.
+  Answered,
+  /// [`Unanswered::Blamed`].
+  Blamed,
+  /// [`Unanswered::Quarantined`].
+  Quarantined,
+  /// [`Unanswered::Displaced`].
+  Displaced,
+  /// [`Unanswered::Faulted`].
+  Faulted,
+  /// [`Unanswered::Forgotten`].
+  Forgotten,
+  /// [`Unanswered::Withdrawn`].
+  Withdrawn,
+  /// [`Unanswered::Stranded`].
+  Stranded,
+  /// [`Unanswered::Stopped`].
+  Stopped,
+  /// [`Unanswered::Dropped`].
+  Dropped,
+}
+
+impl<A, F> Outcome<A, F> {
+  /// This outcome's name.
+  #[allow(dead_code, reason = "driven from part 1e")]
+  pub(crate) fn kind(&self) -> OutcomeKind {
+    match self {
+      Self::Answered(_) => OutcomeKind::Answered,
+      Self::Unanswered(why) => why.kind(),
+    }
+  }
+}
+
+impl<F> Unanswered<F> {
+  /// This way's name.
+  #[allow(dead_code, reason = "driven from part 1e")]
+  pub(crate) fn kind(&self) -> OutcomeKind {
+    match self {
+      Self::Blamed(_) => OutcomeKind::Blamed,
+      Self::Quarantined(_) => OutcomeKind::Quarantined,
+      Self::Displaced(_) => OutcomeKind::Displaced,
+      Self::Faulted(_) => OutcomeKind::Faulted,
+      Self::Forgotten => OutcomeKind::Forgotten,
+      Self::Withdrawn => OutcomeKind::Withdrawn,
+      Self::Stranded(_) => OutcomeKind::Stranded,
+      Self::Stopped(_) => OutcomeKind::Stopped,
+      Self::Dropped => OutcomeKind::Dropped,
+    }
+  }
+}
+
+// By hand, with no bound on `F`: `Faulted` shares its fault, and clones the `Arc`.
+impl<F> Clone for Unanswered<F> {
+  fn clone(&self) -> Self {
+    match self {
+      Self::Blamed(loss) => Self::Blamed(loss.clone()),
+      Self::Quarantined(loss) => Self::Quarantined(loss.clone()),
+      Self::Displaced(displacement) => Self::Displaced(displacement.clone()),
+      Self::Faulted(fault) => Self::Faulted(Arc::clone(fault)),
+      Self::Forgotten => Self::Forgotten,
+      Self::Withdrawn => Self::Withdrawn,
+      Self::Stranded(death) => Self::Stranded(death.clone()),
+      Self::Stopped(stopping) => Self::Stopped(*stopping),
+      Self::Dropped => Self::Dropped,
+    }
+  }
+}
+
+impl Unanswered<Infallible> {
+  /// The same outcome, for a claim of any fault: an outcome that no fault was shared in.
+  #[allow(dead_code, reason = "driven from part 1e")]
+  pub(crate) fn cast<F>(&self) -> Unanswered<F> {
+    match self {
+      Self::Blamed(loss) => Unanswered::Blamed(loss.clone()),
+      Self::Quarantined(loss) => Unanswered::Quarantined(loss.clone()),
+      Self::Displaced(displacement) => Unanswered::Displaced(displacement.clone()),
+      Self::Faulted(never) => match **never {},
+      Self::Forgotten => Unanswered::Forgotten,
+      Self::Withdrawn => Unanswered::Withdrawn,
+      Self::Stranded(death) => Unanswered::Stranded(death.clone()),
+      Self::Stopped(stopping) => Unanswered::Stopped(*stopping),
+      Self::Dropped => Unanswered::Dropped,
+    }
+  }
 }
