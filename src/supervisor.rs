@@ -1093,9 +1093,9 @@ impl Supervisor {
   }
 
   /// The end of a generation that a fence took out: rows S11, S13 and S13b, which an end fact of
-  /// another kind reaches too. The loss the fence proved is counted once, in `Running` alone; row
-  /// S5a, where the fact explains a loss; the loss is told where the fence did not tell it; then
-  /// row S7.
+  /// another kind reaches too. The loss the fence proved is counted once, in `Running` alone, and
+  /// not where the fact explains another loss (rule r3); row S5a, where it does; the loss is told
+  /// where the fence did not tell it; then row S7.
   fn fenced_end(
     &mut self,
     now: Moment,
@@ -1111,7 +1111,7 @@ impl Supervisor {
     self.members[at].done = true;
     let running = self.phase == Phase::Running;
     let forgiven = self.members[at].losses.is_forgiven(member.generation());
-    let counted = running && !forgiven;
+    let counted = running && explains.is_none() && !forgiven;
     if counted {
       self.members[at].losses.add(judged.stage);
     }

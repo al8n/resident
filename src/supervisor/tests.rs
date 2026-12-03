@@ -1664,7 +1664,7 @@ fn s11_a_lost_read_as_the_end_still_explains_the_loss_it_names() {
     supervisor.handle(secs(71), suspect),
     [rebuild_at(0, secs(71))]
   );
-  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 0);
   assert_eq!(supervisor.consecutive_losses(MemberIndex::new(1)), 0);
 }
 
@@ -2243,6 +2243,33 @@ fn s9b_an_idle_wait_never_tells_slow() {
   };
   let waiting = sampled(vec![read(member(0, 0), idle, run(false, false, 9), 0)]);
   assert!(supervisor.handle(secs(14), waiting).is_empty());
+}
+
+#[test]
+fn s13_an_end_that_explains_a_loss_is_not_counted() {
+  let mut supervisor = running(&quiet().with_restart_limit(2), 2, MemberKind::Thread);
+  supervisor.handle(secs(5), lost(member(1, 0), TurnKind::Fresh, 1, None));
+  rebuilt(&mut supervisor, 1, secs(5));
+  supervisor.handle(secs(6), lost(member(0, 0), TurnKind::Fresh, 1, None));
+  let fenced = rebuilt(&mut supervisor, 0, secs(6));
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
+  supervisor.handle(secs(10), calling(fenced, 1));
+  supervisor.handle(secs(70), calling(fenced, 1));
+  supervisor.handle(secs(70), Input::Fenced(fenced));
+  assert_eq!(
+    supervisor.state(MemberIndex::new(0)),
+    MemberState::OutOfService
+  );
+  let suspect = lost(fenced, TurnKind::Suspect, 1, Some(member(1, 0)));
+  assert_eq!(
+    supervisor.handle(secs(80), suspect),
+    [
+      told_lost(loss(fenced, LossKind::Late, 0, ""), 1, secs(80)),
+      rebuild_at(0, secs(80)),
+    ]
+  );
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(1)), 0);
 }
 
 #[test]
