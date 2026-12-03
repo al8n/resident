@@ -375,21 +375,26 @@ impl Supervisor {
       {
         return;
       }
-      let explains = match fact {
-        Fact::Lost { explains, .. } => explains,
+      // What the end fact explains, and its own text: the reason of the loss its end tells.
+      let (explains, reason) = match fact {
+        Fact::Lost {
+          explains, reason, ..
+        } => (explains, reason),
+        Fact::Unbuilt(_, Ok(Unbuilt::Later(reason) | Unbuilt::Never(reason)) | Err(reason)) => {
+          (None, reason)
+        }
         Fact::Exited { finished, .. } => {
           self.finished = self.finished.saturating_add(finished);
-          None
+          (None, Utf8Bytes::new())
         }
         Fact::Built(_)
-        | Fact::Unbuilt(..)
         | Fact::Crashed(_)
         | Fact::Recovered { .. }
         | Fact::Late(_)
         | Fact::Flushed(_)
-        | Fact::FlusherEnded(_) => None,
+        | Fact::FlusherEnded(_) => (None, Utf8Bytes::new()),
       };
-      self.fenced_end(now, at, end, explains, actions);
+      self.fenced_end(now, at, end, explains, reason, actions);
       return;
     }
     match fact {
@@ -1143,13 +1148,14 @@ impl Supervisor {
   /// The end of a generation that a fence took out: rows S11, S13 and S13b, which an end fact of
   /// another kind reaches too. The loss the fence proved is counted once, in `Running` alone, and
   /// not where the fact explains another loss (rule r3); row S5a, where it does; the loss is told
-  /// where the fence did not tell it; then row S7.
+  /// where the fence did not tell it, with the end fact's own text as its reason; then row S7.
   fn fenced_end(
     &mut self,
     now: Moment,
     at: usize,
     end: End,
     explains: Option<Member>,
+    reason: Utf8Bytes,
     actions: &mut Vec<Action>,
   ) {
     let Some(judged) = self.members[at].judged.clone() else {
@@ -1171,7 +1177,7 @@ impl Supervisor {
         End::Crashed => LossKind::Crashed,
         End::Late | End::Other => LossKind::Late,
       };
-      let loss = Loss::new(self.label.clone(), member, kind, 0, Utf8Bytes::new());
+      let loss = Loss::new(self.label.clone(), member, kind, 0, reason);
       let count = self.members[at].losses.total();
       actions.push(Action::Tell(Event::Lost(LossReport::new(loss, count, now))));
     }

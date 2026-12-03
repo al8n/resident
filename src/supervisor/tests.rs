@@ -1921,6 +1921,48 @@ fn s13_a_late_return_in_a_stop_builds_and_tells_nothing() {
 }
 
 #[test]
+fn s13_a_lost_read_as_the_end_keeps_its_reason() {
+  let mut supervisor = running(&quiet(), 2, MemberKind::Thread);
+  let idle = Reading {
+    activity: Activity::Idle,
+    stage: None,
+    call: false,
+    door: false,
+    count: 3,
+  };
+  let waiting = || sampled(vec![read(member(0, 0), idle, run(false, true, 7), 0)]);
+  supervisor.handle(secs(10), waiting());
+  assert_eq!(
+    supervisor.handle(secs(70), waiting()),
+    [Action::Fence {
+      member: member(0, 0),
+      from: idle
+    }]
+  );
+  supervisor.handle(secs(70), Input::Fenced(member(0, 0)));
+  let lost = Input::Fact(Fact::Lost {
+    member: member(0, 0),
+    kind: LossKind::Panicked,
+    turn: TurnKind::Fresh,
+    left: 0,
+    blamed: false,
+    explains: None,
+    reason: Utf8Bytes::from("decode failed"),
+  });
+  assert_eq!(
+    supervisor.handle(secs(80), lost),
+    [
+      told_lost(
+        loss(member(0, 0), LossKind::Late, 0, "decode failed"),
+        1,
+        secs(80)
+      ),
+      rebuild_at(0, secs(80)),
+    ]
+  );
+}
+
+#[test]
 fn s13_a_late_return_is_a_threads_alone() {
   let mut supervisor = fenced_in_a_call(2, MemberKind::Task, 1);
   supervisor.handle(secs(130), calling(member(0, 0), 1));
