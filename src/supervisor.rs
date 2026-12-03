@@ -224,6 +224,11 @@ struct Record {
   watch: Watching,
   /// What a fence that won decided, until this generation's end.
   judged: Option<Judged>,
+  /// Whether the aborting stop under way awaits this generation's end (row T6): set when the abort
+  /// begins, where the member then leaves, builds, or is cancelled, and kept across row S11's move
+  /// to `OutOfService`. Its end, taken, leaves the generation `done`. A member fenced out of
+  /// service before the abort is not awaited.
+  awaited: bool,
 }
 
 impl Record {
@@ -278,6 +283,7 @@ impl Supervisor {
         in_hand: 0,
         watch: Watching::default(),
         judged: None,
+        awaited: false,
       })
       .collect();
     let mut supervisor = Self {
@@ -1355,7 +1361,8 @@ impl Supervisor {
   }
 
   /// Row T5: an aborting stop. What is queued is let go, every member is signalled, and the grace
-  /// begins; where there is none, it is over at once (row T6).
+  /// begins; where there is none, it is over at once (row T6). The generations it awaits are the
+  /// ones that leave, build, or are cancelled as it begins.
   fn abort(&mut self, now: Moment, grace: Option<Duration>, actions: &mut Vec<Action>) {
     self.phase = Phase::Aborting;
     let stopped = Unanswered::Stopped(Stopping::Aborting);
@@ -1363,6 +1370,12 @@ impl Supervisor {
     actions.push(Action::Close);
     actions.push(Action::Sweep(stopped));
     self.leave(true, actions);
+    for record in &mut self.members {
+      record.awaited = matches!(
+        record.state,
+        MemberState::Leaving | MemberState::Building | MemberState::Cancelling
+      );
+    }
     match grace {
       Some(grace) => self.arm(Timer::Grace, later(now, grace), actions),
       None => self.grace_over(actions),
@@ -1463,27 +1476,25 @@ impl Supervisor {
   }
 
   /// Row T2, and row T6 where nobody is left: what a stop does once its members are gone. An
-  /// aborting stop's grace ends early only where the input `ends` a member, or begins the abort.
+  /// aborting stop's grace ends early only where the input `ends` a member, or begins the abort, and
+  /// no generation the abort awaits is left: the set is read from the abort's own record, and never
+  /// from the members' states.
   fn after_stop(&mut self, ends: bool, actions: &mut Vec<Action>) {
-    let holds = |states: &[MemberState]| {
-      self
-        .members
-        .iter()
-        .any(|record| states.contains(&record.state))
-    };
-    let reading = holds(&[MemberState::Leaving, MemberState::Cancelling]);
-    let there = holds(&[
-      MemberState::Leaving,
-      MemberState::Building,
-      MemberState::Cancelling,
-    ]);
+    let reading = self
+      .members
+      .iter()
+      .any(|record| matches!(record.state, MemberState::Leaving | MemberState::Cancelling));
+    let awaited = self
+      .members
+      .iter()
+      .any(|record| record.awaited && !record.done);
     match self.phase {
       Phase::Graceful if !self.last_flush && !reading => {
         self.last_flush = true;
         actions.push(Action::Sweep(Unanswered::Stopped(Stopping::Graceful)));
         actions.push(Action::Flush { last: true });
       }
-      Phase::Aborting if ends && !there => self.grace_over(actions),
+      Phase::Aborting if ends && !awaited => self.grace_over(actions),
       Phase::Launching
       | Phase::Running
       | Phase::Graceful
