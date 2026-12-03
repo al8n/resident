@@ -1,13 +1,13 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 271502d..294ae05 100644
+index 699bdc9..591f5ac 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -1179,7 +1179,7 @@ impl Supervisor {
-         End::Crashed => LossKind::Crashed,
-         End::Late | End::Never | End::Panicked | End::Other => LossKind::Late,
+@@ -1209,7 +1209,7 @@ impl Supervisor {
+         (None, End::Crashed) => judged.stall.in_hand(),
+         (None, End::Late | End::Never | End::Panicked | End::Other) => 0,
        };
--      let loss = Loss::new(self.label.clone(), member, kind, 0, reason.clone());
-+      let loss = Loss::new(self.label.clone(), member, kind, 0, Utf8Bytes::new());
+-      let loss = Loss::new(self.label.clone(), member, kind, in_hand, reason.clone());
++      let loss = Loss::new(self.label.clone(), member, kind, in_hand, Utf8Bytes::new());
        let count = self.members[at].losses.total();
        actions.push(Action::Tell(Event::Lost(LossReport::new(loss, count, now))));
      }
