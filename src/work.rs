@@ -37,15 +37,19 @@ pub trait Work {
 
   /// What `item` asks, as content: the caller's own digest of it. `None` quarantines nothing.
   ///
-  /// An item whose fingerprint was blamed for a lost state is refused from then on with no call,
-  /// as [`Quarantined`](crate::Unanswered::Quarantined).
+  /// An item whose fingerprint was blamed for a lost state is refused with no call, as
+  /// [`Quarantined`](crate::Unanswered::Quarantined), for as long as that fingerprint stays in the
+  /// quarantine. The team remembers `quarantine` fingerprints, the oldest out first, and one that
+  /// has left can be blamed once more.
   fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
     let _ = item;
     None
   }
 
-  /// The hook at a graceful stop: once for each stream still open on this member, and once where
-  /// `Stream = ()`. What it sends goes downstream through `tail`.
+  /// The hook at a graceful stop: once for each stream still open on this member that worked an
+  /// item; where `Stream = ()`, once for a member that worked one. A stream that worked no item has
+  /// nothing to file a tail under, and is given no hook. What it sends goes downstream through
+  /// `tail`.
   fn finish(&mut self, stream: &mut Self::Stream, tail: &mut Tail<'_, Self::Output>) {
     let _ = (stream, tail);
   }
@@ -79,13 +83,20 @@ pub trait AsyncWork {
   ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send;
 
   /// What `item` asks, as content: the caller's own digest of it. `None` quarantines nothing.
+  ///
+  /// An item whose fingerprint was blamed for a lost state is refused with no call, as
+  /// [`Quarantined`](crate::Unanswered::Quarantined), for as long as that fingerprint stays in the
+  /// quarantine. The team remembers `quarantine` fingerprints, the oldest out first, and one that
+  /// has left can be blamed once more.
   fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
     let _ = item;
     None
   }
 
-  /// The hook at a graceful stop: once for each stream still open on this member, and once where
-  /// `Stream = ()`. What it sends goes downstream through `tail`.
+  /// The hook at a graceful stop: once for each stream still open on this member that worked an
+  /// item; where `Stream = ()`, once for a member that worked one. A stream that worked no item has
+  /// nothing to file a tail under, and is given no hook. What it sends goes downstream through
+  /// `tail`.
   fn finish(
     &mut self,
     stream: &mut Self::Stream,
