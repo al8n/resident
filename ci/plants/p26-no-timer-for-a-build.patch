@@ -1,0 +1,20 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 67dfdd1..b6ff46e 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -287,7 +287,6 @@ impl Supervisor {
+     for at in 0..width.get() {
+       let member = supervisor.members[at].member();
+       actions.push(Action::Spawn(member));
+-      supervisor.arm_build_timeout(now, member, &mut actions);
+     }
+     let sample = later(now, supervisor.numbers.sample_period);
+     supervisor.arm(Timer::Sample, sample, &mut actions);
+@@ -723,7 +722,6 @@ impl Supervisor {
+     record.judged = None;
+     let member = record.member();
+     actions.push(Action::Spawn(member));
+-    self.arm_build_timeout(now, member, actions);
+   }
+ 
+   /// What one sample read of each member, walked by index: the stall watch of each one in

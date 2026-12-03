@@ -1,0 +1,16 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 67dfdd1..1fa4db4 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -762,7 +762,10 @@ impl Supervisor {
+       .seen
+       .is_none_or(|seen| seen.generation != member.generation())
+     {
+-      watching = Watching::default();
++      watching = Watching {
++        seen: watching.seen,
++        ..Watching::default()
++      };
+     }
+     let seen = match watching.seen {
+       Some(seen) if seen.heartbeat == sample.heartbeat => seen,

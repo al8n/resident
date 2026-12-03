@@ -44,6 +44,11 @@ o3-watched-is-told-with-the-first-built.patch supervisor::tests::o3_the_first_ev
 o4-a-clear-writes-the-default-as-a-live-word.patch supervisor::tests::o4_a_clear_lets_the_tier_below_decide_again
 s4-a-waiting-member-retires-at-its-rebuild-alone.patch supervisor::tests::s4_a_poisoned_team_dies_at_the_panic_and_not_at_a_later_backoff
 finish-leaves-a-building-member.patch supervisor::tests::no_member_reads_building_once_finish_is_answered
+p4-a-thread-out-of-service-is-rebuilt.patch supervisor::tests::p4_nothing_is_built_beside_a_thread_out_of_service
+p16-a-seen-heartbeat-outlives-its-generation.patch supervisor::tests::p16_a_proof_reads_one_generation
+p26-no-timer-for-a-build.patch supervisor::tests::p26_a_build_that_never_returns_is_refused_at_its_limit
+p31-a-refused-build-is-not-reclaimed.patch supervisor::tests::p31_the_cells_follow_the_state
+s7-a-dead-team-rebuilds-after-a-loss.patch supervisor::tests::s7_a_loss_in_a_dead_team_moves_no_count_and_arms_nothing
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom
