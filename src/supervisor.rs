@@ -915,10 +915,12 @@ impl Supervisor {
 
     // One fence at most, where the stall timeout is a time, and only where a sample before this one
     // read the same heartbeat, and for rows S9e and S9f the same run word: one sample never fences.
+    // None in an aborting stop: what a member still holds when the grace ends is settled
+    // `Stopped(Aborting)` there (row T6; D.22).
     let Limit::After(limit) = self.numbers.stall_timeout.effective().value() else {
       return;
     };
-    if !seen_before {
+    if !seen_before || self.phase == Phase::Aborting {
       return;
     }
     let one_heartbeat =

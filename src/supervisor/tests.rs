@@ -1137,6 +1137,32 @@ fn t6_the_last_member_to_exit_in_an_aborting_stop_ends_it() {
 }
 
 #[test]
+fn t6_no_member_is_fenced_in_an_aborting_stop() {
+  let team = quiet().with_stall_timeout(Override::Document, Limit::After(Duration::from_secs(1)));
+  let mut supervisor = running(&team, 1, MemberKind::Thread);
+  supervisor.handle(secs(5), stop(Stopping::Aborting, Some(30)));
+  assert!(
+    supervisor
+      .handle(secs(10), calling(member(0, 0), 1))
+      .is_empty()
+  );
+  assert!(
+    supervisor
+      .handle(secs(11), calling(member(0, 0), 1))
+      .is_empty()
+  );
+  assert_eq!(
+    supervisor.handle(secs(35), fired(Timer::Grace)),
+    [
+      stopped(member(0, 0), Stopping::Aborting),
+      Action::Tell(Event::Detached(member(0, 0))),
+      Action::Disarm(Timer::Sample),
+      finish(0, 1),
+    ]
+  );
+}
+
+#[test]
 fn t7_a_loss_in_a_stop_builds_nothing() {
   let mut supervisor = running(&team(), 2, MemberKind::Task);
   supervisor.handle(secs(5), stop(Stopping::Graceful, None));
