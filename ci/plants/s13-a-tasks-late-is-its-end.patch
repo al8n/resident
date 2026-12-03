@@ -1,0 +1,18 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 8e8e55e..5a817c5 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -368,13 +368,6 @@ impl Supervisor {
+         MemberState::Cancelling | MemberState::OutOfService
+       )
+     {
+-      // Row S13: `Late` is a thread's own return from out of service. A task's, or one from
+-      // another state, matches no row, and is dropped.
+-      if end == End::Late
+-        && (self.kind != MemberKind::Thread || self.members[at].state != MemberState::OutOfService)
+-      {
+-        return;
+-      }
+       let explains = match fact {
+         Fact::Lost { explains, .. } => explains,
+         Fact::Exited { finished, .. } => {

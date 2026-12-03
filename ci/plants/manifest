@@ -66,6 +66,9 @@ s9d-a-poll-counts-its-period-across-heartbeats.patch supervisor::tests::s9d_a_po
 s9d-one-reading-passes-on.patch supervisor::tests::s9d_a_zero_period_passes_on_at_the_second_matching_reading
 s9-a-silence-is-chosen-before-the-notice.patch supervisor::tests::s9_a_call_woken_on_every_count_is_told_at_its_notice
 f1-a-spent-flusher-leaves-the-team-waiting.patch supervisor::tests::f1_a_flusher_that_ends_with_no_generation_left_stops_the_team
+t6-a-member-is-fenced-in-an-aborting-stop.patch supervisor::tests::t6_no_member_is_fenced_in_an_aborting_stop
+s13-a-tasks-late-is-its-end.patch supervisor::tests::s13_a_late_return_is_a_threads_alone
+s9-a-polls-silence-is-read-from-its-entry.patch supervisor::tests::s9_a_polls_silence_is_read_within_one_heartbeat
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom

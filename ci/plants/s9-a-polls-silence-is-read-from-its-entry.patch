@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 8e8e55e..c5795ea 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -852,7 +852,7 @@ impl Supervisor {
+     } else {
+       watching
+         .in_poll
+-        .map(|first| now.saturating_since(first.max(seen.at)))
++        .map(|first| now.saturating_since(first))
+     };
+     let in_hand = sample.in_hand;
+ 
