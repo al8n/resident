@@ -1,8 +1,8 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 699bdc9..5970075 100644
+index 7c3647e..c97a438 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -368,13 +368,6 @@ impl Supervisor {
+@@ -383,13 +383,6 @@ impl Supervisor {
          MemberState::Cancelling | MemberState::OutOfService
        )
      {
@@ -11,7 +11,7 @@ index 699bdc9..5970075 100644
 -      if end == End::Late
 -        && (self.kind != MemberKind::Thread || self.members[at].state != MemberState::OutOfService)
 -      {
--        return;
+-        return false;
 -      }
        // What the end fact explains, its own text, the reason of the loss its end tells, and what a
        // `Lost` left in hand.

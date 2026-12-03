@@ -81,6 +81,7 @@ s9-one-reading-is-silent-enough.patch supervisor::tests::s9_a_wait_inside_a_poll
 s9-one-reading-proves-a-call-silent.patch supervisor::tests::s9_one_sample_never_proves_a_calls_silence
 s13b-an-end-tells-nothing-in-hand.patch supervisor::tests::s13b_an_end_tells_what_the_fenced_claims_held
 t6-a-sample-ends-the-grace-early.patch supervisor::tests::t6_a_sample_that_takes_a_task_out_of_service_leaves_the_grace
+t6-a-stale-end-ends-the-grace.patch supervisor::tests::t6_a_stale_end_fact_leaves_the_grace
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom

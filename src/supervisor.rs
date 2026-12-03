@@ -314,23 +314,10 @@ impl Supervisor {
     }
     // A proof lives to the next input: where that is its `Fenced`, its row acts.
     let proofs = mem::take(&mut self.proofs);
-    // Whether this input can end an aborting stop's grace early (row T6): a member's end, read
-    // through its row, or the stop that begins the abort, where nobody is left to wait for. A sample,
-    // a fence and a timer never do; the grace's own timer ends it in its row.
-    let ends = match &input {
-      Input::Fact(fact) => matches!(
-        fact,
-        Fact::Exited { .. }
-          | Fact::Lost { .. }
-          | Fact::Crashed(_)
-          | Fact::Late(_)
-          | Fact::Unbuilt(..)
-      ),
-      Input::Unspawned { .. } => true,
-      Input::Stop { .. } => self.phase != Phase::Aborting,
-      Input::Sampled { .. } | Input::Fenced(_) | Input::Fired(_) | Input::Changed(_) => false,
-    };
-    match input {
+    // Whether this input ended a member, by a fact its row took, or began the abort, where nobody is
+    // left to wait for: only these end an aborting stop's grace early (row T6). A stale fact, a
+    // sample, a fence and a timer never do; the grace's own timer ends it in its row.
+    let ends = match input {
       Input::Fact(fact) => self.fact(now, fact, &mut actions),
       Input::Unspawned { member, reason } => self.unspawned(now, member, reason, &mut actions),
       Input::Sampled { members, flusher } => {
@@ -338,16 +325,28 @@ impl Supervisor {
         if let Some((generation, run)) = flusher {
           self.flusher_sampled(now, generation, run, &mut actions);
         }
+        false
       }
-      Input::Fenced(member) => self.fenced(now, member, proofs, &mut actions),
+      Input::Fenced(member) => {
+        self.fenced(now, member, proofs, &mut actions);
+        false
+      }
       Input::Fired(timer) => {
         if self.take_timer(timer) {
           self.fired(now, timer, &mut actions);
         }
+        false
       }
-      Input::Stop { stopping, limit } => self.stop(now, stopping, limit, &mut actions),
-      Input::Changed(change) => self.changed(change, &mut actions),
-    }
+      Input::Stop { stopping, limit } => {
+        let begins = self.phase != Phase::Aborting;
+        self.stop(now, stopping, limit, &mut actions);
+        begins
+      }
+      Input::Changed(change) => {
+        self.changed(change, &mut actions);
+        false
+      }
+    };
     self.after_stop(ends, &mut actions);
     actions
   }
@@ -372,8 +371,8 @@ impl Supervisor {
     self.members[member.get() as usize].losses.total()
   }
 
-  /// A fact of a member's, or of the flusher's.
-  fn fact(&mut self, now: Moment, fact: Fact, actions: &mut Vec<Action>) {
+  /// A fact of a member's, or of the flusher's. It answers whether its row ended a member.
+  fn fact(&mut self, now: Moment, fact: Fact, actions: &mut Vec<Action>) -> bool {
     // A fenced generation's end, whatever its kind: rows S11, S13 and S13b. Any other fact of it is
     // dropped (row S0). A `Lost` read so still explains the loss it names (row S5a), and an
     // `Exited` still counts the streams whose hook ran.
@@ -389,7 +388,7 @@ impl Supervisor {
       if end == End::Late
         && (self.kind != MemberKind::Thread || self.members[at].state != MemberState::OutOfService)
       {
-        return;
+        return false;
       }
       // What the end fact explains, its own text, the reason of the loss its end tells, and what a
       // `Lost` left in hand.
@@ -424,11 +423,13 @@ impl Supervisor {
         | Fact::Flushed(_)
         | Fact::FlusherEnded(_) => EndFact::bare(end),
       };
-      self.fenced_end(now, at, fact, actions);
-      return;
+      return self.fenced_end(now, at, fact, actions);
     }
     match fact {
-      Fact::Built(member) => self.built(now, member, actions),
+      Fact::Built(member) => {
+        self.built(now, member, actions);
+        false
+      }
       Fact::Unbuilt(member, unbuilt) => self.unbuilt(now, member, unbuilt, actions),
       Fact::Lost {
         member,
@@ -441,17 +442,18 @@ impl Supervisor {
       } => {
         // Rows S5 and T7: a member that handled the loss of its own state.
         let Some(at) = self.current(member) else {
-          return;
+          return false;
         };
         if !matches!(
           self.members[at].state,
           MemberState::Serving | MemberState::Leaving
         ) {
-          return;
+          return false;
         }
         let loss = Loss::new(self.label.clone(), member, kind, left, reason);
         self.reclaim(at, Some(displaced(&loss)), actions);
         self.lose(now, at, loss, Some(turn.stage()), explains, actions);
+        true
       }
       Fact::Crashed(member) => self.crashed(now, member, actions),
       Fact::Recovered { member, stage } => {
@@ -461,6 +463,7 @@ impl Supervisor {
         {
           self.members[at].losses.clear(stage, member.generation());
         }
+        false
       }
       Fact::Exited {
         member, finished, ..
@@ -474,9 +477,13 @@ impl Supervisor {
         {
           self.finish(actions);
         }
+        false
       }
-      Fact::FlusherEnded(generation) => self.flusher_ended(now, generation, actions),
-      Fact::Late(_) => {}
+      Fact::FlusherEnded(generation) => {
+        self.flusher_ended(now, generation, actions);
+        false
+      }
+      Fact::Late(_) => false,
     }
   }
 
@@ -505,22 +512,24 @@ impl Supervisor {
     }
   }
 
-  /// A build gave no state: rows S2, S3 and S4, or a report at the launch.
+  /// A build gave no state: rows S2, S3 and S4, or a report at the launch. It answers whether its
+  /// row ended the member.
   fn unbuilt(
     &mut self,
     now: Moment,
     member: Member,
     unbuilt: Result<Unbuilt<Utf8Bytes>, Utf8Bytes>,
     actions: &mut Vec<Action>,
-  ) {
+  ) -> bool {
     let Some(at) = self.building(member) else {
-      return;
+      return false;
     };
     if self.phase == Phase::Launching {
-      if self.members[at].built.is_none() {
+      let failed = self.members[at].built.is_none();
+      if failed {
         self.report_failed(at, actions);
       }
-      return;
+      return failed;
     }
     self.reclaim(at, None, actions);
     self.disarm(Timer::BuildTimeout(member), actions);
@@ -536,43 +545,51 @@ impl Supervisor {
         self.poison(actions);
       }
     }
+    true
   }
 
   /// The system gave no thread: row S2b, or a report at the launch. Only a thread member is given
-  /// one (II.3.5): a task's matches no row, and is dropped.
+  /// one (II.3.5): a task's matches no row, and is dropped. It answers whether its row ended the
+  /// member.
   fn unspawned(
     &mut self,
     now: Moment,
     member: Member,
     reason: Utf8Bytes,
     actions: &mut Vec<Action>,
-  ) {
+  ) -> bool {
     if self.kind != MemberKind::Thread {
-      return;
+      return false;
     }
     let Some(at) = self.building(member) else {
-      return;
+      return false;
     };
     if self.phase == Phase::Launching {
-      if self.members[at].built.is_none() {
+      let failed = self.members[at].built.is_none();
+      if failed {
         self.report_failed(at, actions);
       }
-      return;
+      return failed;
     }
     self.reclaim(at, None, actions);
     self.disarm(Timer::BuildTimeout(member), actions);
     let loss = Loss::new(self.label.clone(), member, LossKind::Unspawned, 0, reason);
     self.lose(now, at, loss, None, None, actions);
+    true
   }
 
-  /// A member is gone, and stated no end: rows S2c, S6 and T7, or a report at the launch.
-  fn crashed(&mut self, now: Moment, member: Member, actions: &mut Vec<Action>) {
+  /// A member is gone, and stated no end: rows S2c, S6 and T7, or a report at the launch. It
+  /// answers whether its row ended the member.
+  fn crashed(&mut self, now: Moment, member: Member, actions: &mut Vec<Action>) -> bool {
     let Some(at) = self.current(member) else {
-      return;
+      return false;
     };
     let state = self.members[at].state;
     match state {
-      MemberState::Building if self.phase == Phase::Launching => self.report_failed(at, actions),
+      MemberState::Building if self.phase == Phase::Launching => {
+        self.report_failed(at, actions);
+        true
+      }
       MemberState::Building => {
         self.reclaim(at, None, actions);
         self.disarm(Timer::BuildTimeout(member), actions);
@@ -584,6 +601,7 @@ impl Supervisor {
           Utf8Bytes::new(),
         );
         self.lose(now, at, loss, None, None, actions);
+        true
       }
       MemberState::Serving | MemberState::Leaving => {
         let in_hand = self.members[at].in_hand;
@@ -596,13 +614,14 @@ impl Supervisor {
         );
         self.reclaim(at, Some(displaced(&loss)), actions);
         self.lose(now, at, loss, None, None, actions);
+        true
       }
       MemberState::Backoff
       | MemberState::Cancelling
       | MemberState::OutOfService
       | MemberState::Retired
       | MemberState::Exited
-      | MemberState::Detached => {}
+      | MemberState::Detached => false,
     }
   }
 
@@ -1192,8 +1211,14 @@ impl Supervisor {
   /// A fenced build that answered `Never`, or panicked, retires as an unfenced one does (rows S3
   /// and S4), in every phase but the launch, which row L3 takes; its reclaim and its loss were the
   /// fence's, and are not answered again. Such an end of a generation fenced in service is no
-  /// build's outcome, and goes on to row S7.
-  fn fenced_end(&mut self, now: Moment, at: usize, fact: EndFact, actions: &mut Vec<Action>) {
+  /// build's outcome, and goes on to row S7. It answers whether it ended the member.
+  fn fenced_end(
+    &mut self,
+    now: Moment,
+    at: usize,
+    fact: EndFact,
+    actions: &mut Vec<Action>,
+  ) -> bool {
     let EndFact {
       end,
       explains,
@@ -1201,7 +1226,7 @@ impl Supervisor {
       left,
     } = fact;
     let Some(judged) = self.members[at].judged.clone() else {
-      return;
+      return false;
     };
     let member = self.members[at].member();
     self.members[at].done = true;
@@ -1241,17 +1266,19 @@ impl Supervisor {
         self.after_loss(now, at, counted, actions);
       }
     }
+    true
   }
 
-  /// A member ended as it was told, in a stop: its generation is reclaimed, and it leaves.
-  fn exited(&mut self, member: Member, finished: usize, actions: &mut Vec<Action>) {
+  /// A member ended as it was told, in a stop: its generation is reclaimed, and it leaves. It
+  /// answers whether it ended the member.
+  fn exited(&mut self, member: Member, finished: usize, actions: &mut Vec<Action>) -> bool {
     let Some(at) = self.current(member) else {
-      return;
+      return false;
     };
     let stopping = match self.phase {
       Phase::Graceful => Stopping::Graceful,
       Phase::Aborting => Stopping::Aborting,
-      Phase::Launching | Phase::Running | Phase::Dead | Phase::Stopped => return,
+      Phase::Launching | Phase::Running | Phase::Dead | Phase::Stopped => return false,
     };
     let leaving = self.members[at].state == MemberState::Leaving;
     let outcome = match self.members[at].state {
@@ -1262,12 +1289,13 @@ impl Supervisor {
       | MemberState::OutOfService
       | MemberState::Retired
       | MemberState::Exited
-      | MemberState::Detached => return,
+      | MemberState::Detached => return false,
     };
     self.reclaim(at, outcome, actions);
     self.members[at].state = MemberState::Exited;
     self.finished = self.finished.saturating_add(finished);
     self.last_exit(leaving, actions);
+    true
   }
 
   /// Row T3: a member, `Leaving` where `leaving`, has just become `Exited`, by its own `Exited` or

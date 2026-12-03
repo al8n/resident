@@ -1,16 +1,13 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 859f34b..44d5aea 100644
+index 7c3647e..406328e 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -326,9 +326,9 @@ impl Supervisor {
-           | Fact::Late(_)
-           | Fact::Unbuilt(..)
-       ),
--      Input::Unspawned { .. } => true,
-+      Input::Unspawned { .. } | Input::Sampled { .. } => true,
-       Input::Stop { .. } => self.phase != Phase::Aborting,
--      Input::Sampled { .. } | Input::Fenced(_) | Input::Fired(_) | Input::Changed(_) => false,
-+      Input::Fenced(_) | Input::Fired(_) | Input::Changed(_) => false,
-     };
-     match input {
-       Input::Fact(fact) => self.fact(now, fact, &mut actions),
+@@ -325,7 +325,7 @@ impl Supervisor {
+         if let Some((generation, run)) = flusher {
+           self.flusher_sampled(now, generation, run, &mut actions);
+         }
+-        false
++        true
+       }
+       Input::Fenced(member) => {
+         self.fenced(now, member, proofs, &mut actions);

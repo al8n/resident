@@ -1,10 +1,10 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 67dfdd1..c2cac56 100644
+index 7c3647e..d17405d 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -465,7 +465,6 @@ impl Supervisor {
+@@ -531,7 +531,6 @@ impl Supervisor {
        }
-       return;
+       return failed;
      }
 -    self.reclaim(at, None, actions);
      self.disarm(Timer::BuildTimeout(member), actions);

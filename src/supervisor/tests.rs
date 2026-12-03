@@ -1326,6 +1326,33 @@ fn t6_a_sample_that_takes_a_task_out_of_service_leaves_the_grace() {
 }
 
 #[test]
+fn t6_a_stale_end_fact_leaves_the_grace() {
+  let team = quiet().with_stall_timeout(Override::Document, Limit::After(Duration::from_secs(1)));
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  supervisor.handle(secs(5), Input::Fact(Fact::Crashed(member(0, 0))));
+  let next = rebuilt(&mut supervisor, 0, secs(5));
+  supervisor.handle(secs(10), calling(next, 1));
+  supervisor.handle(secs(11), calling(next, 1));
+  supervisor.handle(secs(11), Input::Fenced(next));
+  supervisor.handle(secs(11), stop(Stopping::Aborting, Some(30)));
+  supervisor.handle(secs(12), calling(next, 1));
+  assert_eq!(
+    supervisor.state(MemberIndex::new(0)),
+    MemberState::OutOfService
+  );
+  assert!(
+    supervisor
+      .handle(secs(13), Input::Fact(Fact::Crashed(member(0, 0))))
+      .is_empty()
+  );
+  assert_eq!(supervisor.phase(), Phase::Aborting);
+  assert_eq!(
+    supervisor.handle(secs(41), fired(Timer::Grace)),
+    [Action::Disarm(Timer::Sample), finish(0, 0)]
+  );
+}
+
+#[test]
 fn t7_a_loss_in_a_stop_builds_nothing() {
   let mut supervisor = running(&team(), 2, MemberKind::Task);
   supervisor.handle(secs(5), stop(Stopping::Graceful, None));
