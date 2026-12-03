@@ -1,8 +1,8 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 7c3647e..e6b7b59 100644
+index c70ada2..bb3f9e4 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -317,6 +317,19 @@ impl Supervisor {
+@@ -323,6 +323,19 @@ impl Supervisor {
      // Whether this input ended a member, by a fact its row took, or began the abort, where nobody is
      // left to wait for: only these end an aborting stop's grace early (row T6). A stale fact, a
      // sample, a fence and a timer never do; the grace's own timer ends it in its row.
@@ -22,7 +22,7 @@ index 7c3647e..e6b7b59 100644
      let ends = match input {
        Input::Fact(fact) => self.fact(now, fact, &mut actions),
        Input::Unspawned { member, reason } => self.unspawned(now, member, reason, &mut actions),
-@@ -347,7 +360,7 @@ impl Supervisor {
+@@ -353,7 +366,7 @@ impl Supervisor {
          false
        }
      };
@@ -31,3 +31,12 @@ index 7c3647e..e6b7b59 100644
      actions
    }
  
+@@ -1487,7 +1500,7 @@ impl Supervisor {
+     let awaited = self
+       .members
+       .iter()
+-      .any(|record| record.awaited && !record.done);
++      .any(|record| matches!(record.state, MemberState::Leaving | MemberState::Building | MemberState::Cancelling));
+     match self.phase {
+       Phase::Graceful if !self.last_flush && !reading => {
+         self.last_flush = true;
