@@ -1,0 +1,13 @@
+diff --git a/src/ledger.rs b/src/ledger.rs
+index b228dc8..c521731 100644
+--- a/src/ledger.rs
++++ b/src/ledger.rs
+@@ -355,7 +355,7 @@ impl InFlight {
+     for &(at, lent) in left {
+       let again = match self.kind {
+         TurnKind::Fresh => !lent.emitted,
+-        TurnKind::Prepare => !self.second,
++        TurnKind::Prepare => true,
+         TurnKind::Suspect | TurnKind::Stream | TurnKind::Advance => false,
+       };
+       actions.push(if again {

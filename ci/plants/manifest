@@ -1,6 +1,10 @@
 # One plant per line: a patch of this directory, and the full path of the one unit test it must
 # turn red. `ci/plants.sh` applies each patch alone to a clean tree, runs that one test with every
 # feature on, and takes the patch back out.
+#
+# A third word, `loom`, names a loom model: the runner builds it with `--cfg loom`, the `loom`
+# feature and `--release`. The `loom` lines come last: a change of `RUSTFLAGS` builds everything
+# again.
 o1-the-last-word-decides.patch options::tests::o1_a_declaration_written_after_the_document_does_not_decide
 o2-a-silent-tier-reads-unlimited.patch options::tests::o2_a_silent_document_leaves_the_declaration_in_force
 o2-none-reads-as-unlimited.patch options::tests::o2_none_is_refused_by_name
@@ -16,3 +20,15 @@ resolve-pooled-no-vocabulary-probe.patch options::tests::resolve_refuses_a_vocab
 resolve-pooled-reads-a-table-before-the-vocabulary.patch options::tests::resolve_refuses_an_index_that_does_not_round_trip
 resolve-no-width-refusal.patch options::tests::resolve_refuses_a_width_past_the_last_member_index
 above-ceiling-takes-an-equal-cap.patch options::tests::above_ceiling_exists_only_for_a_cap_above_its_ceiling
+p1-an-answered-entry-is-settled-again.patch ledger::tests::p1_every_entry_is_spoken_for_exactly_once
+p1-a-forgotten-entry-is-not-settled.patch ledger::tests::p1_every_entry_is_spoken_for_exactly_once
+p1-a-forgotten-entry-is-not-settled.patch work::tests::an_answer_settles_at_once_and_the_end_forgets_the_rest
+p12-a-suspect-is-asked-again.patch ledger::tests::p12_a_suspect_is_never_asked_again
+p12-an-item-that-emitted-is-asked-again.patch ledger::tests::p12_an_item_that_emitted_is_never_asked_again
+p12-an-item-is-prepared-a-third-time.patch ledger::tests::p12_an_item_is_prepared_again_at_most_once
+p35-an-envelope-drops-its-payload-with-no-catch.patch pooled::tests::p35_one_envelope_whose_payload_panics_leaves_the_teardown_whole
+a-guarded-claim-let-go-settles-nothing.patch claim::tests::a_claim_that_is_let_go_reads_dropped
+a-claim-read-across-a-settlement-is-let-go.patch claim::tests::a_claim_read_across_a_settlement_is_settled_by_its_outcome
+r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
+r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
+r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom

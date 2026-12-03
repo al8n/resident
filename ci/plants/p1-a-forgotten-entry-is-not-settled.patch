@@ -1,0 +1,13 @@
+diff --git a/src/ledger.rs b/src/ledger.rs
+index b228dc8..e6d060b 100644
+--- a/src/ledger.rs
++++ b/src/ledger.rs
+@@ -252,7 +252,7 @@ impl Ledger {
+     let mut actions = Vec::new();
+     if turn.kind == TurnKind::Prepare {
+       actions.push(Action::Rest);
+-    } else {
++    } else if !ok {
+       let read = if ok {
+         OutcomeKind::Forgotten
+       } else {

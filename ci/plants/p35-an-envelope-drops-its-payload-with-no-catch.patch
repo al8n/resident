@@ -1,0 +1,17 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 40f0aba..147af90 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -381,11 +381,7 @@ impl<I, G: Claim> Envelope<I, G> {
+ 
+ impl<I, G: Claim> Drop for Envelope<I, G> {
+   fn drop(&mut self) {
+-    if let Some(item) = self.item.take()
+-      && let Err(caught) = catch_unwind(AssertUnwindSafe(move || drop(item)))
+-    {
+-      dispose(caught);
+-    }
++    drop(self.item.take());
+   }
+ }
+ 
