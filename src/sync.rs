@@ -3,10 +3,16 @@
 //! `cfg(loom)`. Everything that loom must see goes through here.
 
 #[cfg(not(loom))]
-pub(crate) use std::sync::{Mutex, MutexGuard};
+pub(crate) use std::sync::{
+  Arc, Mutex, MutexGuard,
+  atomic::{AtomicBool, Ordering},
+};
 
 #[cfg(loom)]
-pub(crate) use loom::sync::{Mutex, MutexGuard};
+pub(crate) use loom::sync::{
+  Arc, Mutex, MutexGuard,
+  atomic::{AtomicBool, Ordering},
+};
 
 /// Locks `mutex`, reading through a poison: no code of a caller's runs under a lock of the crate's.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
