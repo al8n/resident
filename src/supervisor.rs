@@ -616,7 +616,9 @@ impl Supervisor {
   /// `Running`, in a stop or in a team that is dead, it leaves, and nothing is armed.
   fn after_loss(&mut self, now: Moment, at: usize, counted: bool, actions: &mut Vec<Action>) {
     if self.phase != Phase::Running {
+      let leaving = self.members[at].state == MemberState::Leaving;
       self.members[at].state = MemberState::Exited;
+      self.last_exit(leaving, actions);
       return;
     }
     let total = self.members[at].losses.total();
@@ -1152,8 +1154,13 @@ impl Supervisor {
     self.reclaim(at, outcome, actions);
     self.members[at].state = MemberState::Exited;
     self.finished = self.finished.saturating_add(finished);
-    // Row T3: the last `Leaving` member has exited. What is left is swept, and the last flush is
-    // asked for, even while a peer is `Cancelling`.
+    self.last_exit(leaving, actions);
+  }
+
+  /// Row T3: a member, `Leaving` where `leaving`, has just become `Exited`, by its own `Exited` or
+  /// by a loss (row T7). Where it was the last `Leaving` member of a graceful stop, what is left is
+  /// swept, and the last flush is asked for, even while a peer is `Cancelling`.
+  fn last_exit(&mut self, leaving: bool, actions: &mut Vec<Action>) {
     if leaving
       && self.phase == Phase::Graceful
       && !self.last_flush

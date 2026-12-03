@@ -1,25 +1,12 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index a59c48a..550a21b 100644
+index 78462cc..cbaafc8 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -1152,20 +1152,6 @@ impl Supervisor {
+@@ -1154,7 +1154,6 @@ impl Supervisor {
      self.reclaim(at, outcome, actions);
      self.members[at].state = MemberState::Exited;
      self.finished = self.finished.saturating_add(finished);
--    // Row T3: the last `Leaving` member has exited. What is left is swept, and the last flush is
--    // asked for, even while a peer is `Cancelling`.
--    if leaving
--      && self.phase == Phase::Graceful
--      && !self.last_flush
--      && self
--        .members
--        .iter()
--        .all(|record| record.state != MemberState::Leaving)
--    {
--      self.last_flush = true;
--      actions.push(Action::Sweep(Unanswered::Stopped(Stopping::Graceful)));
--      actions.push(Action::Flush { last: true });
--    }
+-    self.last_exit(leaving, actions);
    }
  
-   /// The stop's flag, as one sample read it.
+   /// Row T3: a member, `Leaving` where `leaving`, has just become `Exited`, by its own `Exited` or
