@@ -73,6 +73,7 @@ s2b-a-tasks-no-thread-is-its-loss.patch supervisor::tests::s2b_no_thread_is_a_th
 s13-a-lost-end-loses-its-reason.patch supervisor::tests::s13_a_lost_read_as_the_end_keeps_its_reason
 a-fenced-build-drops-its-outcome.patch supervisor::tests::s4_a_fenced_rebuild_that_panicked_retires_and_builds_no_more
 a-fenced-build-drops-its-outcome.patch supervisor::tests::s3_a_fenced_rebuild_that_answers_never_retires
+a-stall-fenced-end-retires-as-a-build.patch supervisor::tests::s7_an_unbuilt_end_of_a_member_fenced_in_service_retires_nobody
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom
