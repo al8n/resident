@@ -40,6 +40,47 @@ fn depths<L: fairlane::Lane>(depth: usize) -> PerLane<NonZeroUsize, L> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Wide<const N: usize>(u16);
 
+/// A vocabulary of no lane, written by hand: no derived one can be empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nothing {}
+
+impl fairlane::Lane for Nothing {
+  type N = typenum::U0;
+
+  fn index(self) -> usize {
+    match self {}
+  }
+
+  fn from_index(_: usize) -> Option<Self> {
+    None
+  }
+
+  fn as_str(self) -> &'static str {
+    match self {}
+  }
+}
+
+/// One lane, written by hand and safe, that breaks `Lane`'s contract: `from_index(0)` answers a
+/// lane whose own index is 1, past the count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Askew;
+
+impl fairlane::Lane for Askew {
+  type N = typenum::U1;
+
+  fn index(self) -> usize {
+    1
+  }
+
+  fn from_index(index: usize) -> Option<Self> {
+    (index == 0).then_some(Self)
+  }
+
+  fn as_str(self) -> &'static str {
+    "askew"
+  }
+}
+
 macro_rules! wide {
   ($n:literal, $size:ty) => {
     impl fairlane::Lane for Wide<$n> {
@@ -475,16 +516,16 @@ fn a_width_is_read_at_resolve() {
   for (cores, width) in [(1, 1), (3, 1), (4, 2), (8, 4), (16, 4)] {
     assert_eq!(
       Width::Cores(share).resolve(&Machine::with_cores(cap(cores))),
-      cap(width)
+      Ok(cap(width))
     );
   }
   assert_eq!(
     Width::Cores(Share::new(cap(2))).resolve(&Machine::with_cores(cap(16))),
-    cap(8)
+    Ok(cap(8))
   );
   assert_eq!(
     Width::Fixed(cap(5)).resolve(&Machine::with_cores(cap(1))),
-    cap(5)
+    Ok(cap(5))
   );
   let team = TeamOptions::new("decode", Width::Cores(share), after(30), after(180));
   let resolved = pooled::Options::new(team, lanes::<Priority>(64))
@@ -597,11 +638,11 @@ fn resolve_refuses_a_batch_cap_above_its_ceiling() {
   let refused = options.resolve(&machine()).err();
   assert_eq!(
     refused,
-    Some(ResolveError::AboveCeiling(AboveCeiling::new(
-      1,
-      cap(8),
-      cap(4)
-    )))
+    Some(ResolveError::AboveCeiling(AboveCeiling {
+      lane: 1,
+      cap: cap(8),
+      ceiling: cap(4),
+    }))
   );
   assert_eq!(
     refused.map(|refused| refused.to_string()),
@@ -722,4 +763,136 @@ fn too_many_lanes_says_what_each_team_takes() {
     "the lane vocabulary has more lanes than a team takes: a pooled team takes at most 254, and \
      a keyed or a pipelined team 256"
   );
+}
+
+/// `resolve`: a vocabulary of no lane is refused by every kind of team, a pooled one too, whose two
+/// bands would otherwise make a channel of it.
+#[test]
+fn resolve_refuses_a_vocabulary_of_no_lane() {
+  let lanes = fairlane::Options::<Nothing>::from_fn(|lane| match lane {});
+  assert_eq!(
+    pooled::Options::new(team(), lanes)
+      .resolve(&machine())
+      .err(),
+    Some(ResolveError::Lanes(Malformed::NoLanes))
+  );
+  let depth = || PerLane::<NonZeroUsize, Nothing>::from_fn(|lane| match lane {});
+  assert_eq!(
+    keyed::Options::new(team(), depth())
+      .resolve(&machine())
+      .err(),
+    Some(ResolveError::Lanes(Malformed::NoLanes))
+  );
+  assert_eq!(
+    pipelined::Options::new(team(), depth())
+      .resolve(&machine())
+      .err(),
+    Some(ResolveError::Lanes(Malformed::NoLanes))
+  );
+}
+
+/// `resolve`: a vocabulary whose index does not round-trip is refused by every kind of team, as
+/// `fairlane` refuses it, before any table is read at a lane's index: with no panic.
+#[test]
+fn resolve_refuses_an_index_that_does_not_round_trip() {
+  assert_eq!(
+    pooled::Options::new(team(), lanes::<Askew>(64))
+      .resolve(&machine())
+      .err(),
+    Some(ResolveError::Lanes(Malformed::Indices(0)))
+  );
+  assert_eq!(
+    keyed::Options::new(team(), depths::<Askew>(8))
+      .resolve(&machine())
+      .err(),
+    Some(ResolveError::Lanes(Malformed::Indices(0)))
+  );
+  assert_eq!(
+    pipelined::Options::new(team(), depths::<Askew>(8))
+      .resolve(&machine())
+      .err(),
+    Some(ResolveError::Lanes(Malformed::Indices(0)))
+  );
+}
+
+/// The most members a team can number: its last member's index is `u32::MAX`.
+#[cfg(target_pointer_width = "64")]
+const MOST_MEMBERS: usize = 1 << 32;
+
+/// `resolve`: a width whose last member's index cannot be a `u32` is refused by name. A keyed
+/// team, whose probes do not grow with the width, shows it, and the most members a team can
+/// number resolve.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn resolve_refuses_a_width_past_the_last_member_index() {
+  let wide = |width: usize| {
+    let team = TeamOptions::new("decode", Width::Fixed(cap(width)), after(30), after(180));
+    keyed::Options::new(team, depths::<Priority>(1)).resolve(&machine())
+  };
+  assert_eq!(
+    wide(MOST_MEMBERS + 1).err(),
+    Some(ResolveError::WidthTooLarge)
+  );
+  assert_eq!(
+    wide(MOST_MEMBERS).map(|resolved| resolved.width()),
+    Ok(cap(MOST_MEMBERS))
+  );
+  assert_eq!(
+    ResolveError::WidthTooLarge.to_string(),
+    "the width is more members than a team can number: at most 4294967296"
+  );
+}
+
+/// `resolve`: every kind of team refuses such a width, in either form, before it probes anything.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn every_kind_refuses_a_width_past_the_last_member_index() {
+  let fixed = TeamOptions::new(
+    "decode",
+    Width::Fixed(cap(MOST_MEMBERS + 1)),
+    after(30),
+    after(180),
+  );
+  let cores = TeamOptions::new(
+    "decode",
+    Width::Cores(Share::new(cap(1))),
+    after(30),
+    after(180),
+  );
+  let many = Machine::with_cores(cap(MOST_MEMBERS + 1));
+  for (team, host) in [(fixed, machine()), (cores, many)] {
+    assert_eq!(
+      pooled::Options::new(team.clone(), lanes::<Priority>(64))
+        .resolve(&host)
+        .err(),
+      Some(ResolveError::WidthTooLarge)
+    );
+    assert_eq!(
+      keyed::Options::new(team.clone(), depths::<Priority>(8))
+        .resolve(&host)
+        .err(),
+      Some(ResolveError::WidthTooLarge)
+    );
+    assert_eq!(
+      pipelined::Options::new(team, depths::<Priority>(8))
+        .resolve(&host)
+        .err(),
+      Some(ResolveError::WidthTooLarge)
+    );
+  }
+}
+
+/// An `AboveCeiling` exists only for a cap above its ceiling: its constructor checks it.
+#[test]
+fn above_ceiling_exists_only_for_a_cap_above_its_ceiling() {
+  assert_eq!(
+    AboveCeiling::new(1, cap(8), cap(4)),
+    Some(AboveCeiling {
+      lane: 1,
+      cap: cap(8),
+      ceiling: cap(4),
+    })
+  );
+  assert_eq!(AboveCeiling::new(1, cap(4), cap(4)), None);
+  assert_eq!(AboveCeiling::new(1, cap(2), cap(4)), None);
 }

@@ -1,8 +1,8 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index 1634153..3ba8891 100644
+index bb2b72a..d57cfdd 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -180,7 +180,7 @@ pub struct Resolved<L: TeamLane> {
+@@ -190,7 +190,7 @@ pub struct Resolved<L: TeamLane> {
  impl<L: TeamLane> Resolved<L> {
    /// The stall timeout in force, with the tier it came from: the same as its options answer.
    pub fn stall_timeout(&self) -> Effective<Limit> {

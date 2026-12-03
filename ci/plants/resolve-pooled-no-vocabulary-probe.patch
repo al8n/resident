@@ -1,0 +1,17 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index bb2b72a..46c36c5 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -58,12 +58,6 @@ impl<L: TeamLane> Options<L> {
+   /// times the largest batch ceiling, too large for a ring.
+   pub fn resolve(&self, machine: &Machine) -> Result<Resolved<L>, ResolveError> {
+     let width = self.team.width().resolve(machine)?;
+-    // The vocabulary, as `fairlane` refuses it, before any table below is read at a lane's index:
+-    // the team's two bands would hide a vocabulary of no lane. Every lane is express here, so that
+-    // the express order is judged once, by the team's channel, with the caller's own words for it.
+-    let vocabulary =
+-      fairlane::Options::<L>::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN).with_express(true));
+-    fairlane::channel::<(), L>(vocabulary).map_err(ResolveError::Lanes)?;
+     let mut largest = NonZeroUsize::MIN;
+     for (lane, &batch) in self.batch.iter() {
+       let ceiling = self.batch_ceiling(lane);

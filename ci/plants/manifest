@@ -12,3 +12,7 @@ resolve-a-wrapping-suspects-product.patch options::tests::resolve_refuses_a_susp
 resolve-pooled-probes-the-callers-lanes-alone.patch options::tests::resolve_refuses_255_lanes_in_a_pooled_team
 resolve-keyed-no-channel-of-the-callers-lanes.patch options::tests::resolve_refuses_257_lanes_in_a_keyed_team
 resolve-the-queue-refusal-as-fairlane-gives-it.patch options::tests::resolve_names_the_lane_whose_depth_no_ring_can_hold
+resolve-pooled-no-vocabulary-probe.patch options::tests::resolve_refuses_a_vocabulary_of_no_lane
+resolve-pooled-reads-a-table-before-the-vocabulary.patch options::tests::resolve_refuses_an_index_that_does_not_round_trip
+resolve-no-width-refusal.patch options::tests::resolve_refuses_a_width_past_the_last_member_index
+above-ceiling-takes-an-equal-cap.patch options::tests::above_ceiling_exists_only_for_a_cap_above_its_ceiling

@@ -1,8 +1,8 @@
 diff --git a/src/options.rs b/src/options.rs
-index 8c37d28..0fd9070 100644
+index 52d5392..1402958 100644
 --- a/src/options.rs
 +++ b/src/options.rs
-@@ -141,7 +141,7 @@ impl FromStr for Limit {
+@@ -148,7 +148,7 @@ impl FromStr for Limit {
    fn from_str(text: &str) -> Result<Self, Self::Err> {
      match text {
        UNLIMITED => Ok(Self::Unlimited),

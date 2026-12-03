@@ -11,6 +11,9 @@ use fairlane::PerLane;
 use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions, keyed};
 
 /// A pipelined team's options: a keyed team's, and the window.
+///
+/// A door that takes a lane panics as a keyed team's does, with a vocabulary that breaks `Lane`'s
+/// contract; [`resolve`](Self::resolve) refuses such a vocabulary by name first.
 #[derive(Debug, Clone)]
 pub struct Options<L: TeamLane> {
   keyed: keyed::Options<L>,

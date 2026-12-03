@@ -1,8 +1,8 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index 1634153..c3ceef9 100644
+index bb2b72a..04a4aac 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -62,8 +62,7 @@ impl<L: TeamLane> Options<L> {
+@@ -72,8 +72,7 @@ impl<L: TeamLane> Options<L> {
        }
        largest = largest.max(ceiling);
      }
