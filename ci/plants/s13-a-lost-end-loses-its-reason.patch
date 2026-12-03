@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index fec7b81..1bca708 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1177,7 +1177,7 @@ impl Supervisor {
+         End::Crashed => LossKind::Crashed,
+         End::Late | End::Other => LossKind::Late,
+       };
+-      let loss = Loss::new(self.label.clone(), member, kind, 0, reason);
++      let loss = Loss::new(self.label.clone(), member, kind, 0, Utf8Bytes::new());
+       let count = self.members[at].losses.total();
+       actions.push(Action::Tell(Event::Lost(LossReport::new(loss, count, now))));
+     }
