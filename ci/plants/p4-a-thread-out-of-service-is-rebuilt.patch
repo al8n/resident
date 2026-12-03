@@ -1,9 +1,9 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 67dfdd1..2da9ba9 100644
+index 5ff01ed..29d7fa9 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -1041,6 +1041,7 @@ impl Supervisor {
-           stall: stall.clone(),
+@@ -1133,6 +1133,7 @@ impl Supervisor {
+           build: proof.build,
          });
          self.died(member, DeathCause::OutOfService(stall), actions);
 +        self.after_loss(now, at, false, actions);
