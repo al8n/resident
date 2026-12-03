@@ -114,7 +114,8 @@ impl<O, G: Claim> Doors<O, G::Answer> for MemberDoors<'_, G> {
   }
 
   /// A caller's `is_withdrawn` that panics reads `false`, and its payload is kept: no code of a
-  /// claim's unwinds a body.
+  /// claim's unwinds a body. A withdrawal reads `true` only where the claim is still unsettled
+  /// after the reading: a settlement by the supervisor during the reading comes first.
   fn is_withdrawn(&self, at: usize) -> bool {
     let mut settled = Vec::new();
     let read = catch_unwind(AssertUnwindSafe(|| {
@@ -123,7 +124,7 @@ impl<O, G: Claim> Doors<O, G::Answer> for MemberDoors<'_, G> {
     let mut caught = self.caught.borrow_mut();
     caught.append(&mut settled);
     match read {
-      Ok(withdrawn) => withdrawn.unwrap_or(false),
+      Ok(withdrawn) => withdrawn == Some(true) && self.claims.holds(at),
       Err(panic) => {
         caught.push(panic);
         false
