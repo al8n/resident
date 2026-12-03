@@ -1,0 +1,205 @@
+use core::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
+
+use super::*;
+use crate::{
+  Claim, Generation, Member, MemberIndex, Outcome, OutcomeKind, Stopping, Unanswered,
+  claim::{Claims, Guarded},
+  ledger::{Action, Input, Ledger, TurnKind},
+  member::MemberDoors,
+};
+
+/// A body whose items are numbers, answered with numbers.
+struct Body;
+
+impl Work for Body {
+  type Item = u32;
+  type Output = ();
+  type Answer = u32;
+  type Fault = ();
+  type Stream = ();
+
+  fn work(&mut self, _: &mut (), _: &mut Turn<'_, Self>) -> Result<(), Fault<()>> {
+    Ok(())
+  }
+}
+
+/// The name of each outcome a claim was settled with, in order.
+type Log = std::sync::Arc<std::sync::Mutex<Vec<OutcomeKind>>>;
+
+/// A claim that keeps the name of each outcome it is settled with. Its `settle`, and its
+/// `is_withdrawn`, panic where they are asked to.
+#[derive(Default)]
+struct Kept {
+  log: Log,
+  withdrawn: bool,
+  settle_panics: bool,
+  reading_panics: bool,
+}
+
+impl Claim for Kept {
+  type Answer = u32;
+  type Fault = ();
+  type Origin = ();
+
+  fn origin(&self) {}
+
+  fn is_withdrawn(&self) -> bool {
+    if self.reading_panics {
+      panic!("an `is_withdrawn` that panics");
+    }
+    self.withdrawn
+  }
+
+  fn settle(self, outcome: Outcome<u32, ()>) {
+    self.log.lock().unwrap().push(outcome.kind());
+    if self.settle_panics {
+      panic!("a `settle` that panics");
+    }
+  }
+}
+
+fn kept(claim: Kept) -> (Guarded<Kept>, Log) {
+  let log = Log::clone(&claim.log);
+  (Guarded::new(claim), log)
+}
+
+fn names(log: &Log) -> Vec<OutcomeKind> {
+  log.lock().unwrap().clone()
+}
+
+/// The claims of a fresh turn of one entry for each, lent as a member lends them, and the ledger
+/// that was told so.
+fn lent(mut claims: Vec<Guarded<Kept>>) -> (Ledger, Claims<Kept>) {
+  let mut ledger = Ledger::new(Member::new(MemberIndex::new(0), Generation::new(0)));
+  let began = ledger.handle(Input::Began {
+    kind: TurnKind::Fresh,
+    second: false,
+    entries: vec![None; claims.len()],
+  });
+  assert_eq!(began, [Action::Lend]);
+  let cell = Claims::new();
+  assert!(cell.lend(&mut claims).is_none());
+  cell.compact();
+  (ledger, cell)
+}
+
+/// Runs what the ledger answered at the end of a call that returned `Ok`, as a driver would: each
+/// `Settle` takes its claim, where it is still there, and settles it.
+fn drive(claims: &Claims<Kept>, actions: Vec<Action>) {
+  for action in actions {
+    match action {
+      Action::Settle(at, OutcomeKind::Forgotten) => {
+        if let Some(claim) = claims.take(at) {
+          let _ = claim.settle(Outcome::Unanswered(Unanswered::Forgotten));
+        }
+      }
+      Action::Report(_) => {}
+      other => panic!("this driver runs no {other:?}"),
+    }
+  }
+}
+
+#[test]
+fn an_answer_settles_at_once_and_the_end_forgets_the_rest() {
+  let (first, first_log) = kept(Kept::default());
+  let (second, second_log) = kept(Kept::default());
+  let (mut ledger, claims) = lent(vec![first, second]);
+  let items = [1_u32, 2];
+  {
+    let mut doors = MemberDoors::new(&mut ledger, &claims);
+    let mut turn = Turn::<Body>::new(&items, false, &mut doors);
+    assert!(turn.answer(0, 10).is_ok());
+    assert_eq!(names(&first_log), [OutcomeKind::Answered]);
+    assert!(names(&second_log).is_empty());
+  }
+  drive(&claims, ledger.handle(Input::CallReturned(Ok(()))));
+  drop(claims);
+  assert_eq!(names(&first_log), [OutcomeKind::Answered]);
+  assert_eq!(names(&second_log), [OutcomeKind::Forgotten]);
+}
+
+#[test]
+fn a_second_answer_is_handed_back() {
+  let (only, log) = kept(Kept::default());
+  let (mut ledger, claims) = lent(vec![only]);
+  let items = [1_u32];
+  let mut doors = MemberDoors::new(&mut ledger, &claims);
+  let mut turn = Turn::<Body>::new(&items, false, &mut doors);
+  assert!(turn.answer(0, 10).is_ok());
+  assert!(turn.is_answered(0));
+  let again = turn.answer(0, 11).map_err(AlreadySettled::into_inner);
+  assert_eq!(again, Err(11));
+  assert_eq!(names(&log), [OutcomeKind::Answered]);
+}
+
+#[test]
+fn an_answer_after_a_settlement_by_the_supervisor_is_handed_back() {
+  let (only, log) = kept(Kept::default());
+  let (mut ledger, claims) = lent(vec![only]);
+  for claim in claims.close(Unanswered::Stopped(Stopping::Aborting)) {
+    let _ = claim.settle(Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)));
+  }
+  let items = [1_u32];
+  let mut doors = MemberDoors::new(&mut ledger, &claims);
+  let mut turn = Turn::<Body>::new(&items, false, &mut doors);
+  assert!(turn.is_answered(0));
+  let answered = turn.answer(0, 10).map_err(AlreadySettled::into_inner);
+  assert_eq!(answered, Err(10));
+  assert_eq!(names(&log), [OutcomeKind::Stopped]);
+}
+
+#[test]
+fn a_settle_that_panics_at_an_answer_leaves_the_call_whole_and_is_caught() {
+  let (only, log) = kept(Kept {
+    settle_panics: true,
+    ..Kept::default()
+  });
+  let (mut ledger, claims) = lent(vec![only]);
+  let items = [1_u32];
+  let mut doors = MemberDoors::new(&mut ledger, &claims);
+  {
+    let mut turn = Turn::<Body>::new(&items, false, &mut doors);
+    assert!(turn.answer(0, 10).is_ok());
+    assert!(turn.is_answered(0));
+  }
+  assert_eq!(doors.caught().len(), 1);
+  assert_eq!(names(&log), [OutcomeKind::Answered]);
+}
+
+#[test]
+fn an_is_withdrawn_that_panics_reads_false_and_is_caught() {
+  let (panics, panics_log) = kept(Kept {
+    reading_panics: true,
+    ..Kept::default()
+  });
+  let (withdrawn, _) = kept(Kept {
+    withdrawn: true,
+    ..Kept::default()
+  });
+  let (mut ledger, claims) = lent(vec![panics, withdrawn]);
+  let items = [1_u32, 2];
+  let mut doors = MemberDoors::new(&mut ledger, &claims);
+  {
+    let turn = Turn::<Body>::new(&items, false, &mut doors);
+    assert!(!turn.is_withdrawn(0));
+    assert!(!turn.is_answered(0));
+    assert!(turn.is_withdrawn(1));
+  }
+  assert_eq!(doors.caught().len(), 1);
+  assert!(names(&panics_log).is_empty());
+}
+
+#[test]
+fn a_position_past_the_end_panics() {
+  let (only, _) = kept(Kept::default());
+  let (mut ledger, claims) = lent(vec![only]);
+  let items = [1_u32];
+  let mut doors = MemberDoors::new(&mut ledger, &claims);
+  let mut turn = Turn::<Body>::new(&items, false, &mut doors);
+  assert!(catch_unwind(AssertUnwindSafe(|| turn.is_answered(1))).is_err());
+  assert!(catch_unwind(AssertUnwindSafe(|| turn.is_withdrawn(1))).is_err());
+  assert!(catch_unwind(AssertUnwindSafe(|| turn.is_last(1))).is_err());
+  assert!(catch_unwind(AssertUnwindSafe(|| turn.answer(1, 10))).is_err());
+  assert!(!turn.is_answered(0));
+}
