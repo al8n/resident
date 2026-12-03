@@ -34,7 +34,9 @@ pub enum Event {
   /// A member has been silent for longer than the stall notice, or its turn has worked for
   /// longer. A notice changes nothing.
   Slow(Stall),
-  /// A thread was taken out of service at its stall timeout.
+  /// A member was taken out of service: a thread silent past its stall timeout or its build
+  /// timeout, or a task that did not yield once it was cancelled. Nothing is built in its place
+  /// until it ends.
   OutOfService(Stall),
   /// A lost member's streams were dealt with: handed off, or displaced.
   Reassigned(Reassignment),
@@ -494,7 +496,8 @@ impl Death {
 pub enum DeathCause {
   /// The last member retired.
   Retired(Retirement),
-  /// The last member was a thread, and went out of service.
+  /// The last member went out of service: a thread silent past its limit, or a task that did not
+  /// yield once it was cancelled.
   OutOfService(Stall),
 }
 
