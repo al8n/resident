@@ -50,6 +50,7 @@ p26-no-timer-for-a-build.patch supervisor::tests::p26_a_build_that_never_returns
 p31-a-refused-build-is-not-reclaimed.patch supervisor::tests::p31_the_cells_follow_the_state
 s7-a-dead-team-rebuilds-after-a-loss.patch supervisor::tests::s7_a_loss_in_a_dead_team_moves_no_count_and_arms_nothing
 t3-the-last-exit-waits-for-a-cancelling-peer.patch supervisor::tests::t3_the_last_leaving_member_to_exit_flushes_last_beside_a_cancelling_peer
+t3-the-last-leaving-loss-asks-no-flush.patch supervisor::tests::t3_the_last_leaving_member_lost_in_a_graceful_stop_flushes_last
 t5-an-aborting-stop-leaves-a-fenced-member-unsignalled.patch supervisor::tests::t5_an_aborting_stop_signals_a_fenced_member_too
 l4-the-fenced-are-left-after-the-building.patch supervisor::tests::l4_a_thread_fenced_in_its_build_at_a_stop_in_launching_is_left_behind
 t11-a-replaced-flushers-flushed-finishes.patch supervisor::tests::t11_the_last_flush_of_a_replaced_flusher_is_dropped

@@ -2099,6 +2099,35 @@ fn t3_the_last_leaving_member_to_exit_flushes_last_beside_a_cancelling_peer() {
 }
 
 #[test]
+fn t3_the_last_leaving_member_lost_in_a_graceful_stop_flushes_last() {
+  for crashed in [false, true] {
+    let mut supervisor = fenced_in_a_call(2, MemberKind::Task, 1);
+    supervisor.handle(secs(75), stop(Stopping::Graceful, None));
+    let (input, ended) = if crashed {
+      let crash = loss(member(1, 0), LossKind::Crashed, 0, "");
+      (Input::Fact(Fact::Crashed(member(1, 0))), crash)
+    } else {
+      let lost_state = panicked(member(1, 0), 1);
+      (lost(member(1, 0), TurnKind::Fresh, 1, None), lost_state)
+    };
+    assert_eq!(
+      supervisor.handle(secs(80), input),
+      [
+        reclaimed(&ended),
+        told_lost(ended, 0, secs(80)),
+        Action::Sweep(Unanswered::Stopped(Stopping::Graceful)),
+        Action::Flush { last: true },
+      ]
+    );
+    assert!(
+      supervisor
+        .handle(secs(81), Input::Fact(Fact::Crashed(member(0, 0))))
+        .is_empty()
+    );
+  }
+}
+
+#[test]
 fn t5_an_aborting_stop_signals_a_fenced_member_too() {
   let mut supervisor = fenced_in_a_call(2, MemberKind::Thread, 1);
   assert_eq!(
