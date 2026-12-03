@@ -503,7 +503,8 @@ impl Supervisor {
     }
   }
 
-  /// The system gave no thread: row S2b, or a report at the launch.
+  /// The system gave no thread: row S2b, or a report at the launch. Only a thread member is given
+  /// one (II.3.5): a task's matches no row, and is dropped.
   fn unspawned(
     &mut self,
     now: Moment,
@@ -511,6 +512,9 @@ impl Supervisor {
     reason: Utf8Bytes,
     actions: &mut Vec<Action>,
   ) {
+    if self.kind != MemberKind::Thread {
+      return;
+    }
     let Some(at) = self.building(member) else {
       return;
     };

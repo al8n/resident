@@ -466,7 +466,7 @@ fn l2_a_launch_whose_every_member_is_built_stands() {
 
 #[test]
 fn l3_a_launch_with_a_member_not_built_is_refused_naming_the_lowest() {
-  let (mut supervisor, _) = Supervisor::launch(&team(), width(3), MemberKind::Task, secs(0));
+  let (mut supervisor, _) = Supervisor::launch(&team(), width(3), MemberKind::Thread, secs(0));
   let busy = Ok(Unbuilt::Later(Utf8Bytes::from("busy")));
   assert_eq!(
     supervisor.handle(secs(1), unbuilt(member(2, 0), busy)),
@@ -622,7 +622,9 @@ fn s2_a_rebuild_that_answers_later_is_a_loss_in_no_stage() {
 
 #[test]
 fn s2b_no_thread_for_a_rebuild_is_a_loss_in_no_stage() {
-  let mut supervisor = rebuilding(1);
+  let mut supervisor = running(&team(), 1, MemberKind::Thread);
+  supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 1, None));
+  supervisor.handle(secs(5), fired(Timer::Rebuild(MemberIndex::new(0))));
   let no_thread = Input::Unspawned {
     member: member(0, 1),
     reason: Utf8Bytes::from("no thread"),
@@ -639,6 +641,21 @@ fn s2b_no_thread_for_a_rebuild_is_a_loss_in_no_stage() {
       rebuild_at(0, secs(7)),
     ]
   );
+}
+
+#[test]
+fn s2b_no_thread_is_a_thread_members_report_alone() {
+  let mut supervisor = running(&team().with_restart_limit(2), 1, MemberKind::Task);
+  supervisor.handle(secs(5), Input::Fact(Fact::Crashed(member(0, 0))));
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
+  supervisor.handle(secs(5), fired(Timer::Rebuild(MemberIndex::new(0))));
+  let no_thread = Input::Unspawned {
+    member: member(0, 1),
+    reason: Utf8Bytes::from("no thread"),
+  };
+  assert!(supervisor.handle(secs(6), no_thread).is_empty());
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
+  assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Building);
 }
 
 #[test]
