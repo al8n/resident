@@ -201,7 +201,7 @@ impl LossKind {
       Self::Unbuilt => "its rebuild answered `Later`",
       Self::Unspawned => "the system gave no thread for its rebuild",
       Self::Stalled => "it was silent past its stall timeout",
-      Self::Starved => "it was woken, and not run, past its stall timeout",
+      Self::Starved => "it was woken, and not run, when its stall timeout was reached",
       Self::Late => "its thread returned after it was taken out of service",
       Self::BuildTimedOut => "its rebuild ran past the build timeout",
     }

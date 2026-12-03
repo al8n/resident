@@ -194,6 +194,10 @@ fn defect() -> Action {
   Action::Tell(Event::Defect(Defect::new(FLUSHER_ENDED)))
 }
 
+fn spent() -> Action {
+  Action::Tell(Event::Defect(Defect::new(FLUSHERS_SPENT)))
+}
+
 const fn flusher(generation: u64, woken: bool, polls: u64) -> Input {
   Input::Sampled {
     members: Vec::new(),
@@ -1271,7 +1275,41 @@ fn f2_a_flusher_that_ends_after_the_last_flush_was_asked_ends_the_stop() {
 }
 
 #[test]
-fn f3_a_flusher_whose_generations_are_spent_is_not_replaced() {
+fn f1_a_flusher_that_ends_with_no_generation_left_stops_the_team() {
+  let mut supervisor = running(&team(), 2, MemberKind::Task);
+  supervisor.flusher.spawned = u64::MAX;
+  assert_eq!(
+    supervisor.handle(secs(5), Input::Fact(Fact::FlusherEnded(0))),
+    [
+      Action::SpawnFlusher,
+      Action::Flush { last: false },
+      defect()
+    ]
+  );
+  let aborted = Unanswered::Stopped(Stopping::Aborting);
+  assert_eq!(
+    supervisor.handle(secs(6), Input::Fact(Fact::FlusherEnded(u64::MAX))),
+    [
+      defect(),
+      spent(),
+      Action::Refuse(aborted.clone()),
+      Action::Close,
+      Action::Sweep(aborted),
+      Action::Signal(member(0, 0)),
+      Action::Signal(member(1, 0)),
+      stopped(member(0, 0), Stopping::Aborting),
+      Action::Cancel(member(0, 0)),
+      stopped(member(1, 0), Stopping::Aborting),
+      Action::Cancel(member(1, 0)),
+      Action::Disarm(Timer::Sample),
+      finish(0, 0),
+    ]
+  );
+  assert_eq!(supervisor.phase(), Phase::Stopped);
+}
+
+#[test]
+fn f3_a_flusher_that_stands_with_no_generation_left_stops_the_team() {
   let mut supervisor = running(&team(), 1, MemberKind::Task);
   supervisor.flusher.spawned = u64::MAX;
   supervisor.handle(secs(2), flusher(0, true, 4));
@@ -1280,19 +1318,20 @@ fn f3_a_flusher_whose_generations_are_spent_is_not_replaced() {
     [Action::SpawnFlusher, Action::Flush { last: false }]
   );
   supervisor.handle(secs(4), flusher(u64::MAX, true, 4));
-  assert!(
-    supervisor
-      .handle(secs(5), flusher(u64::MAX, true, 4))
-      .is_empty()
-  );
+  let aborted = Unanswered::Stopped(Stopping::Aborting);
   assert_eq!(
-    supervisor.handle(secs(6), Input::Fact(Fact::FlusherEnded(u64::MAX))),
-    [defect()]
-  );
-  assert!(
-    supervisor
-      .handle(secs(7), Input::Fact(Fact::FlusherEnded(u64::MAX)))
-      .is_empty()
+    supervisor.handle(secs(5), flusher(u64::MAX, true, 4)),
+    [
+      spent(),
+      Action::Refuse(aborted.clone()),
+      Action::Close,
+      Action::Sweep(aborted),
+      Action::Signal(member(0, 0)),
+      stopped(member(0, 0), Stopping::Aborting),
+      Action::Cancel(member(0, 0)),
+      Action::Disarm(Timer::Sample),
+      finish(0, 0),
+    ]
   );
 }
 
@@ -1505,6 +1544,36 @@ fn s9_a_member_woken_and_not_run_past_the_notice_is_told_starved() {
     supervisor.handle(secs(40), woken()),
     [Action::Tell(Event::Slow(stall))]
   );
+}
+
+#[test]
+fn s9_a_call_woken_on_every_count_is_told_at_its_notice() {
+  let team = team().with_stall_notice(Some(Duration::from_secs(3)));
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  let woken = |polls| sampled(vec![read(member(0, 0), CALL, run(true, false, polls), 1)]);
+  assert!(supervisor.handle(secs(10), woken(1)).is_empty());
+  assert!(supervisor.handle(secs(11), woken(2)).is_empty());
+  let turn = Stall::in_call(
+    member(0, 0),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+    1,
+  );
+  assert_eq!(
+    supervisor.handle(secs(12), woken(3)),
+    [Action::Tell(Event::Slow(turn))]
+  );
+  let call = Stall::in_call(
+    member(0, 0),
+    Duration::from_secs(3),
+    Duration::from_secs(4),
+    1,
+  );
+  assert_eq!(
+    supervisor.handle(secs(13), woken(4)),
+    [Action::Tell(Event::Slow(call))]
+  );
+  assert!(supervisor.handle(secs(14), woken(5)).is_empty());
 }
 
 #[test]
@@ -2627,7 +2696,7 @@ fn drawn_sample(member: Member, number: u64) -> Sample {
     member,
     heartbeat: heartbeats[(number % 7) as usize],
     run: runs[(number / 7 % 6) as usize],
-    parked: number / 42 % 2 == 0,
+    parked: (number / 42).is_multiple_of(2),
     turns: number / 84 % 2,
     in_hand: (number / 168 % 3) as usize,
   }
@@ -2645,7 +2714,7 @@ fn drawn(draw: Draw) -> Input {
     1 => Some(Limit::Unlimited),
     _ => Some(Limit::After(Duration::from_millis(number % 4_000))),
   };
-  let stopping = if number % 2 == 0 {
+  let stopping = if number.is_multiple_of(2) {
     Stopping::Graceful
   } else {
     Stopping::Aborting
@@ -2661,7 +2730,7 @@ fn drawn(draw: Draw) -> Input {
     },
     12..=13 => Input::Fact(Fact::Lost {
       member: named,
-      kind: if number % 2 == 0 {
+      kind: if number.is_multiple_of(2) {
         LossKind::Panicked
       } else {
         LossKind::Declared
@@ -2674,8 +2743,8 @@ fn drawn(draw: Draw) -> Input {
         TurnKind::Advance,
       ][(number % 5) as usize],
       left: (number % 4) as usize,
-      blamed: number % 3 == 0,
-      explains: (number % 7 == 0).then_some(other),
+      blamed: number.is_multiple_of(3),
+      explains: number.is_multiple_of(7).then_some(other),
       reason: text,
     }),
     14 => Input::Fact(Fact::Crashed(named)),
@@ -2695,7 +2764,11 @@ fn drawn(draw: Draw) -> Input {
       members: vec![drawn_sample(named, number), drawn_sample(other, number / 5)],
       flusher: Some((
         number % 3,
-        run(number % 2 == 0, number / 2 % 2 == 0, number / 4 % 3),
+        run(
+          number.is_multiple_of(2),
+          (number / 2).is_multiple_of(2),
+          number / 4 % 3,
+        ),
       )),
     },
     26 => Input::Fenced(named),
@@ -2708,13 +2781,17 @@ fn drawn(draw: Draw) -> Input {
     }),
     30 => Input::Stop {
       stopping,
-      limit: (number % 3 != 0).then(|| Duration::from_millis(number % 5_000)),
+      limit: (!number.is_multiple_of(3)).then(|| Duration::from_millis(number % 5_000)),
     },
     _ => Input::Changed(match number % 6 {
       0 => Change::RestartLimit(u32::try_from(number % 4).unwrap_or(0) + 1),
       1 => Change::Backoff(Duration::from_millis(number % 2_000)),
       2 => Change::MaxBackoff(Duration::from_millis(number % 9_000)),
-      3 => Change::StallNotice((number % 2 == 0).then(|| Duration::from_millis(number % 3_000))),
+      3 => Change::StallNotice(
+        number
+          .is_multiple_of(2)
+          .then(|| Duration::from_millis(number % 3_000)),
+      ),
       4 => Change::StallTimeout(limit(number / 6)),
       _ => Change::BuildTimeout(limit(number / 6)),
     }),
@@ -2733,7 +2810,7 @@ fn drive(kind: MemberKind, draws: &[Draw]) {
   let mut cells = Cells::default();
   cells.answer(&launched);
   let standing: [Draw; 2] = [(0, 0, 0, 1, 1), (0, 1, 0, 1, 1)];
-  let start: &[Draw] = if draws.first().is_some_and(|draw| draw.3 % 2 == 0) {
+  let start: &[Draw] = if draws.first().is_some_and(|draw| draw.3.is_multiple_of(2)) {
     &standing
   } else {
     &[]

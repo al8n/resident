@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index b738eee..a9405bf 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1397,7 +1397,7 @@ impl Supervisor {
+           actions.push(defect);
+         } else {
+           actions.push(defect);
+-          self.flushers_spent(now, actions);
++          self.flusher.generation = None;
+         }
+       }
+       // That end is read as `Flushed`.
