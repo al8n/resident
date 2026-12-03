@@ -1,6 +1,15 @@
-//! A member's identity: its place in its team, and which state of that place.
+//! A member's identity: its place in its team, and which state of that place; and its side of a
+//! turn's doors.
 
-use core::fmt;
+use core::{any::Any, cell::RefCell, fmt, mem, panic::AssertUnwindSafe};
+use std::panic::catch_unwind;
+
+use crate::{
+  AlreadySettled, Claim, Outcome,
+  claim::Claims,
+  ledger::{Input, Ledger},
+  work::Doors,
+};
 
 /// A member's place in its team: from 0 to the team's width, less one.
 ///
@@ -68,6 +77,75 @@ impl Member {
   #[allow(dead_code, reason = "used from part 1c")]
   pub(crate) const fn new(index: MemberIndex, generation: Generation) -> Self {
     Self { index, generation }
+  }
+}
+
+/// A member's side of a turn's doors: its ledger, its claims, and what a caller's `settle` or
+/// `is_withdrawn` panicked with at those doors.
+#[allow(dead_code, reason = "driven from part 1e")]
+pub(crate) struct MemberDoors<'t, G: Claim> {
+  ledger: &'t mut Ledger,
+  claims: &'t Claims<G>,
+  /// What a caller's `settle` or `is_withdrawn` panicked with, at these doors. It is the
+  /// member's own, and shared with nobody: `is_withdrawn` has `&self`.
+  caught: RefCell<Vec<Box<dyn Any + Send>>>,
+}
+
+#[allow(dead_code, reason = "driven from part 1e")]
+impl<'t, G: Claim> MemberDoors<'t, G> {
+  /// The doors of one turn of `ledger`'s, over `claims`.
+  pub(crate) fn new(ledger: &'t mut Ledger, claims: &'t Claims<G>) -> Self {
+    Self {
+      ledger,
+      claims,
+      caught: RefCell::new(Vec::new()),
+    }
+  }
+
+  /// Takes out what a caller's code panicked with at these doors, for whoever tells the observer.
+  pub(crate) fn caught(&mut self) -> Vec<Box<dyn Any + Send>> {
+    mem::take(self.caught.get_mut())
+  }
+}
+
+impl<O, G: Claim> Doors<O, G::Answer> for MemberDoors<'_, G> {
+  fn is_answered(&self, at: usize) -> bool {
+    !self.claims.holds(at)
+  }
+
+  /// A caller's `is_withdrawn` that panics reads `false`, and its payload is kept: no code of a
+  /// claim's unwinds a body.
+  fn is_withdrawn(&self, at: usize) -> bool {
+    let mut settled = Vec::new();
+    let read = catch_unwind(AssertUnwindSafe(|| {
+      self.claims.read(at, &mut settled, G::is_withdrawn)
+    }));
+    let mut caught = self.caught.borrow_mut();
+    caught.append(&mut settled);
+    match read {
+      Ok(withdrawn) => withdrawn.unwrap_or(false),
+      Err(panic) => {
+        caught.push(panic);
+        false
+      }
+    }
+  }
+
+  /// ONE take: looking first and taking afterwards would leave room for the supervisor to settle
+  /// the claim in between, and both would then say that they settled it.
+  fn answer(&mut self, at: usize, answer: G::Answer) -> Result<(), AlreadySettled<G::Answer>> {
+    let Some(claim) = self.claims.take(at) else {
+      return Err(AlreadySettled::new(answer));
+    };
+    if let Err(panic) = claim.settle(Outcome::Answered(answer)) {
+      self.caught.get_mut().push(panic);
+    }
+    let recorded = self.ledger.handle(Input::Answered(at));
+    debug_assert!(
+      recorded.is_empty(),
+      "an answer is recorded, and calls for nothing"
+    );
+    Ok(())
   }
 }
 
