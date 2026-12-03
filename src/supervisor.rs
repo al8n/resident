@@ -235,6 +235,8 @@ struct Flusher {
   generation: Option<u64>,
   /// How many were spawned: the next one's generation.
   spawned: u64,
+  /// Whether the last generation, `u64::MAX`, was spawned: no flusher is spawned after it.
+  spent: bool,
   /// Its count of polls, as last sampled.
   polls: Option<u64>,
   /// When a sample first read that count woken, and outside a poll.
@@ -815,8 +817,10 @@ impl Supervisor {
       watching.told_in_poll = false;
     }
     let open = run.in_poll && sample.heartbeat.door;
-    watching.open_in_poll = since(watching.open_in_poll, open, same, now).0;
-    watching.parked = since(watching.parked, parked, same, now).0;
+    let (open_in_poll, open_anew) = since(watching.open_in_poll, open, same, now);
+    watching.open_in_poll = open_in_poll;
+    let (parked_since, parked_anew) = since(watching.parked, parked, same, now);
+    watching.parked = parked_since;
     watching.run = Some(run);
     if watching.turns != Some(sample.turns) {
       watching.turns = Some(sample.turns);
@@ -860,23 +864,40 @@ impl Supervisor {
       }
     }
 
-    // Row S9d: what this generation's waits had parked is passed on, once for a count of polls.
-    if watching.passed_on != Some(run.polls) {
-      let a_period =
-        |first: Option<Moment>| first.is_some_and(|first| now.saturating_since(first) >= period);
-      let standing = if a_period(watching.woken) {
-        Some(Standing::Woken)
-      } else if a_period(watching.open_in_poll) {
-        Some(Standing::InPoll)
-      } else if a_period(watching.parked) {
-        Some(Standing::Parked)
-      } else {
-        None
-      };
-      if let Some(standing) = standing {
-        watching.passed_on = Some(run.polls);
-        actions.push(Action::PassOn { member, standing });
+    // Row S9d: what this generation's waits had parked is passed on, where two samples a whole
+    // period apart read the same: a sample before this one read it too, and inside one poll, one
+    // heartbeat as well. Once for a count of polls; but `Woken`, which alone hands off streams, may
+    // follow a pass of another standing on that count.
+    let a_period = |first: Option<Moment>, before: bool| {
+      before && first.is_some_and(|first| now.saturating_since(first) >= period)
+    };
+    let standing = if a_period(watching.woken, !woken_anew) {
+      Some(Standing::Woken)
+    } else if a_period(
+      watching.open_in_poll.map(|first| first.max(seen.at)),
+      !open_anew && seen_before,
+    ) {
+      Some(Standing::InPoll)
+    } else if a_period(watching.parked, !parked_anew) {
+      Some(Standing::Parked)
+    } else {
+      None
+    };
+    let passed = watching
+      .passed_on
+      .filter(|&(polls, _)| polls == run.polls)
+      .map(|(_, standing)| standing);
+    if let Some(standing) = standing
+      && match passed {
+        None => true,
+        Some(Standing::Woken) => false,
+        Some(Standing::InPoll | Standing::Parked | Standing::Running) => {
+          standing == Standing::Woken
+        }
       }
+    {
+      watching.passed_on = Some((run.polls, standing));
+      actions.push(Action::PassOn { member, standing });
     }
     self.members[at].watch = watching;
     self.members[at].in_hand = in_hand;
@@ -1093,9 +1114,9 @@ impl Supervisor {
   }
 
   /// The end of a generation that a fence took out: rows S11, S13 and S13b, which an end fact of
-  /// another kind reaches too. The loss the fence proved is counted once, in `Running` alone; row
-  /// S5a, where the fact explains a loss; the loss is told where the fence did not tell it; then
-  /// row S7.
+  /// another kind reaches too. The loss the fence proved is counted once, in `Running` alone, and
+  /// not where the fact explains another loss (rule r3); row S5a, where it does; the loss is told
+  /// where the fence did not tell it; then row S7.
   fn fenced_end(
     &mut self,
     now: Moment,
@@ -1111,7 +1132,7 @@ impl Supervisor {
     self.members[at].done = true;
     let running = self.phase == Phase::Running;
     let forgiven = self.members[at].losses.is_forgiven(member.generation());
-    let counted = running && !forgiven;
+    let counted = running && explains.is_none() && !forgiven;
     if counted {
       self.members[at].losses.add(judged.stage);
     }
@@ -1351,7 +1372,8 @@ impl Supervisor {
     }
   }
 
-  /// Rows F1 and F2: the flusher ended, and stated no end.
+  /// Rows F1 and F2: the flusher ended, and stated no end. Where every generation is spent, it is
+  /// not replaced, and no flusher runs from then on.
   fn flusher_ended(&mut self, generation: u64, actions: &mut Vec<Action>) {
     if self.flusher.generation != Some(generation) {
       return;
@@ -1359,8 +1381,11 @@ impl Supervisor {
     let defect = Action::Tell(Event::Defect(Defect::new(FLUSHER_ENDED)));
     match self.phase {
       Phase::Running | Phase::Graceful | Phase::Dead if !self.last_flush => {
-        self.spawn_flusher(actions);
-        actions.push(Action::Flush { last: false });
+        if self.spawn_flusher(actions) {
+          actions.push(Action::Flush { last: false });
+        } else {
+          self.flusher.generation = None;
+        }
         actions.push(defect);
       }
       // That end is read as `Flushed`.
@@ -1373,7 +1398,7 @@ impl Supervisor {
   }
 
   /// Row F3: a flusher that stands woken and not run, on one count of its polls, for a whole
-  /// sample period is replaced.
+  /// sample period is replaced; where every generation is spent, it is kept.
   fn flusher_sampled(&mut self, now: Moment, generation: u64, run: Run, actions: &mut Vec<Action>) {
     if self.flusher.generation != Some(generation)
       || !matches!(self.phase, Phase::Running | Phase::Graceful | Phase::Dead)
@@ -1391,10 +1416,11 @@ impl Supervisor {
     match self.flusher.woken {
       None => self.flusher.woken = Some(now),
       Some(since) if now.saturating_since(since) >= self.numbers.sample_period => {
-        self.spawn_flusher(actions);
-        actions.push(Action::Flush {
-          last: self.last_flush,
-        });
+        if self.spawn_flusher(actions) {
+          actions.push(Action::Flush {
+            last: self.last_flush,
+          });
+        }
       }
       Some(_) => {}
     }
@@ -1568,13 +1594,22 @@ impl Supervisor {
     self.phase = Phase::Stopped;
   }
 
-  /// Starts the team's flusher, one generation on.
-  fn spawn_flusher(&mut self, actions: &mut Vec<Action>) {
-    self.flusher.generation = Some(self.flusher.spawned);
-    self.flusher.spawned = self.flusher.spawned.saturating_add(1);
+  /// Starts the team's flusher, one generation on, and answers whether it did. Where every
+  /// generation is spent, none is started: a generation is never named twice.
+  fn spawn_flusher(&mut self, actions: &mut Vec<Action>) -> bool {
+    if self.flusher.spent {
+      return false;
+    }
+    let generation = self.flusher.spawned;
+    match generation.checked_add(1) {
+      Some(next) => self.flusher.spawned = next,
+      None => self.flusher.spent = true,
+    }
+    self.flusher.generation = Some(generation);
     self.flusher.polls = None;
     self.flusher.woken = None;
     actions.push(Action::SpawnFlusher);
+    true
   }
 
   /// Closes every cell of the generation at `at`, which leaves `Building`, `Serving` or
@@ -1660,13 +1695,14 @@ struct Watching {
   woken: Option<Moment>,
   /// When a sample first read it inside a poll.
   in_poll: Option<Moment>,
-  /// When a sample first read it inside a poll with a door open: both at once.
+  /// When a sample first read it inside a poll with a door open: both at once. A door opened anew
+  /// publishes a new heartbeat, so the period is read within one heartbeat as well.
   open_in_poll: Option<Moment>,
   /// When a sample first read it parked, under `Working` with the door bit set, and with a door's
   /// wait parked in a cell.
   parked: Option<Moment>,
-  /// The count of polls that `PassOn` was answered for.
-  passed_on: Option<u64>,
+  /// The count of polls that `PassOn` was last answered for, with its standing.
+  passed_on: Option<(u64, Standing)>,
   /// The count of turns last sampled.
   turns: Option<u64>,
   /// How long its turn has worked since that count moved: a sample period for each sample that

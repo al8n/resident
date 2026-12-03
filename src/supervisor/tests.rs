@@ -1271,6 +1271,32 @@ fn f2_a_flusher_that_ends_after_the_last_flush_was_asked_ends_the_stop() {
 }
 
 #[test]
+fn f3_a_flusher_whose_generations_are_spent_is_not_replaced() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  supervisor.flusher.spawned = u64::MAX;
+  supervisor.handle(secs(2), flusher(0, true, 4));
+  assert_eq!(
+    supervisor.handle(secs(3), flusher(0, true, 4)),
+    [Action::SpawnFlusher, Action::Flush { last: false }]
+  );
+  supervisor.handle(secs(4), flusher(u64::MAX, true, 4));
+  assert!(
+    supervisor
+      .handle(secs(5), flusher(u64::MAX, true, 4))
+      .is_empty()
+  );
+  assert_eq!(
+    supervisor.handle(secs(6), Input::Fact(Fact::FlusherEnded(u64::MAX))),
+    [defect()]
+  );
+  assert!(
+    supervisor
+      .handle(secs(7), Input::Fact(Fact::FlusherEnded(u64::MAX)))
+      .is_empty()
+  );
+}
+
+#[test]
 fn f3_a_flusher_woken_and_not_run_for_a_sample_period_is_replaced() {
   let mut supervisor = running(&team(), 1, MemberKind::Task);
   assert!(supervisor.handle(secs(2), flusher(0, true, 4)).is_empty());
@@ -1664,7 +1690,7 @@ fn s11_a_lost_read_as_the_end_still_explains_the_loss_it_names() {
     supervisor.handle(secs(71), suspect),
     [rebuild_at(0, secs(71))]
   );
-  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 0);
   assert_eq!(supervisor.consecutive_losses(MemberIndex::new(1)), 0);
 }
 
@@ -2243,6 +2269,103 @@ fn s9b_an_idle_wait_never_tells_slow() {
   };
   let waiting = sampled(vec![read(member(0, 0), idle, run(false, false, 9), 0)]);
   assert!(supervisor.handle(secs(14), waiting).is_empty());
+}
+
+#[test]
+fn s13_an_end_that_explains_a_loss_is_not_counted() {
+  let mut supervisor = running(&quiet().with_restart_limit(2), 2, MemberKind::Thread);
+  supervisor.handle(secs(5), lost(member(1, 0), TurnKind::Fresh, 1, None));
+  rebuilt(&mut supervisor, 1, secs(5));
+  supervisor.handle(secs(6), lost(member(0, 0), TurnKind::Fresh, 1, None));
+  let fenced = rebuilt(&mut supervisor, 0, secs(6));
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
+  supervisor.handle(secs(10), calling(fenced, 1));
+  supervisor.handle(secs(70), calling(fenced, 1));
+  supervisor.handle(secs(70), Input::Fenced(fenced));
+  assert_eq!(
+    supervisor.state(MemberIndex::new(0)),
+    MemberState::OutOfService
+  );
+  let suspect = lost(fenced, TurnKind::Suspect, 1, Some(member(1, 0)));
+  assert_eq!(
+    supervisor.handle(secs(80), suspect),
+    [
+      told_lost(loss(fenced, LossKind::Late, 0, ""), 1, secs(80)),
+      rebuild_at(0, secs(80)),
+    ]
+  );
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(1)), 0);
+}
+
+#[test]
+fn s9d_a_member_woken_after_a_parked_pass_is_passed_on_once_more() {
+  let mut supervisor = running(&quiet(), 1, MemberKind::Task);
+  let open = working(true, true, Some(Stage::Work));
+  let beside = |woken| {
+    sampled(vec![Sample {
+      parked: true,
+      ..read(member(0, 0), open, run(woken, false, 3), 1)
+    }])
+  };
+  let passed = |standing| Action::PassOn {
+    member: member(0, 0),
+    standing,
+  };
+  assert!(supervisor.handle(secs(10), beside(false)).is_empty());
+  assert_eq!(
+    supervisor.handle(secs(11), beside(false)),
+    [passed(Standing::Parked)]
+  );
+  assert!(supervisor.handle(secs(12), beside(true)).is_empty());
+  assert_eq!(
+    supervisor.handle(secs(13), beside(true)),
+    [passed(Standing::Woken)]
+  );
+  assert!(supervisor.handle(secs(14), beside(true)).is_empty());
+}
+
+#[test]
+fn s9d_a_poll_counts_its_period_within_one_heartbeat() {
+  let mut supervisor = running(&quiet(), 1, MemberKind::Task);
+  let requesting = Reading {
+    activity: Activity::Requesting,
+    stage: Some(Stage::Work),
+    call: true,
+    door: true,
+    count: 7,
+  };
+  let polling = |heartbeat| sampled(vec![read(member(0, 0), heartbeat, run(false, true, 7), 1)]);
+  let half = Duration::from_millis(500);
+  assert!(supervisor.handle(secs(10), polling(EMITTING)).is_empty());
+  assert!(
+    supervisor
+      .handle(later(secs(10), half), polling(requesting))
+      .is_empty()
+  );
+  assert!(supervisor.handle(secs(11), polling(requesting)).is_empty());
+  assert_eq!(
+    supervisor.handle(later(secs(11), half), polling(requesting)),
+    [Action::PassOn {
+      member: member(0, 0),
+      standing: Standing::InPoll
+    }]
+  );
+}
+
+#[test]
+fn s9d_a_zero_period_passes_on_at_the_second_matching_reading() {
+  let team = quiet().with_sample_period(Duration::ZERO);
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  let woken = || sampled(vec![read(member(0, 0), EMITTING, run(true, false, 4), 1)]);
+  assert!(supervisor.handle(secs(10), woken()).is_empty());
+  assert_eq!(
+    supervisor.handle(later(secs(10), Duration::from_millis(1)), woken()),
+    [Action::PassOn {
+      member: member(0, 0),
+      standing: Standing::Woken
+    }]
+  );
 }
 
 #[test]

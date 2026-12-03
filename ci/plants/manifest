@@ -60,6 +60,10 @@ s9c-one-sample-fences.patch supervisor::tests::s9c_one_sample_never_fences_even_
 s9d-a-poll-counts-its-period-before-its-door-opened.patch supervisor::tests::s9d_a_poll_counts_its_period_from_when_its_door_opened
 s9b-an-idle-wait-tells-slow.patch supervisor::tests::s9b_an_idle_wait_never_tells_slow
 s12-a-woken-call-reports-its-whole-silence-starved.patch supervisor::tests::s12_a_call_woken_and_not_run_reports_the_time_it_was_woken
+s13-an-explaining-end-is-counted.patch supervisor::tests::s13_an_end_that_explains_a_loss_is_not_counted
+s9d-a-woken-pass-is-refused-after-a-parked-one.patch supervisor::tests::s9d_a_member_woken_after_a_parked_pass_is_passed_on_once_more
+s9d-a-poll-counts-its-period-across-heartbeats.patch supervisor::tests::s9d_a_poll_counts_its_period_within_one_heartbeat
+s9d-one-reading-passes-on.patch supervisor::tests::s9d_a_zero_period_passes_on_at_the_second_matching_reading
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom

@@ -15,7 +15,9 @@ pub(crate) struct Reading {
   pub(crate) stage: Option<Stage>,
   /// Whether a call into the body is running.
   pub(crate) call: bool,
-  /// Whether a door is open.
+  /// Whether a door is open. A door opened anew must publish a new reading, so that a sample never
+  /// reads two doors' stretches inside one poll as one (row S9d); that is the heartbeat writer's
+  /// contract, in a later part.
   pub(crate) door: bool,
   /// Its count of progress.
   pub(crate) count: u64,
