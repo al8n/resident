@@ -1603,6 +1603,34 @@ fn s9_a_call_woken_on_every_count_is_told_at_its_notice() {
 }
 
 #[test]
+fn s9_a_polls_silence_is_read_within_one_heartbeat() {
+  let team = team().with_stall_notice(Some(Duration::from_secs(10)));
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  let polling = |heartbeat| sampled(vec![read(member(0, 0), heartbeat, run(false, true, 7), 1)]);
+  let progress = |count| polling(Reading { count, ..CALL });
+  assert!(supervisor.handle(secs(10), progress(1)).is_empty());
+  assert!(supervisor.handle(secs(19), progress(2)).is_empty());
+  assert!(supervisor.handle(secs(20), polling(EMITTING)).is_empty());
+  assert_eq!(
+    supervisor.handle(secs(21), polling(EMITTING)),
+    [Action::PassOn {
+      member: member(0, 0),
+      standing: Standing::InPoll
+    }]
+  );
+  let stall = Stall::in_poll(
+    member(0, 0),
+    Duration::from_secs(10),
+    Duration::from_secs(2),
+    1,
+  );
+  assert_eq!(
+    supervisor.handle(secs(30), polling(EMITTING)),
+    [Action::Tell(Event::Slow(stall))]
+  );
+}
+
+#[test]
 fn s9b_a_turn_that_works_past_the_notice_is_told_once() {
   let team = team().with_stall_notice(Some(Duration::from_secs(3)));
   let mut supervisor = running(&team, 1, MemberKind::Task);

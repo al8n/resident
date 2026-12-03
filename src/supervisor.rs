@@ -805,6 +805,7 @@ impl Supervisor {
       Some(seen) if seen_before => seen,
       _ => {
         watching.told_call = false;
+        watching.told_in_poll = false;
         Seen {
           generation: member.generation(),
           heartbeat: sample.heartbeat,
@@ -849,7 +850,9 @@ impl Supervisor {
     let stood = if working {
       None
     } else {
-      watching.in_poll.map(|first| now.saturating_since(first))
+      watching
+        .in_poll
+        .map(|first| now.saturating_since(first.max(seen.at)))
     };
     let in_hand = sample.in_hand;
 
