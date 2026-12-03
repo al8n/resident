@@ -1770,7 +1770,16 @@ fn s9_a_call_woken_once_is_not_yet_starved() {
   let mut supervisor = running(&team, 1, MemberKind::Task);
   let call = |woken, in_poll| sampled(vec![read(member(0, 0), CALL, run(woken, in_poll, 4), 1)]);
   supervisor.handle(secs(10), call(false, true));
-  assert!(supervisor.handle(secs(11), call(true, false)).is_empty());
+  let silent = Stall::in_call(
+    member(0, 0),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    1,
+  );
+  assert_eq!(
+    supervisor.handle(secs(11), call(true, false)),
+    [Action::Tell(Event::Slow(silent))]
+  );
   let starved = Stall::starved(
     member(0, 0),
     Duration::from_secs(1),
@@ -1786,6 +1795,25 @@ fn s9_a_call_woken_once_is_not_yet_starved() {
         standing: Standing::Woken
       },
     ]
+  );
+}
+
+#[test]
+fn s9_one_sample_never_proves_a_calls_silence() {
+  let team = team().with_stall_notice(Some(Duration::ZERO));
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  let reading = |heartbeat| sampled(vec![read(member(0, 0), heartbeat, IN_CALL, 1)]);
+  supervisor.handle(secs(10), reading(Reading { count: 1, ..CALL }));
+  assert!(supervisor.handle(secs(11), reading(CALL)).is_empty());
+  let silent = Stall::in_call(
+    member(0, 0),
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    1,
+  );
+  assert_eq!(
+    supervisor.handle(secs(12), reading(CALL)),
+    [Action::Tell(Event::Slow(silent))]
   );
 }
 
