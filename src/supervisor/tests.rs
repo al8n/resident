@@ -1,4 +1,159 @@
+use core::num::NonZeroUsize;
+
 use super::*;
+use crate::{DEFAULT_BACKOFF, DEFAULT_MAX_BACKOFF, Override, Width, ledger::TurnKind};
+
+const LABEL: &str = "decode";
+
+const fn secs(seconds: u64) -> Moment {
+  Moment::from_nanos(seconds * 1_000_000_000)
+}
+
+const fn member(index: u32, generation: u64) -> Member {
+  Member::new(MemberIndex::new(index), Generation::new(generation))
+}
+
+/// A team with a stall timeout of a minute, no build timeout, and the other defaults.
+fn team() -> TeamOptions {
+  TeamOptions::new(
+    LABEL,
+    Width::Fixed(NonZeroUsize::MIN),
+    Limit::After(Duration::from_secs(60)),
+    Limit::Unlimited,
+  )
+}
+
+fn width(members: usize) -> NonZeroUsize {
+  NonZeroUsize::new(members).expect("a team has a member")
+}
+
+/// A team of `members`, launched at 0 s, every member built at 1 s: it runs.
+fn running(team: &TeamOptions, members: usize, kind: MemberKind) -> Supervisor {
+  let (mut supervisor, _) = Supervisor::launch(team, width(members), kind, secs(0));
+  for index in 0..members {
+    supervisor.handle(secs(1), built(member(index as u32, 0)));
+  }
+  assert_eq!(supervisor.phase(), Phase::Running);
+  supervisor
+}
+
+/// The same team, whose member 0 lost its first state at 5 s, and whose rebuild began then.
+fn rebuilding(members: usize) -> Supervisor {
+  let mut supervisor = running(&team(), members, MemberKind::Task);
+  supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 1, None));
+  supervisor.handle(secs(5), fired(Timer::Rebuild(MemberIndex::new(0))));
+  assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Building);
+  supervisor
+}
+
+/// Builds the next generation of the member at `index`: its backoff ends at `now`, and the build
+/// stands. It answers that generation.
+fn rebuilt(supervisor: &mut Supervisor, index: u32, now: Moment) -> Member {
+  supervisor.handle(now, fired(Timer::Rebuild(MemberIndex::new(index))));
+  let next = member(index, supervisor.generation(MemberIndex::new(index)).get());
+  supervisor.handle(now, built(next));
+  assert_eq!(
+    supervisor.state(MemberIndex::new(index)),
+    MemberState::Serving
+  );
+  next
+}
+
+const fn built(member: Member) -> Input {
+  Input::Fact(Fact::Built(member))
+}
+
+const fn fired(timer: Timer) -> Input {
+  Input::Fired(timer)
+}
+
+/// A turn of `member`'s lost by a panic, with `left` claims in hand.
+fn lost(member: Member, turn: TurnKind, left: usize, explains: Option<Member>) -> Input {
+  Input::Fact(Fact::Lost {
+    member,
+    kind: LossKind::Panicked,
+    turn,
+    left,
+    blamed: false,
+    explains,
+    reason: Utf8Bytes::from("oops"),
+  })
+}
+
+fn unbuilt(member: Member, unbuilt: Result<Unbuilt<Utf8Bytes>, Utf8Bytes>) -> Input {
+  Input::Fact(Fact::Unbuilt(member, unbuilt))
+}
+
+fn loss(member: Member, kind: LossKind, in_hand: usize, reason: &str) -> Loss {
+  Loss::new(
+    Utf8Bytes::from(LABEL),
+    member,
+    kind,
+    in_hand,
+    Utf8Bytes::from(reason),
+  )
+}
+
+/// The loss that `lost` makes.
+fn panicked(member: Member, in_hand: usize) -> Loss {
+  loss(member, LossKind::Panicked, in_hand, "oops")
+}
+
+fn reclaimed(loss: &Loss) -> Action {
+  Action::Reclaim {
+    member: loss.member(),
+    outcome: Some(Unanswered::Displaced(Displacement::Lost(loss.clone()))),
+  }
+}
+
+const fn never_enlisted(member: Member) -> Action {
+  Action::Reclaim {
+    member,
+    outcome: None,
+  }
+}
+
+fn told_lost(loss: Loss, count: u32, at: Moment) -> Action {
+  Action::Tell(Event::Lost(LossReport::new(loss, count, at)))
+}
+
+const fn retired(member: Member, cause: RetirementCause) -> Retirement {
+  Retirement::new(member, cause)
+}
+
+fn told_retired(retirement: &Retirement) -> Action {
+  Action::Tell(Event::Retired(retirement.clone()))
+}
+
+/// Row D1's four actions, for a team that died with `death`.
+fn died(death: &Death) -> [Action; 4] {
+  let stranded = Unanswered::Stranded(death.clone());
+  [
+    Action::Refuse(stranded.clone()),
+    Action::Close,
+    Action::Sweep(stranded),
+    Action::Tell(Event::Died(death.clone())),
+  ]
+}
+
+const fn rebuild_at(index: u32, at: Moment) -> Action {
+  Action::Arm(Timer::Rebuild(MemberIndex::new(index)), at)
+}
+
+const fn sample(member: Member, in_hand: usize) -> Sample {
+  Sample {
+    member,
+    heartbeat: Reading::BUILD,
+    run: Run {
+      woken: false,
+      in_poll: false,
+      polls: 0,
+    },
+    parked: false,
+    turns: 0,
+    in_hand,
+  }
+}
 
 const fn generation(number: u64) -> Generation {
   Generation::new(number)
@@ -79,5 +234,525 @@ fn the_delay_saturates() {
   assert_eq!(
     delay(u32::MAX, Duration::from_secs(1), Duration::from_secs(60)),
     Duration::from_secs(60)
+  );
+}
+
+#[test]
+fn l1_the_launch_tells_watched_first_then_spawns_each_member() {
+  let team = team().with_build_timeout(Override::Document, Limit::After(Duration::from_secs(120)));
+  let (supervisor, actions) = Supervisor::launch(&team, width(2), MemberKind::Thread, secs(0));
+  assert_eq!(
+    actions,
+    [
+      Action::Tell(Event::Watched(Watch::new(
+        team.stall_timeout().effective(),
+        team.build_timeout().effective()
+      ))),
+      Action::Spawn(member(0, 0)),
+      Action::Arm(Timer::BuildTimeout(member(0, 0)), secs(120)),
+      Action::Spawn(member(1, 0)),
+      Action::Arm(Timer::BuildTimeout(member(1, 0)), secs(120)),
+      Action::Arm(Timer::Sample, secs(1)),
+    ]
+  );
+  assert_eq!(supervisor.phase(), Phase::Launching);
+  assert_eq!(supervisor.state(MemberIndex::new(1)), MemberState::Building);
+}
+
+#[test]
+fn l2_a_launch_whose_every_member_is_built_stands() {
+  let (mut supervisor, _) = Supervisor::launch(&team(), width(2), MemberKind::Task, secs(0));
+  assert!(supervisor.handle(secs(1), built(member(0, 0))).is_empty());
+  assert_eq!(
+    supervisor.handle(secs(2), built(member(1, 0))),
+    [
+      Action::Enlist(member(0, 0)),
+      Action::Enlist(member(1, 0)),
+      Action::SpawnFlusher,
+      Action::Tell(Event::Built(Built::new(
+        member(0, 0),
+        Duration::from_secs(1)
+      ))),
+      Action::Tell(Event::Built(Built::new(
+        member(1, 0),
+        Duration::from_secs(2)
+      ))),
+      Action::Staff,
+    ]
+  );
+  assert_eq!(supervisor.phase(), Phase::Running);
+  assert_eq!(supervisor.state(MemberIndex::new(1)), MemberState::Serving);
+}
+
+#[test]
+fn l3_a_launch_with_a_member_not_built_is_refused_naming_the_lowest() {
+  let (mut supervisor, _) = Supervisor::launch(&team(), width(3), MemberKind::Task, secs(0));
+  let busy = Ok(Unbuilt::Later(Utf8Bytes::from("busy")));
+  assert_eq!(
+    supervisor.handle(secs(1), unbuilt(member(2, 0), busy)),
+    [never_enlisted(member(2, 0))]
+  );
+  let no_thread = Input::Unspawned {
+    member: member(1, 0),
+    reason: Utf8Bytes::from("no thread"),
+  };
+  assert_eq!(
+    supervisor.handle(secs(1), no_thread),
+    [never_enlisted(member(1, 0))]
+  );
+  assert_eq!(
+    supervisor.handle(secs(2), built(member(0, 0))),
+    [
+      never_enlisted(member(0, 0)),
+      Action::Signal(member(0, 0)),
+      Action::Unstaff(MemberIndex::new(1)),
+      Action::Disarm(Timer::Sample),
+      Action::Finish {
+        finished: 0,
+        detached: 0
+      },
+    ]
+  );
+  assert_eq!(supervisor.phase(), Phase::Stopped);
+  assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Exited);
+}
+
+#[test]
+fn l4_a_stop_in_launching_signals_every_member_and_finishes() {
+  let (mut supervisor, _) = Supervisor::launch(&team(), width(2), MemberKind::Task, secs(0));
+  assert!(supervisor.handle(secs(1), built(member(0, 0))).is_empty());
+  let stop = Input::Stop {
+    stopping: Stopping::Graceful,
+    limit: None,
+  };
+  assert_eq!(
+    supervisor.handle(secs(2), stop),
+    [
+      never_enlisted(member(0, 0)),
+      Action::Signal(member(0, 0)),
+      never_enlisted(member(1, 0)),
+      Action::Signal(member(1, 0)),
+      Action::Cancel(member(1, 0)),
+      Action::Disarm(Timer::Sample),
+      Action::Finish {
+        finished: 0,
+        detached: 0
+      },
+    ]
+  );
+  assert_eq!(supervisor.phase(), Phase::Stopped);
+}
+
+#[test]
+fn s0_a_fact_of_a_generation_that_is_done_with_is_dropped() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 1, None));
+  assert!(
+    supervisor
+      .handle(secs(5), Input::Fact(Fact::Crashed(member(0, 0))))
+      .is_empty()
+  );
+  assert!(supervisor.handle(secs(5), built(member(0, 7))).is_empty());
+  assert!(
+    supervisor
+      .handle(secs(5), fired(Timer::BuildTimeout(member(0, 0))))
+      .is_empty()
+  );
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
+}
+
+#[test]
+fn s1_a_rebuild_that_stands_is_enlisted_and_its_limit_disarmed() {
+  let team = team().with_build_timeout(Override::Document, Limit::After(Duration::from_secs(120)));
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 1, None));
+  supervisor.handle(secs(5), fired(Timer::Rebuild(MemberIndex::new(0))));
+  assert_eq!(
+    supervisor.handle(secs(8), built(member(0, 1))),
+    [
+      Action::Disarm(Timer::BuildTimeout(member(0, 1))),
+      Action::Enlist(member(0, 1)),
+      Action::Tell(Event::Built(Built::new(
+        member(0, 1),
+        Duration::from_secs(3)
+      ))),
+    ]
+  );
+  assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Serving);
+}
+
+#[test]
+fn s2_a_rebuild_that_answers_later_is_a_loss_in_no_stage() {
+  let mut supervisor = rebuilding(1);
+  let busy = Ok(Unbuilt::Later(Utf8Bytes::from("busy")));
+  assert_eq!(
+    supervisor.handle(secs(6), unbuilt(member(0, 1), busy)),
+    [
+      never_enlisted(member(0, 1)),
+      told_lost(loss(member(0, 1), LossKind::Unbuilt, 0, "busy"), 2, secs(6)),
+      rebuild_at(0, secs(7)),
+    ]
+  );
+}
+
+#[test]
+fn s2b_no_thread_for_a_rebuild_is_a_loss_in_no_stage() {
+  let mut supervisor = rebuilding(1);
+  let no_thread = Input::Unspawned {
+    member: member(0, 1),
+    reason: Utf8Bytes::from("no thread"),
+  };
+  assert_eq!(
+    supervisor.handle(secs(6), no_thread),
+    [
+      never_enlisted(member(0, 1)),
+      told_lost(
+        loss(member(0, 1), LossKind::Unspawned, 0, "no thread"),
+        2,
+        secs(6)
+      ),
+      rebuild_at(0, secs(7)),
+    ]
+  );
+}
+
+#[test]
+fn s2c_a_rebuild_that_dies_is_a_loss_in_no_stage() {
+  let mut supervisor = rebuilding(1);
+  assert_eq!(
+    supervisor.handle(secs(6), Input::Fact(Fact::Crashed(member(0, 1)))),
+    [
+      never_enlisted(member(0, 1)),
+      told_lost(loss(member(0, 1), LossKind::Crashed, 0, ""), 2, secs(6)),
+      rebuild_at(0, secs(7)),
+    ]
+  );
+}
+
+#[test]
+fn s3_a_rebuild_that_answers_never_retires_its_member() {
+  let mut supervisor = rebuilding(2);
+  let never = Ok(Unbuilt::Never(Utf8Bytes::from("no licence")));
+  let retirement = retired(
+    member(0, 1),
+    RetirementCause::Never(Utf8Bytes::from("no licence")),
+  );
+  assert_eq!(
+    supervisor.handle(secs(6), unbuilt(member(0, 1), never)),
+    [never_enlisted(member(0, 1)), told_retired(&retirement)]
+  );
+  assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Retired);
+}
+
+#[test]
+fn s4_a_rebuild_that_panics_retires_its_member() {
+  let mut supervisor = rebuilding(2);
+  let retirement = retired(
+    member(0, 1),
+    RetirementCause::Panicked(Utf8Bytes::from("boom")),
+  );
+  assert_eq!(
+    supervisor.handle(secs(6), unbuilt(member(0, 1), Err(Utf8Bytes::from("boom")))),
+    [never_enlisted(member(0, 1)), told_retired(&retirement)]
+  );
+}
+
+#[test]
+fn s5_a_lost_state_is_reclaimed_counted_and_told() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  let loss = panicked(member(0, 0), 3);
+  assert_eq!(
+    supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 3, None)),
+    [
+      reclaimed(&loss),
+      told_lost(loss, 1, secs(5)),
+      rebuild_at(0, secs(5))
+    ]
+  );
+  assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Backoff);
+}
+
+#[test]
+fn s5a_a_suspect_that_explains_a_counted_loss_takes_it_out_of_the_count() {
+  let mut supervisor = running(&team(), 2, MemberKind::Task);
+  supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 2, None));
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
+  let suspect = panicked(member(1, 0), 1);
+  assert_eq!(
+    supervisor.handle(
+      secs(6),
+      lost(member(1, 0), TurnKind::Suspect, 1, Some(member(0, 0)))
+    ),
+    [
+      reclaimed(&suspect),
+      told_lost(suspect, 0, secs(6)),
+      rebuild_at(1, secs(6))
+    ]
+  );
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 0);
+}
+
+#[test]
+fn s5a_an_explanation_that_comes_before_its_loss_forgives_that_loss() {
+  let mut supervisor = running(&team(), 2, MemberKind::Task);
+  let suspect = panicked(member(1, 0), 1);
+  assert_eq!(
+    supervisor.handle(
+      secs(5),
+      lost(member(1, 0), TurnKind::Suspect, 1, Some(member(0, 0)))
+    ),
+    [
+      reclaimed(&suspect),
+      told_lost(suspect, 0, secs(5)),
+      rebuild_at(1, secs(5))
+    ]
+  );
+  let own = panicked(member(0, 0), 2);
+  assert_eq!(
+    supervisor.handle(secs(6), lost(member(0, 0), TurnKind::Fresh, 2, None)),
+    [
+      reclaimed(&own),
+      told_lost(own, 0, secs(6)),
+      rebuild_at(0, secs(6))
+    ]
+  );
+}
+
+#[test]
+fn s6_a_serving_member_that_dies_is_lost_with_what_it_last_held() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  let sampled = Input::Sampled {
+    members: vec![sample(member(0, 0), 2)],
+    flusher: None,
+  };
+  assert!(supervisor.handle(secs(4), sampled).is_empty());
+  let crash = loss(member(0, 0), LossKind::Crashed, 2, "");
+  assert_eq!(
+    supervisor.handle(secs(5), Input::Fact(Fact::Crashed(member(0, 0)))),
+    [
+      reclaimed(&crash),
+      told_lost(crash, 1, secs(5)),
+      rebuild_at(0, secs(5))
+    ]
+  );
+}
+
+#[test]
+fn s7_a_counted_loss_at_the_restart_limit_retires_its_member() {
+  let mut supervisor = running(&team().with_restart_limit(1), 2, MemberKind::Task);
+  let loss = panicked(member(0, 0), 1);
+  let retirement = retired(member(0, 0), RetirementCause::RestartLimit);
+  assert_eq!(
+    supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 1, None)),
+    [
+      reclaimed(&loss),
+      told_lost(loss, 1, secs(5)),
+      told_retired(&retirement)
+    ]
+  );
+}
+
+#[test]
+fn s7_otherwise_the_member_waits_out_its_delay() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  let mut current = member(0, 0);
+  for _ in 0..2 {
+    supervisor.handle(secs(5), lost(current, TurnKind::Fresh, 1, None));
+    current = rebuilt(&mut supervisor, 0, secs(5));
+  }
+  let third = panicked(current, 1);
+  assert_eq!(
+    supervisor.handle(secs(9), lost(current, TurnKind::Fresh, 1, None)),
+    [
+      reclaimed(&third),
+      told_lost(third, 3, secs(9)),
+      rebuild_at(0, secs(11))
+    ]
+  );
+}
+
+#[test]
+fn s8_a_backoff_that_ends_builds_the_next_generation() {
+  let team = team().with_build_timeout(Override::Document, Limit::After(Duration::from_secs(120)));
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 1, None));
+  assert_eq!(
+    supervisor.handle(secs(5), fired(Timer::Rebuild(MemberIndex::new(0)))),
+    [
+      Action::Spawn(member(0, 1)),
+      Action::Arm(Timer::BuildTimeout(member(0, 1)), secs(125)),
+    ]
+  );
+  assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Building);
+  assert_eq!(supervisor.generation(MemberIndex::new(0)), generation(1));
+}
+
+#[test]
+fn s14_a_stages_first_ok_clears_its_count() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 1, None));
+  let next = rebuilt(&mut supervisor, 0, secs(5));
+  let recovered = Input::Fact(Fact::Recovered {
+    member: next,
+    stage: Stage::Work,
+  });
+  assert!(supervisor.handle(secs(6), recovered).is_empty());
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 0);
+}
+
+#[test]
+fn d1_the_last_member_to_leave_service_kills_the_team() {
+  let mut supervisor = running(&team().with_restart_limit(1), 1, MemberKind::Task);
+  let loss = panicked(member(0, 0), 1);
+  let retirement = retired(member(0, 0), RetirementCause::RestartLimit);
+  let death = Death::new(member(0, 0), DeathCause::Retired(retirement.clone()));
+  let mut expected = vec![
+    reclaimed(&loss),
+    told_lost(loss, 1, secs(5)),
+    told_retired(&retirement),
+  ];
+  expected.extend(died(&death));
+  assert_eq!(
+    supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 1, None)),
+    expected
+  );
+  assert_eq!(supervisor.phase(), Phase::Dead);
+}
+
+#[test]
+fn p2_nothing_is_built_once_a_build_has_panicked() {
+  let mut supervisor = rebuilding(2);
+  let panicked_build = retired(
+    member(0, 1),
+    RetirementCause::Panicked(Utf8Bytes::from("boom")),
+  );
+  assert_eq!(
+    supervisor.handle(secs(6), unbuilt(member(0, 1), Err(Utf8Bytes::from("boom")))),
+    [never_enlisted(member(0, 1)), told_retired(&panicked_build)]
+  );
+  let last = panicked(member(1, 0), 1);
+  let poisoned = retired(member(1, 0), RetirementCause::Poisoned);
+  let death = Death::new(member(1, 0), DeathCause::Retired(poisoned.clone()));
+  let mut expected = vec![
+    reclaimed(&last),
+    told_lost(last, 1, secs(7)),
+    told_retired(&poisoned),
+  ];
+  expected.extend(died(&death));
+  let actions = supervisor.handle(secs(7), lost(member(1, 0), TurnKind::Fresh, 1, None));
+  assert!(
+    !actions
+      .iter()
+      .any(|action| matches!(action, Action::Arm(Timer::Rebuild(_), _)))
+  );
+  assert_eq!(actions, expected);
+}
+
+#[test]
+fn p3_a_state_that_fails_on_every_call_retires_its_member() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  let index = MemberIndex::new(0);
+  let mut current = member(0, 0);
+  let mut counts = Vec::new();
+  let mut deaths = 0;
+  'batches: for _ in 0..2 {
+    let batch = current;
+    supervisor.handle(secs(10), lost(current, TurnKind::Fresh, 4, None));
+    counts.push(supervisor.consecutive_losses(index));
+    current = rebuilt(&mut supervisor, 0, secs(10));
+    for suspect in 0..4 {
+      let explains = (suspect == 0).then_some(batch);
+      supervisor.handle(secs(10), lost(current, TurnKind::Suspect, 1, explains));
+      deaths += 1;
+      counts.push(supervisor.consecutive_losses(index));
+      if supervisor.state(index) == MemberState::Retired {
+        break 'batches;
+      }
+      current = rebuilt(&mut supervisor, 0, secs(10));
+    }
+  }
+  assert_eq!(counts, [1, 0, 1, 2, 3, 4, 3, 4, 5]);
+  assert_eq!(deaths, 7);
+  assert_eq!(supervisor.state(index), MemberState::Retired);
+}
+
+#[test]
+fn p3_a_returned_prepare_clears_nothing_of_advance() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  let index = MemberIndex::new(0);
+  let mut current = member(0, 0);
+  let mut counts = Vec::new();
+  for _ in 0..5 {
+    supervisor.handle(secs(10), lost(current, TurnKind::Advance, 1, None));
+    counts.push(supervisor.consecutive_losses(index));
+    if supervisor.state(index) == MemberState::Retired {
+      break;
+    }
+    current = rebuilt(&mut supervisor, 0, secs(10));
+    let recovered = Input::Fact(Fact::Recovered {
+      member: current,
+      stage: Stage::Prepare,
+    });
+    supervisor.handle(secs(10), recovered);
+  }
+  assert_eq!(counts, [1, 2, 3, 4, 5]);
+  assert_eq!(supervisor.state(index), MemberState::Retired);
+}
+
+#[test]
+fn p5_the_delay_is_read_from_the_consecutive_losses() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  let mut current = member(0, 0);
+  let mut waits = Vec::new();
+  for count in 1..=4 {
+    let now = secs(10 * count);
+    let actions = supervisor.handle(now, lost(current, TurnKind::Fresh, 1, None));
+    waits.extend(actions.iter().filter_map(|action| match *action {
+      Action::Arm(Timer::Rebuild(_), at) => Some(at.saturating_since(now)),
+      _ => None,
+    }));
+    current = rebuilt(&mut supervisor, 0, now);
+  }
+  assert_eq!(waits, [0, 1, 2, 4].map(Duration::from_secs));
+  assert_eq!(
+    delay(0, DEFAULT_BACKOFF, DEFAULT_MAX_BACKOFF),
+    Duration::ZERO
+  );
+  assert!(
+    (0..64).all(|count| delay(count, DEFAULT_BACKOFF, DEFAULT_MAX_BACKOFF) <= DEFAULT_MAX_BACKOFF)
+  );
+}
+
+#[test]
+fn p6_died_names_the_member_that_left_last() {
+  let mut supervisor = running(&team().with_restart_limit(1), 2, MemberKind::Task);
+  let first = supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 1, None));
+  assert!(
+    !first
+      .iter()
+      .any(|action| matches!(action, Action::Tell(Event::Died(_))))
+  );
+  let last = panicked(member(1, 0), 1);
+  let retirement = retired(member(1, 0), RetirementCause::RestartLimit);
+  let death = Death::new(member(1, 0), DeathCause::Retired(retirement.clone()));
+  let mut expected = vec![
+    reclaimed(&last),
+    told_lost(last, 1, secs(6)),
+    told_retired(&retirement),
+  ];
+  expected.extend(died(&death));
+  assert_eq!(
+    supervisor.handle(secs(6), lost(member(1, 0), TurnKind::Fresh, 1, None)),
+    expected
+  );
+  let afterwards = [
+    supervisor.handle(secs(7), fired(Timer::Sample)),
+    supervisor.handle(secs(8), Input::Fact(Fact::Crashed(member(0, 0)))),
+  ];
+  assert!(
+    !afterwards
+      .iter()
+      .flatten()
+      .any(|action| matches!(action, Action::Tell(Event::Died(_))))
   );
 }
