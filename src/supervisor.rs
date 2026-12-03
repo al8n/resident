@@ -368,7 +368,7 @@ impl Supervisor {
         | Fact::Crashed(_)
         | Fact::Recovered { .. }
         | Fact::Late(_)
-        | Fact::Flushed
+        | Fact::Flushed(_)
         | Fact::FlusherEnded(_) => None,
       };
       self.fenced_end(now, at, end, explains, actions);
@@ -412,9 +412,13 @@ impl Supervisor {
       Fact::Exited {
         member, finished, ..
       } => self.exited(member, finished, actions),
-      // Row T11: the last flush has returned, and the stop is over.
-      Fact::Flushed => {
-        if self.last_flush && matches!(self.phase, Phase::Graceful | Phase::Dead) {
+      // Row T11: the last flush of the flusher that runs has returned, and the stop is over. One of
+      // a flusher that was replaced is dropped (row S0).
+      Fact::Flushed(generation) => {
+        if self.flusher.generation == Some(generation)
+          && self.last_flush
+          && matches!(self.phase, Phase::Graceful | Phase::Dead)
+        {
           self.finish(actions);
         }
       }
@@ -1712,7 +1716,7 @@ fn ending(fact: &Fact) -> Option<(Member, End)> {
     Fact::Lost { member, .. } | Fact::Unbuilt(member, _) | Fact::Exited { member, .. } => {
       Some((member, End::Other))
     }
-    Fact::Built(_) | Fact::Recovered { .. } | Fact::Flushed | Fact::FlusherEnded(_) => None,
+    Fact::Built(_) | Fact::Recovered { .. } | Fact::Flushed(_) | Fact::FlusherEnded(_) => None,
   }
 }
 
