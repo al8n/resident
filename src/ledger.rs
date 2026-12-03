@@ -57,7 +57,7 @@ pub(crate) enum Stage {
 
 impl Stage {
   /// The stage's place among the three.
-  const fn slot(self) -> usize {
+  pub(crate) const fn slot(self) -> usize {
     match self {
       Self::Work => 0,
       Self::Prepare => 1,
