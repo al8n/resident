@@ -1770,7 +1770,16 @@ fn s9_a_call_woken_once_is_not_yet_starved() {
   let mut supervisor = running(&team, 1, MemberKind::Task);
   let call = |woken, in_poll| sampled(vec![read(member(0, 0), CALL, run(woken, in_poll, 4), 1)]);
   supervisor.handle(secs(10), call(false, true));
-  assert!(supervisor.handle(secs(11), call(true, false)).is_empty());
+  let silent = Stall::in_call(
+    member(0, 0),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    1,
+  );
+  assert_eq!(
+    supervisor.handle(secs(11), call(true, false)),
+    [Action::Tell(Event::Slow(silent))]
+  );
   let starved = Stall::starved(
     member(0, 0),
     Duration::from_secs(1),
@@ -1786,6 +1795,25 @@ fn s9_a_call_woken_once_is_not_yet_starved() {
         standing: Standing::Woken
       },
     ]
+  );
+}
+
+#[test]
+fn s9_one_sample_never_proves_a_calls_silence() {
+  let team = team().with_stall_notice(Some(Duration::ZERO));
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  let reading = |heartbeat| sampled(vec![read(member(0, 0), heartbeat, IN_CALL, 1)]);
+  supervisor.handle(secs(10), reading(Reading { count: 1, ..CALL }));
+  assert!(supervisor.handle(secs(11), reading(CALL)).is_empty());
+  let silent = Stall::in_call(
+    member(0, 0),
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    1,
+  );
+  assert_eq!(
+    supervisor.handle(secs(12), reading(CALL)),
+    [Action::Tell(Event::Slow(silent))]
   );
 }
 
@@ -2119,6 +2147,26 @@ fn s13_a_lost_read_as_the_end_keeps_its_reason() {
 }
 
 #[test]
+fn s13b_an_end_tells_what_the_fenced_claims_held() {
+  let mut supervisor = fenced_in_a_call(2, MemberKind::Thread, 2);
+  assert_eq!(
+    supervisor.handle(secs(80), Input::Fact(Fact::Crashed(member(0, 0)))),
+    [
+      told_lost(loss(member(0, 0), LossKind::Crashed, 2, ""), 1, secs(80)),
+      rebuild_at(0, secs(80)),
+    ]
+  );
+  let mut supervisor = fenced_in_a_call(2, MemberKind::Thread, 2);
+  assert_eq!(
+    supervisor.handle(secs(80), lost(member(0, 0), TurnKind::Fresh, 3, None)),
+    [
+      told_lost(loss(member(0, 0), LossKind::Late, 3, "oops"), 1, secs(80)),
+      rebuild_at(0, secs(80)),
+    ]
+  );
+}
+
+#[test]
 fn s13_a_late_return_is_a_threads_alone() {
   let mut supervisor = fenced_in_a_call(2, MemberKind::Task, 1);
   supervisor.handle(secs(130), calling(member(0, 0), 1));
@@ -2156,7 +2204,7 @@ fn s13b_a_thread_out_of_service_that_dies_is_its_loss() {
   assert_eq!(
     supervisor.handle(secs(80), Input::Fact(Fact::Crashed(member(0, 0)))),
     [
-      told_lost(loss(member(0, 0), LossKind::Crashed, 0, ""), 1, secs(80)),
+      told_lost(loss(member(0, 0), LossKind::Crashed, 1, ""), 1, secs(80)),
       rebuild_at(0, secs(80)),
     ]
   );
@@ -2649,7 +2697,7 @@ fn s13_an_end_that_explains_a_loss_is_not_counted() {
   assert_eq!(
     supervisor.handle(secs(80), suspect),
     [
-      told_lost(loss(fenced, LossKind::Late, 0, ""), 1, secs(80)),
+      told_lost(loss(fenced, LossKind::Late, 1, "oops"), 1, secs(80)),
       rebuild_at(0, secs(80)),
     ]
   );

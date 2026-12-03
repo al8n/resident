@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index e220c5c..499b3fa 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -876,7 +876,7 @@ impl Supervisor {
+           Measure::InPoll,
+           stood.filter(|_| !in_poll_anew && seen_before),
+         ),
+-        (Measure::Call, call.filter(|_| seen_before)),
++        (Measure::Call, call),
+       ]
+       .into_iter()
+       .find_map(|(measure, silence)| {
