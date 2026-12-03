@@ -1,0 +1,14 @@
+diff --git a/src/ledger.rs b/src/ledger.rs
+index ccd750c..bb11950 100644
+--- a/src/ledger.rs
++++ b/src/ledger.rs
+@@ -232,8 +232,7 @@ impl Ledger {
+       .turn
+       .as_mut()
+       .filter(|turn| turn.kind != TurnKind::Prepare)
+-      .and_then(|turn| turn.lent.get_mut(at))
+-      .filter(|entry| !entry.answered);
++      .and_then(|turn| turn.lent.get_mut(at));
+     debug_assert!(
+       entry.is_some(),
+       "a door names an entry that was lent to the turn in flight, and not yet answered"
