@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 04776ec..4e39877 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -594,7 +594,7 @@ impl Supervisor {
+       return;
+     }
+     self.phase = Phase::Dead;
+-    let death = Death::new(member, cause);
++    let death = Death::new(self.members[0].member(), cause);
+     let stranded = Unanswered::Stranded(death.clone());
+     actions.push(Action::Refuse(stranded.clone()));
+     actions.push(Action::Close);

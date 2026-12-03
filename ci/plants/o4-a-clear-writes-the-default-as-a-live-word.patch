@@ -1,0 +1,16 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 04776ec..014d3a2 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1103,7 +1103,10 @@ impl Supervisor {
+ fn live(tiered: Tiered<Limit>, limit: Option<Limit>) -> Tiered<Limit> {
+   match limit {
+     Some(limit) => tiered.with(Tier::Live, limit),
+-    None => tiered.without_live(),
++    None => {
++      let default = tiered.written(Tier::Default).unwrap_or(Limit::Unlimited);
++      tiered.with(Tier::Live, default)
++    }
+   }
+ }
+ 
