@@ -699,6 +699,66 @@ fn s4_a_rebuild_that_panics_retires_its_member() {
   );
 }
 
+/// A task team of two with a build timeout of 10 s, whose member 0 crashed at 5 s and began its
+/// rebuild then, and was fenced at that build's limit at 15 s: it is `Cancelling`.
+fn fenced_in_a_rebuild() -> Supervisor {
+  let team = quiet().with_build_timeout(Override::Document, Limit::After(Duration::from_secs(10)));
+  let mut supervisor = running(&team, 2, MemberKind::Task);
+  supervisor.handle(secs(5), Input::Fact(Fact::Crashed(member(0, 0))));
+  supervisor.handle(secs(5), fired(Timer::Rebuild(MemberIndex::new(0))));
+  supervisor.handle(secs(15), fired(Timer::BuildTimeout(member(0, 1))));
+  supervisor.handle(secs(15), Input::Fenced(member(0, 1)));
+  assert_eq!(
+    supervisor.state(MemberIndex::new(0)),
+    MemberState::Cancelling
+  );
+  supervisor
+}
+
+#[test]
+fn s4_a_fenced_rebuild_that_panicked_retires_and_builds_no_more() {
+  let mut supervisor = fenced_in_a_rebuild();
+  let cause = RetirementCause::Panicked(Utf8Bytes::from("boom"));
+  let panicked_build = retired(member(0, 1), cause);
+  assert_eq!(
+    supervisor.handle(
+      secs(16),
+      unbuilt(member(0, 1), Err(Utf8Bytes::from("boom")))
+    ),
+    [told_retired(&panicked_build)]
+  );
+  assert!(
+    supervisor
+      .handle(secs(20), fired(Timer::Rebuild(MemberIndex::new(0))))
+      .is_empty()
+  );
+  let later = supervisor.handle(secs(21), lost(member(1, 0), TurnKind::Fresh, 1, None));
+  assert!(
+    !later
+      .iter()
+      .any(|action| matches!(action, Action::Arm(Timer::Rebuild(_), _) | Action::Spawn(_)))
+  );
+}
+
+#[test]
+fn s3_a_fenced_rebuild_that_answers_never_retires() {
+  let mut supervisor = fenced_in_a_rebuild();
+  let never = retired(
+    member(0, 1),
+    RetirementCause::Never(Utf8Bytes::from("gone")),
+  );
+  let gone = Ok(Unbuilt::Never(Utf8Bytes::from("gone")));
+  assert_eq!(
+    supervisor.handle(secs(16), unbuilt(member(0, 1), gone)),
+    [told_retired(&never)]
+  );
+  assert!(
+    supervisor
+      .handle(secs(20), fired(Timer::Rebuild(MemberIndex::new(0))))
+      .is_empty()
+  );
+}
+
 #[test]
 fn s4_a_poisoned_team_dies_at_the_panic_and_not_at_a_later_backoff() {
   let mut supervisor = rebuilding(2);

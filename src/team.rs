@@ -145,7 +145,8 @@ pub enum MemberState {
   Leaving,
   /// It ended as it was told.
   Exited,
-  /// A thread did not end within a stop's grace, and was left behind.
+  /// A thread was left behind: it did not end within a stop's grace, or it was still in its
+  /// build when the launch or the stop finished.
   Detached,
 }
 
