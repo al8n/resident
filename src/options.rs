@@ -52,8 +52,7 @@ impl Width {
     let width = match self {
       Self::Fixed(width) => width,
       Self::Cores(share) => {
-        let width =
-          NonZeroUsize::new(machine.cores.get() / share.per.get()).unwrap_or(NonZeroUsize::MIN);
+        let width = NonZeroUsize::new(machine.cores.get() / share.per).unwrap_or(NonZeroUsize::MIN);
         share.at_most.map_or(width, |at_most| width.min(at_most))
       }
     };
