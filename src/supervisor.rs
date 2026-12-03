@@ -822,21 +822,27 @@ impl Supervisor {
         | MemberState::Exited
         | MemberState::Detached => continue,
       };
-      let member = self.members[at].member();
       self.reclaim(at, outcome, actions);
-      match self.kind {
-        MemberKind::Task => {
-          actions.push(Action::Cancel(member));
-          self.members[at].state = MemberState::Exited;
-        }
-        MemberKind::Thread => {
-          actions.push(Action::Tell(Event::Detached(member)));
-          self.detached = self.detached.saturating_add(1);
-          self.members[at].state = MemberState::Detached;
-        }
-      }
+      self.cancel_or_detach(at, actions);
     }
     self.finish(actions);
+  }
+
+  /// A member whose stop is over while it still runs: a task is cancelled, and a thread is left
+  /// behind, and counted.
+  fn cancel_or_detach(&mut self, at: usize, actions: &mut Vec<Action>) {
+    let member = self.members[at].member();
+    match self.kind {
+      MemberKind::Task => {
+        actions.push(Action::Cancel(member));
+        self.members[at].state = MemberState::Exited;
+      }
+      MemberKind::Thread => {
+        actions.push(Action::Tell(Event::Detached(member)));
+        self.detached = self.detached.saturating_add(1);
+        self.members[at].state = MemberState::Detached;
+      }
+    }
   }
 
   /// Rows T2 and T3, and row T6 where nobody is left: what a stop does once its members are gone.
@@ -1019,16 +1025,26 @@ impl Supervisor {
       let unreported = self.members[at].built.is_none();
       self.reclaim(at, None, actions);
       actions.push(Action::Signal(member));
-      if unreported && self.kind == MemberKind::Task {
-        actions.push(Action::Cancel(member));
+      if unreported {
+        self.cancel_or_detach(at, actions);
+      } else {
+        self.members[at].state = MemberState::Exited;
       }
-      self.members[at].state = MemberState::Exited;
     }
     self.finish(actions);
   }
 
-  /// `Finish`, last: every timer still armed is disarmed before it, and nothing is answered after.
+  /// `Finish`, last. A member still building is reclaimed before it, and is cancelled, or, a
+  /// thread, left behind: no member reads `Building` in a team that stopped. Every timer still
+  /// armed is disarmed, and nothing is answered after it.
   fn finish(&mut self, actions: &mut Vec<Action>) {
+    let building: Vec<usize> = (0..self.members.len())
+      .filter(|&at| self.members[at].state == MemberState::Building)
+      .collect();
+    for at in building {
+      self.reclaim(at, None, actions);
+      self.cancel_or_detach(at, actions);
+    }
     let mut armed: Vec<Timer> = self.armed.drain(..).map(|(timer, _)| timer).collect();
     armed.sort_by_key(|timer| timer.order());
     actions.extend(armed.into_iter().map(Action::Disarm));

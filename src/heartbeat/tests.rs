@@ -30,9 +30,12 @@ fn a_standing_is_read_from_two_samples_of_one_count_or_of_two() {
 
 #[test]
 fn a_build_starts_working_in_no_stage_and_no_call() {
-  assert_eq!(Reading::BUILD.activity, Activity::Working);
-  assert!(Reading::BUILD.stage.is_none());
-  assert!(!Reading::BUILD.call);
-  assert!(!Reading::BUILD.door);
-  assert_eq!(Reading::BUILD.count, 0);
+  let working = Reading {
+    activity: Activity::Working,
+    stage: None,
+    call: false,
+    door: false,
+    count: 0,
+  };
+  assert_eq!(Reading::BUILD, working);
 }
