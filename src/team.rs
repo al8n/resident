@@ -1,4 +1,4 @@
-//! Why a team's launch was refused.
+//! What a team's members and its phase read, and why a team's launch was refused.
 
 use core::{fmt, time::Duration};
 
@@ -123,3 +123,56 @@ impl<E: fmt::Display> fmt::Display for BuildFailure<E> {
 }
 
 impl<E: fmt::Debug + fmt::Display> std::error::Error for BuildFailure<E> {}
+
+/// Where one member stands in its lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MemberState {
+  /// A thread or a task is building its state.
+  Building,
+  /// Its state stands, and it takes work: it is in service.
+  Serving,
+  /// It waits for its rebuild.
+  Backoff,
+  /// A task was told to stop at its stall timeout, and has not yet.
+  Cancelling,
+  /// A thread was silent past its stall timeout: nothing is built in its place.
+  OutOfService,
+  /// It will not be built again in this process.
+  Retired,
+  /// The team is stopping, and it is on its way out.
+  Leaving,
+  /// It ended as it was told.
+  Exited,
+  /// A thread did not end within a stop's grace, and was left behind.
+  Detached,
+}
+
+/// Where the team stands in its lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Phase {
+  /// Its first states are being built: nothing is believed yet.
+  Launching,
+  /// It takes work.
+  Running,
+  /// It serves what is queued, and takes nothing new.
+  Graceful,
+  /// It lets go of what is queued, and waits a grace for the turns in flight.
+  Aborting,
+  /// No member is in service, and none is coming.
+  Dead,
+  /// It has finished.
+  Stopped,
+}
+
+/// What a member is doing, as its last sample read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Activity {
+  /// It waits for work.
+  Idle,
+  /// It runs: a build, a call into the body, or the team's own work around a call.
+  Working,
+  /// It waits on its downstream.
+  Emitting,
+  /// It waits on another team, for a request's reply.
+  Requesting,
+}
