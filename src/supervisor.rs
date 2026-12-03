@@ -210,6 +210,9 @@ struct Record {
   spawned: Moment,
   /// At the launch: when this generation reported that its state stands.
   built: Option<Moment>,
+  /// The build timeout this generation's build was spawned with; `Duration::MAX` where it had
+  /// none. A fence at it waits as long again for a task that never yields (row S11).
+  build_limit: Duration,
   /// What the last sample of this generation read in its claims; 0 where none was read.
   in_hand: usize,
   /// What the samples of the generation it is at have read.
@@ -264,6 +267,7 @@ impl Supervisor {
         losses: ConsecutiveLosses::new(),
         spawned: now,
         built: None,
+        build_limit: Duration::MAX,
         in_hand: 0,
         watch: Watching::default(),
         judged: None,
@@ -574,8 +578,12 @@ impl Supervisor {
     self.after_loss(now, at, counted, actions);
   }
 
-  /// Row S5a: a suspect blamed alone explains the loss of `lost`.
+  /// Row S5a: a suspect blamed alone explains the loss of `lost`. Outside `Running` it moves no
+  /// count, as no loss does there (D.101).
   fn explain(&mut self, lost: Member) {
+    if self.phase != Phase::Running {
+      return;
+    }
     let Some(record) = self.members.get_mut(lost.index().get() as usize) else {
       return;
     };
@@ -690,7 +698,7 @@ impl Supervisor {
             in_hand: 0,
             silence: took,
             busy: took,
-            limit: took,
+            limit: self.members[at].build_limit,
             build: true,
           });
           actions.push(Action::Fence {
@@ -717,8 +725,13 @@ impl Supervisor {
       self.retire(at, RetirementCause::Poisoned, actions);
       return;
     }
+    // A generation is never named twice: a member whose generations are spent is not built again.
+    let Some(next) = self.members[at].generation.get().checked_add(1) else {
+      self.retire(at, RetirementCause::RestartLimit, actions);
+      return;
+    };
     let record = &mut self.members[at];
-    record.generation = Generation::new(record.generation.get().saturating_add(1));
+    record.generation = Generation::new(next);
     record.done = false;
     record.state = MemberState::Building;
     record.spawned = now;
@@ -768,8 +781,12 @@ impl Supervisor {
     {
       watching = Watching::default();
     }
+    // Whether a sample before this one read this heartbeat too: one sample never fences.
+    let seen_before = watching
+      .seen
+      .is_some_and(|seen| seen.heartbeat == sample.heartbeat);
     let seen = match watching.seen {
-      Some(seen) if seen.heartbeat == sample.heartbeat => seen,
+      Some(seen) if seen_before => seen,
       _ => {
         watching.told_call = false;
         Seen {
@@ -785,28 +802,30 @@ impl Supervisor {
     let same = before.is_some_and(|before| before.polls == run.polls);
     let working = sample.heartbeat.activity == Activity::Working;
     let parked = !run.woken && !run.in_poll && working && sample.heartbeat.door && sample.parked;
-    let (woken, restarted) = since(watching.woken, run.woken && !run.in_poll, same, now);
+    let (woken, woken_anew) = since(watching.woken, run.woken && !run.in_poll, same, now);
     watching.woken = woken;
-    if restarted {
+    if woken_anew {
       watching.told_woken = false;
     }
-    let (in_poll, restarted) = since(watching.in_poll, run.in_poll, same, now);
+    let (in_poll, in_poll_anew) = since(watching.in_poll, run.in_poll, same, now);
     watching.in_poll = in_poll;
-    if restarted {
+    if in_poll_anew {
       watching.told_in_poll = false;
     }
+    let open = run.in_poll && sample.heartbeat.door;
+    watching.open_in_poll = since(watching.open_in_poll, open, same, now).0;
     watching.parked = since(watching.parked, parked, same, now).0;
     watching.run = Some(run);
     if watching.turns != Some(sample.turns) {
       watching.turns = Some(sample.turns);
-      watching.working = 0;
+      watching.busy = Duration::ZERO;
       watching.told_turn = false;
     }
     if working {
-      watching.working = watching.working.saturating_add(1);
+      watching.busy = watching.busy.saturating_add(period);
     }
 
-    let busy = period.saturating_mul(u32::try_from(watching.working).unwrap_or(u32::MAX));
+    let busy = watching.busy;
     let call = working.then(|| now.saturating_since(seen.at));
     let starved = watching.woken.map(|first| now.saturating_since(first));
     let stood = if working {
@@ -832,7 +851,7 @@ impl Supervisor {
         let stall = measure.stall(member, silence, busy, in_hand);
         actions.push(Action::Tell(Event::Slow(stall)));
       }
-      if busy >= notice && !watching.told_turn {
+      if working && busy >= notice && !watching.told_turn {
         watching.told_turn = true;
         let stall = Stall::in_call(member, call.unwrap_or(Duration::ZERO), busy, in_hand);
         actions.push(Action::Tell(Event::Slow(stall)));
@@ -845,7 +864,7 @@ impl Supervisor {
         |first: Option<Moment>| first.is_some_and(|first| now.saturating_since(first) >= period);
       let standing = if a_period(watching.woken) {
         Some(Standing::Woken)
-      } else if sample.heartbeat.door && a_period(watching.in_poll) {
+      } else if a_period(watching.open_in_poll) {
         Some(Standing::InPoll)
       } else if a_period(watching.parked) {
         Some(Standing::Parked)
@@ -860,23 +879,34 @@ impl Supervisor {
     self.members[at].watch = watching;
     self.members[at].in_hand = in_hand;
 
-    // One fence at most, where the stall timeout is a time.
+    // One fence at most, where the stall timeout is a time, and only where a sample before this one
+    // read the same heartbeat, and for rows S9e and S9f the same run word: one sample never fences.
     let Limit::After(limit) = self.numbers.stall_timeout.effective().value() else {
       return;
     };
+    if !seen_before {
+      return;
+    }
     let one_heartbeat =
       |first: Option<Moment>| first.map(|first| now.saturating_since(first.max(seen.at)));
     let proof = if working {
+      // The call's silence decides; where the proof's period read the member woken and not run,
+      // the stall it reports is that time alone.
       call.filter(|&silence| silence >= limit).map(|silence| {
         let standing = before.map_or(Standing::Running, |before| Standing::between(before, run));
-        (standing, silence)
+        let reported = match standing {
+          Standing::Woken => starved.unwrap_or(silence),
+          Standing::InPoll | Standing::Parked | Standing::Running => silence,
+        };
+        (standing, reported)
       })
-    } else if let Some(silence) = one_heartbeat(watching.woken).filter(|&silence| silence >= limit)
+    } else if let Some(silence) =
+      one_heartbeat(watching.woken).filter(|&silence| !woken_anew && silence >= limit)
     {
       Some((Standing::Woken, silence))
     } else {
       one_heartbeat(watching.in_poll)
-        .filter(|&silence| silence >= limit)
+        .filter(|&silence| !in_poll_anew && silence >= limit)
         .map(|silence| (Standing::InPoll, silence))
     };
     if let Some((standing, silence)) = proof {
@@ -1108,6 +1138,7 @@ impl Supervisor {
       Phase::Aborting => Stopping::Aborting,
       Phase::Launching | Phase::Running | Phase::Dead | Phase::Stopped => return,
     };
+    let leaving = self.members[at].state == MemberState::Leaving;
     let outcome = match self.members[at].state {
       MemberState::Serving | MemberState::Leaving => Some(Unanswered::Stopped(stopping)),
       MemberState::Building => None,
@@ -1121,6 +1152,20 @@ impl Supervisor {
     self.reclaim(at, outcome, actions);
     self.members[at].state = MemberState::Exited;
     self.finished = self.finished.saturating_add(finished);
+    // Row T3: the last `Leaving` member has exited. What is left is swept, and the last flush is
+    // asked for, even while a peer is `Cancelling`.
+    if leaving
+      && self.phase == Phase::Graceful
+      && !self.last_flush
+      && self
+        .members
+        .iter()
+        .all(|record| record.state != MemberState::Leaving)
+    {
+      self.last_flush = true;
+      actions.push(Action::Sweep(Unanswered::Stopped(Stopping::Graceful)));
+      actions.push(Action::Flush { last: true });
+    }
   }
 
   /// The stop's flag, as one sample read it.
@@ -1176,9 +1221,10 @@ impl Supervisor {
     }
   }
 
-  /// What a stop does to each member: one in service leaves, and is signalled where the stop
-  /// aborts; one that builds is signalled, and its build's limit disarmed, since nothing is judged
-  /// at a stop; one in backoff has its rebuild disarmed, and ends.
+  /// What a stop does to each member, by index: one in service leaves, and is signalled where the
+  /// stop aborts; one that builds is signalled, and its build's limit disarmed, since nothing is
+  /// judged at a stop; one in backoff has its rebuild disarmed, and ends; one fenced, which may
+  /// still run, is signalled where the stop aborts.
   fn leave(&mut self, aborting: bool, actions: &mut Vec<Action>) {
     for at in 0..self.members.len() {
       let member = self.members[at].member();
@@ -1198,11 +1244,12 @@ impl Supervisor {
           self.disarm(Timer::Rebuild(member.index()), actions);
           self.members[at].state = MemberState::Exited;
         }
-        MemberState::Cancelling
-        | MemberState::OutOfService
-        | MemberState::Retired
-        | MemberState::Exited
-        | MemberState::Detached => {}
+        MemberState::Cancelling | MemberState::OutOfService => {
+          if aborting {
+            actions.push(Action::Signal(member));
+          }
+        }
+        MemberState::Retired | MemberState::Exited | MemberState::Detached => {}
       }
     }
   }
@@ -1267,7 +1314,7 @@ impl Supervisor {
     }
   }
 
-  /// Rows T2 and T3, and row T6 where nobody is left: what a stop does once its members are gone.
+  /// Row T2, and row T6 where nobody is left: what a stop does once its members are gone.
   fn after_stop(&mut self, actions: &mut Vec<Action>) {
     let holds = |states: &[MemberState]| {
       self
@@ -1431,52 +1478,65 @@ impl Supervisor {
       actions.push(Action::Signal(self.members[at].member()));
       self.members[at].state = MemberState::Exited;
     }
-    self.fenced_at_the_launch(actions);
+    for at in 0..self.members.len() {
+      self.fenced_at_the_launch(at, actions);
+    }
     if let Some(failed) = failed {
       actions.push(Action::Unstaff(failed));
     }
     self.finish(actions);
   }
 
-  /// Row L4: a stop in `Launching`, where the constructor's future was dropped.
+  /// Row L4: a stop in `Launching`, where the constructor's future was dropped. Each member that
+  /// still runs is signalled, by index: one that builds is reclaimed first, and one fenced in its
+  /// build has its cells closed already.
   fn launch_stopped(&mut self, actions: &mut Vec<Action>) {
-    let building: Vec<usize> = (0..self.members.len())
-      .filter(|&at| self.members[at].state == MemberState::Building)
-      .collect();
-    for at in building {
-      let member = self.members[at].member();
-      let unreported = self.members[at].built.is_none();
-      self.reclaim(at, None, actions);
-      actions.push(Action::Signal(member));
-      if unreported {
-        self.cancel_or_detach(at, actions);
-      } else {
-        self.members[at].state = MemberState::Exited;
-      }
-    }
-    self.fenced_at_the_launch(actions);
-    self.finish(actions);
-  }
-
-  /// Rows L3 and L4: a thread fenced in its build at the launch is left behind, and told
-  /// `Detached`, which nothing told it before; a task fenced there was cancelled, and is `Exited`.
-  fn fenced_at_the_launch(&mut self, actions: &mut Vec<Action>) {
     for at in 0..self.members.len() {
+      let member = self.members[at].member();
       match self.members[at].state {
-        MemberState::OutOfService => {
-          actions.push(Action::Tell(Event::Detached(self.members[at].member())));
-          self.detached = self.detached.saturating_add(1);
-          self.members[at].state = MemberState::Detached;
+        MemberState::Building => {
+          let unreported = self.members[at].built.is_none();
+          self.reclaim(at, None, actions);
+          actions.push(Action::Signal(member));
+          if unreported {
+            self.cancel_or_detach(at, actions);
+          } else {
+            self.members[at].state = MemberState::Exited;
+          }
         }
-        MemberState::Cancelling => self.members[at].state = MemberState::Exited,
-        MemberState::Building
-        | MemberState::Serving
+        MemberState::Cancelling | MemberState::OutOfService => {
+          actions.push(Action::Signal(member));
+          self.fenced_at_the_launch(at, actions);
+        }
+        MemberState::Serving
         | MemberState::Backoff
         | MemberState::Retired
         | MemberState::Leaving
         | MemberState::Exited
         | MemberState::Detached => {}
       }
+    }
+    self.finish(actions);
+  }
+
+  /// Rows L3 and L4: the member at `at`, fenced in its build at the launch. A thread is left
+  /// behind, and told `Detached`, which nothing told it before; a task was cancelled at its fence,
+  /// and is `Exited`.
+  fn fenced_at_the_launch(&mut self, at: usize, actions: &mut Vec<Action>) {
+    match self.members[at].state {
+      MemberState::OutOfService => {
+        actions.push(Action::Tell(Event::Detached(self.members[at].member())));
+        self.detached = self.detached.saturating_add(1);
+        self.members[at].state = MemberState::Detached;
+      }
+      MemberState::Cancelling => self.members[at].state = MemberState::Exited,
+      MemberState::Building
+      | MemberState::Serving
+      | MemberState::Backoff
+      | MemberState::Retired
+      | MemberState::Leaving
+      | MemberState::Exited
+      | MemberState::Detached => {}
     }
   }
 
@@ -1526,10 +1586,16 @@ impl Supervisor {
     });
   }
 
-  /// Arms the build's limit for `member`, where the build timeout is a time.
+  /// Arms the build's limit for `member`, where the build timeout is a time, and keeps that
+  /// limit as the one the build is fenced at.
   fn arm_build_timeout(&mut self, now: Moment, member: Member, actions: &mut Vec<Action>) {
-    if let Limit::After(limit) = self.numbers.build_timeout.effective().value() {
-      self.arm(Timer::BuildTimeout(member), later(now, limit), actions);
+    let at = member.index().get() as usize;
+    match self.numbers.build_timeout.effective().value() {
+      Limit::After(limit) => {
+        self.members[at].build_limit = limit;
+        self.arm(Timer::BuildTimeout(member), later(now, limit), actions);
+      }
+      Limit::Unlimited => self.members[at].build_limit = Duration::MAX,
     }
   }
 
@@ -1587,6 +1653,8 @@ struct Watching {
   woken: Option<Moment>,
   /// When a sample first read it inside a poll.
   in_poll: Option<Moment>,
+  /// When a sample first read it inside a poll with a door open: both at once.
+  open_in_poll: Option<Moment>,
   /// When a sample first read it parked, under `Working` with the door bit set, and with a door's
   /// wait parked in a cell.
   parked: Option<Moment>,
@@ -1594,8 +1662,9 @@ struct Watching {
   passed_on: Option<u64>,
   /// The count of turns last sampled.
   turns: Option<u64>,
-  /// How many samples have read `Working` since that count moved.
-  working: u64,
+  /// How long its turn has worked since that count moved: a sample period for each sample that
+  /// read `Working`.
+  busy: Duration,
   /// Whether row S9 told its notice of a call's silence.
   told_call: bool,
   /// Whether row S9 told its notice of a silence woken and not run.
@@ -1649,8 +1718,8 @@ impl Measure {
 }
 
 /// What a fence proved: the heartbeat it is set on, where the run word stood, what the claims
-/// held, the silence that crossed the limit, and that limit. It lives from its `Fence` to the next
-/// input.
+/// held, the silence it reports, and the limit it was fenced at. It lives from its `Fence` to the
+/// next input.
 #[derive(Debug, Clone, Copy)]
 struct Proof {
   member: Member,
@@ -1659,8 +1728,8 @@ struct Proof {
   in_hand: usize,
   silence: Duration,
   busy: Duration,
-  /// The limit it was fenced at: the stall timeout, or the time a build had taken when its limit
-  /// fired.
+  /// The limit it was fenced at: the stall timeout, or the build timeout its build was spawned
+  /// with.
   limit: Duration,
   /// Whether it is a build's limit (row B1), and not a stall.
   build: bool,
@@ -1859,12 +1928,17 @@ impl ConsecutiveLosses {
 /// The wait before a rebuild: nothing for a count of 0 or 1; from 2 on, `backoff × 2^(count − 2)`,
 /// and never more than `max_backoff`. It saturates.
 pub(crate) fn delay(consecutive_losses: u32, backoff: Duration, max_backoff: Duration) -> Duration {
-  let Some(doublings) = consecutive_losses.checked_sub(2) else {
+  let Some(mut doublings) = consecutive_losses.checked_sub(2) else {
     return Duration::ZERO;
   };
-  backoff
-    .saturating_mul(1_u32 << doublings.min(31))
-    .min(max_backoff)
+  // In steps of 31 doublings at most, which a `u32` holds, until the maximum is reached.
+  let mut wait = backoff;
+  while doublings > 0 && !wait.is_zero() && wait < max_backoff {
+    let step = doublings.min(31);
+    wait = wait.saturating_mul(1_u32 << step);
+    doublings -= step;
+  }
+  wait.min(max_backoff)
 }
 
 #[cfg(test)]
