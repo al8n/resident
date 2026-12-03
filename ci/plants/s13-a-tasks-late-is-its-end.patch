@@ -1,5 +1,5 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index fec7b81..13f55ff 100644
+index 699bdc9..5970075 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
 @@ -368,13 +368,6 @@ impl Supervisor {
@@ -13,6 +13,6 @@ index fec7b81..13f55ff 100644
 -      {
 -        return;
 -      }
-       // What the end fact explains, and its own text: the reason of the loss its end tells.
-       let (explains, reason) = match fact {
-         Fact::Lost {
+       // What the end fact explains, its own text, the reason of the loss its end tells, and what a
+       // `Lost` left in hand.
+       let fact = match fact {
