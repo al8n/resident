@@ -1,0 +1,15 @@
+diff --git a/src/claim.rs b/src/claim.rs
+index a87bf02..5c3350d 100644
+--- a/src/claim.rs
++++ b/src/claim.rs
+@@ -254,9 +254,7 @@ impl<G: Claim> Claims<G> {
+       match &mut *book {
+         Book::Open(spots) => {
+           let out = spots.iter().any(|spot| matches!(spot, Spot::Out));
+-          if !out {
+-            spots.retain(|spot| !matches!(spot, Spot::Taken));
+-          }
++          spots.retain(|spot| !matches!(spot, Spot::Taken));
+           out
+         }
+         Book::Closed(_) => false,
