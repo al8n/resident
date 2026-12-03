@@ -1,3 +1,6 @@
+use core::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
+
 use super::{
   Action::{DropState, Exit, Explain, Interrupt, Isolate, Lend, Quarantine, Refuse, Rest, Settle},
   *,
@@ -453,6 +456,19 @@ fn after_a_refusal_a_position_is_a_place_among_the_entries_lent() {
     ledger.handle(OK),
     [Settle(1, Forgotten), recovered(Stage::Work)]
   );
+}
+
+#[test]
+fn an_emit_after_its_answer_is_a_defect_and_answers_nothing() {
+  let mut ledger = turn(TurnKind::Fresh, false, 1, [Input::Answered(0)]);
+  let emitted = catch_unwind(AssertUnwindSafe(|| ledger.handle(Input::Emitted(0)))).ok();
+  // A build with `debug_assert!` refuses it by a panic; one without answers nothing.
+  let refused = if cfg!(debug_assertions) {
+    None
+  } else {
+    Some(Vec::new())
+  };
+  assert_eq!(emitted, refused);
 }
 
 #[test]
