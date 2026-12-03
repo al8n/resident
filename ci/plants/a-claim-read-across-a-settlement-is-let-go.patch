@@ -1,0 +1,17 @@
+diff --git a/src/claim.rs b/src/claim.rs
+index 5740e40..6e6ad9c 100644
+--- a/src/claim.rs
++++ b/src/claim.rs
+@@ -223,11 +223,7 @@ impl<G: Claim> Claims<G> {
+       );
+       drop(displaced);
+     }
+-    if let Some((claim, outcome)) = closed
+-      && let Err(panic) = claim.settle(Outcome::Unanswered(outcome.cast()))
+-    {
+-      caught.push(panic);
+-    }
++    drop(closed);
+     match answer {
+       Ok(answer) => Some(answer),
+       Err(panic) => resume_unwind(panic),

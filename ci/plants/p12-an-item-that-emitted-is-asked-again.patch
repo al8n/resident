@@ -1,0 +1,13 @@
+diff --git a/src/ledger.rs b/src/ledger.rs
+index b228dc8..a921a20 100644
+--- a/src/ledger.rs
++++ b/src/ledger.rs
+@@ -354,7 +354,7 @@ impl InFlight {
+   fn ask_again_or_displace(&self, left: &[(usize, Lent)], actions: &mut Vec<Action>) {
+     for &(at, lent) in left {
+       let again = match self.kind {
+-        TurnKind::Fresh => !lent.emitted,
++        TurnKind::Fresh => true,
+         TurnKind::Prepare => !self.second,
+         TurnKind::Suspect | TurnKind::Stream | TurnKind::Advance => false,
+       };

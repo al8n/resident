@@ -1,0 +1,18 @@
+diff --git a/src/claim.rs b/src/claim.rs
+index 5740e40..1653a52 100644
+--- a/src/claim.rs
++++ b/src/claim.rs
+@@ -76,13 +76,6 @@ impl<G: Claim> Guarded<G> {
+ 
+ impl<G: Claim> Drop for Guarded<G> {
+   fn drop(&mut self) {
+-    if let Some(claim) = self.0.take()
+-      && let Err(caught) = catch_unwind(AssertUnwindSafe(move || {
+-        claim.settle(Outcome::Unanswered(Unanswered::Dropped));
+-      }))
+-    {
+-      dispose(caught);
+-    }
+   }
+ }
+ 

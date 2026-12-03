@@ -1,0 +1,15 @@
+diff --git a/src/ledger.rs b/src/ledger.rs
+index b228dc8..e714fba 100644
+--- a/src/ledger.rs
++++ b/src/ledger.rs
+@@ -282,6 +282,10 @@ impl Ledger {
+     let mut actions = Vec::new();
+     let blamed = match (kind, left.as_slice()) {
+       (LossKind::Panicked, &[]) => false,
++      (LossKind::Panicked, &[(at, _)]) if turn.kind == TurnKind::Suspect => {
++        actions.push(Action::Isolate(at));
++        false
++      }
+       (LossKind::Panicked, &[(at, _)]) => {
+         actions.push(Action::Quarantine(at));
+         actions.push(Action::Settle(at, OutcomeKind::Blamed));

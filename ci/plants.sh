@@ -12,6 +12,11 @@
 # fails its line, and any failed line fails the run. Blank lines and lines that start with `#` are
 # skipped.
 #
+# A third word, `loom`, runs a loom model in its place: the test is built with `--cfg loom`, the
+# `loom` feature and `--release`, under a preemption bound of 3. Any other third word, and any
+# fourth, fails its line by name. The `loom` lines come last in the manifest: a change of
+# `RUSTFLAGS` builds everything again.
+#
 # No warning is denied here: a plant may leave a name unused, and that must not keep its law from
 # running.
 
@@ -29,16 +34,24 @@ fi
 
 lines=0
 failed=0
-while read -r patch test rest || [ -n "${patch:-}" ]; do
+while read -r patch test runner rest || [ -n "${patch:-}" ]; do
   case "$patch" in
     '' | '#'*) continue ;;
   esac
   lines=$((lines + 1))
   if [ -z "${test:-}" ] || [ -n "${rest:-}" ]; then
-    echo "::error::$manifest: \`$patch\` must be followed by exactly one test path"
+    echo "::error::$manifest: \`$patch\` must be followed by one test path, and at most a runner"
     failed=1
     continue
   fi
+  case "${runner:-}" in
+    '' | loom) ;;
+    *)
+      echo "::error::$manifest: \`$patch\`: \`$runner\` is no runner; the third word is \`loom\`, or none"
+      failed=1
+      continue
+      ;;
+  esac
   file="ci/plants/$patch"
   echo "::group::$patch: $test"
   if ! git apply --check "$file"; then
@@ -48,7 +61,11 @@ while read -r patch test rest || [ -n "${patch:-}" ]; do
     continue
   fi
   git apply "$file"
-  output=$(cargo test --lib --all-features -- "$test" --exact --color never < /dev/null 2>&1)
+  if [ "${runner:-}" = loom ]; then
+    output=$(RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 cargo test --lib --release --features loom -- "$test" --exact --color never < /dev/null 2>&1)
+  else
+    output=$(cargo test --lib --all-features -- "$test" --exact --color never < /dev/null 2>&1)
+  fi
   status=$?
   printf '%s\n' "$output"
   if ! git apply -R "$file"; then

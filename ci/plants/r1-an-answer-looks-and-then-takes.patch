@@ -1,0 +1,20 @@
+diff --git a/src/member.rs b/src/member.rs
+index fc15bea..ca31aa8 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -134,10 +134,12 @@ impl<O, G: Claim> Doors<O, G::Answer> for MemberDoors<'_, G> {
+   /// ONE take: looking first and taking afterwards would leave room for the supervisor to settle
+   /// the claim in between, and both would then say that they settled it.
+   fn answer(&mut self, at: usize, answer: G::Answer) -> Result<(), AlreadySettled<G::Answer>> {
+-    let Some(claim) = self.claims.take(at) else {
++    if !self.claims.holds(at) {
+       return Err(AlreadySettled::new(answer));
+-    };
+-    if let Err(panic) = claim.settle(Outcome::Answered(answer)) {
++    }
++    if let Some(claim) = self.claims.take(at)
++      && let Err(panic) = claim.settle(Outcome::Answered(answer))
++    {
+       self.caught.get_mut().push(panic);
+     }
+     let recorded = self.ledger.handle(Input::Answered(at));
