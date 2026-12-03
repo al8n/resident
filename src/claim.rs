@@ -89,7 +89,9 @@ impl<G: Claim> Drop for Guarded<G> {
 /// One turn's claims, one place for each item, shared by a member and its supervisor's driver.
 ///
 /// No code of a caller's runs under its lock: a claim's `settle`, `origin`, `is_withdrawn` and
-/// destructor all run after the lock is let go.
+/// destructor all run after the lock is let go, where a door unwinds too. Under the lock no door
+/// allocates, or can unwind, while a claim it moved is held by anything but its own locals, which
+/// an unwind drops after the lock.
 #[allow(dead_code, reason = "driven from part 1e")]
 pub(crate) struct Claims<G: Claim> {
   book: Mutex<Book<G>>,
@@ -128,13 +130,17 @@ impl<G: Claim> Claims<G> {
   /// is left as it is, and it answers the outcome that closed the cell, by which whoever brought
   /// the claims settles each.
   pub(crate) fn lend(&self, claims: &mut Vec<Guarded<G>>) -> Option<Unanswered<Infallible>> {
+    // The room for the places is made before the lock: an allocation that fails there unwinds
+    // with every claim still in `claims`. Under the lock the claims move into room that is
+    // already there, which neither allocates nor unwinds.
+    let mut places = Vec::with_capacity(claims.len());
     let before = {
       let mut book = lock(&self.book);
       match &mut *book {
-        Book::Open(spots) => Ok(mem::replace(
-          spots,
-          claims.drain(..).map(Spot::Resting).collect(),
-        )),
+        Book::Open(spots) => {
+          places.extend(claims.drain(..).map(Spot::Resting));
+          Ok(mem::replace(spots, places))
+        }
         Book::Closed(outcome) => Err(outcome.clone()),
       }
     };
@@ -213,7 +219,12 @@ impl<G: Claim> Claims<G> {
           Some(spot) => (Some(mem::replace(spot, Spot::Resting(claim))), None),
           None => (Some(Spot::Resting(claim)), None),
         },
-        Book::Closed(outcome) => (None, Some((claim, outcome.clone()))),
+        Book::Closed(outcome) => {
+          // Cloned while the claim is still this door's local: a clone that unwound would drop
+          // the claim after the lock is let go.
+          let outcome = outcome.clone();
+          (None, Some((claim, outcome)))
+        }
       }
     };
     if let Some(displaced) = displaced {
@@ -235,31 +246,50 @@ impl<G: Claim> Claims<G> {
   }
 
   /// Drops the places that were taken: the claims left take positions 0, 1, … in their order. In
-  /// a closed cell it does nothing.
+  /// a closed cell it does nothing. While a claim is out for a reading it does nothing either, and
+  /// that is a defect of its caller's: a reading brings its claim back to the place it left.
   pub(crate) fn compact(&self) {
-    let mut book = lock(&self.book);
-    if let Book::Open(spots) = &mut *book {
-      spots.retain(|spot| !matches!(spot, Spot::Taken));
-    }
+    let out = {
+      let mut book = lock(&self.book);
+      match &mut *book {
+        Book::Open(spots) => {
+          let out = spots.iter().any(|spot| matches!(spot, Spot::Out));
+          if !out {
+            spots.retain(|spot| !matches!(spot, Spot::Taken));
+          }
+          out
+        }
+        Book::Closed(_) => false,
+      }
+    };
+    debug_assert!(
+      !out,
+      "no cell is compacted while a claim is out for a reading"
+    );
   }
 
   /// Takes every claim that rests, and closes the cell with `outcome`, which settles a claim that
   /// is out, and one lent later. A cell that is closed already answers nothing, and keeps its
   /// first outcome.
   pub(crate) fn close(&self, outcome: Unanswered<Infallible>) -> Vec<Guarded<G>> {
-    let mut book = lock(&self.book);
-    let Book::Open(spots) = &mut *book else {
-      return Vec::new();
+    let spots = {
+      let mut book = lock(&self.book);
+      let Book::Open(spots) = &mut *book else {
+        return Vec::new();
+      };
+      let spots = mem::take(spots);
+      *book = Book::Closed(outcome);
+      spots
     };
-    let resting = mem::take(spots)
+    // Sorted after the lock is let go: the list of what rests allocates, and an unwind from here
+    // drops what it holds with no lock held.
+    spots
       .into_iter()
       .filter_map(|spot| match spot {
         Spot::Resting(claim) => Some(claim),
         Spot::Out | Spot::Taken => None,
       })
-      .collect();
-    *book = Book::Closed(outcome);
-    resting
+      .collect()
   }
 
   /// How many claims are unsettled: at rest, or out for a reading. 0 in a closed cell.
