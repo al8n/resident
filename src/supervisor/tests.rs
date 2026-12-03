@@ -1326,6 +1326,43 @@ fn t6_a_sample_that_takes_a_task_out_of_service_leaves_the_grace() {
 }
 
 #[test]
+fn t6_the_grace_ends_early_once_every_awaited_member_has_ended() {
+  let team = quiet().with_stall_timeout(Override::Document, Limit::After(Duration::from_secs(1)));
+  let mut supervisor = running(&team, 2, MemberKind::Task);
+  let both = || {
+    sampled(vec![
+      read(member(0, 0), CALL, IN_CALL, 1),
+      read(member(1, 0), CALL, IN_CALL, 1),
+    ])
+  };
+  supervisor.handle(secs(10), both());
+  supervisor.handle(secs(11), both());
+  supervisor.handle(secs(11), Input::Fenced(member(0, 0)));
+  supervisor.handle(secs(11), Input::Fenced(member(1, 0)));
+  supervisor.handle(secs(11), stop(Stopping::Aborting, Some(10)));
+  supervisor.handle(secs(12), both());
+  for index in 0..2 {
+    assert_eq!(
+      supervisor.state(MemberIndex::new(index)),
+      MemberState::OutOfService
+    );
+  }
+  assert!(
+    supervisor
+      .handle(secs(13), Input::Fact(Fact::Crashed(member(0, 0))))
+      .is_empty()
+  );
+  assert_eq!(
+    supervisor.handle(secs(14), Input::Fact(Fact::Crashed(member(1, 0)))),
+    [
+      Action::Disarm(Timer::Sample),
+      Action::Disarm(Timer::Grace),
+      finish(0, 0),
+    ]
+  );
+}
+
+#[test]
 fn t6_a_stale_end_fact_leaves_the_grace() {
   let team = quiet().with_stall_timeout(Override::Document, Limit::After(Duration::from_secs(1)));
   let mut supervisor = running(&team, 1, MemberKind::Task);
