@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 8e8e55e..9a6ed1d 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -930,7 +930,7 @@ impl Supervisor {
+     let Limit::After(limit) = self.numbers.stall_timeout.effective().value() else {
+       return;
+     };
+-    if !seen_before || self.phase == Phase::Aborting {
++    if !seen_before {
+       return;
+     }
+     let one_heartbeat =

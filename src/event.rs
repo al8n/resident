@@ -302,7 +302,7 @@ pub struct Stall {
 enum SilenceKind {
   /// A call's own: the code that stands is its body's.
   InCall,
-  /// A wait that was woken, and not run.
+  /// A member that was woken, and not run.
   Starved,
   /// One poll that does not return.
   InPoll,
@@ -329,7 +329,8 @@ impl Stall {
     self.in_hand
   }
 
-  /// Whether the silence is a wait that was woken, and not run.
+  /// Whether the silence is a member's that was woken, and not run: in a wait, or in a call whose
+  /// last sample period read it woken and not run.
   pub const fn is_starved(&self) -> bool {
     matches!(self.kind, SilenceKind::Starved)
   }

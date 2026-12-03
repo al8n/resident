@@ -1137,6 +1137,32 @@ fn t6_the_last_member_to_exit_in_an_aborting_stop_ends_it() {
 }
 
 #[test]
+fn t6_no_member_is_fenced_in_an_aborting_stop() {
+  let team = quiet().with_stall_timeout(Override::Document, Limit::After(Duration::from_secs(1)));
+  let mut supervisor = running(&team, 1, MemberKind::Thread);
+  supervisor.handle(secs(5), stop(Stopping::Aborting, Some(30)));
+  assert!(
+    supervisor
+      .handle(secs(10), calling(member(0, 0), 1))
+      .is_empty()
+  );
+  assert!(
+    supervisor
+      .handle(secs(11), calling(member(0, 0), 1))
+      .is_empty()
+  );
+  assert_eq!(
+    supervisor.handle(secs(35), fired(Timer::Grace)),
+    [
+      stopped(member(0, 0), Stopping::Aborting),
+      Action::Tell(Event::Detached(member(0, 0))),
+      Action::Disarm(Timer::Sample),
+      finish(0, 1),
+    ]
+  );
+}
+
+#[test]
 fn t7_a_loss_in_a_stop_builds_nothing() {
   let mut supervisor = running(&team(), 2, MemberKind::Task);
   supervisor.handle(secs(5), stop(Stopping::Graceful, None));
@@ -1577,6 +1603,34 @@ fn s9_a_call_woken_on_every_count_is_told_at_its_notice() {
 }
 
 #[test]
+fn s9_a_polls_silence_is_read_within_one_heartbeat() {
+  let team = team().with_stall_notice(Some(Duration::from_secs(10)));
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  let polling = |heartbeat| sampled(vec![read(member(0, 0), heartbeat, run(false, true, 7), 1)]);
+  let progress = |count| polling(Reading { count, ..CALL });
+  assert!(supervisor.handle(secs(10), progress(1)).is_empty());
+  assert!(supervisor.handle(secs(19), progress(2)).is_empty());
+  assert!(supervisor.handle(secs(20), polling(EMITTING)).is_empty());
+  assert_eq!(
+    supervisor.handle(secs(21), polling(EMITTING)),
+    [Action::PassOn {
+      member: member(0, 0),
+      standing: Standing::InPoll
+    }]
+  );
+  let stall = Stall::in_poll(
+    member(0, 0),
+    Duration::from_secs(10),
+    Duration::from_secs(2),
+    1,
+  );
+  assert_eq!(
+    supervisor.handle(secs(30), polling(EMITTING)),
+    [Action::Tell(Event::Slow(stall))]
+  );
+}
+
+#[test]
 fn s9b_a_turn_that_works_past_the_notice_is_told_once() {
   let team = team().with_stall_notice(Some(Duration::from_secs(3)));
   let mut supervisor = running(&team, 1, MemberKind::Task);
@@ -1847,6 +1901,27 @@ fn s13_a_late_return_in_a_stop_builds_and_tells_nothing() {
   );
   assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Exited);
   assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 0);
+}
+
+#[test]
+fn s13_a_late_return_is_a_threads_alone() {
+  let mut supervisor = fenced_in_a_call(2, MemberKind::Task, 1);
+  supervisor.handle(secs(130), calling(member(0, 0), 1));
+  assert_eq!(
+    supervisor.state(MemberIndex::new(0)),
+    MemberState::OutOfService
+  );
+  assert!(
+    supervisor
+      .handle(secs(135), Input::Fact(Fact::Late(member(0, 0))))
+      .is_empty()
+  );
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 0);
+  assert_eq!(
+    supervisor.handle(secs(140), Input::Fact(Fact::Crashed(member(0, 0)))),
+    [rebuild_at(0, secs(140))]
+  );
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
 }
 
 #[test]
