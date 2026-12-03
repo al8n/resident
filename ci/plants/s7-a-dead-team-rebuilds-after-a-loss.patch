@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 67dfdd1..1963b4a 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -603,7 +603,7 @@ impl Supervisor {
+   /// Row S7: after a loss, the member leaves, retires, or waits for its rebuild. Outside
+   /// `Running`, in a stop or in a team that is dead, it leaves, and nothing is armed.
+   fn after_loss(&mut self, now: Moment, at: usize, counted: bool, actions: &mut Vec<Action>) {
+-    if self.phase != Phase::Running {
++    if matches!(self.phase, Phase::Graceful | Phase::Aborting) {
+       self.members[at].state = MemberState::Exited;
+       return;
+     }
