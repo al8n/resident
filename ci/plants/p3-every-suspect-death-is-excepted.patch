@@ -1,8 +1,8 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 04776ec..d73cddc 100644
+index 7c3647e..0a1f364 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -360,6 +360,9 @@ impl Supervisor {
+@@ -452,6 +452,9 @@ impl Supervisor {
          }
          let loss = Loss::new(self.label.clone(), member, kind, left, reason);
          self.reclaim(at, Some(displaced(&loss)), actions);
@@ -10,5 +10,5 @@ index 04776ec..d73cddc 100644
 +          self.members[at].losses.forgive(member.generation());
 +        }
          self.lose(now, at, loss, Some(turn.stage()), explains, actions);
+         true
        }
-       Fact::Crashed(member) => self.crashed(now, member, actions),
