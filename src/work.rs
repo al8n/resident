@@ -225,11 +225,14 @@ pub(crate) trait Doors<O, A> {
 ///
 /// A door that takes a position takes an index into [`items`](Self::items). A position past its
 /// end is the body's defect, and the door panics, as an index does.
+///
+/// A turn is `Send` where its items are `Sync`, so a body may move its `&mut Turn` to another
+/// thread; it is never `Sync`, so no two threads use its doors at once.
 pub struct Turn<'t, W: Work + ?Sized> {
   items: &'t [W::Item],
   /// Whether the turn's one item ends its stream: `false` in a pooled team.
   last: bool,
-  doors: &'t mut dyn Doors<W::Output, W::Answer>,
+  doors: &'t mut (dyn Doors<W::Output, W::Answer> + Send),
 }
 
 impl<'t, W: Work + ?Sized> Turn<'t, W> {
@@ -238,7 +241,7 @@ impl<'t, W: Work + ?Sized> Turn<'t, W> {
   pub(crate) fn new(
     items: &'t [W::Item],
     last: bool,
-    doors: &'t mut dyn Doors<W::Output, W::Answer>,
+    doors: &'t mut (dyn Doors<W::Output, W::Answer> + Send),
   ) -> Self {
     Self { items, last, doors }
   }
