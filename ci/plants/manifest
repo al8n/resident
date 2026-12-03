@@ -33,6 +33,15 @@ a-reading-settles-under-the-lock.patch claim::tests::a_claim_that_a_reading_sett
 compact-moves-a-place-that-is-out.patch claim::tests::compact_leaves_every_place_as_it_is_while_a_claim_is_out
 is-withdrawn-answers-the-callback-alone.patch work::tests::a_withdrawal_after_a_settlement_during_the_reading_reads_false
 an-emit-after-its-answer-is-recorded.patch ledger::tests::an_emit_after_its_answer_is_a_defect_and_answers_nothing
+p2-a-member-is-rebuilt-after-a-build-panicked.patch supervisor::tests::p2_nothing_is_built_once_a_build_has_panicked
+p3-every-suspect-death-is-excepted.patch supervisor::tests::p3_a_state_that_fails_on_every_call_retires_its_member
+p3-one-count-for-every-stage.patch supervisor::tests::p3_a_returned_prepare_clears_nothing_of_advance
+p5-the-delay-reads-the-count-before-the-loss.patch supervisor::tests::p5_the_delay_is_read_from_the_consecutive_losses
+p6-died-names-the-lowest-member.patch supervisor::tests::p6_died_names_the_member_that_left_last
+p7-a-stop-after-finish-finishes-again.patch supervisor::tests::p7_finish_happens_once_and_nothing_follows_it
+p10-finish-leaves-its-timers-armed.patch supervisor::tests::p10_every_armed_timer_is_fired_or_disarmed
+o3-watched-is-told-with-the-first-built.patch supervisor::tests::o3_the_first_event_is_watched
+o4-a-clear-writes-the-default-as-a-live-word.patch supervisor::tests::o4_a_clear_lets_the_tier_below_decide_again
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom

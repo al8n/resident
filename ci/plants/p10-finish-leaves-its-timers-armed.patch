@@ -1,0 +1,14 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 04776ec..5962c4c 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1015,9 +1015,6 @@ impl Supervisor {
+ 
+   /// `Finish`, last: every timer still armed is disarmed before it, and nothing is answered after.
+   fn finish(&mut self, actions: &mut Vec<Action>) {
+-    let mut armed: Vec<Timer> = self.armed.drain(..).map(|(timer, _)| timer).collect();
+-    armed.sort_by_key(|timer| timer.order());
+-    actions.extend(armed.into_iter().map(Action::Disarm));
+     actions.push(Action::Finish {
+       finished: self.finished,
+       detached: self.detached,
