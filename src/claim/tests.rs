@@ -182,6 +182,41 @@ fn a_closed_cell_takes_every_claim_at_rest_and_leaves_a_later_lend_with_its_brin
 }
 
 #[test]
+fn a_lend_into_a_closed_cell_leaves_every_claim_as_it_was() {
+  let claims = Claims::new();
+  assert!(
+    claims
+      .close(Unanswered::Stopped(Stopping::Aborting))
+      .is_empty()
+  );
+  let mut lent = Vec::new();
+  let mut logs = Vec::new();
+  for _ in 0..256 {
+    let (claim, log) = kept(false);
+    lent.push(claim);
+    logs.push(log);
+  }
+  let capacity = lent.capacity();
+  let outcome = claims
+    .lend(&mut lent)
+    .expect("a closed cell answers the outcome that closed it");
+  assert_eq!(outcome.kind(), OutcomeKind::Stopped);
+  assert_eq!(lent.len(), logs.len());
+  assert_eq!(lent.capacity(), capacity);
+  assert!(
+    lent
+      .iter()
+      .zip(&logs)
+      .all(|(claim, log)| Arc::ptr_eq(&claim.claim().log, log))
+  );
+  assert!(logs.iter().all(|log| names(log).is_empty()));
+  for claim in lent {
+    assert!(claim.settle(Outcome::Unanswered(outcome.cast())).is_ok());
+  }
+  assert!(logs.iter().all(|log| names(log) == [OutcomeKind::Stopped]));
+}
+
+#[test]
 fn a_reading_runs_outside_the_lock() {
   let claims = Arc::new(Claims::new());
   let (claim, log) = kept(false);
