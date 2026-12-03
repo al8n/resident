@@ -2627,7 +2627,7 @@ fn drawn_sample(member: Member, number: u64) -> Sample {
     member,
     heartbeat: heartbeats[(number % 7) as usize],
     run: runs[(number / 7 % 6) as usize],
-    parked: number / 42 % 2 == 0,
+    parked: (number / 42).is_multiple_of(2),
     turns: number / 84 % 2,
     in_hand: (number / 168 % 3) as usize,
   }
@@ -2645,7 +2645,7 @@ fn drawn(draw: Draw) -> Input {
     1 => Some(Limit::Unlimited),
     _ => Some(Limit::After(Duration::from_millis(number % 4_000))),
   };
-  let stopping = if number % 2 == 0 {
+  let stopping = if number.is_multiple_of(2) {
     Stopping::Graceful
   } else {
     Stopping::Aborting
@@ -2661,7 +2661,7 @@ fn drawn(draw: Draw) -> Input {
     },
     12..=13 => Input::Fact(Fact::Lost {
       member: named,
-      kind: if number % 2 == 0 {
+      kind: if number.is_multiple_of(2) {
         LossKind::Panicked
       } else {
         LossKind::Declared
@@ -2674,8 +2674,8 @@ fn drawn(draw: Draw) -> Input {
         TurnKind::Advance,
       ][(number % 5) as usize],
       left: (number % 4) as usize,
-      blamed: number % 3 == 0,
-      explains: (number % 7 == 0).then_some(other),
+      blamed: number.is_multiple_of(3),
+      explains: number.is_multiple_of(7).then_some(other),
       reason: text,
     }),
     14 => Input::Fact(Fact::Crashed(named)),
@@ -2695,7 +2695,11 @@ fn drawn(draw: Draw) -> Input {
       members: vec![drawn_sample(named, number), drawn_sample(other, number / 5)],
       flusher: Some((
         number % 3,
-        run(number % 2 == 0, number / 2 % 2 == 0, number / 4 % 3),
+        run(
+          number.is_multiple_of(2),
+          (number / 2).is_multiple_of(2),
+          number / 4 % 3,
+        ),
       )),
     },
     26 => Input::Fenced(named),
@@ -2708,13 +2712,17 @@ fn drawn(draw: Draw) -> Input {
     }),
     30 => Input::Stop {
       stopping,
-      limit: (number % 3 != 0).then(|| Duration::from_millis(number % 5_000)),
+      limit: (!number.is_multiple_of(3)).then(|| Duration::from_millis(number % 5_000)),
     },
     _ => Input::Changed(match number % 6 {
       0 => Change::RestartLimit(u32::try_from(number % 4).unwrap_or(0) + 1),
       1 => Change::Backoff(Duration::from_millis(number % 2_000)),
       2 => Change::MaxBackoff(Duration::from_millis(number % 9_000)),
-      3 => Change::StallNotice((number % 2 == 0).then(|| Duration::from_millis(number % 3_000))),
+      3 => Change::StallNotice(
+        number
+          .is_multiple_of(2)
+          .then(|| Duration::from_millis(number % 3_000)),
+      ),
       4 => Change::StallTimeout(limit(number / 6)),
       _ => Change::BuildTimeout(limit(number / 6)),
     }),
@@ -2733,7 +2741,7 @@ fn drive(kind: MemberKind, draws: &[Draw]) {
   let mut cells = Cells::default();
   cells.answer(&launched);
   let standing: [Draw; 2] = [(0, 0, 0, 1, 1), (0, 1, 0, 1, 1)];
-  let start: &[Draw] = if draws.first().is_some_and(|draw| draw.3 % 2 == 0) {
+  let start: &[Draw] = if draws.first().is_some_and(|draw| draw.3.is_multiple_of(2)) {
     &standing
   } else {
     &[]
