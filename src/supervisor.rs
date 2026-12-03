@@ -314,6 +314,22 @@ impl Supervisor {
     }
     // A proof lives to the next input: where that is its `Fenced`, its row acts.
     let proofs = mem::take(&mut self.proofs);
+    // Whether this input can end an aborting stop's grace early (row T6): a member's end, read
+    // through its row, or the stop that begins the abort, where nobody is left to wait for. A sample,
+    // a fence and a timer never do; the grace's own timer ends it in its row.
+    let ends = match &input {
+      Input::Fact(fact) => matches!(
+        fact,
+        Fact::Exited { .. }
+          | Fact::Lost { .. }
+          | Fact::Crashed(_)
+          | Fact::Late(_)
+          | Fact::Unbuilt(..)
+      ),
+      Input::Unspawned { .. } => true,
+      Input::Stop { .. } => self.phase != Phase::Aborting,
+      Input::Sampled { .. } | Input::Fenced(_) | Input::Fired(_) | Input::Changed(_) => false,
+    };
     match input {
       Input::Fact(fact) => self.fact(now, fact, &mut actions),
       Input::Unspawned { member, reason } => self.unspawned(now, member, reason, &mut actions),
@@ -332,7 +348,7 @@ impl Supervisor {
       Input::Stop { stopping, limit } => self.stop(now, stopping, limit, &mut actions),
       Input::Changed(change) => self.changed(change, &mut actions),
     }
-    self.after_stop(&mut actions);
+    self.after_stop(ends, &mut actions);
     actions
   }
 
@@ -1418,8 +1434,9 @@ impl Supervisor {
     }
   }
 
-  /// Row T2, and row T6 where nobody is left: what a stop does once its members are gone.
-  fn after_stop(&mut self, actions: &mut Vec<Action>) {
+  /// Row T2, and row T6 where nobody is left: what a stop does once its members are gone. An
+  /// aborting stop's grace ends early only where the input `ends` a member, or begins the abort.
+  fn after_stop(&mut self, ends: bool, actions: &mut Vec<Action>) {
     let holds = |states: &[MemberState]| {
       self
         .members
@@ -1438,7 +1455,7 @@ impl Supervisor {
         actions.push(Action::Sweep(Unanswered::Stopped(Stopping::Graceful)));
         actions.push(Action::Flush { last: true });
       }
-      Phase::Aborting if !there => self.grace_over(actions),
+      Phase::Aborting if ends && !there => self.grace_over(actions),
       Phase::Launching
       | Phase::Running
       | Phase::Graceful
