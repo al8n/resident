@@ -25,7 +25,7 @@ pub use options::{
   Override, ParseLimitError, Priority, ResolveError, Share, TeamLane, TeamOptions, Tier, Tiered,
   Width,
 };
-pub use outcome::{Displacement, Outcome, Unanswered};
+pub use outcome::{Displacement, Outcome, OutcomeKind, Unanswered};
 pub use permit::{Refused, Returned, TryRefused};
 pub use requests::{Calls, RequestError, Service};
 pub use team::{BuildFailure, LaunchFailure, MemberFailure, Unstaffed};
@@ -47,6 +47,7 @@ mod options;
 mod outcome;
 mod permit;
 mod requests;
+mod sync;
 mod team;
 mod work;
 
