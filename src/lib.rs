@@ -15,8 +15,8 @@ pub use build::{AsyncBuild, Build, Unbuilt};
 pub use claim::Claim;
 pub use downstream::{Downstream, DownstreamClosed, Parent};
 pub use event::{
-  Built, CallbackPanic, Death, Defect, Event, Loss, LossKind, Observer, Reassignment, Retirement,
-  ShutdownReport, Stall, Stopping, Watch,
+  Built, CallbackKind, CallbackPanic, Death, DeathCause, Defect, Event, Loss, LossKind, LossReport,
+  Observer, Reassignment, Retirement, RetirementCause, ShutdownReport, Stall, Stopping, Watch,
 };
 pub use member::{Generation, Member, MemberIndex};
 pub use options::{

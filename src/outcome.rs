@@ -15,7 +15,7 @@ pub enum Outcome<A, F> {
 }
 
 /// Why the body did not answer an item. Each way is named for what happened to the item.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Unanswered<F> {
   /// It was the one item in hand when its member's state was lost, in a turn.
@@ -39,7 +39,7 @@ pub enum Unanswered<F> {
 }
 
 /// Why an item was displaced.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Displacement {
   /// A state was lost: its member's, or the one that held an earlier item of its stream.
