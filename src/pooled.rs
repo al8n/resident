@@ -2,13 +2,19 @@
 
 use core::{
   num::{NonZeroU32, NonZeroUsize},
+  panic::AssertUnwindSafe,
   time::Duration,
 };
+use std::panic::catch_unwind;
 
 use fairlane::{Lane, LaneOptions, Malformed, PerLane};
 
 use crate::{
-  AboveCeiling, DEFAULT_BATCH, Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions,
+  AboveCeiling, Claim, DEFAULT_BATCH, Effective, Limit, Machine, ResolveError, TeamLane,
+  TeamOptions,
+  claim::{Guarded, dispose},
+  ledger::LostBatch,
+  sync::Arc,
 };
 
 /// A pooled team's options: what every team has, the lanes of its queue, and each lane's batch cap
@@ -299,6 +305,86 @@ impl<L: TeamLane> Lane for Band<L> {
     match self {
       Self::Wake | Self::Suspect => true,
       Self::Work(lane) => lane.is_express(),
+    }
+  }
+}
+
+/// What travels in a pooled team's queue: an item, and its claim. A suspect's envelope also
+/// carries its first place, and the lost batch it was let go with.
+///
+/// Its drop never unwinds: a channel drops what it still holds with no catch of its own, and a
+/// second panic in one teardown aborts the process. So the payload is dropped first, under a
+/// catch, and what it panicked with is disposed of; then the claim's guard reads `Dropped`, under
+/// a catch of its own.
+#[allow(dead_code, reason = "driven from part 1e")]
+pub(crate) struct Envelope<I, G: Claim> {
+  item: Option<I>,
+  claim: Option<Guarded<G>>,
+  /// A suspect's first place: its lane's index, and its ordinal there.
+  first: Option<(usize, u64)>,
+  /// A suspect's lost batch.
+  batch: Option<Arc<LostBatch>>,
+}
+
+#[allow(dead_code, reason = "driven from part 1e")]
+impl<I, G: Claim> Envelope<I, G> {
+  /// A fresh item's envelope, which guards its claim.
+  pub(crate) fn new(item: I, claim: G) -> Self {
+    Self {
+      item: Some(item),
+      claim: Some(Guarded::new(claim)),
+      first: None,
+      batch: None,
+    }
+  }
+
+  /// A suspect's envelope: `first` is its first place, a lane's index and its ordinal there, and
+  /// `batch` the lost batch it was let go with.
+  pub(crate) fn suspect(
+    item: I,
+    claim: Guarded<G>,
+    first: (usize, u64),
+    batch: Arc<LostBatch>,
+  ) -> Self {
+    Self {
+      item: Some(item),
+      claim: Some(claim),
+      first: Some(first),
+      batch: Some(batch),
+    }
+  }
+
+  /// A suspect's first place: its lane's index, and its ordinal there. `None` for a fresh item.
+  pub(crate) const fn first(&self) -> Option<(usize, u64)> {
+    self.first
+  }
+
+  /// A suspect's lost batch. `None` for a fresh item.
+  pub(crate) const fn batch(&self) -> Option<&Arc<LostBatch>> {
+    self.batch.as_ref()
+  }
+
+  /// Takes the envelope apart, once: the payload, and its claim. Whoever opens it reads
+  /// [`first`](Self::first) and [`batch`](Self::batch) before.
+  pub(crate) fn open(mut self) -> (I, Guarded<G>) {
+    let item = self
+      .item
+      .take()
+      .expect("an envelope holds its item until it is opened");
+    let claim = self
+      .claim
+      .take()
+      .expect("an envelope holds its claim until it is opened");
+    (item, claim)
+  }
+}
+
+impl<I, G: Claim> Drop for Envelope<I, G> {
+  fn drop(&mut self) {
+    if let Some(item) = self.item.take()
+      && let Err(caught) = catch_unwind(AssertUnwindSafe(move || drop(item)))
+    {
+      dispose(caught);
     }
   }
 }
