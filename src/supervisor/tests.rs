@@ -760,6 +760,21 @@ fn s3_a_fenced_rebuild_that_answers_never_retires() {
 }
 
 #[test]
+fn s7_an_unbuilt_end_of_a_member_fenced_in_service_retires_nobody() {
+  let mut supervisor = fenced_in_a_call(2, MemberKind::Task, 1);
+  supervisor.handle(secs(71), lost(member(1, 0), TurnKind::Fresh, 1, None));
+  assert_eq!(supervisor.state(MemberIndex::new(1)), MemberState::Backoff);
+  let panicked = unbuilt(member(0, 0), Err(Utf8Bytes::from("boom")));
+  assert_eq!(
+    supervisor.handle(secs(72), panicked),
+    [rebuild_at(0, secs(72))]
+  );
+  assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Backoff);
+  assert_eq!(supervisor.state(MemberIndex::new(1)), MemberState::Backoff);
+  assert_eq!(supervisor.phase(), Phase::Running);
+}
+
+#[test]
 fn s4_a_poisoned_team_dies_at_the_panic_and_not_at_a_later_backoff() {
   let mut supervisor = rebuilding(2);
   supervisor.handle(secs(6), lost(member(1, 0), TurnKind::Fresh, 1, None));
