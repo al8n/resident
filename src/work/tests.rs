@@ -1,5 +1,9 @@
-use core::panic::AssertUnwindSafe;
-use std::panic::catch_unwind;
+use core::{panic::AssertUnwindSafe, time::Duration};
+use std::{
+  panic::catch_unwind,
+  sync::{Arc, Weak, mpsc},
+  thread,
+};
 
 use super::*;
 use crate::{
@@ -28,13 +32,15 @@ impl Work for Body {
 type Log = std::sync::Arc<std::sync::Mutex<Vec<OutcomeKind>>>;
 
 /// A claim that keeps the name of each outcome it is settled with. Its `settle`, and its
-/// `is_withdrawn`, panic where they are asked to.
+/// `is_withdrawn`, panic where they are asked to. Given its cell, its `is_withdrawn` closes that
+/// cell before its caller lets go.
 #[derive(Default)]
 struct Kept {
   log: Log,
   withdrawn: bool,
   settle_panics: bool,
   reading_panics: bool,
+  closes_in_reading: Option<Weak<Claims<Kept>>>,
 }
 
 impl Claim for Kept {
@@ -47,6 +53,20 @@ impl Claim for Kept {
   fn is_withdrawn(&self) -> bool {
     if self.reading_panics {
       panic!("an `is_withdrawn` that panics");
+    }
+    if let Some(cell) = self.closes_in_reading.as_ref().and_then(Weak::upgrade) {
+      // The supervisor settles the cell during this reading, on another thread, and only then
+      // does the caller let go. The wait is ten seconds at most: a reading that held the cell's
+      // lock fails the law, and hangs nothing.
+      let (closed, answered) = mpsc::channel();
+      thread::spawn(move || {
+        for claim in cell.close(Unanswered::Stopped(Stopping::Aborting)) {
+          let _ = claim.settle(Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)));
+        }
+        let _ = closed.send(());
+      });
+      let _ = answered.recv_timeout(Duration::from_secs(10));
+      return true;
     }
     self.withdrawn
   }
@@ -202,4 +222,31 @@ fn a_position_past_the_end_panics() {
   assert!(catch_unwind(AssertUnwindSafe(|| turn.is_last(1))).is_err());
   assert!(catch_unwind(AssertUnwindSafe(|| turn.answer(1, 10))).is_err());
   assert!(!turn.is_answered(0));
+}
+
+#[test]
+fn a_withdrawal_after_a_settlement_during_the_reading_reads_false() {
+  let claims = Arc::new(Claims::new());
+  let (claim, log) = kept(Kept {
+    closes_in_reading: Some(Arc::downgrade(&claims)),
+    ..Kept::default()
+  });
+  let mut ledger = Ledger::new(Member::new(MemberIndex::new(0), Generation::new(0)));
+  let began = ledger.handle(Input::Began {
+    kind: TurnKind::Fresh,
+    second: false,
+    entries: vec![None],
+  });
+  assert_eq!(began, [Action::Lend]);
+  assert!(claims.lend(&mut vec![claim]).is_none());
+  claims.compact();
+  let items = [1_u32];
+  let mut doors = MemberDoors::new(&mut ledger, &claims);
+  {
+    let turn = Turn::<Body>::new(&items, false, &mut doors);
+    assert!(!turn.is_withdrawn(0));
+    assert!(turn.is_answered(0));
+  }
+  assert!(doors.caught().is_empty());
+  assert_eq!(names(&log), [OutcomeKind::Stopped]);
 }
