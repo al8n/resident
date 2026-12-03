@@ -1,16 +1,21 @@
 #![allow(dead_code, reason = "driven from part 1e")]
-//! What a member tells its supervisor.
+//! What a member, or the flusher, tells its supervisor.
 
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  LossKind, Member,
+  LossKind, Member, Stopping, Unbuilt,
   ledger::{Stage, TurnKind},
 };
 
-/// What a member tells its supervisor: a fact, in the past tense.
+/// What a member, or the flusher, tells its supervisor: a fact, in the past tense.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Fact {
+  /// A member's state stands.
+  Built(Member),
+  /// A build gave no state. `Ok`: what it answered, with its error as text. `Err`: it panicked,
+  /// and this is the panic's message.
+  Unbuilt(Member, Result<Unbuilt<Utf8Bytes>, Utf8Bytes>),
   /// A member handled the loss of its own state.
   Lost {
     /// Whose state was lost.
@@ -29,6 +34,8 @@ pub(crate) enum Fact {
     /// What was said. The driver writes it; the ledger leaves it empty.
     reason: Utf8Bytes,
   },
+  /// A member is gone, and stated no end: a death nothing caught, or the end of a fenced task.
+  Crashed(Member),
   /// A stage's first `Ok` since a build that followed a loss.
   Recovered {
     /// Whose stage.
@@ -36,4 +43,19 @@ pub(crate) enum Fact {
     /// The stage.
     stage: Stage,
   },
+  /// A thread that was out of service returned. Its state is already dropped.
+  Late(Member),
+  /// A member ended as it was told.
+  Exited {
+    /// The member.
+    member: Member,
+    /// Whether it stopped gracefully, or at an abort.
+    stopping: Stopping,
+    /// How many streams' `finish` ran.
+    finished: usize,
+  },
+  /// The flusher's last flush has returned, or has panicked.
+  Flushed,
+  /// The flusher's exit guard was dropped with no stated end: the flusher's generation.
+  FlusherEnded(u64),
 }
