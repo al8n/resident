@@ -1,5 +1,7 @@
 use core::num::NonZeroUsize;
 
+use proptest::prelude::*;
+
 use super::*;
 use crate::{DEFAULT_BACKOFF, DEFAULT_MAX_BACKOFF, Override, Width, ledger::TurnKind};
 
@@ -2217,4 +2219,267 @@ fn p31_the_cells_follow_the_state() {
       .any(|action| matches!(action, Action::Finish { .. }));
   }
   assert!(finished);
+}
+
+/// One drawn input: its kind, a member's index and generation, a number to build the rest from,
+/// and the milliseconds since the input before.
+type Draw = (u8, u32, u64, u64, u64);
+
+/// The team the property drives: short limits, so that its fences, its notices and its
+/// retirements come within sixty inputs.
+fn drawn_team() -> TeamOptions {
+  TeamOptions::new(
+    LABEL,
+    Width::Fixed(NonZeroUsize::MIN),
+    Limit::After(Duration::from_secs(2)),
+    Limit::After(Duration::from_secs(3)),
+  )
+  .with_stall_notice(Some(Duration::from_secs(1)))
+  .with_restart_limit(3)
+}
+
+/// A sample of `member`, its words drawn from few values, so that two samples often read the same.
+fn drawn_sample(member: Member, number: u64) -> Sample {
+  let heartbeats = [
+    CALL,
+    EMITTING,
+    working(true, true, Some(Stage::Prepare)),
+    working(false, false, Some(Stage::Advance)),
+    working(false, false, None),
+    Reading {
+      activity: Activity::Idle,
+      stage: None,
+      call: false,
+      door: false,
+      count: 1,
+    },
+    Reading {
+      activity: Activity::Requesting,
+      stage: Some(Stage::Work),
+      call: true,
+      door: true,
+      count: 2,
+    },
+  ];
+  let runs = [
+    run(true, false, 1),
+    run(false, true, 1),
+    run(false, false, 1),
+    run(true, false, 2),
+    run(false, true, 2),
+    run(false, false, 2),
+  ];
+  Sample {
+    member,
+    heartbeat: heartbeats[(number % 7) as usize],
+    run: runs[(number / 7 % 6) as usize],
+    parked: number / 42 % 2 == 0,
+    turns: number / 84 % 2,
+    in_hand: (number / 168 % 3) as usize,
+  }
+}
+
+/// One input, built from drawn numbers: of thirty-two kinds, a build that stands is eight, a
+/// sample six, and a stop one.
+fn drawn(draw: Draw) -> Input {
+  let (kind, index, generation_number, number, _) = draw;
+  let named = member(index, generation_number);
+  let other = member(1 - index, number % 4);
+  let text = Utf8Bytes::from("drawn");
+  let limit = |number: u64| match number % 3 {
+    0 => None,
+    1 => Some(Limit::Unlimited),
+    _ => Some(Limit::After(Duration::from_millis(number % 4_000))),
+  };
+  let stopping = if number % 2 == 0 {
+    Stopping::Graceful
+  } else {
+    Stopping::Aborting
+  };
+  match kind {
+    0..=7 => built(named),
+    8 => unbuilt(named, Ok(Unbuilt::Later(text))),
+    9 => unbuilt(named, Ok(Unbuilt::Never(text))),
+    10 => unbuilt(named, Err(text)),
+    11 => Input::Unspawned {
+      member: named,
+      reason: text,
+    },
+    12..=13 => Input::Fact(Fact::Lost {
+      member: named,
+      kind: if number % 2 == 0 {
+        LossKind::Panicked
+      } else {
+        LossKind::Declared
+      },
+      turn: [
+        TurnKind::Fresh,
+        TurnKind::Suspect,
+        TurnKind::Stream,
+        TurnKind::Prepare,
+        TurnKind::Advance,
+      ][(number % 5) as usize],
+      left: (number % 4) as usize,
+      blamed: number % 3 == 0,
+      explains: (number % 7 == 0).then_some(other),
+      reason: text,
+    }),
+    14 => Input::Fact(Fact::Crashed(named)),
+    15 => Input::Fact(Fact::Recovered {
+      member: named,
+      stage: [Stage::Work, Stage::Prepare, Stage::Advance][(number % 3) as usize],
+    }),
+    16 => Input::Fact(Fact::Late(named)),
+    17 => Input::Fact(Fact::Exited {
+      member: named,
+      stopping,
+      finished: (number % 3) as usize,
+    }),
+    18 => Input::Fact(Fact::Flushed),
+    19 => Input::Fact(Fact::FlusherEnded(number % 3)),
+    20..=25 => Input::Sampled {
+      members: vec![drawn_sample(named, number), drawn_sample(other, number / 5)],
+      flusher: Some((
+        number % 3,
+        run(number % 2 == 0, number / 2 % 2 == 0, number / 4 % 3),
+      )),
+    },
+    26 => Input::Fenced(named),
+    27..=29 => Input::Fired(match number % 5 {
+      0 => Timer::Rebuild(named.index()),
+      1 => Timer::Sample,
+      2 => Timer::Deadline,
+      3 => Timer::Grace,
+      _ => Timer::BuildTimeout(named),
+    }),
+    30 => Input::Stop {
+      stopping,
+      limit: (number % 3 != 0).then(|| Duration::from_millis(number % 5_000)),
+    },
+    _ => Input::Changed(match number % 6 {
+      0 => Change::RestartLimit(u32::try_from(number % 4).unwrap_or(0) + 1),
+      1 => Change::Backoff(Duration::from_millis(number % 2_000)),
+      2 => Change::MaxBackoff(Duration::from_millis(number % 9_000)),
+      3 => Change::StallNotice((number % 2 == 0).then(|| Duration::from_millis(number % 3_000))),
+      4 => Change::StallTimeout(limit(number / 6)),
+      _ => Change::BuildTimeout(limit(number / 6)),
+    }),
+  }
+}
+
+/// Feeds `draws` to a team of two members of `kind`, and to its twin, and reads every law after
+/// each input. Half the runs start from a team that stands; the other half draw its launch too.
+/// Where an answer fenced, the next draw feeds the first fence's `Fenced` half the time, as a
+/// driver whose swap won; the others wait their turn, or are dropped by another input.
+fn drive(kind: MemberKind, draws: &[Draw]) {
+  let team = drawn_team();
+  let (mut supervisor, launched) = Supervisor::launch(&team, width(2), kind, secs(0));
+  let (mut twin, twinned) = Supervisor::launch(&team, width(2), kind, secs(0));
+  assert_eq!(launched, twinned);
+  let mut cells = Cells::default();
+  cells.answer(&launched);
+  let standing: [Draw; 2] = [(0, 0, 0, 1, 1), (0, 1, 0, 1, 1)];
+  let start: &[Draw] = if draws.first().is_some_and(|draw| draw.3 % 2 == 0) {
+    &standing
+  } else {
+    &[]
+  };
+  let mut now = secs(0);
+  let mut generations = [0; 2];
+  let mut retired = [false; 2];
+  let mut deaths = 0;
+  let mut finished = false;
+  let mut fences: Vec<Member> = Vec::new();
+  for &draw in start.iter().chain(draws) {
+    now = later(now, Duration::from_millis(draw.4));
+    let phase = supervisor.phase();
+    let states = [
+      supervisor.state(MemberIndex::new(0)),
+      supervisor.state(MemberIndex::new(1)),
+    ];
+    let feeds = fences.first().copied().filter(|_| draw.3 >> 63 == 0);
+    let input = || match feeds {
+      Some(fenced) => Input::Fenced(fenced),
+      None => drawn(draw),
+    };
+    let actions = supervisor.handle(now, input());
+    // P11: the same moments and inputs give the same actions.
+    assert_eq!(actions, twin.handle(now, input()));
+    // P7: nothing follows `Finish`, and `Finish` is the last action of its answer.
+    if finished {
+      assert!(actions.is_empty(), "{actions:?} follows `Finish`");
+    }
+    if let Some(at) = actions
+      .iter()
+      .position(|action| matches!(action, Action::Finish { .. }))
+    {
+      assert_eq!(at + 1, actions.len(), "`Finish` is not last in {actions:?}");
+      finished = true;
+    }
+    for action in &actions {
+      match *action {
+        Action::Spawn(member) => {
+          let at = member.index().get() as usize;
+          // P4: a member is built again from its backoff alone.
+          assert_eq!(states[at], MemberState::Backoff, "{member:?} is spawned");
+          // P2: nothing is built once a stop began, the team died, or that member retired.
+          assert!(
+            phase == Phase::Running && !retired[at],
+            "{member:?} is spawned in {phase:?}"
+          );
+        }
+        // No loss arms a rebuild outside `Running`.
+        Action::Arm(Timer::Rebuild(index), _) => {
+          assert_eq!(phase, Phase::Running, "the rebuild of {index:?} is armed");
+        }
+        Action::Tell(Event::Retired(ref retirement)) => {
+          retired[retirement.member().index().get() as usize] = true;
+        }
+        Action::Tell(Event::Died(_)) => deaths += 1,
+        _ => {}
+      }
+    }
+    // P6: the team dies once at most.
+    assert!(deaths <= 1, "the team died {deaths} times");
+    // P4: the generations only grow.
+    for (index, last) in (0..2).zip(generations.iter_mut()) {
+      let current = supervisor.generation(MemberIndex::new(index)).get();
+      assert!(current >= *last, "member {index} went back to {current}");
+      *last = current;
+    }
+    // P31: the cells follow the state, and none is open at `Finish`.
+    cells.answer(&actions);
+    cells.follow(&supervisor);
+    let fenced: Vec<Member> = actions
+      .iter()
+      .filter_map(|action| match *action {
+        Action::Fence { member, .. } => Some(member),
+        _ => None,
+      })
+      .collect();
+    if !fenced.is_empty() {
+      fences = fenced;
+    } else if feeds.is_some() {
+      fences.remove(0);
+    } else {
+      fences.clear();
+    }
+  }
+}
+
+proptest! {
+  /// The machine is total, and its laws hold after every input: P2, P4, P6, P7, P11 and P31, and
+  /// no rebuild armed outside `Running`, over random sequences of sixty inputs, for a team of two
+  /// tasks and one of two threads.
+  #[test]
+  #[cfg_attr(miri, ignore)]
+  fn the_machine_is_total_and_its_invariants_hold(
+    draws in proptest::collection::vec(
+      (0_u8..32, 0_u32..2, 0_u64..4, any::<u64>(), 1_u64..2_000),
+      60,
+    ),
+  ) {
+    drive(MemberKind::Task, &draws);
+    drive(MemberKind::Thread, &draws);
+  }
 }
