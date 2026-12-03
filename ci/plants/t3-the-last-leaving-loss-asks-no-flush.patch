@@ -1,0 +1,12 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 78462cc..62817ff 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -618,7 +618,6 @@ impl Supervisor {
+     if self.phase != Phase::Running {
+       let leaving = self.members[at].state == MemberState::Leaving;
+       self.members[at].state = MemberState::Exited;
+-      self.last_exit(leaving, actions);
+       return;
+     }
+     let total = self.members[at].losses.total();
