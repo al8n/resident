@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index a59c48a..7d54b21 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -698,7 +698,7 @@ impl Supervisor {
+             in_hand: 0,
+             silence: took,
+             busy: took,
+-            limit: self.members[at].build_limit,
++            limit: took,
+             build: true,
+           });
+           actions.push(Action::Fence {
