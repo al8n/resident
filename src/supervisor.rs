@@ -1148,7 +1148,9 @@ impl Supervisor {
   /// The end of a generation that a fence took out: rows S11, S13 and S13b, which an end fact of
   /// another kind reaches too. The loss the fence proved is counted once, in `Running` alone, and
   /// not where the fact explains another loss (rule r3); row S5a, where it does; the loss is told
-  /// where the fence did not tell it, with the end fact's own text as its reason; then row S7.
+  /// where the fence did not tell it, with the end fact's own text as its reason; then row S7. A
+  /// fenced build that answered `Never`, or panicked, retires as an unfenced one does (rows S3 and
+  /// S4), in `Running`: its reclaim and its loss were the fence's, and are not answered again.
   fn fenced_end(
     &mut self,
     now: Moment,
@@ -1175,13 +1177,23 @@ impl Supervisor {
     if running && !judged.told {
       let kind = match end {
         End::Crashed => LossKind::Crashed,
-        End::Late | End::Other => LossKind::Late,
+        End::Late | End::Never | End::Panicked | End::Other => LossKind::Late,
       };
-      let loss = Loss::new(self.label.clone(), member, kind, 0, reason);
+      let loss = Loss::new(self.label.clone(), member, kind, 0, reason.clone());
       let count = self.members[at].losses.total();
       actions.push(Action::Tell(Event::Lost(LossReport::new(loss, count, now))));
     }
-    self.after_loss(now, at, counted, actions);
+    match end {
+      End::Never if running => self.retire(at, RetirementCause::Never(reason), actions),
+      End::Panicked if running => {
+        self.builds = false;
+        self.retire(at, RetirementCause::Panicked(reason), actions);
+        self.poison(actions);
+      }
+      End::Late | End::Crashed | End::Never | End::Panicked | End::Other => {
+        self.after_loss(now, at, counted, actions);
+      }
+    }
   }
 
   /// A member ended as it was told, in a stop: its generation is reclaimed, and it leaves.
@@ -1864,18 +1876,26 @@ enum End {
   Late,
   /// It ended, and stated no end.
   Crashed,
-  /// An end fact of another kind, read as its end.
+  /// Its build answered `Unbuilt::Never`: it is not built again (row S3).
+  Never,
+  /// Its build panicked: the team builds no more (row S4).
+  Panicked,
+  /// An end fact of another kind, read as its end: a `Lost`, an `Exited`, or a build that answered
+  /// `Unbuilt::Later`.
   Other,
 }
 
-/// The member and the kind of an end fact: what a fenced generation's end can be.
+/// The member and the kind of an end fact: what a fenced generation's end can be. A build's
+/// outcome is kept.
 fn ending(fact: &Fact) -> Option<(Member, End)> {
   match *fact {
     Fact::Crashed(member) => Some((member, End::Crashed)),
     Fact::Late(member) => Some((member, End::Late)),
-    Fact::Lost { member, .. } | Fact::Unbuilt(member, _) | Fact::Exited { member, .. } => {
-      Some((member, End::Other))
-    }
+    Fact::Unbuilt(member, Ok(Unbuilt::Never(_))) => Some((member, End::Never)),
+    Fact::Unbuilt(member, Err(_)) => Some((member, End::Panicked)),
+    Fact::Lost { member, .. }
+    | Fact::Unbuilt(member, Ok(Unbuilt::Later(_)))
+    | Fact::Exited { member, .. } => Some((member, End::Other)),
     Fact::Built(_) | Fact::Recovered { .. } | Fact::Flushed(_) | Fact::FlusherEnded(_) => None,
   }
 }
