@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index 6b1418e..93d705e 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -124,7 +124,7 @@ impl<O, G: Claim> Doors<O, G::Answer> for MemberDoors<'_, G> {
+     let mut caught = self.caught.borrow_mut();
+     caught.append(&mut settled);
+     match read {
+-      Ok(withdrawn) => withdrawn == Some(true) && self.claims.holds(at),
++      Ok(withdrawn) => withdrawn == Some(true),
+       Err(panic) => {
+         caught.push(panic);
+         false
