@@ -520,7 +520,7 @@ impl Supervisor {
   ) {
     let generation = self.members[at].generation;
     let forgiven = self.members[at].losses.is_forgiven(generation);
-    let counted = explains.is_none() && !forgiven;
+    let counted = self.phase == Phase::Running && explains.is_none() && !forgiven;
     if counted {
       self.members[at].losses.add(stage);
     }
@@ -562,9 +562,10 @@ impl Supervisor {
     }
   }
 
-  /// Row S7: after a loss, the member leaves, retires, or waits for its rebuild.
+  /// Row S7: after a loss, the member leaves, retires, or waits for its rebuild. Outside
+  /// `Running`, in a stop or in a team that is dead, it leaves, and nothing is armed.
   fn after_loss(&mut self, now: Moment, at: usize, counted: bool, actions: &mut Vec<Action>) {
-    if matches!(self.phase, Phase::Graceful | Phase::Aborting) {
+    if self.phase != Phase::Running {
       self.members[at].state = MemberState::Exited;
       return;
     }

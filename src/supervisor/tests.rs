@@ -1020,9 +1020,10 @@ fn t7_a_loss_in_a_stop_builds_nothing() {
   let loss = panicked(member(0, 0), 1);
   assert_eq!(
     supervisor.handle(secs(6), lost(member(0, 0), TurnKind::Fresh, 1, None)),
-    [reclaimed(&loss), told_lost(loss, 1, secs(6))]
+    [reclaimed(&loss), told_lost(loss, 0, secs(6))]
   );
   assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Exited);
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 0);
 }
 
 #[test]
