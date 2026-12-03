@@ -760,6 +760,48 @@ fn s3_a_fenced_rebuild_that_answers_never_retires() {
 }
 
 #[test]
+fn s3_a_fenced_rebuild_that_answers_never_in_a_stop_retires() {
+  let mut supervisor = fenced_in_a_rebuild();
+  let count = supervisor.consecutive_losses(MemberIndex::new(0));
+  supervisor.handle(secs(16), stop(Stopping::Graceful, None));
+  assert_eq!(
+    supervisor.state(MemberIndex::new(0)),
+    MemberState::Cancelling
+  );
+  let never = retired(
+    member(0, 1),
+    RetirementCause::Never(Utf8Bytes::from("gone")),
+  );
+  let gone = Ok(Unbuilt::Never(Utf8Bytes::from("gone")));
+  assert_eq!(
+    supervisor.handle(secs(17), unbuilt(member(0, 1), gone)),
+    [told_retired(&never)]
+  );
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), count);
+}
+
+#[test]
+fn s4_a_fenced_rebuild_that_panicked_in_a_stop_retires() {
+  let mut supervisor = fenced_in_a_rebuild();
+  let count = supervisor.consecutive_losses(MemberIndex::new(0));
+  supervisor.handle(secs(16), stop(Stopping::Aborting, Some(30)));
+  assert_eq!(
+    supervisor.state(MemberIndex::new(0)),
+    MemberState::Cancelling
+  );
+  let cause = RetirementCause::Panicked(Utf8Bytes::from("boom"));
+  let panicked_build = retired(member(0, 1), cause);
+  assert_eq!(
+    supervisor.handle(
+      secs(17),
+      unbuilt(member(0, 1), Err(Utf8Bytes::from("boom")))
+    ),
+    [told_retired(&panicked_build)]
+  );
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), count);
+}
+
+#[test]
 fn s7_an_unbuilt_end_of_a_member_fenced_in_service_retires_nobody() {
   let mut supervisor = fenced_in_a_call(2, MemberKind::Task, 1);
   supervisor.handle(secs(71), lost(member(1, 0), TurnKind::Fresh, 1, None));

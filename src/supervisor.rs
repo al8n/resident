@@ -1153,8 +1153,9 @@ impl Supervisor {
   /// not where the fact explains another loss (rule r3); row S5a, where it does; the loss is told
   /// where the fence did not tell it, with the end fact's own text as its reason; then row S7. A
   /// fenced build that answered `Never`, or panicked, retires as an unfenced one does (rows S3 and
-  /// S4), in `Running`: its reclaim and its loss were the fence's, and are not answered again. Such
-  /// an end of a generation fenced in service is no build's outcome, and goes on to row S7.
+  /// S4), in every phase but the launch, which row L3 takes; its reclaim and its loss were the
+  /// fence's, and are not answered again. Such an end of a generation fenced in service is no
+  /// build's outcome, and goes on to row S7.
   fn fenced_end(
     &mut self,
     now: Moment,
@@ -1187,11 +1188,10 @@ impl Supervisor {
       let count = self.members[at].losses.total();
       actions.push(Action::Tell(Event::Lost(LossReport::new(loss, count, now))));
     }
+    let build = judged.build && self.phase != Phase::Launching;
     match end {
-      End::Never if running && judged.build => {
-        self.retire(at, RetirementCause::Never(reason), actions);
-      }
-      End::Panicked if running && judged.build => {
+      End::Never if build => self.retire(at, RetirementCause::Never(reason), actions),
+      End::Panicked if build => {
         self.builds = false;
         self.retire(at, RetirementCause::Panicked(reason), actions);
         self.poison(actions);
