@@ -1876,6 +1876,27 @@ fn s13_a_late_return_in_a_stop_builds_and_tells_nothing() {
 }
 
 #[test]
+fn s13_a_late_return_is_a_threads_alone() {
+  let mut supervisor = fenced_in_a_call(2, MemberKind::Task, 1);
+  supervisor.handle(secs(130), calling(member(0, 0), 1));
+  assert_eq!(
+    supervisor.state(MemberIndex::new(0)),
+    MemberState::OutOfService
+  );
+  assert!(
+    supervisor
+      .handle(secs(135), Input::Fact(Fact::Late(member(0, 0))))
+      .is_empty()
+  );
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 0);
+  assert_eq!(
+    supervisor.handle(secs(140), Input::Fact(Fact::Crashed(member(0, 0)))),
+    [rebuild_at(0, secs(140))]
+  );
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
+}
+
+#[test]
 fn s13b_the_end_of_a_task_that_never_yielded_counts_its_loss_once() {
   let mut supervisor = fenced_in_a_call(2, MemberKind::Task, 1);
   supervisor.handle(secs(130), calling(member(0, 0), 1));

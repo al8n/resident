@@ -368,6 +368,13 @@ impl Supervisor {
         MemberState::Cancelling | MemberState::OutOfService
       )
     {
+      // Row S13: `Late` is a thread's own return from out of service. A task's, or one from
+      // another state, matches no row, and is dropped.
+      if end == End::Late
+        && (self.kind != MemberKind::Thread || self.members[at].state != MemberState::OutOfService)
+      {
+        return;
+      }
       let explains = match fact {
         Fact::Lost { explains, .. } => explains,
         Fact::Exited { finished, .. } => {
