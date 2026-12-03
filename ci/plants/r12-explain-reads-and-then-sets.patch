@@ -1,0 +1,15 @@
+diff --git a/src/ledger.rs b/src/ledger.rs
+index b228dc8..688687a 100644
+--- a/src/ledger.rs
++++ b/src/ledger.rs
+@@ -391,7 +391,9 @@ impl LostBatch {
+   /// Sets the bit. `true` where it was clear: this suspect is the first of its batch to be blamed
+   /// alone.
+   pub(crate) fn explain(&self) -> bool {
+-    !self.explained.swap(true, Ordering::AcqRel)
++    let explained = self.explained.load(Ordering::Acquire);
++    self.explained.store(true, Ordering::Release);
++    !explained
+   }
+ }
+ 
