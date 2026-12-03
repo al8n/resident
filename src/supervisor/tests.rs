@@ -397,6 +397,14 @@ fn the_delay_doubles_from_the_second_loss_up_to_its_maximum() {
 }
 
 #[test]
+fn the_delay_doubles_past_thirty_one_doublings() {
+  assert_eq!(
+    delay(34, Duration::from_nanos(1), Duration::from_secs(10)),
+    Duration::from_nanos(1 << 32)
+  );
+}
+
+#[test]
 fn the_delay_saturates() {
   assert_eq!(delay(u32::MAX, Duration::MAX, Duration::MAX), Duration::MAX);
   assert_eq!(
@@ -543,10 +551,11 @@ fn l4_a_thread_fenced_in_its_build_at_a_stop_in_launching_is_left_behind() {
   assert_eq!(
     supervisor.handle(secs(11), stop(Stopping::Graceful, None)),
     [
+      Action::Signal(member(0, 0)),
+      Action::Tell(Event::Detached(member(0, 0))),
       never_enlisted(member(1, 0)),
       Action::Signal(member(1, 0)),
       Action::Tell(Event::Detached(member(1, 0))),
-      Action::Tell(Event::Detached(member(0, 0))),
       Action::Disarm(Timer::Sample),
       Action::Disarm(Timer::BuildTimeout(member(1, 0))),
       finish(0, 2),
@@ -2056,6 +2065,178 @@ fn p16_a_proof_reads_one_generation() {
   let next = rebuilt(&mut supervisor, 0, secs(50));
   assert_eq!(next, member(0, 1));
   assert!(supervisor.handle(secs(60), calling(next, 1)).is_empty());
+}
+
+#[test]
+fn s8_a_member_whose_generations_are_spent_retires() {
+  let mut supervisor = running(&team(), 2, MemberKind::Task);
+  supervisor.members[0].generation = Generation::new(u64::MAX);
+  let last = member(0, u64::MAX);
+  supervisor.handle(secs(5), lost(last, TurnKind::Fresh, 1, None));
+  let retirement = retired(last, RetirementCause::RestartLimit);
+  assert_eq!(
+    supervisor.handle(secs(5), fired(Timer::Rebuild(MemberIndex::new(0)))),
+    [told_retired(&retirement)]
+  );
+}
+
+#[test]
+fn t3_the_last_leaving_member_to_exit_flushes_last_beside_a_cancelling_peer() {
+  let mut supervisor = fenced_in_a_call(2, MemberKind::Task, 1);
+  assert_eq!(
+    supervisor.state(MemberIndex::new(0)),
+    MemberState::Cancelling
+  );
+  supervisor.handle(secs(75), stop(Stopping::Graceful, None));
+  assert_eq!(
+    supervisor.handle(secs(80), exited(member(1, 0), 2)),
+    [
+      stopped(member(1, 0), Stopping::Graceful),
+      Action::Sweep(Unanswered::Stopped(Stopping::Graceful)),
+      Action::Flush { last: true },
+    ]
+  );
+}
+
+#[test]
+fn t5_an_aborting_stop_signals_a_fenced_member_too() {
+  let mut supervisor = fenced_in_a_call(2, MemberKind::Thread, 1);
+  assert_eq!(
+    supervisor.state(MemberIndex::new(0)),
+    MemberState::OutOfService
+  );
+  let aborted = Unanswered::Stopped(Stopping::Aborting);
+  assert_eq!(
+    supervisor.handle(secs(75), stop(Stopping::Aborting, Some(5))),
+    [
+      Action::Refuse(aborted.clone()),
+      Action::Close,
+      Action::Sweep(aborted),
+      Action::Signal(member(0, 0)),
+      Action::Signal(member(1, 0)),
+      Action::Arm(Timer::Grace, secs(80)),
+    ]
+  );
+}
+
+#[test]
+fn s5a_an_explanation_in_a_stop_moves_no_count() {
+  let mut supervisor = running(&team(), 2, MemberKind::Task);
+  supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 1, None));
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
+  supervisor.handle(secs(6), stop(Stopping::Graceful, None));
+  let suspect = lost(member(1, 0), TurnKind::Suspect, 1, Some(member(0, 0)));
+  supervisor.handle(secs(7), suspect);
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
+}
+
+#[test]
+fn s11_a_build_fenced_late_waits_its_build_timeout_once_more() {
+  let mut supervisor = rebuilding_with_a_limit(2, MemberKind::Task);
+  supervisor.handle(secs(25), fired(Timer::BuildTimeout(member(0, 1))));
+  supervisor.handle(secs(25), Input::Fenced(member(0, 1)));
+  assert_eq!(
+    supervisor.state(MemberIndex::new(0)),
+    MemberState::Cancelling
+  );
+  assert!(
+    supervisor
+      .handle(secs(34), calling(member(0, 1), 0))
+      .is_empty()
+  );
+  let stall = Stall::in_call(
+    member(0, 1),
+    Duration::from_secs(20),
+    Duration::from_secs(20),
+    0,
+  );
+  assert_eq!(
+    supervisor.handle(secs(35), calling(member(0, 1), 0)),
+    [Action::Tell(Event::OutOfService(stall))]
+  );
+}
+
+#[test]
+fn s9c_one_sample_never_fences_even_at_a_zero_stall_timeout() {
+  let team = quiet().with_stall_timeout(Override::Document, Limit::After(Duration::ZERO));
+  let mut supervisor = running(&team, 3, MemberKind::Task);
+  let once = || {
+    sampled(vec![
+      read(member(0, 0), CALL, IN_CALL, 1),
+      read(member(1, 0), EMITTING, run(true, false, 4), 1),
+      read(member(2, 0), EMITTING, run(false, true, 7), 1),
+    ])
+  };
+  assert!(supervisor.handle(secs(10), once()).is_empty());
+  let fence = |index, from| Action::Fence {
+    member: member(index, 0),
+    from,
+  };
+  assert_eq!(
+    supervisor.handle(later(secs(10), Duration::from_millis(500)), once()),
+    [fence(0, CALL), fence(1, EMITTING), fence(2, EMITTING)]
+  );
+}
+
+#[test]
+fn s9d_a_poll_counts_its_period_from_when_its_door_opened() {
+  let mut supervisor = running(&quiet(), 1, MemberKind::Task);
+  let polling = |heartbeat| sampled(vec![read(member(0, 0), heartbeat, run(false, true, 7), 1)]);
+  assert!(supervisor.handle(secs(10), polling(CALL)).is_empty());
+  assert!(supervisor.handle(secs(11), polling(EMITTING)).is_empty());
+  assert_eq!(
+    supervisor.handle(secs(12), polling(EMITTING)),
+    [Action::PassOn {
+      member: member(0, 0),
+      standing: Standing::InPoll
+    }]
+  );
+}
+
+#[test]
+fn s9b_an_idle_wait_never_tells_slow() {
+  let mut supervisor = running(&quiet(), 1, MemberKind::Task);
+  for second in 10..13 {
+    supervisor.handle(secs(second), calling(member(0, 0), 1));
+  }
+  let notice = Change::StallNotice(Some(Duration::from_secs(2)));
+  assert!(
+    supervisor
+      .handle(secs(13), Input::Changed(notice))
+      .is_empty()
+  );
+  let idle = Reading {
+    activity: Activity::Idle,
+    stage: None,
+    call: false,
+    door: false,
+    count: 9,
+  };
+  let waiting = sampled(vec![read(member(0, 0), idle, run(false, false, 9), 0)]);
+  assert!(supervisor.handle(secs(14), waiting).is_empty());
+}
+
+#[test]
+fn s12_a_call_woken_and_not_run_reports_the_time_it_was_woken() {
+  let mut supervisor = running(&quiet(), 2, MemberKind::Thread);
+  let call = |woken| sampled(vec![read(member(0, 0), CALL, run(woken, false, 4), 1)]);
+  supervisor.handle(secs(10), call(false));
+  supervisor.handle(secs(69), call(true));
+  supervisor.handle(secs(70), call(true));
+  let starved = loss(member(0, 0), LossKind::Starved, 1, "");
+  let stall = Stall::starved(
+    member(0, 0),
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    1,
+  );
+  assert_eq!(
+    supervisor.handle(secs(70), Input::Fenced(member(0, 0))),
+    [
+      reclaimed(&starved),
+      Action::Tell(Event::OutOfService(stall))
+    ]
+  );
 }
 
 /// D.101: no loss moves a count, or arms a rebuild, outside `Running`. Two threads are fenced in
