@@ -1,7 +1,7 @@
 use typenum::Unsigned;
 
 use super::*;
-use crate::Priority;
+use crate::{Outcome, OutcomeKind, Priority, claim::Claims};
 
 type Bands = Band<Priority>;
 
@@ -69,4 +69,103 @@ fn the_callers_express_lane_stays_express() {
     Band::<Urgent>::from_index(3),
     Some(Band::Work(Urgent::Later))
   );
+}
+
+/// The name of each outcome a claim was settled with, in order.
+type Log = std::sync::Arc<std::sync::Mutex<Vec<OutcomeKind>>>;
+
+/// A claim that keeps the name of each outcome it is settled with, and whose `settle` panics where
+/// it is asked to.
+struct Counted {
+  log: Log,
+  panics: bool,
+}
+
+impl Claim for Counted {
+  type Answer = ();
+  type Fault = ();
+  type Origin = ();
+
+  fn origin(&self) {}
+
+  fn settle(self, outcome: Outcome<(), ()>) {
+    self.log.lock().unwrap().push(outcome.kind());
+    if self.panics {
+      panic!("a settle that panics");
+    }
+  }
+}
+
+/// A payload whose drop panics where it is asked to, and never in a drop that an unwind runs.
+struct Payload {
+  panics: bool,
+}
+
+impl Drop for Payload {
+  fn drop(&mut self) {
+    if self.panics && !std::thread::panicking() {
+      panic!("a payload whose drop panics");
+    }
+  }
+}
+
+type Queued = Envelope<Payload, Counted>;
+
+const CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
+
+/// A fresh item's envelope, whose payload's drop and whose claim's `settle` each panic where they
+/// are asked to; and its claim's log.
+fn envelope(payload_panics: bool, settle_panics: bool) -> (Queued, Log) {
+  let log = Log::default();
+  let claim = Counted {
+    log: Log::clone(&log),
+    panics: settle_panics,
+  };
+  let payload = Payload {
+    panics: payload_panics,
+  };
+  (Envelope::new(payload, claim), log)
+}
+
+fn names(log: &Log) -> Vec<OutcomeKind> {
+  log.lock().unwrap().clone()
+}
+
+/// Queues `envelopes` in a real channel, in their order, and drops its last receiver under a
+/// catch, its sender still alive: that drop is what lets the queued envelopes go. It answers
+/// whether that drop returned.
+fn teardown(envelopes: impl IntoIterator<Item = Queued>) -> bool {
+  let (tx, rx) = fairlane::bounded::<Queued>(CAPACITY).expect("a capacity of four is held");
+  for envelope in envelopes {
+    assert!(tx.try_send(fairlane::Single, envelope).is_ok());
+  }
+  let returned = catch_unwind(AssertUnwindSafe(move || drop(rx))).is_ok();
+  drop(tx);
+  returned
+}
+
+#[test]
+fn p35_a_teardown_with_envelopes_queued_returns() {
+  let (first, first_log) = envelope(true, false);
+  let (second, second_log) = envelope(false, true);
+  let (third, third_log) = envelope(false, false);
+  assert!(teardown([first, second, third]));
+  assert_eq!(names(&first_log), [OutcomeKind::Dropped]);
+  assert_eq!(names(&second_log), [OutcomeKind::Dropped]);
+  assert_eq!(names(&third_log), [OutcomeKind::Dropped]);
+}
+
+#[test]
+fn p35_one_envelope_whose_payload_panics_leaves_the_teardown_whole() {
+  let (only, log) = envelope(true, false);
+  assert!(teardown([only]));
+  assert_eq!(names(&log), [OutcomeKind::Dropped]);
+}
+
+/// Compiles where `C` can be shared between threads, and `E` sent to one.
+fn shared_and_sent<C: Send + Sync, E: Send>() {}
+
+#[test]
+fn the_claims_are_shared_and_an_envelope_of_a_send_payload_is_sent() {
+  shared_and_sent::<Claims<Counted>, Queued>();
 }
