@@ -14,8 +14,10 @@ use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions};
 ///
 /// A door that takes a lane reads its table at the lane's index, as `fairlane`'s `PerLane` does:
 /// with a hand-written vocabulary whose index is not below its count, which breaks `Lane`'s
-/// contract, it panics. [`resolve`](Self::resolve) reads no table before it has refused such a
-/// vocabulary by name.
+/// contract, it panics. [`resolve`](Self::resolve) refuses such a vocabulary by name before it
+/// reads any table, where it can see it: it sees the lanes that `from_index` answers. A lane
+/// whose index is not below the count, and that no index answers, is invisible to it: `resolve`
+/// succeeds, and a door that takes that lane panics.
 #[derive(Debug, Clone)]
 pub struct Options<L: TeamLane> {
   team: TeamOptions,

@@ -113,18 +113,19 @@ impl<'a, Origin> Parent<'a, Origin> {
     self.tail
   }
 
-  /// The parent `ordinal` of `lane`, filed under `origin`.
-  #[allow(dead_code, reason = "used from part 1b")]
-  pub(crate) const fn new(
+  /// The parent `ordinal` of `lane`, filed under `origin`. It keeps the lane's index: a lane
+  /// names no place past its vocabulary's end.
+  #[allow(dead_code, reason = "used from part 1e")]
+  pub(crate) fn new<L: fairlane::Lane>(
     origin: &'a Origin,
-    lane: usize,
+    lane: L,
     ordinal: u64,
     last: bool,
     tail: bool,
   ) -> Self {
     Self {
       origin,
-      lane,
+      lane: lane.index(),
       ordinal,
       last,
       tail,
@@ -166,3 +167,6 @@ impl<O> fmt::Display for DownstreamClosed<O> {
 }
 
 impl<O> std::error::Error for DownstreamClosed<O> {}
+
+#[cfg(test)]
+mod tests;

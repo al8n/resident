@@ -102,7 +102,7 @@ impl Loss {
   }
 
   /// The state of `member`, of the team `label`, lost.
-  #[allow(dead_code, reason = "used from part 1b")]
+  #[allow(dead_code, reason = "used from part 1c")]
   pub(crate) const fn new(
     label: Utf8Bytes,
     member: Member,
@@ -269,8 +269,19 @@ pub struct Stall {
   silence: Duration,
   busy_duration: Duration,
   in_hand: usize,
-  starved: bool,
-  in_poll: bool,
+  kind: SilenceKind,
+}
+
+/// What a member's silence is: one of three.
+#[allow(dead_code, reason = "used from part 1c")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SilenceKind {
+  /// A call's own: the code that stands is its body's.
+  InCall,
+  /// A wait that was woken, and not run.
+  Starved,
+  /// One poll that does not return.
+  InPoll,
 }
 
 impl Stall {
@@ -296,31 +307,62 @@ impl Stall {
 
   /// Whether the silence is a wait that was woken, and not run.
   pub const fn is_starved(&self) -> bool {
-    self.starved
+    matches!(self.kind, SilenceKind::Starved)
   }
 
   /// Whether the silence is one poll that does not return.
   pub const fn is_in_poll(&self) -> bool {
-    self.in_poll
+    matches!(self.kind, SilenceKind::InPoll)
   }
 
-  /// What one sample read of `member`.
+  /// A silence of `member`'s in a call of its own, as one sample read it.
   #[allow(dead_code, reason = "used from part 1c")]
-  pub(crate) const fn new(
+  pub(crate) const fn in_call(
     member: Member,
     silence: Duration,
     busy_duration: Duration,
     in_hand: usize,
-    starved: bool,
-    in_poll: bool,
   ) -> Self {
     Self {
       member,
       silence,
       busy_duration,
       in_hand,
-      starved,
-      in_poll,
+      kind: SilenceKind::InCall,
+    }
+  }
+
+  /// A silence of `member`'s in a wait that was woken and not run, as one sample read it.
+  #[allow(dead_code, reason = "used from part 1c")]
+  pub(crate) const fn starved(
+    member: Member,
+    silence: Duration,
+    busy_duration: Duration,
+    in_hand: usize,
+  ) -> Self {
+    Self {
+      member,
+      silence,
+      busy_duration,
+      in_hand,
+      kind: SilenceKind::Starved,
+    }
+  }
+
+  /// A silence of `member`'s inside one poll that does not return, as one sample read it.
+  #[allow(dead_code, reason = "used from part 1c")]
+  pub(crate) const fn in_poll(
+    member: Member,
+    silence: Duration,
+    busy_duration: Duration,
+    in_hand: usize,
+  ) -> Self {
+    Self {
+      member,
+      silence,
+      busy_duration,
+      in_hand,
+      kind: SilenceKind::InPoll,
     }
   }
 }

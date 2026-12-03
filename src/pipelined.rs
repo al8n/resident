@@ -13,7 +13,9 @@ use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions, keye
 /// A pipelined team's options: a keyed team's, and the window.
 ///
 /// A door that takes a lane panics as a keyed team's does, with a vocabulary that breaks `Lane`'s
-/// contract; [`resolve`](Self::resolve) refuses such a vocabulary by name first.
+/// contract. [`resolve`](Self::resolve) refuses such a vocabulary by name first, where it can see
+/// it, as a keyed team's does: a lane whose index is not below the count, and that no index
+/// answers, is invisible to it, and a door that takes that lane panics.
 #[derive(Debug, Clone)]
 pub struct Options<L: TeamLane> {
   keyed: keyed::Options<L>,

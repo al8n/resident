@@ -11,7 +11,7 @@ pub struct MemberIndex(u32);
 
 impl MemberIndex {
   /// The place `index`.
-  #[allow(dead_code, reason = "used from part 1b")]
+  #[allow(dead_code, reason = "used from part 1c")]
   pub(crate) const fn new(index: u32) -> Self {
     Self(index)
   }
@@ -40,7 +40,7 @@ impl Generation {
   }
 
   /// The generation `generation`.
-  #[allow(dead_code, reason = "used from part 1b")]
+  #[allow(dead_code, reason = "used from part 1c")]
   pub(crate) const fn new(generation: u64) -> Self {
     Self(generation)
   }
@@ -65,7 +65,7 @@ impl Member {
   }
 
   /// The state `generation` of the place `index`.
-  #[allow(dead_code, reason = "used from part 1b")]
+  #[allow(dead_code, reason = "used from part 1c")]
   pub(crate) const fn new(index: MemberIndex, generation: Generation) -> Self {
     Self { index, generation }
   }
