@@ -182,7 +182,8 @@ pub enum LossKind {
   Unspawned,
   /// The member was silent in its own code past its stall timeout.
   Stalled,
-  /// The member was woken in a wait, and not run, past its stall timeout.
+  /// The member was woken, and not run: in a wait, past its stall timeout; or in a call whose
+  /// silence reached its stall timeout while its last sample period read it woken and not run.
   Starved,
   /// A thread returned after it was taken out of service.
   Late,
