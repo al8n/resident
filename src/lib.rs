@@ -45,6 +45,7 @@ mod claim;
 mod downstream;
 mod driver;
 mod event;
+mod heartbeat;
 mod ledger;
 mod member;
 mod options;
