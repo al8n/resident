@@ -1,13 +1,16 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index a59c48a..e292de2 100644
+index 5834806..7f685be 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -864,7 +864,7 @@ impl Supervisor {
-         |first: Option<Moment>| first.is_some_and(|first| now.saturating_since(first) >= period);
-       let standing = if a_period(watching.woken) {
-         Some(Standing::Woken)
--      } else if a_period(watching.open_in_poll) {
-+      } else if sample.heartbeat.door && a_period(watching.in_poll) {
-         Some(Standing::InPoll)
-       } else if a_period(watching.parked) {
-         Some(Standing::Parked)
+@@ -873,10 +873,7 @@ impl Supervisor {
+     };
+     let standing = if a_period(watching.woken, !woken_anew) {
+       Some(Standing::Woken)
+-    } else if a_period(
+-      watching.open_in_poll.map(|first| first.max(seen.at)),
+-      !open_anew && seen_before,
+-    ) {
++    } else if sample.heartbeat.door && a_period(watching.in_poll, !in_poll_anew) {
+       Some(Standing::InPoll)
+     } else if a_period(watching.parked, !parked_anew) {
+       Some(Standing::Parked)

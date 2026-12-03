@@ -1,0 +1,19 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 5834806..ae64cd1 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -888,13 +888,7 @@ impl Supervisor {
+       .filter(|&(polls, _)| polls == run.polls)
+       .map(|(_, standing)| standing);
+     if let Some(standing) = standing
+-      && match passed {
+-        None => true,
+-        Some(Standing::Woken) => false,
+-        Some(Standing::InPoll | Standing::Parked | Standing::Running) => {
+-          standing == Standing::Woken
+-        }
+-      }
++      && passed.is_none()
+     {
+       watching.passed_on = Some((run.polls, standing));
+       actions.push(Action::PassOn { member, standing });

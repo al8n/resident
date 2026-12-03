@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 5834806..295f361 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1132,7 +1132,7 @@ impl Supervisor {
+     self.members[at].done = true;
+     let running = self.phase == Phase::Running;
+     let forgiven = self.members[at].losses.is_forgiven(member.generation());
+-    let counted = running && explains.is_none() && !forgiven;
++    let counted = running && !forgiven;
+     if counted {
+       self.members[at].losses.add(judged.stage);
+     }
