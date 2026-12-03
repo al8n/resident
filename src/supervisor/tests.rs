@@ -2273,6 +2273,76 @@ fn s13_an_end_that_explains_a_loss_is_not_counted() {
 }
 
 #[test]
+fn s9d_a_member_woken_after_a_parked_pass_is_passed_on_once_more() {
+  let mut supervisor = running(&quiet(), 1, MemberKind::Task);
+  let open = working(true, true, Some(Stage::Work));
+  let beside = |woken| {
+    sampled(vec![Sample {
+      parked: true,
+      ..read(member(0, 0), open, run(woken, false, 3), 1)
+    }])
+  };
+  let passed = |standing| Action::PassOn {
+    member: member(0, 0),
+    standing,
+  };
+  assert!(supervisor.handle(secs(10), beside(false)).is_empty());
+  assert_eq!(
+    supervisor.handle(secs(11), beside(false)),
+    [passed(Standing::Parked)]
+  );
+  assert!(supervisor.handle(secs(12), beside(true)).is_empty());
+  assert_eq!(
+    supervisor.handle(secs(13), beside(true)),
+    [passed(Standing::Woken)]
+  );
+  assert!(supervisor.handle(secs(14), beside(true)).is_empty());
+}
+
+#[test]
+fn s9d_a_poll_counts_its_period_within_one_heartbeat() {
+  let mut supervisor = running(&quiet(), 1, MemberKind::Task);
+  let requesting = Reading {
+    activity: Activity::Requesting,
+    stage: Some(Stage::Work),
+    call: true,
+    door: true,
+    count: 7,
+  };
+  let polling = |heartbeat| sampled(vec![read(member(0, 0), heartbeat, run(false, true, 7), 1)]);
+  let half = Duration::from_millis(500);
+  assert!(supervisor.handle(secs(10), polling(EMITTING)).is_empty());
+  assert!(
+    supervisor
+      .handle(later(secs(10), half), polling(requesting))
+      .is_empty()
+  );
+  assert!(supervisor.handle(secs(11), polling(requesting)).is_empty());
+  assert_eq!(
+    supervisor.handle(later(secs(11), half), polling(requesting)),
+    [Action::PassOn {
+      member: member(0, 0),
+      standing: Standing::InPoll
+    }]
+  );
+}
+
+#[test]
+fn s9d_a_zero_period_passes_on_at_the_second_matching_reading() {
+  let team = quiet().with_sample_period(Duration::ZERO);
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  let woken = || sampled(vec![read(member(0, 0), EMITTING, run(true, false, 4), 1)]);
+  assert!(supervisor.handle(secs(10), woken()).is_empty());
+  assert_eq!(
+    supervisor.handle(later(secs(10), Duration::from_millis(1)), woken()),
+    [Action::PassOn {
+      member: member(0, 0),
+      standing: Standing::Woken
+    }]
+  );
+}
+
+#[test]
 fn s12_a_call_woken_and_not_run_reports_the_time_it_was_woken() {
   let mut supervisor = running(&quiet(), 2, MemberKind::Thread);
   let call = |woken| sampled(vec![read(member(0, 0), CALL, run(woken, false, 4), 1)]);
