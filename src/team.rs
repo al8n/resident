@@ -126,6 +126,7 @@ impl<E: fmt::Debug + fmt::Display> std::error::Error for BuildFailure<E> {}
 
 /// Where one member stands in its lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum MemberState {
   /// A thread or a task is building its state.
   Building,
@@ -150,6 +151,7 @@ pub enum MemberState {
 
 /// Where the team stands in its lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Phase {
   /// Its first states are being built: nothing is believed yet.
   Launching,
@@ -167,6 +169,7 @@ pub enum Phase {
 
 /// What a member is doing, as its last sample read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Activity {
   /// It waits for work.
   Idle,
