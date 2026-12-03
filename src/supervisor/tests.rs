@@ -1765,6 +1765,45 @@ fn s9_a_polls_silence_is_read_within_one_heartbeat() {
 }
 
 #[test]
+fn s9_a_call_woken_once_is_not_yet_starved() {
+  let team = team().with_stall_notice(Some(Duration::ZERO));
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  let call = |woken, in_poll| sampled(vec![read(member(0, 0), CALL, run(woken, in_poll, 4), 1)]);
+  supervisor.handle(secs(10), call(false, true));
+  assert!(supervisor.handle(secs(11), call(true, false)).is_empty());
+  let starved = Stall::starved(
+    member(0, 0),
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    1,
+  );
+  assert_eq!(
+    supervisor.handle(secs(12), call(true, false)),
+    [
+      Action::Tell(Event::Slow(starved)),
+      Action::PassOn {
+        member: member(0, 0),
+        standing: Standing::Woken
+      },
+    ]
+  );
+}
+
+#[test]
+fn s9_a_wait_inside_a_poll_once_is_not_yet_silent() {
+  let team = team().with_stall_notice(Some(Duration::ZERO));
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  let polling = || sampled(vec![read(member(0, 0), EMITTING, run(false, true, 7), 1)]);
+  assert!(supervisor.handle(secs(10), polling()).is_empty());
+  let half = Duration::from_millis(500);
+  let silent = Stall::in_poll(member(0, 0), half, Duration::ZERO, 1);
+  assert_eq!(
+    supervisor.handle(later(secs(10), half), polling()),
+    [Action::Tell(Event::Slow(silent))]
+  );
+}
+
+#[test]
 fn s9b_a_turn_that_works_past_the_notice_is_told_once() {
   let team = team().with_stall_notice(Some(Duration::from_secs(3)));
   let mut supervisor = running(&team, 1, MemberKind::Task);
