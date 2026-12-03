@@ -159,6 +159,88 @@ const fn generation(number: u64) -> Generation {
   Generation::new(number)
 }
 
+const fn stop(stopping: Stopping, limit: Option<u64>) -> Input {
+  Input::Stop {
+    stopping,
+    limit: match limit {
+      Some(seconds) => Some(Duration::from_secs(seconds)),
+      None => None,
+    },
+  }
+}
+
+const fn exited(member: Member, finished: usize) -> Input {
+  Input::Fact(Fact::Exited {
+    member,
+    stopping: Stopping::Graceful,
+    finished,
+  })
+}
+
+const fn stopped(member: Member, stopping: Stopping) -> Action {
+  Action::Reclaim {
+    member,
+    outcome: Some(Unanswered::Stopped(stopping)),
+  }
+}
+
+const fn finish(finished: usize, detached: usize) -> Action {
+  Action::Finish { finished, detached }
+}
+
+fn defect() -> Action {
+  Action::Tell(Event::Defect(Defect::new(FLUSHER_ENDED)))
+}
+
+const fn flusher(generation: u64, woken: bool, polls: u64) -> Input {
+  Input::Sampled {
+    members: Vec::new(),
+    flusher: Some((
+      generation,
+      Run {
+        woken,
+        in_poll: false,
+        polls,
+      },
+    )),
+  }
+}
+
+/// A team of one that died at 5 s: its member lost its state at a restart limit of one.
+fn dead() -> Supervisor {
+  let mut supervisor = running(&team().with_restart_limit(1), 1, MemberKind::Task);
+  supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 1, None));
+  assert_eq!(supervisor.phase(), Phase::Dead);
+  supervisor
+}
+
+/// Feeds `input` at `now`, and keeps `armed` as the timers that are armed: a `Fired` takes its
+/// timer out.
+fn feed(
+  supervisor: &mut Supervisor,
+  armed: &mut Vec<Timer>,
+  now: Moment,
+  input: Input,
+) -> Vec<Action> {
+  if let Input::Fired(timer) = input {
+    armed.retain(|held| *held != timer);
+  }
+  let actions = supervisor.handle(now, input);
+  track(armed, &actions);
+  actions
+}
+
+/// The timers `actions` leave armed, after `armed`.
+fn track(armed: &mut Vec<Timer>, actions: &[Action]) {
+  for action in actions {
+    match *action {
+      Action::Arm(timer, _) if !armed.contains(&timer) => armed.push(timer),
+      Action::Disarm(timer) => armed.retain(|held| *held != timer),
+      _ => {}
+    }
+  }
+}
+
 #[test]
 fn a_loss_adds_one_to_its_stage_or_to_no_stage() {
   let mut losses = ConsecutiveLosses::new();
@@ -755,4 +837,397 @@ fn p6_died_names_the_member_that_left_last() {
       .flatten()
       .any(|action| matches!(action, Action::Tell(Event::Died(_))))
   );
+}
+
+#[test]
+fn t1_a_graceful_stop_refuses_closes_and_arms_its_deadline() {
+  let mut supervisor = running(&team(), 3, MemberKind::Task);
+  supervisor.handle(secs(5), lost(member(1, 0), TurnKind::Fresh, 1, None));
+  supervisor.handle(secs(5), lost(member(2, 0), TurnKind::Fresh, 1, None));
+  supervisor.handle(secs(5), fired(Timer::Rebuild(MemberIndex::new(2))));
+  assert_eq!(
+    supervisor.handle(secs(10), stop(Stopping::Graceful, Some(30))),
+    [
+      Action::Refuse(Unanswered::Stopped(Stopping::Graceful)),
+      Action::Close,
+      Action::Arm(Timer::Deadline, secs(40)),
+      Action::Disarm(Timer::Rebuild(MemberIndex::new(1))),
+      Action::Signal(member(2, 1)),
+    ]
+  );
+  assert_eq!(supervisor.phase(), Phase::Graceful);
+  assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Leaving);
+  assert_eq!(supervisor.state(MemberIndex::new(1)), MemberState::Exited);
+  assert_eq!(supervisor.state(MemberIndex::new(2)), MemberState::Building);
+}
+
+#[test]
+fn t2_a_graceful_stop_with_nobody_to_read_its_end_sweeps_and_flushes_last() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 1, None));
+  assert_eq!(
+    supervisor.handle(secs(5), stop(Stopping::Graceful, None)),
+    [
+      Action::Refuse(Unanswered::Stopped(Stopping::Graceful)),
+      Action::Close,
+      Action::Disarm(Timer::Rebuild(MemberIndex::new(0))),
+      Action::Sweep(Unanswered::Stopped(Stopping::Graceful)),
+      Action::Flush { last: true },
+    ]
+  );
+}
+
+#[test]
+fn t3_the_last_member_to_leave_sweeps_and_flushes_last() {
+  let mut supervisor = running(&team(), 2, MemberKind::Task);
+  supervisor.handle(secs(5), stop(Stopping::Graceful, None));
+  assert_eq!(
+    supervisor.handle(secs(6), exited(member(0, 0), 1)),
+    [stopped(member(0, 0), Stopping::Graceful)]
+  );
+  assert_eq!(
+    supervisor.handle(secs(7), exited(member(1, 0), 2)),
+    [
+      stopped(member(1, 0), Stopping::Graceful),
+      Action::Sweep(Unanswered::Stopped(Stopping::Graceful)),
+      Action::Flush { last: true },
+    ]
+  );
+}
+
+#[test]
+fn t4_a_deadline_that_fires_aborts_the_stop_with_no_grace_left() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  supervisor.handle(secs(5), stop(Stopping::Graceful, Some(10)));
+  assert_eq!(
+    supervisor.handle(secs(15), fired(Timer::Deadline)),
+    [
+      Action::Refuse(Unanswered::Stopped(Stopping::Aborting)),
+      Action::Close,
+      Action::Sweep(Unanswered::Stopped(Stopping::Aborting)),
+      Action::Signal(member(0, 0)),
+      stopped(member(0, 0), Stopping::Aborting),
+      Action::Cancel(member(0, 0)),
+      Action::Disarm(Timer::Sample),
+      finish(0, 0),
+    ]
+  );
+  assert_eq!(supervisor.phase(), Phase::Stopped);
+}
+
+#[test]
+fn t5_an_aborting_stop_lets_go_of_what_is_queued_and_arms_its_grace() {
+  let mut supervisor = running(&team(), 2, MemberKind::Thread);
+  assert_eq!(
+    supervisor.handle(secs(10), stop(Stopping::Aborting, Some(5))),
+    [
+      Action::Refuse(Unanswered::Stopped(Stopping::Aborting)),
+      Action::Close,
+      Action::Sweep(Unanswered::Stopped(Stopping::Aborting)),
+      Action::Signal(member(0, 0)),
+      Action::Signal(member(1, 0)),
+      Action::Arm(Timer::Grace, secs(15)),
+    ]
+  );
+  assert_eq!(supervisor.phase(), Phase::Aborting);
+  assert_eq!(supervisor.state(MemberIndex::new(1)), MemberState::Leaving);
+}
+
+#[test]
+fn t6_at_the_graces_end_a_thread_still_there_is_left_behind() {
+  let mut supervisor = running(&team(), 2, MemberKind::Thread);
+  supervisor.handle(secs(10), stop(Stopping::Aborting, Some(5)));
+  assert_eq!(
+    supervisor.handle(secs(11), exited(member(0, 0), 1)),
+    [stopped(member(0, 0), Stopping::Aborting)]
+  );
+  assert_eq!(
+    supervisor.handle(secs(15), fired(Timer::Grace)),
+    [
+      stopped(member(1, 0), Stopping::Aborting),
+      Action::Tell(Event::Detached(member(1, 0))),
+      Action::Disarm(Timer::Sample),
+      finish(1, 1),
+    ]
+  );
+  assert_eq!(supervisor.state(MemberIndex::new(1)), MemberState::Detached);
+}
+
+#[test]
+fn t6_the_last_member_to_exit_in_an_aborting_stop_ends_it() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  supervisor.handle(secs(10), stop(Stopping::Aborting, Some(5)));
+  assert_eq!(
+    supervisor.handle(secs(11), exited(member(0, 0), 0)),
+    [
+      stopped(member(0, 0), Stopping::Aborting),
+      Action::Disarm(Timer::Sample),
+      Action::Disarm(Timer::Grace),
+      finish(0, 0),
+    ]
+  );
+}
+
+#[test]
+fn t7_a_loss_in_a_stop_builds_nothing() {
+  let mut supervisor = running(&team(), 2, MemberKind::Task);
+  supervisor.handle(secs(5), stop(Stopping::Graceful, None));
+  let loss = panicked(member(0, 0), 1);
+  assert_eq!(
+    supervisor.handle(secs(6), lost(member(0, 0), TurnKind::Fresh, 1, None)),
+    [reclaimed(&loss), told_lost(loss, 1, secs(6))]
+  );
+  assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Exited);
+}
+
+#[test]
+fn t8_a_graceful_stop_of_a_dead_team_asks_for_the_last_flush() {
+  let mut supervisor = dead();
+  assert_eq!(
+    supervisor.handle(secs(20), stop(Stopping::Graceful, Some(10))),
+    [
+      Action::Flush { last: true },
+      Action::Arm(Timer::Deadline, secs(30))
+    ]
+  );
+  assert_eq!(supervisor.phase(), Phase::Dead);
+}
+
+#[test]
+fn t8_an_aborting_stop_of_a_dead_team_finishes() {
+  let mut supervisor = dead();
+  assert_eq!(
+    supervisor.handle(secs(20), stop(Stopping::Aborting, None)),
+    [Action::Disarm(Timer::Sample), finish(0, 0)]
+  );
+}
+
+#[test]
+fn t9_a_stop_after_the_team_stopped_answers_nothing() {
+  let mut supervisor = dead();
+  supervisor.handle(secs(20), stop(Stopping::Aborting, None));
+  assert!(
+    supervisor
+      .handle(secs(21), stop(Stopping::Graceful, None))
+      .is_empty()
+  );
+}
+
+#[test]
+fn t10_a_second_graceful_stop_arms_only_an_earlier_deadline() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  supervisor.handle(secs(10), stop(Stopping::Graceful, Some(60)));
+  assert!(
+    supervisor
+      .handle(secs(11), stop(Stopping::Graceful, Some(120)))
+      .is_empty()
+  );
+  assert_eq!(
+    supervisor.handle(secs(12), stop(Stopping::Graceful, Some(10))),
+    [Action::Arm(Timer::Deadline, secs(22))]
+  );
+}
+
+#[test]
+fn t10_a_stop_of_an_aborting_team_answers_nothing() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  supervisor.handle(secs(10), stop(Stopping::Aborting, Some(60)));
+  assert!(
+    supervisor
+      .handle(secs(11), stop(Stopping::Graceful, Some(1)))
+      .is_empty()
+  );
+  assert!(
+    supervisor
+      .handle(secs(12), stop(Stopping::Aborting, Some(1)))
+      .is_empty()
+  );
+}
+
+#[test]
+fn t11_the_last_flush_returned_finishes_the_stop() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  supervisor.handle(secs(5), stop(Stopping::Graceful, None));
+  supervisor.handle(secs(6), exited(member(0, 0), 3));
+  assert_eq!(
+    supervisor.handle(secs(7), Input::Fact(Fact::Flushed)),
+    [Action::Disarm(Timer::Sample), finish(3, 0)]
+  );
+}
+
+#[test]
+fn f1_a_flusher_that_ends_unasked_is_replaced() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  assert_eq!(
+    supervisor.handle(secs(5), Input::Fact(Fact::FlusherEnded(0))),
+    [
+      Action::SpawnFlusher,
+      Action::Flush { last: false },
+      defect()
+    ]
+  );
+  assert!(
+    supervisor
+      .handle(secs(6), Input::Fact(Fact::FlusherEnded(0)))
+      .is_empty()
+  );
+}
+
+#[test]
+fn f2_a_flusher_that_ends_after_the_last_flush_was_asked_ends_the_stop() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  supervisor.handle(secs(5), stop(Stopping::Graceful, None));
+  supervisor.handle(secs(6), exited(member(0, 0), 0));
+  assert_eq!(
+    supervisor.handle(secs(7), Input::Fact(Fact::FlusherEnded(0))),
+    [defect(), Action::Disarm(Timer::Sample), finish(0, 0)]
+  );
+}
+
+#[test]
+fn f3_a_flusher_woken_and_not_run_for_a_sample_period_is_replaced() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  assert!(supervisor.handle(secs(2), flusher(0, true, 4)).is_empty());
+  assert!(supervisor.handle(secs(3), flusher(0, true, 5)).is_empty());
+  assert_eq!(
+    supervisor.handle(secs(4), flusher(0, true, 5)),
+    [Action::SpawnFlusher, Action::Flush { last: false }]
+  );
+  assert!(supervisor.handle(secs(5), flusher(0, true, 5)).is_empty());
+}
+
+#[test]
+fn s15_a_live_number_is_kept_and_a_moved_timeout_is_watched_again() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  assert!(
+    supervisor
+      .handle(secs(5), Input::Changed(Change::RestartLimit(1)))
+      .is_empty()
+  );
+  let limit = Limit::After(Duration::from_secs(10));
+  let watch = Watch::new(
+    team()
+      .stall_timeout()
+      .clone()
+      .with(Tier::Live, limit)
+      .effective(),
+    team().build_timeout().effective(),
+  );
+  assert_eq!(
+    supervisor.handle(secs(6), Input::Changed(Change::StallTimeout(Some(limit)))),
+    [Action::Tell(Event::Watched(watch))]
+  );
+  let loss = panicked(member(0, 0), 1);
+  let retirement = retired(member(0, 0), RetirementCause::RestartLimit);
+  let death = Death::new(member(0, 0), DeathCause::Retired(retirement.clone()));
+  let mut expected = vec![
+    reclaimed(&loss),
+    told_lost(loss, 1, secs(7)),
+    told_retired(&retirement),
+  ];
+  expected.extend(died(&death));
+  assert_eq!(
+    supervisor.handle(secs(7), lost(member(0, 0), TurnKind::Fresh, 1, None)),
+    expected
+  );
+}
+
+#[test]
+fn p7_finish_happens_once_and_nothing_follows_it() {
+  let mut supervisor = running(&team(), 2, MemberKind::Task);
+  supervisor.handle(secs(10), stop(Stopping::Aborting, Some(5)));
+  let end = supervisor.handle(secs(15), fired(Timer::Grace));
+  assert!(matches!(end.last(), Some(Action::Finish { .. })));
+  let afterwards = [
+    supervisor.handle(secs(16), stop(Stopping::Graceful, Some(1))),
+    supervisor.handle(secs(17), stop(Stopping::Aborting, None)),
+    supervisor.handle(secs(18), fired(Timer::Sample)),
+    supervisor.handle(secs(19), Input::Fact(Fact::Flushed)),
+    supervisor.handle(secs(20), Input::Changed(Change::RestartLimit(3))),
+    supervisor.handle(secs(21), Input::Fact(Fact::Crashed(member(0, 0)))),
+  ];
+  assert!(afterwards.iter().all(Vec::is_empty));
+  assert_eq!(supervisor.phase(), Phase::Stopped);
+}
+
+#[test]
+fn p10_every_armed_timer_is_fired_or_disarmed() {
+  let team = team().with_build_timeout(Override::Document, Limit::After(Duration::from_secs(120)));
+  let (mut supervisor, launched) = Supervisor::launch(&team, width(2), MemberKind::Task, secs(0));
+  let mut armed = Vec::new();
+  track(&mut armed, &launched);
+  let script = [
+    (secs(1), built(member(0, 0))),
+    (secs(1), built(member(1, 0))),
+    (secs(1), fired(Timer::Sample)),
+    (secs(5), lost(member(0, 0), TurnKind::Fresh, 1, None)),
+    (secs(5), fired(Timer::Rebuild(MemberIndex::new(0)))),
+    (secs(6), stop(Stopping::Aborting, Some(5))),
+  ];
+  for (now, input) in script {
+    feed(&mut supervisor, &mut armed, now, input);
+  }
+  let end = feed(&mut supervisor, &mut armed, secs(11), fired(Timer::Grace));
+  assert!(matches!(end.last(), Some(Action::Finish { .. })));
+  assert!(armed.is_empty(), "{armed:?}");
+}
+
+#[test]
+fn o3_the_first_event_is_watched() {
+  let team = team();
+  let (mut supervisor, launched) = Supervisor::launch(&team, width(1), MemberKind::Task, secs(0));
+  let first = Watch::new(
+    team.stall_timeout().effective(),
+    team.build_timeout().effective(),
+  );
+  assert_eq!(launched.first(), Some(&Action::Tell(Event::Watched(first))));
+  let limit = Limit::After(Duration::from_secs(5));
+  let moved = supervisor.handle(secs(1), Input::Changed(Change::BuildTimeout(Some(limit))));
+  let watch = Watch::new(
+    team.stall_timeout().effective(),
+    team
+      .build_timeout()
+      .clone()
+      .with(Tier::Live, limit)
+      .effective(),
+  );
+  assert_eq!(moved, [Action::Tell(Event::Watched(watch))]);
+  assert!(
+    supervisor
+      .handle(secs(2), Input::Changed(Change::BuildTimeout(Some(limit))))
+      .is_empty()
+  );
+  assert!(
+    supervisor
+      .handle(
+        secs(3),
+        Input::Changed(Change::Backoff(Duration::from_secs(2)))
+      )
+      .is_empty()
+  );
+}
+
+#[test]
+fn o4_a_clear_lets_the_tier_below_decide_again() {
+  let team = team().with_stall_timeout(Override::Document, Limit::After(Duration::from_secs(90)));
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  let live = supervisor.handle(
+    secs(5),
+    Input::Changed(Change::StallTimeout(Some(Limit::After(
+      Duration::from_secs(10),
+    )))),
+  );
+  assert!(matches!(
+    live.as_slice(),
+    [Action::Tell(Event::Watched(watch))] if watch.stall_timeout().tier() == Tier::Live
+  ));
+  let cleared = supervisor.handle(secs(6), Input::Changed(Change::StallTimeout(None)));
+  let [Action::Tell(Event::Watched(watch))] = cleared.as_slice() else {
+    panic!("a cleared live word is watched again: {cleared:?}");
+  };
+  assert_eq!(
+    watch.stall_timeout().value(),
+    Limit::After(Duration::from_secs(90))
+  );
+  assert_eq!(watch.stall_timeout().tier(), Tier::Document);
 }

@@ -8,13 +8,16 @@ use fairlane::Moment;
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  Built, Death, DeathCause, Displacement, Event, Generation, Limit, Loss, LossKind, LossReport,
-  Member, MemberIndex, MemberState, Phase, Retirement, RetirementCause, Stopping, TeamOptions,
-  Tiered, Unanswered, Unbuilt, Watch,
+  Built, Death, DeathCause, Defect, Displacement, Event, Generation, Limit, Loss, LossKind,
+  LossReport, Member, MemberIndex, MemberState, Phase, Retirement, RetirementCause, Stopping,
+  TeamOptions, Tier, Tiered, Unanswered, Unbuilt, Watch,
   driver::Fact,
   heartbeat::{Reading, Run, Sample, Standing},
   ledger::Stage,
 };
+
+/// What a `Defect` says where the flusher ended with no stated end: rows F1 and F2.
+pub(crate) const FLUSHER_ENDED: &str = "the flusher's guard was dropped, and no end was stated";
 
 /// Whether a team's members are threads or tasks: rows B2 and B3, S10 and S12 differ by it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -292,19 +295,22 @@ impl Supervisor {
     match input {
       Input::Fact(fact) => self.fact(now, fact, &mut actions),
       Input::Unspawned { member, reason } => self.unspawned(now, member, reason, &mut actions),
-      Input::Sampled { members, .. } => self.sampled(&members),
-      Input::Fenced(_) | Input::Changed(_) => {}
+      Input::Sampled { members, flusher } => {
+        self.sampled(&members);
+        if let Some((generation, run)) = flusher {
+          self.flusher_sampled(now, generation, run, &mut actions);
+        }
+      }
+      Input::Fenced(_) => {}
       Input::Fired(timer) => {
         if self.take_timer(timer) {
           self.fired(now, timer, &mut actions);
         }
       }
-      Input::Stop { .. } => {
-        if self.phase == Phase::Launching {
-          self.launch_stopped(&mut actions);
-        }
-      }
+      Input::Stop { stopping, limit } => self.stop(now, stopping, limit, &mut actions),
+      Input::Changed(change) => self.changed(change, &mut actions),
     }
+    self.after_stop(&mut actions);
     actions
   }
 
@@ -365,7 +371,17 @@ impl Supervisor {
           self.members[at].losses.clear(stage, member.generation());
         }
       }
-      Fact::Late(_) | Fact::Exited { .. } | Fact::Flushed | Fact::FlusherEnded(_) => {}
+      Fact::Exited {
+        member, finished, ..
+      } => self.exited(member, finished, actions),
+      // Row T11: the last flush has returned, and the stop is over.
+      Fact::Flushed => {
+        if self.last_flush && matches!(self.phase, Phase::Graceful | Phase::Dead) {
+          self.finish(actions);
+        }
+      }
+      Fact::FlusherEnded(generation) => self.flusher_ended(generation, actions),
+      Fact::Late(_) => {}
     }
   }
 
@@ -594,7 +610,19 @@ impl Supervisor {
         self.arm(Timer::Sample, sample, actions);
       }
       Timer::Rebuild(index) => self.rebuild(now, index, actions),
-      Timer::Deadline | Timer::Grace | Timer::BuildTimeout(_) => {}
+      Timer::Deadline => match self.phase {
+        // Row T4: the graceful stop becomes an aborting one, with no grace left.
+        Phase::Graceful => self.abort(now, None, actions),
+        // Row T8: the deadline fires before the last flush has returned.
+        Phase::Dead => self.finish(actions),
+        Phase::Launching | Phase::Running | Phase::Aborting | Phase::Stopped => {}
+      },
+      Timer::Grace => {
+        if self.phase == Phase::Aborting {
+          self.grace_over(actions);
+        }
+      }
+      Timer::BuildTimeout(_) => {}
     }
   }
 
@@ -631,6 +659,270 @@ impl Supervisor {
       if let Some(at) = self.current(sample.member) {
         self.members[at].in_hand = sample.in_hand;
       }
+    }
+  }
+
+  /// A member ended as it was told, in a stop: its generation is reclaimed, and it leaves.
+  fn exited(&mut self, member: Member, finished: usize, actions: &mut Vec<Action>) {
+    let Some(at) = self.current(member) else {
+      return;
+    };
+    let stopping = match self.phase {
+      Phase::Graceful => Stopping::Graceful,
+      Phase::Aborting => Stopping::Aborting,
+      Phase::Launching | Phase::Running | Phase::Dead | Phase::Stopped => return,
+    };
+    let outcome = match self.members[at].state {
+      MemberState::Serving | MemberState::Leaving => Some(Unanswered::Stopped(stopping)),
+      MemberState::Building => None,
+      MemberState::Backoff
+      | MemberState::Cancelling
+      | MemberState::OutOfService
+      | MemberState::Retired
+      | MemberState::Exited
+      | MemberState::Detached => return,
+    };
+    self.reclaim(at, outcome, actions);
+    self.members[at].state = MemberState::Exited;
+    self.finished = self.finished.saturating_add(finished);
+  }
+
+  /// The stop's flag, as one sample read it.
+  fn stop(
+    &mut self,
+    now: Moment,
+    stopping: Stopping,
+    limit: Option<Duration>,
+    actions: &mut Vec<Action>,
+  ) {
+    match (self.phase, stopping) {
+      (Phase::Launching, _) => self.launch_stopped(actions),
+      (Phase::Running, Stopping::Graceful) => self.graceful(now, limit, actions),
+      (Phase::Running | Phase::Graceful, Stopping::Aborting) => self.abort(now, limit, actions),
+      (Phase::Graceful, Stopping::Graceful) => self.earlier_deadline(now, limit, actions),
+      // Row T8: a dead team asks for its last flush, and keeps the stop's deadline.
+      (Phase::Dead, Stopping::Graceful) => {
+        if !self.last_flush {
+          self.last_flush = true;
+          actions.push(Action::Flush { last: true });
+        }
+        self.earlier_deadline(now, limit, actions);
+      }
+      (Phase::Dead, Stopping::Aborting) => self.finish(actions),
+      // Rows T9 and T10: a stop under way, or over, answers nothing more.
+      (Phase::Aborting | Phase::Stopped, _) => {}
+    }
+  }
+
+  /// Row T1: a graceful stop. Each member in service leaves once it reads the end of its work.
+  fn graceful(&mut self, now: Moment, deadline: Option<Duration>, actions: &mut Vec<Action>) {
+    self.phase = Phase::Graceful;
+    actions.push(Action::Refuse(Unanswered::Stopped(Stopping::Graceful)));
+    actions.push(Action::Close);
+    if let Some(deadline) = deadline {
+      self.arm(Timer::Deadline, later(now, deadline), actions);
+    }
+    self.leave(false, actions);
+  }
+
+  /// Row T5: an aborting stop. What is queued is let go, every member is signalled, and the grace
+  /// begins; where there is none, it is over at once (row T6).
+  fn abort(&mut self, now: Moment, grace: Option<Duration>, actions: &mut Vec<Action>) {
+    self.phase = Phase::Aborting;
+    let stopped = Unanswered::Stopped(Stopping::Aborting);
+    actions.push(Action::Refuse(stopped.clone()));
+    actions.push(Action::Close);
+    actions.push(Action::Sweep(stopped));
+    self.leave(true, actions);
+    match grace {
+      Some(grace) => self.arm(Timer::Grace, later(now, grace), actions),
+      None => self.grace_over(actions),
+    }
+  }
+
+  /// What a stop does to each member: one in service leaves, and is signalled where the stop
+  /// aborts; one that builds is signalled, and its build's limit disarmed, since nothing is judged
+  /// at a stop; one in backoff has its rebuild disarmed, and ends.
+  fn leave(&mut self, aborting: bool, actions: &mut Vec<Action>) {
+    for at in 0..self.members.len() {
+      let member = self.members[at].member();
+      let state = self.members[at].state;
+      match state {
+        MemberState::Serving | MemberState::Leaving => {
+          self.members[at].state = MemberState::Leaving;
+          if aborting {
+            actions.push(Action::Signal(member));
+          }
+        }
+        MemberState::Building => {
+          actions.push(Action::Signal(member));
+          self.disarm(Timer::BuildTimeout(member), actions);
+        }
+        MemberState::Backoff => {
+          self.disarm(Timer::Rebuild(member.index()), actions);
+          self.members[at].state = MemberState::Exited;
+        }
+        MemberState::Cancelling
+        | MemberState::OutOfService
+        | MemberState::Retired
+        | MemberState::Exited
+        | MemberState::Detached => {}
+      }
+    }
+  }
+
+  /// Row T10: a graceful stop's deadline is armed where none is, or where this one is earlier.
+  fn earlier_deadline(
+    &mut self,
+    now: Moment,
+    deadline: Option<Duration>,
+    actions: &mut Vec<Action>,
+  ) {
+    let Some(deadline) = deadline else {
+      return;
+    };
+    let at = later(now, deadline);
+    let armed = self
+      .armed
+      .iter()
+      .find(|(timer, _)| *timer == Timer::Deadline)
+      .map(|&(_, armed)| armed);
+    if armed.is_none_or(|armed| at < armed) {
+      self.arm(Timer::Deadline, at, actions);
+    }
+  }
+
+  /// Row T6: the grace is over. Each member still there is reclaimed, and is cancelled, or, a
+  /// thread, left behind.
+  fn grace_over(&mut self, actions: &mut Vec<Action>) {
+    for at in 0..self.members.len() {
+      let outcome = match self.members[at].state {
+        MemberState::Serving | MemberState::Leaving => {
+          Some(Unanswered::Stopped(Stopping::Aborting))
+        }
+        MemberState::Building => None,
+        MemberState::Backoff
+        | MemberState::Cancelling
+        | MemberState::OutOfService
+        | MemberState::Retired
+        | MemberState::Exited
+        | MemberState::Detached => continue,
+      };
+      let member = self.members[at].member();
+      self.reclaim(at, outcome, actions);
+      match self.kind {
+        MemberKind::Task => {
+          actions.push(Action::Cancel(member));
+          self.members[at].state = MemberState::Exited;
+        }
+        MemberKind::Thread => {
+          actions.push(Action::Tell(Event::Detached(member)));
+          self.detached = self.detached.saturating_add(1);
+          self.members[at].state = MemberState::Detached;
+        }
+      }
+    }
+    self.finish(actions);
+  }
+
+  /// Rows T2 and T3, and row T6 where nobody is left: what a stop does once its members are gone.
+  fn after_stop(&mut self, actions: &mut Vec<Action>) {
+    let holds = |states: &[MemberState]| {
+      self
+        .members
+        .iter()
+        .any(|record| states.contains(&record.state))
+    };
+    let reading = holds(&[MemberState::Leaving, MemberState::Cancelling]);
+    let there = holds(&[
+      MemberState::Leaving,
+      MemberState::Building,
+      MemberState::Cancelling,
+    ]);
+    match self.phase {
+      Phase::Graceful if !self.last_flush && !reading => {
+        self.last_flush = true;
+        actions.push(Action::Sweep(Unanswered::Stopped(Stopping::Graceful)));
+        actions.push(Action::Flush { last: true });
+      }
+      Phase::Aborting if !there => self.grace_over(actions),
+      Phase::Launching
+      | Phase::Running
+      | Phase::Graceful
+      | Phase::Aborting
+      | Phase::Dead
+      | Phase::Stopped => {}
+    }
+  }
+
+  /// Rows F1 and F2: the flusher ended, and stated no end.
+  fn flusher_ended(&mut self, generation: u64, actions: &mut Vec<Action>) {
+    if self.flusher.generation != Some(generation) {
+      return;
+    }
+    let defect = Action::Tell(Event::Defect(Defect::new(FLUSHER_ENDED)));
+    match self.phase {
+      Phase::Running | Phase::Graceful | Phase::Dead if !self.last_flush => {
+        self.spawn_flusher(actions);
+        actions.push(Action::Flush { last: false });
+        actions.push(defect);
+      }
+      // That end is read as `Flushed`.
+      Phase::Graceful | Phase::Dead => {
+        actions.push(defect);
+        self.finish(actions);
+      }
+      Phase::Launching | Phase::Running | Phase::Aborting | Phase::Stopped => {}
+    }
+  }
+
+  /// Row F3: a flusher that stands woken and not run, on one count of its polls, for a whole
+  /// sample period is replaced.
+  fn flusher_sampled(&mut self, now: Moment, generation: u64, run: Run, actions: &mut Vec<Action>) {
+    if self.flusher.generation != Some(generation)
+      || !matches!(self.phase, Phase::Running | Phase::Graceful | Phase::Dead)
+    {
+      return;
+    }
+    if self.flusher.polls != Some(run.polls) {
+      self.flusher.polls = Some(run.polls);
+      self.flusher.woken = None;
+    }
+    if !run.woken || run.in_poll {
+      self.flusher.woken = None;
+      return;
+    }
+    match self.flusher.woken {
+      None => self.flusher.woken = Some(now),
+      Some(since) if now.saturating_since(since) >= self.numbers.sample_period => {
+        self.spawn_flusher(actions);
+        actions.push(Action::Flush {
+          last: self.last_flush,
+        });
+      }
+      Some(_) => {}
+    }
+  }
+
+  /// Row S15: a live number changed. It is kept, and read at its next use; a moved timeout is
+  /// watched again.
+  fn changed(&mut self, change: Change, actions: &mut Vec<Action>) {
+    let watched = self.numbers.watch();
+    match change {
+      Change::RestartLimit(limit) => self.numbers.restart_limit = limit,
+      Change::Backoff(backoff) => self.numbers.backoff = backoff,
+      Change::MaxBackoff(max_backoff) => self.numbers.max_backoff = max_backoff,
+      Change::StallNotice(notice) => self.numbers.stall_notice = notice,
+      Change::StallTimeout(limit) => {
+        self.numbers.stall_timeout = live(self.numbers.stall_timeout.clone(), limit);
+      }
+      Change::BuildTimeout(limit) => {
+        self.numbers.build_timeout = live(self.numbers.build_timeout.clone(), limit);
+      }
+    }
+    let watch = self.numbers.watch();
+    if watch != watched {
+      actions.push(Action::Tell(Event::Watched(watch)));
     }
   }
 
@@ -804,6 +1096,14 @@ impl Supervisor {
     self
       .current(member)
       .filter(|&at| self.members[at].state == MemberState::Building)
+  }
+}
+
+/// `tiered`, with `limit` as its live word; `None` takes the live word away.
+fn live(tiered: Tiered<Limit>, limit: Option<Limit>) -> Tiered<Limit> {
+  match limit {
+    Some(limit) => tiered.with(Tier::Live, limit),
+    None => tiered.without_live(),
   }
 }
 
