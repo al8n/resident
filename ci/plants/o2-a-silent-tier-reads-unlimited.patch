@@ -1,8 +1,8 @@
 diff --git a/src/options.rs b/src/options.rs
-index 8c37d28..7d1acc4 100644
+index 52d5392..fef1b0a 100644
 --- a/src/options.rs
 +++ b/src/options.rs
-@@ -404,7 +404,7 @@ impl TeamOptions {
+@@ -411,7 +411,7 @@ impl TeamOptions {
        backoff: DEFAULT_BACKOFF,
        max_backoff: DEFAULT_MAX_BACKOFF,
        stall_notice: Some(DEFAULT_STALL_NOTICE),

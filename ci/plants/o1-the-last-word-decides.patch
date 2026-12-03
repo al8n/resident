@@ -1,8 +1,8 @@
 diff --git a/src/options.rs b/src/options.rs
-index 8c37d28..948a36f 100644
+index 52d5392..7b810c2 100644
 --- a/src/options.rs
 +++ b/src/options.rs
-@@ -323,6 +323,9 @@ impl<T: Copy> Tiered<T> {
+@@ -330,6 +330,9 @@ impl<T: Copy> Tiered<T> {
  
    /// The same words, with `tier`'s word now `value`.
    pub(crate) const fn with(mut self, tier: Tier, value: T) -> Self {

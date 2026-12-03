@@ -1,8 +1,8 @@
 diff --git a/src/options.rs b/src/options.rs
-index 8c37d28..cf3baa8 100644
+index 52d5392..2ffffc3 100644
 --- a/src/options.rs
 +++ b/src/options.rs
-@@ -128,7 +128,7 @@ impl fmt::Display for Limit {
+@@ -135,7 +135,7 @@ impl fmt::Display for Limit {
    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
      match self {
        Self::After(duration) => SpanPrinter::new()

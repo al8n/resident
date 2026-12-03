@@ -11,6 +11,11 @@ use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions};
 
 /// A keyed team's options: what every team has, how many items one stream may hold in each lane,
 /// how many streams may hold a queue at once, and each lane's pass limit and longest wait.
+///
+/// A door that takes a lane reads its table at the lane's index, as `fairlane`'s `PerLane` does:
+/// with a hand-written vocabulary whose index is not below its count, which breaks `Lane`'s
+/// contract, it panics. [`resolve`](Self::resolve) reads no table before it has refused such a
+/// vocabulary by name.
 #[derive(Debug, Clone)]
 pub struct Options<L: TeamLane> {
   team: TeamOptions,
@@ -41,10 +46,12 @@ impl<L: TeamLane> Options<L> {
   ///
   /// # Errors
   ///
-  /// [`ResolveError::Lanes`], by name: the vocabulary as `fairlane` refuses it, and more than 256
-  /// lanes; and a depth that no ring can hold, under the index of the lane whose depth it is.
+  /// [`ResolveError`], by name: a width past the most members a team can number; the vocabulary
+  /// as `fairlane` refuses it, with no lane, an index that does not round-trip, an express lane
+  /// behind one that is not, or more than 256 lanes; and a depth that no ring can hold, under the
+  /// index of the lane whose depth it is.
   pub fn resolve(&self, machine: &Machine) -> Result<Resolved<L>, ResolveError> {
-    let width = self.team.width().resolve(machine);
+    let width = self.team.width().resolve(machine)?;
     // A stream's queue has one lane, and never reads the vocabulary: a channel of its lanes does.
     let vocabulary = fairlane::Options::<L>::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN));
     fairlane::channel::<(), L>(vocabulary).map_err(ResolveError::Lanes)?;

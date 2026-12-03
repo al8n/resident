@@ -33,7 +33,9 @@ pub const DEFAULT_QUARANTINE: usize = 1024;
 /// How many members a team has: a number, or a formula over the machine's cores.
 ///
 /// It has no default: each team kind states its own. A formula is a decision, and the number it
-/// becomes is read at `resolve`, so one options value means one thing on every machine.
+/// becomes is read at `resolve`, so one options value means one thing on every machine. Each
+/// member's index is a `u32`, so a team has at most 2^32 members: `resolve` refuses a width past
+/// that, of either form, as [`ResolveError::WidthTooLarge`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Width {
   /// So many members.
@@ -44,16 +46,20 @@ pub enum Width {
 }
 
 impl Width {
-  /// How many members this width is on `machine`.
-  pub(crate) fn resolve(self, machine: &Machine) -> NonZeroUsize {
-    match self {
+  /// How many members this width is on `machine`: refused where its last member's index, the
+  /// width less one, cannot be a `u32`.
+  pub(crate) fn resolve(self, machine: &Machine) -> Result<NonZeroUsize, ResolveError> {
+    let width = match self {
       Self::Fixed(width) => width,
       Self::Cores(share) => {
-        let width =
-          NonZeroUsize::new(machine.cores.get() / share.per.get()).unwrap_or(NonZeroUsize::MIN);
+        let width = NonZeroUsize::new(machine.cores.get() / share.per).unwrap_or(NonZeroUsize::MIN);
         share.at_most.map_or(width, |at_most| width.min(at_most))
       }
+    };
+    if u32::try_from(width.get() - 1).is_err() {
+      return Err(ResolveError::WidthTooLarge);
     }
+    Ok(width)
   }
 }
 
@@ -558,6 +564,9 @@ pub enum ResolveError {
   Lanes(fairlane::Malformed),
   /// The suspects lane is too large for a ring: the width times the largest batch ceiling.
   SuspectsTooLarge,
+  /// The width is more members than a team can number: each member's index is a `u32`, so a team
+  /// has at most 2^32 members, on every machine.
+  WidthTooLarge,
 }
 
 impl fmt::Display for ResolveError {
@@ -572,6 +581,9 @@ impl fmt::Display for ResolveError {
       Self::SuspectsTooLarge => f.write_str(
         "the suspects lane is too large for a ring: the width times the largest batch ceiling",
       ),
+      Self::WidthTooLarge => {
+        f.write_str("the width is more members than a team can number: at most 4294967296")
+      }
     }
   }
 }
@@ -587,9 +599,13 @@ pub struct AboveCeiling {
 }
 
 impl AboveCeiling {
-  /// Lane `lane`'s batch `cap`, above its `ceiling`.
-  pub(crate) const fn new(lane: usize, cap: NonZeroUsize, ceiling: NonZeroUsize) -> Self {
-    Self { lane, cap, ceiling }
+  /// Lane `lane`'s batch `cap` above its `ceiling`; `None` where the cap is not above it.
+  pub(crate) const fn new(lane: usize, cap: NonZeroUsize, ceiling: NonZeroUsize) -> Option<Self> {
+    if cap.get() > ceiling.get() {
+      Some(Self { lane, cap, ceiling })
+    } else {
+      None
+    }
   }
 }
 

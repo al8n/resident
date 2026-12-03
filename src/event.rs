@@ -77,7 +77,10 @@ impl Loss {
     self.kind
   }
 
-  /// The member's consecutive losses, this one included: what the restart limit reads.
+  /// The member's consecutive losses after this loss was taken in: what the restart limit reads.
+  ///
+  /// It is not always one more than the last loss's count: the supervision rule may leave out a
+  /// loss that an earlier one already explained.
   pub const fn consecutive_losses(&self) -> u32 {
     self.consecutive_losses
   }
