@@ -16,8 +16,10 @@ use crate::{
 ///
 /// A door that takes a lane reads its table at the lane's index, as `fairlane`'s `PerLane` does:
 /// with a hand-written vocabulary whose index is not below its count, which breaks `Lane`'s
-/// contract, it panics. [`resolve`](Self::resolve) reads no table before it has refused such a
-/// vocabulary by name.
+/// contract, it panics. [`resolve`](Self::resolve) refuses such a vocabulary by name before it
+/// reads any table, where it can see it: it sees the lanes that `from_index` answers. A lane
+/// whose index is not below the count, and that no index answers, is invisible to it: `resolve`
+/// succeeds, and a door that takes that lane panics.
 #[derive(Debug, Clone)]
 pub struct Options<L: TeamLane> {
   team: TeamOptions,
@@ -205,25 +207,25 @@ impl<L: TeamLane> Resolved<L> {
   }
 
   /// How many members the team has, on this machine.
-  #[allow(dead_code, reason = "used from part 1b")]
+  #[allow(dead_code, reason = "used from part 1e")]
   pub(crate) const fn width(&self) -> NonZeroUsize {
     self.width
   }
 
   /// `lane`'s batch cap.
-  #[allow(dead_code, reason = "used from part 1b")]
+  #[allow(dead_code, reason = "used from part 1e")]
   pub(crate) fn batch(&self, lane: L) -> NonZeroUsize {
     self.options.batch(lane)
   }
 
   /// `lane`'s batch ceiling: the one written, or its cap.
-  #[allow(dead_code, reason = "used from part 1b")]
+  #[allow(dead_code, reason = "used from part 1e")]
   pub(crate) fn batch_ceiling(&self, lane: L) -> NonZeroUsize {
     self.options.batch_ceiling(lane)
   }
 
   /// How many blamed fingerprints the team remembers.
-  #[allow(dead_code, reason = "used from part 1b")]
+  #[allow(dead_code, reason = "used from part 1e")]
   pub(crate) const fn quarantine(&self) -> usize {
     self.options.team.quarantine()
   }
