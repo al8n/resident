@@ -32,6 +32,7 @@ a-claim-read-across-a-settlement-is-let-go.patch claim::tests::a_claim_read_acro
 a-reading-settles-under-the-lock.patch claim::tests::a_claim_that_a_reading_settles_reads_its_cell_with_the_lock_let_go
 compact-moves-a-place-that-is-out.patch claim::tests::compact_leaves_every_place_as_it_is_while_a_claim_is_out
 is-withdrawn-answers-the-callback-alone.patch work::tests::a_withdrawal_after_a_settlement_during_the_reading_reads_false
+an-emit-after-its-answer-is-recorded.patch ledger::tests::an_emit_after_its_answer_is_a_defect_and_answers_nothing
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom

@@ -225,16 +225,18 @@ impl Ledger {
   }
 
   /// The body emitted for the entry at `at`, or answered it: the ledger marks it, and answers
-  /// nothing. A `prepare` is handed no door, and is told of no entry.
+  /// nothing. A `prepare` is handed no door, and is told of no entry; an entry that was answered
+  /// is told of nothing more.
   fn record(&mut self, at: usize, mark: impl FnOnce(&mut Lent)) -> Vec<Action> {
     let entry = self
       .turn
       .as_mut()
       .filter(|turn| turn.kind != TurnKind::Prepare)
-      .and_then(|turn| turn.lent.get_mut(at));
+      .and_then(|turn| turn.lent.get_mut(at))
+      .filter(|entry| !entry.answered);
     debug_assert!(
       entry.is_some(),
-      "a door names an entry that was lent to the turn in flight"
+      "a door names an entry that was lent to the turn in flight, and not yet answered"
     );
     if let Some(entry) = entry {
       mark(entry);
