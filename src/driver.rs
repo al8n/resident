@@ -54,8 +54,8 @@ pub(crate) enum Fact {
     /// How many streams' `finish` ran.
     finished: usize,
   },
-  /// The flusher's last flush has returned, or has panicked.
-  Flushed,
+  /// The flusher's last flush has returned, or has panicked: the flusher's generation.
+  Flushed(u64),
   /// The flusher's exit guard was dropped with no stated end: the flusher's generation.
   FlusherEnded(u64),
 }
