@@ -1206,8 +1206,29 @@ fn t11_the_last_flush_returned_finishes_the_stop() {
   supervisor.handle(secs(5), stop(Stopping::Graceful, None));
   supervisor.handle(secs(6), exited(member(0, 0), 3));
   assert_eq!(
-    supervisor.handle(secs(7), Input::Fact(Fact::Flushed)),
+    supervisor.handle(secs(7), Input::Fact(Fact::Flushed(0))),
     [Action::Disarm(Timer::Sample), finish(3, 0)]
+  );
+}
+
+#[test]
+fn t11_the_last_flush_of_a_replaced_flusher_is_dropped() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  supervisor.handle(secs(5), stop(Stopping::Graceful, None));
+  supervisor.handle(secs(6), exited(member(0, 0), 0));
+  supervisor.handle(secs(7), flusher(0, true, 4));
+  assert_eq!(
+    supervisor.handle(secs(8), flusher(0, true, 4)),
+    [Action::SpawnFlusher, Action::Flush { last: true }]
+  );
+  assert!(
+    supervisor
+      .handle(secs(9), Input::Fact(Fact::Flushed(0)))
+      .is_empty()
+  );
+  assert_eq!(
+    supervisor.handle(secs(10), Input::Fact(Fact::Flushed(1))),
+    [Action::Disarm(Timer::Sample), finish(0, 0)]
   );
 }
 
@@ -1298,7 +1319,7 @@ fn p7_finish_happens_once_and_nothing_follows_it() {
     supervisor.handle(secs(16), stop(Stopping::Graceful, Some(1))),
     supervisor.handle(secs(17), stop(Stopping::Aborting, None)),
     supervisor.handle(secs(18), fired(Timer::Sample)),
-    supervisor.handle(secs(19), Input::Fact(Fact::Flushed)),
+    supervisor.handle(secs(19), Input::Fact(Fact::Flushed(0))),
     supervisor.handle(secs(20), Input::Changed(Change::RestartLimit(3))),
     supervisor.handle(secs(21), Input::Fact(Fact::Crashed(member(0, 0)))),
   ];
@@ -1401,7 +1422,7 @@ fn no_member_reads_building_once_finish_is_answered() {
       MemberKind::Thread => (Action::Tell(Event::Detached(member(0, 1))), 1),
     };
     assert_eq!(
-      supervisor.handle(secs(8), Input::Fact(Fact::Flushed)),
+      supervisor.handle(secs(8), Input::Fact(Fact::Flushed(0))),
       [
         never_enlisted(member(0, 1)),
         closed,
@@ -2335,7 +2356,7 @@ fn drawn(draw: Draw) -> Input {
       stopping,
       finished: (number % 3) as usize,
     }),
-    18 => Input::Fact(Fact::Flushed),
+    18 => Input::Fact(Fact::Flushed(number % 3)),
     19 => Input::Fact(Fact::FlusherEnded(number % 3)),
     20..=25 => Input::Sampled {
       members: vec![drawn_sample(named, number), drawn_sample(other, number / 5)],
