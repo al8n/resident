@@ -2677,7 +2677,7 @@ fn s13_an_end_that_explains_a_loss_is_not_counted() {
   assert_eq!(
     supervisor.handle(secs(80), suspect),
     [
-      told_lost(loss(fenced, LossKind::Late, 0, ""), 1, secs(80)),
+      told_lost(loss(fenced, LossKind::Late, 0, "oops"), 1, secs(80)),
       rebuild_at(0, secs(80)),
     ]
   );
