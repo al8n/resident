@@ -1,7 +1,7 @@
 use typenum::Unsigned;
 
 use super::*;
-use crate::{Outcome, OutcomeKind, Priority, claim::Claims};
+use crate::{Fault, Outcome, OutcomeKind, Priority, Turn, Work, claim::Claims};
 
 type Bands = Band<Priority>;
 
@@ -168,4 +168,27 @@ fn shared_and_sent<C: Send + Sync, E: Send>() {}
 #[test]
 fn the_claims_are_shared_and_an_envelope_of_a_send_payload_is_sent() {
   shared_and_sent::<Claims<Counted>, Queued>();
+}
+
+/// A body that is never called: the law below reads its turn's type alone.
+struct Unworked;
+
+impl Work for Unworked {
+  type Item = u32;
+  type Output = ();
+  type Answer = ();
+  type Fault = ();
+  type Stream = ();
+
+  fn work(&mut self, _: &mut (), _: &mut Turn<'_, Self>) -> Result<(), Fault<()>> {
+    Ok(())
+  }
+}
+
+/// Compiles where `T` can be sent to another thread.
+fn sent<T: Send>() {}
+
+#[test]
+fn a_turn_of_items_that_are_sync_is_sent() {
+  sent::<Turn<'_, Unworked>>();
 }
