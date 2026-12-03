@@ -1,8 +1,8 @@
 diff --git a/src/claim.rs b/src/claim.rs
-index a87bf02..3e26666 100644
+index 226735a..fda22c9 100644
 --- a/src/claim.rs
 +++ b/src/claim.rs
-@@ -222,8 +222,10 @@ impl<G: Claim> Claims<G> {
+@@ -241,8 +241,10 @@ impl<G: Claim> Claims<G> {
          Book::Closed(outcome) => {
            // Cloned while the claim is still this door's local: a clone that unwound would drop
            // the claim after the lock is let go.
@@ -11,7 +11,7 @@ index a87bf02..3e26666 100644
 +          if let Err(panic) = claim.settle(Outcome::Unanswered(outcome.cast())) {
 +            caught.push(panic);
 +          }
-+          (None, None)
++          (None, None::<(Guarded<G>, Unanswered<Infallible>)>)
          }
        }
      };
