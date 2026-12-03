@@ -41,6 +41,7 @@ pub mod runtime;
 mod build;
 mod claim;
 mod downstream;
+mod driver;
 mod event;
 mod ledger;
 mod member;
