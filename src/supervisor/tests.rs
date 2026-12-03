@@ -760,6 +760,48 @@ fn s3_a_fenced_rebuild_that_answers_never_retires() {
 }
 
 #[test]
+fn s3_a_fenced_rebuild_that_answers_never_in_a_stop_retires() {
+  let mut supervisor = fenced_in_a_rebuild();
+  let count = supervisor.consecutive_losses(MemberIndex::new(0));
+  supervisor.handle(secs(16), stop(Stopping::Graceful, None));
+  assert_eq!(
+    supervisor.state(MemberIndex::new(0)),
+    MemberState::Cancelling
+  );
+  let never = retired(
+    member(0, 1),
+    RetirementCause::Never(Utf8Bytes::from("gone")),
+  );
+  let gone = Ok(Unbuilt::Never(Utf8Bytes::from("gone")));
+  assert_eq!(
+    supervisor.handle(secs(17), unbuilt(member(0, 1), gone)),
+    [told_retired(&never)]
+  );
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), count);
+}
+
+#[test]
+fn s4_a_fenced_rebuild_that_panicked_in_a_stop_retires() {
+  let mut supervisor = fenced_in_a_rebuild();
+  let count = supervisor.consecutive_losses(MemberIndex::new(0));
+  supervisor.handle(secs(16), stop(Stopping::Aborting, Some(30)));
+  assert_eq!(
+    supervisor.state(MemberIndex::new(0)),
+    MemberState::Cancelling
+  );
+  let cause = RetirementCause::Panicked(Utf8Bytes::from("boom"));
+  let panicked_build = retired(member(0, 1), cause);
+  assert_eq!(
+    supervisor.handle(
+      secs(17),
+      unbuilt(member(0, 1), Err(Utf8Bytes::from("boom")))
+    ),
+    [told_retired(&panicked_build)]
+  );
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), count);
+}
+
+#[test]
 fn s7_an_unbuilt_end_of_a_member_fenced_in_service_retires_nobody() {
   let mut supervisor = fenced_in_a_call(2, MemberKind::Task, 1);
   supervisor.handle(secs(71), lost(member(1, 0), TurnKind::Fresh, 1, None));
@@ -1719,6 +1761,45 @@ fn s9_a_polls_silence_is_read_within_one_heartbeat() {
   assert_eq!(
     supervisor.handle(secs(30), polling(EMITTING)),
     [Action::Tell(Event::Slow(stall))]
+  );
+}
+
+#[test]
+fn s9_a_call_woken_once_is_not_yet_starved() {
+  let team = team().with_stall_notice(Some(Duration::ZERO));
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  let call = |woken, in_poll| sampled(vec![read(member(0, 0), CALL, run(woken, in_poll, 4), 1)]);
+  supervisor.handle(secs(10), call(false, true));
+  assert!(supervisor.handle(secs(11), call(true, false)).is_empty());
+  let starved = Stall::starved(
+    member(0, 0),
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    1,
+  );
+  assert_eq!(
+    supervisor.handle(secs(12), call(true, false)),
+    [
+      Action::Tell(Event::Slow(starved)),
+      Action::PassOn {
+        member: member(0, 0),
+        standing: Standing::Woken
+      },
+    ]
+  );
+}
+
+#[test]
+fn s9_a_wait_inside_a_poll_once_is_not_yet_silent() {
+  let team = team().with_stall_notice(Some(Duration::ZERO));
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  let polling = || sampled(vec![read(member(0, 0), EMITTING, run(false, true, 7), 1)]);
+  assert!(supervisor.handle(secs(10), polling()).is_empty());
+  let half = Duration::from_millis(500);
+  let silent = Stall::in_poll(member(0, 0), half, Duration::ZERO, 1);
+  assert_eq!(
+    supervisor.handle(later(secs(10), half), polling()),
+    [Action::Tell(Event::Slow(silent))]
   );
 }
 

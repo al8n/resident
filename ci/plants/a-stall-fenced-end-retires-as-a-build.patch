@@ -1,17 +1,13 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 5ff01ed..d7fb2fe 100644
+index 3701757..b788626 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -1188,10 +1188,10 @@ impl Supervisor {
+@@ -1192,7 +1192,7 @@ impl Supervisor {
+       let count = self.members[at].losses.total();
        actions.push(Action::Tell(Event::Lost(LossReport::new(loss, count, now))));
      }
+-    let build = judged.build && self.phase != Phase::Launching;
++    let build = self.phase != Phase::Launching;
      match end {
--      End::Never if running && judged.build => {
-+      End::Never if running => {
-         self.retire(at, RetirementCause::Never(reason), actions);
-       }
--      End::Panicked if running && judged.build => {
-+      End::Panicked if running => {
-         self.builds = false;
-         self.retire(at, RetirementCause::Panicked(reason), actions);
-         self.poison(actions);
+       End::Never if build => self.retire(at, RetirementCause::Never(reason), actions),
+       End::Panicked if build => {
