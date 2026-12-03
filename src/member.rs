@@ -19,6 +19,12 @@ use crate::{
 pub struct MemberIndex(u32);
 
 impl MemberIndex {
+  /// The number.
+  #[allow(dead_code, reason = "driven from part 1e")]
+  pub(crate) const fn get(self) -> u32 {
+    self.0
+  }
+
   /// The place `index`.
   #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
   pub(crate) const fn new(index: u32) -> Self {
