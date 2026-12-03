@@ -1,8 +1,8 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 7c3647e..406328e 100644
+index c70ada2..ad819c2 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -325,7 +325,7 @@ impl Supervisor {
+@@ -331,7 +331,7 @@ impl Supervisor {
          if let Some((generation, run)) = flusher {
            self.flusher_sampled(now, generation, run, &mut actions);
          }
@@ -11,3 +11,12 @@ index 7c3647e..406328e 100644
        }
        Input::Fenced(member) => {
          self.fenced(now, member, proofs, &mut actions);
+@@ -1487,7 +1487,7 @@ impl Supervisor {
+     let awaited = self
+       .members
+       .iter()
+-      .any(|record| record.awaited && !record.done);
++      .any(|record| matches!(record.state, MemberState::Leaving | MemberState::Building | MemberState::Cancelling));
+     match self.phase {
+       Phase::Graceful if !self.last_flush && !reading => {
+         self.last_flush = true;
