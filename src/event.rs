@@ -58,7 +58,8 @@ pub enum Event {
 ///
 /// It is an error, so a caller files it as a failure's reason. Its `Display` reads
 /// ``member 2 of `decode` lost its state: …``. An item's outcome carries it, and the observer hears
-/// the same loss inside the supervisor's [`LossReport`].
+/// the same loss inside the supervisor's [`LossReport`]: for a thread taken out of service, only
+/// where that thread ends before the team has finished.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Loss {
   label: Utf8Bytes,
@@ -143,13 +144,15 @@ impl LossReport {
     &self.loss
   }
 
-  /// The member's consecutive losses as they stand when this loss is told, this loss taken in.
+  /// The member's consecutive losses as they stand when this loss is told. This loss is taken in,
+  /// unless the supervision rule leaves it out: a suspect's death that explains its batch's loss,
+  /// or a loss that such a death explained before it was told.
   ///
-  /// It is not always one more than the last loss's count: the supervision rule may leave out a
-  /// loss that an earlier one already explained. Nor is it always the count that the restart limit
-  /// is held against: a loss that is told before its member's generation ends is judged at that
-  /// end, and an explanation that comes between the two lowers the count. Once a stop has begun,
-  /// or the team is dead, a loss is told and not taken in: this then reads the count as it stood.
+  /// So it is not always one more than the last loss's count. Nor is it always the count that the
+  /// restart limit is held against: a loss that is told before its member's generation ends is
+  /// judged at that end, and an explanation that comes between the two lowers the count. Once a
+  /// stop has begun, or the team is dead, a loss is told and not taken in: this then reads the
+  /// count as it stood.
   pub const fn consecutive_losses(&self) -> u32 {
     self.consecutive_losses
   }
@@ -319,7 +322,12 @@ impl Stall {
     self.member
   }
 
-  /// How long the member has been silent: its own time since its last progress.
+  /// How long the member has been silent, by the kind of the silence: for a call's own, its time
+  /// since its last progress; for a member woken and not run, how long it has stood so; for one
+  /// poll that does not return, how long it has stood in that poll. Under a wait's word the last
+  /// two are counted on one heartbeat. A turn's working time is no silence, as
+  /// [`is_busy`](Self::is_busy) says: what it reports is [`busy_duration`](Self::busy_duration),
+  /// and the value here is then the time of the call the turn is in, since its last progress.
   pub const fn silence(&self) -> Duration {
     self.silence
   }
@@ -334,8 +342,9 @@ impl Stall {
     self.in_hand
   }
 
-  /// Whether the silence is a member's that was woken, and not run: in a wait, or in a call whose
-  /// last sample period read it woken and not run.
+  /// Whether the silence is a member's that was woken, and not run: in a wait, or in a call. A
+  /// stall that takes a member out of service reads a call so only where its whole last sample
+  /// period read it woken and not run; a notice reads it from the first sample that did.
   pub const fn is_starved(&self) -> bool {
     matches!(self.kind, StallKind::Starved)
   }

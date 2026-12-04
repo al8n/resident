@@ -17,6 +17,10 @@ pub trait Downstream<Origin, O>: Clone + Send + 'static {
   /// `Pending`: what it has taken so far rests in `self`, and `cx`'s waker is woken when it can go
   /// on. The next call goes on from there, with the same `parent`. Dropping `self` lets go of what
   /// it took. It is drivable by any waker, on any thread.
+  ///
+  /// # Errors
+  ///
+  /// [`fairlane::Closed`], where the downstream takes nothing more in: it took its queue away.
   fn poll_ready(
     &mut self,
     cx: &mut Context<'_>,

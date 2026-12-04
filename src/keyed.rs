@@ -13,11 +13,13 @@ use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions};
 /// how many streams may hold a queue at once, and each lane's pass limit and longest wait.
 ///
 /// A door that takes a lane reads its table at the lane's index, as `fairlane`'s `PerLane` does:
-/// with a hand-written vocabulary whose index is not below its count, which breaks `Lane`'s
-/// contract, it panics. [`resolve`](Self::resolve) refuses such a vocabulary by name before it
-/// reads any table, where it can see it: it sees the lanes that `from_index` answers. A lane
-/// whose index is not below the count, and that no index answers, is invisible to it: `resolve`
-/// succeeds, and a door that takes that lane panics.
+/// with a hand-written vocabulary that breaks `Lane`'s contract, it can panic. A vocabulary whose
+/// `from_index` is not `Some` below its count panics where a table is built over it, in
+/// [`new`](Self::new) and again in [`resolve`](Self::resolve), through `PerLane::from_fn`: neither
+/// refuses it by name. What [`resolve`](Self::resolve) refuses by name, before it reads any table
+/// at a lane's index, is what `fairlane` refuses of the lanes that `from_index` answers, such as an
+/// index that does not round-trip. A lane whose index is not below the count, and that no index
+/// answers, is invisible to it: `resolve` succeeds, and a door that takes that lane panics.
 #[derive(Debug, Clone)]
 pub struct Options<L: TeamLane> {
   team: TeamOptions,
@@ -32,6 +34,11 @@ impl<L: TeamLane> Options<L> {
   ///
   /// No most streams is written. Each lane's pass limit and longest wait are `fairlane`'s own
   /// defaults.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `from_index` is not `Some` below its count, which
+  /// breaks the trait's contract: the tables are built through [`PerLane::from_fn`].
   pub fn new(team: TeamOptions, depth: PerLane<NonZeroUsize, L>) -> Self {
     Self {
       team,
@@ -52,6 +59,11 @@ impl<L: TeamLane> Options<L> {
   /// as `fairlane` refuses it, with no lane, an index that does not round-trip, an express lane
   /// behind one that is not, or more than 256 lanes; and a depth that no ring can hold, under the
   /// index of the lane whose depth it is.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `from_index` is not `Some` below its count, which
+  /// breaks the trait's contract: the vocabulary is probed through [`PerLane::from_fn`].
   pub fn resolve(&self, machine: &Machine) -> Result<Resolved<L>, ResolveError> {
     let width = self.team.width().resolve(machine)?;
     // A stream's queue has one lane, and never reads the vocabulary: a channel of its lanes does.

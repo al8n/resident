@@ -5,8 +5,8 @@ name: loom
 # The loom models of the crate's `models` module: every interleaving of two or three threads over
 # a team's shared cells, within a preemption bound of 3, with `fairlane` built on loom beside them.
 # A workflow of its own because `--cfg loom` rebuilds the whole graph, and a model's state space
-# sets its own clock, so it does not share a verdict with the merge gate. While the module holds
-# no model, the filter matches no test, and the job passes once the crate builds under the cfg.
+# sets its own clock, so it does not share a verdict with the merge gate. The filter selects the
+# models alone, and the job fails where any of them finds an interleaving that breaks its assertion.
 #
 # `--release`, as loom asks: the models run far faster optimised. `-Dwarnings` is not set: lints
 # are `ci.yml`'s business, and this lane reports interleavings.
