@@ -384,6 +384,31 @@ fn an_explained_loss_leaves_the_count_for_work_unless_a_later_ok_took_it_out() {
 }
 
 #[test]
+fn an_explained_loss_leaves_the_count_of_no_stage_where_work_holds_none() {
+  let mut losses = ConsecutiveLosses::new();
+  losses.add(None);
+  losses.explain(generation(0));
+  assert_eq!(losses.total(), 0);
+
+  losses.add(Some(Stage::Work));
+  losses.add(None);
+  losses.explain(generation(0));
+  assert_eq!(losses.total(), 1);
+  losses.explain(generation(0));
+  assert_eq!(losses.total(), 0);
+  losses.explain(generation(0));
+  assert_eq!(losses.total(), 0);
+
+  losses.add(None);
+  losses.clear(Stage::Work, generation(3));
+  losses.add(None);
+  losses.explain(generation(2));
+  assert_eq!(losses.total(), 1);
+  losses.explain(generation(3));
+  assert_eq!(losses.total(), 0);
+}
+
+#[test]
 fn a_forgiven_loss_is_its_generations_alone_and_is_forgiven_once() {
   let mut losses = ConsecutiveLosses::new();
   assert!(!losses.is_forgiven(generation(1)));
@@ -860,6 +885,26 @@ fn s5_a_lost_state_is_reclaimed_counted_and_told() {
 fn s5a_a_suspect_that_explains_a_counted_loss_takes_it_out_of_the_count() {
   let mut supervisor = running(&team(), 2, MemberKind::Task);
   supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 2, None));
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
+  let suspect = panicked(member(1, 0), 1);
+  assert_eq!(
+    supervisor.handle(
+      secs(6),
+      lost(member(1, 0), TurnKind::Suspect, 1, Some(member(0, 0)))
+    ),
+    [
+      reclaimed(&suspect),
+      told_lost(suspect, 0, secs(6)),
+      rebuild_at(1, secs(6))
+    ]
+  );
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 0);
+}
+
+#[test]
+fn s5a_an_explained_loss_counted_in_no_stage_leaves_its_members_count() {
+  let mut supervisor = running(&team(), 2, MemberKind::Task);
+  supervisor.handle(secs(5), Input::Fact(Fact::Crashed(member(0, 0))));
   assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
   let suspect = panicked(member(1, 0), 1);
   assert_eq!(

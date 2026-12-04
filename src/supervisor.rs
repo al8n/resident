@@ -2121,13 +2121,19 @@ impl ConsecutiveLosses {
     largest.saturating_add(self.outside)
   }
 
-  /// Rule r4: the loss of the generation `lost` was explained. It leaves the count for `work`,
-  /// where it is still in it: where that count is above zero, and is from `lost` or an earlier
-  /// generation. A fresh `Ok` of a later generation has taken it out already.
+  /// Rule r4: the loss of the generation `lost` was explained, and leaves its member's count: the
+  /// count for `work` goes down by one, and where that count is zero the count of the losses in no
+  /// stage does (D.104). Neither moves where a fresh `Ok` of a later generation has cleared them
+  /// since: only a pooled member explains a loss, and its one stage's `Ok` clears both.
   pub(crate) fn explain(&mut self, lost: Generation) {
     let work = Stage::Work.slot();
-    if lost >= self.since[work] && self.stages[work] > 0 {
+    if lost < self.since[work] {
+      return;
+    }
+    if self.stages[work] > 0 {
       self.stages[work] -= 1;
+    } else {
+      self.outside = self.outside.saturating_sub(1);
     }
   }
 
