@@ -118,7 +118,8 @@ pub(crate) enum Action {
   Spawn(Member),
   /// Fill a built generation's cells: from then on it takes work.
   Enlist(Member),
-  /// Set one timer, to go off at that moment.
+  /// Set one timer, to go off at that moment. It is answered only for a moment that the clock can
+  /// read (D.114).
   Arm(Timer, Moment),
   /// Drop one timer.
   Disarm(Timer),
@@ -300,8 +301,9 @@ impl Supervisor {
       actions.push(Action::Spawn(member));
       supervisor.arm_build_timeout(now, member, &mut actions);
     }
-    let sample = later(now, supervisor.numbers.sample_period);
-    supervisor.arm(Timer::Sample, sample, &mut actions);
+    if let Some(sample) = later(now, supervisor.numbers.sample_period) {
+      supervisor.arm(Timer::Sample, sample, &mut actions);
+    }
     (supervisor, actions)
   }
 
@@ -673,7 +675,11 @@ impl Supervisor {
       self.members[at].state = MemberState::Backoff;
       let wait = delay(total, self.numbers.backoff, self.numbers.max_backoff);
       let index = self.members[at].index;
-      self.arm(Timer::Rebuild(index), later(now, wait), actions);
+      // A rebuild whose moment the clock cannot read is not armed: on this clock the backoff does
+      // not end, and a stop, or a build's panic, ends it instead (D.114).
+      if let Some(due) = later(now, wait) {
+        self.arm(Timer::Rebuild(index), due, actions);
+      }
     }
   }
 
@@ -715,9 +721,11 @@ impl Supervisor {
   /// A timer that was armed went off.
   fn fired(&mut self, now: Moment, timer: Timer, actions: &mut Vec<Action>) {
     match timer {
+      // Where the clock cannot read the next sample's moment, the team samples no more (D.114).
       Timer::Sample => {
-        let sample = later(now, self.numbers.sample_period);
-        self.arm(Timer::Sample, sample, actions);
+        if let Some(sample) = later(now, self.numbers.sample_period) {
+          self.arm(Timer::Sample, sample, actions);
+        }
       }
       Timer::Rebuild(index) => self.rebuild(now, index, actions),
       Timer::Deadline => match self.phase {
@@ -1325,20 +1333,23 @@ impl Supervisor {
     }
   }
 
-  /// Row T1: a graceful stop. Each member in service leaves once it reads the end of its work.
+  /// Row T1: a graceful stop. Each member in service leaves once it reads the end of its work. A
+  /// deadline whose moment the clock cannot read is none (D.114).
   fn graceful(&mut self, now: Moment, deadline: Option<Duration>, actions: &mut Vec<Action>) {
     self.phase = Phase::Graceful;
     actions.push(Action::Refuse(Unanswered::Stopped(Stopping::Graceful)));
     actions.push(Action::Close);
-    if let Some(deadline) = deadline {
-      self.arm(Timer::Deadline, later(now, deadline), actions);
+    if let Some(deadline) = deadline.and_then(|deadline| later(now, deadline)) {
+      self.arm(Timer::Deadline, deadline, actions);
     }
     self.leave(false, actions);
   }
 
   /// Row T5: an aborting stop. What is queued is let go, every member is signalled, and the grace
   /// begins; where there is none, it is over at once (row T6). It waits for no fenced member: where
-  /// nobody leaves or builds, row T6 ends the grace once this input is taken (D.106).
+  /// nobody leaves or builds, row T6 ends the grace once this input is taken (D.106). A grace whose
+  /// end the clock cannot read arms no timer, and is not over at once: row T6's other clause ends
+  /// it (D.114).
   fn abort(&mut self, now: Moment, grace: Option<Duration>, actions: &mut Vec<Action>) {
     self.phase = Phase::Aborting;
     let stopped = Unanswered::Stopped(Stopping::Aborting);
@@ -1347,7 +1358,11 @@ impl Supervisor {
     actions.push(Action::Sweep(stopped));
     self.leave(true, actions);
     match grace {
-      Some(grace) => self.arm(Timer::Grace, later(now, grace), actions),
+      Some(grace) => {
+        if let Some(end) = later(now, grace) {
+          self.arm(Timer::Grace, end, actions);
+        }
+      }
       None => self.grace_over(actions),
     }
   }
@@ -1385,17 +1400,17 @@ impl Supervisor {
     }
   }
 
-  /// Row T10: a graceful stop's deadline is armed where none is, or where this one is earlier.
+  /// Row T10: a graceful stop's deadline is armed where none is, or where this one is earlier. A
+  /// deadline whose moment the clock cannot read is none (D.114).
   fn earlier_deadline(
     &mut self,
     now: Moment,
     deadline: Option<Duration>,
     actions: &mut Vec<Action>,
   ) {
-    let Some(deadline) = deadline else {
+    let Some(at) = deadline.and_then(|deadline| later(now, deadline)) else {
       return;
     };
-    let at = later(now, deadline);
     let armed = self
       .armed
       .iter()
@@ -1748,14 +1763,17 @@ impl Supervisor {
     });
   }
 
-  /// Arms the build's limit for `member`, where the build timeout is a time, and keeps that
-  /// limit as the one the build is fenced at.
+  /// Arms the build's limit for `member`, where the build timeout is a time and the clock can read
+  /// its moment, and keeps that limit as the one the build is fenced at. A limit past the clock's
+  /// last moment arms nothing: by the team's clock the build is never past it (D.114).
   fn arm_build_timeout(&mut self, now: Moment, member: Member, actions: &mut Vec<Action>) {
     let at = member.index().get() as usize;
     match self.numbers.build_timeout.effective().value() {
       Limit::After(limit) => {
         self.members[at].build_limit = limit;
-        self.arm(Timer::BuildTimeout(member), later(now, limit), actions);
+        if let Some(due) = later(now, limit) {
+          self.arm(Timer::BuildTimeout(member), due, actions);
+        }
       }
       Limit::Unlimited => self.members[at].build_limit = Duration::MAX,
     }
@@ -2041,10 +2059,13 @@ fn displaced(loss: &Loss) -> Unanswered<Infallible> {
   Unanswered::Displaced(Displacement::Lost(loss.clone()))
 }
 
-/// The moment `by` after `now`, saturating.
-fn later(now: Moment, by: Duration) -> Moment {
-  let nanos = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
-  Moment::from_nanos(now.as_nanos().saturating_add(nanos))
+/// The moment `by` after `now`, where the clock can read it: none where `by` is more nanoseconds
+/// than a `u64` holds, or where the sum passes the clock's last moment. No timer is armed for a
+/// moment that the clock cannot read: by the team's clock the limit it would end never comes
+/// (D.114).
+fn later(now: Moment, by: Duration) -> Option<Moment> {
+  let nanos = u64::try_from(by.as_nanos()).ok()?;
+  now.as_nanos().checked_add(nanos).map(Moment::from_nanos)
 }
 
 /// A member's losses in a row: one count for each stage, one for the losses in no stage, the
