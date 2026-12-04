@@ -169,25 +169,25 @@ impl<L: TeamLane> Resolved<L> {
   }
 
   /// How many items one stream may hold in `lane`.
-  #[allow(dead_code, reason = "used from part 1d")]
+  #[allow(dead_code, reason = "used from step 3")]
   pub(crate) fn depth(&self, lane: L) -> NonZeroUsize {
     self.options.depth(lane)
   }
 
   /// How many streams may hold a queue at once, where a most is set.
-  #[allow(dead_code, reason = "used from part 1d")]
+  #[allow(dead_code, reason = "used from step 3")]
   pub(crate) const fn max_streams(&self) -> Option<NonZeroUsize> {
     self.options.max_streams
   }
 
   /// `lane`'s pass limit.
-  #[allow(dead_code, reason = "used from part 1d")]
+  #[allow(dead_code, reason = "used from step 3")]
   pub(crate) fn pass_limit(&self, lane: L) -> Option<NonZeroU32> {
     self.options.pass_limit(lane)
   }
 
   /// `lane`'s longest wait.
-  #[allow(dead_code, reason = "used from part 1d")]
+  #[allow(dead_code, reason = "used from step 3")]
   pub(crate) fn max_wait(&self, lane: L) -> Option<Duration> {
     self.options.max_wait(lane)
   }

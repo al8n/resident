@@ -455,7 +455,10 @@ impl Reassignment {
   }
 
   /// `member`'s streams, dealt with.
-  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
+  #[allow(
+    dead_code,
+    reason = "called from the stream table, which step 3 drives"
+  )]
   pub(crate) const fn new(member: Member, handed_off: usize, displaced: usize) -> Self {
     Self {
       member,
