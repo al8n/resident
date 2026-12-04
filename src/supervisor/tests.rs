@@ -3065,7 +3065,7 @@ fn s9d_a_zero_period_passes_on_at_the_second_matching_reading() {
 }
 
 #[test]
-fn s12_a_call_woken_and_not_run_reports_the_time_it_was_woken() {
+fn s12_a_call_woken_and_not_run_reports_the_calls_own_silence() {
   let mut supervisor = running(&quiet(), 2, MemberKind::Thread);
   let call = |woken| sampled(vec![read(member(0, 0), CALL, run(woken, false, 4), 1)]);
   supervisor.handle(secs(10), call(false));
@@ -3074,7 +3074,7 @@ fn s12_a_call_woken_and_not_run_reports_the_time_it_was_woken() {
   let starved = loss(member(0, 0), LossKind::Starved, 1, "");
   let stall = Stall::starved(
     member(0, 0),
-    Duration::from_secs(1),
+    Duration::from_secs(60),
     Duration::from_secs(3),
     1,
   );

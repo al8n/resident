@@ -1008,15 +1008,12 @@ impl Supervisor {
     let one_heartbeat =
       |first: Option<Moment>| first.map(|first| now.saturating_since(first.max(seen.at)));
     let proof = if working {
-      // The call's silence decides; where the proof's period read the member woken and not run,
-      // the stall it reports is that time alone.
+      // The call's silence decides, and is the silence its stall reports, whatever the proof's
+      // last period read; where that read the member woken and not run, the stall is starved
+      // (D.108).
       call.filter(|&silence| silence >= limit).map(|silence| {
         let standing = before.map_or(Standing::Running, |before| Standing::between(before, run));
-        let reported = match standing {
-          Standing::Woken => starved.unwrap_or(silence),
-          Standing::InPoll | Standing::Parked | Standing::Running => silence,
-        };
-        (standing, reported)
+        (standing, silence)
       })
     } else if let Some(silence) =
       one_heartbeat(watching.woken).filter(|&silence| !woken_anew && silence >= limit)
