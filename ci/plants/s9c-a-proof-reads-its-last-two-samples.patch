@@ -1,0 +1,19 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 3cf4bf9..6817a39 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -973,13 +973,7 @@ impl Supervisor {
+       // mark that two samples nearer than a period read held for less, and the period reads
+       // `Parked`, as mixed marks do (D.101); rows S10 and S12 read `Running` as `Parked`.
+       call.filter(|&silence| silence >= limit).map(|silence| {
+-        let between = before.map_or(Standing::Running, |before| Standing::between(before, run));
+-        let standing = match between {
+-          Standing::Woken if a_period(watching.woken, !woken_anew) => Standing::Woken,
+-          Standing::InPoll if a_period(watching.in_poll, !in_poll_anew) => Standing::InPoll,
+-          Standing::Woken | Standing::InPoll | Standing::Parked => Standing::Parked,
+-          Standing::Running => Standing::Running,
+-        };
++        let standing = before.map_or(Standing::Running, |before| Standing::between(before, run));
+         (standing, silence)
+       })
+     } else if let Some(silence) =
