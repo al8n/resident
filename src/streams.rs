@@ -17,7 +17,7 @@ use std::{
 
 use hashbrown::HashTable;
 
-use crate::{Displacement, Generation, Member, MemberIndex, Unanswered};
+use crate::{Displacement, Generation, Member, MemberIndex, Reassignment, Unanswered};
 
 /// One stream's name: a count, never used again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -695,28 +695,108 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// waits no more, and the handle it kept is handed back. Anything else changes nothing.
   pub(crate) fn ended(&mut self, id: StreamId, by: Member) -> Deferred<K, C, E> {
     let mut deferred = Deferred::default();
-    if self.swept.is_some() {
-      return deferred;
-    }
-    let Some(record) = self.entries.get_mut(&id) else {
-      return deferred;
-    };
-    match &mut record.kind {
-      Kind::Ended { awaits, .. } if awaits.is_for(by) => self.remove(id, None, &mut deferred),
-      Kind::Tombstone { awaits, .. }
-        if awaits.as_ref().is_some_and(|(awaits, _)| awaits.is_for(by)) =>
-      {
-        // It waits for nobody now, so it keeps no member.
-        if let Some((_, cells)) = awaits.take() {
-          if record.member.is_some() {
-            publish_member(&mut record.member, &cells, None);
-          }
-          deferred.removed.queues.push(cells);
-        }
-      }
-      Kind::Stream { .. } | Kind::Ended { .. } | Kind::Tombstone { .. } => {}
+    if self.swept.is_none()
+      && self
+        .entries
+        .get(&id)
+        .and_then(Record::awaits)
+        .is_some_and(|awaits| awaits.is_for(by))
+    {
+      self.stop_waiting(id, &mut deferred);
     }
     deferred
+  }
+
+  /// A member left: it was lost, crashed, fenced or retired. `hold`: what it had of a stream in
+  /// its hands, as its driver read it. `outcome`: what its reclaim settled with.
+  ///
+  /// Over the entries, in the order of their ids. The stream whose state was out in its hands is
+  /// interrupted, and nobody drops that state; an entry of another kind that it held so waits for
+  /// that drop no more. The stream of which it held an item, and no state, is interrupted as any
+  /// stream is, but nobody drops a state that would have been its own. Of the member's other
+  /// streams, one whose state rests in its entry is handed off: its member is cleared and told,
+  /// and it is listed where it then reads ready. One whose state rests with the member is
+  /// interrupted, and nobody drops its state. An entry that waits for this member to drop a state
+  /// waits for that drop no more.
+  ///
+  /// An interruption's cause is the outcome's displacement: the loss of a blamed item, or the
+  /// displacement itself. Any other outcome is a stop's: a queue is closed with that outcome, and
+  /// no tombstone is left. The generation stands no more, and its place's floor is past it. Where
+  /// it does not stand, only that floor is raised.
+  pub(crate) fn left(
+    &mut self,
+    member: Member,
+    hold: Option<Hold>,
+    outcome: &Unanswered<Infallible>,
+  ) -> (Reassignment, Deferred<K, C, E>) {
+    let mut deferred = Deferred::default();
+    if self.swept.is_some() {
+      return (Reassignment::new(member, 0, 0), deferred);
+    }
+    let stood = self.stands(member);
+    if let Some(place) = self.roster.get_mut(member.index().get() as usize) {
+      if stood {
+        place.standing = None;
+      }
+      place.floor = place.floor.max(member.generation().get().saturating_add(1));
+    }
+    if !stood {
+      return (Reassignment::new(member, 0, 0), deferred);
+    }
+    let cause = match outcome {
+      Unanswered::Blamed(loss) => Some(Displacement::Lost(loss.clone())),
+      Unanswered::Displaced(displacement) => Some(displacement.clone()),
+      Unanswered::Quarantined(_)
+      | Unanswered::Faulted(_)
+      | Unanswered::Forgotten
+      | Unanswered::Withdrawn
+      | Unanswered::Stranded(_)
+      | Unanswered::Stopped(_)
+      | Unanswered::Dropped => None,
+    };
+    let closing = match &cause {
+      Some(cause) => Unanswered::Displaced(cause.clone()),
+      None => outcome.clone(),
+    };
+    let held = hold.map(|hold| match hold {
+      Hold::State(id) | Hold::Item(id) => id,
+    });
+    let ids: Vec<StreamId> = self
+      .entries
+      .iter()
+      .filter(|&(&id, record)| held == Some(id) || record.member == Some(member))
+      .map(|(&id, _)| id)
+      .collect();
+    let (mut handed_off, mut displaced) = (0, 0);
+    for id in ids {
+      let Some(record) = self.entries.get(&id) else {
+        continue;
+      };
+      match &record.kind {
+        Kind::Stream { seal, .. } => {
+          let tombstone = if seal.is_none() { cause.clone() } else { None };
+          // The state is out in the member's hands, lent to its turn; or it is not in its hands,
+          // and rests with it, or in the stream's entry.
+          let by = if hold == Some(Hold::State(id)) {
+            Some(member)
+          } else if hold == Some(Hold::Item(id)) || self.mobility == MobilityKind::Pinned {
+            None
+          } else {
+            self.unassign(id, &mut deferred);
+            handed_off += 1;
+            continue;
+          };
+          self.collect(id, closing.clone(), by, tombstone, &mut deferred);
+          displaced += 1;
+        }
+        Kind::Ended { .. } | Kind::Tombstone { .. } => {
+          if hold == Some(Hold::State(id)) || record.member == Some(member) {
+            self.stop_waiting(id, &mut deferred);
+          }
+        }
+      }
+    }
+    (Reassignment::new(member, handed_off, displaced), deferred)
   }
 
   /// Takes a new number of streams that may hold a queue at once, for the next opening: `None`
@@ -858,7 +938,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
 
   /// Whether `member`'s generation stands at its place.
   fn stands(&self, member: Member) -> bool {
-    self.standing(member.index()) == Some(member)
+    stands_in(&self.roster, member)
   }
 
   /// The key's newest entry, `id`, ends: where it is a stream with no seal, it is sealed `Closing`,
@@ -919,9 +999,10 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// The stream `id`'s cells are closed, and its queue is collected into one `Close` with
   /// `outcome`, and with who drops its state. Nobody does where the stream can hold no state: no
   /// member has had it, its cells read never started, or it waits in its line and so was never
-  /// open. Otherwise `by` does, where it is the stream's member; then its member, where the team's
-  /// streams rest with their members; and then whoever is free first, and the stream's member is
-  /// cleared.
+  /// open. Nobody does where the member that holds the state has left: the member in whose turn it
+  /// is lent, or the member it rests with. Otherwise `by` does, where it is the stream's member;
+  /// then its member, where the team's streams rest with their members; and then whoever is free
+  /// first, and the stream's member is cleared.
   ///
   /// Where `tombstone` names no cause, the stream has ended: where nobody drops its state it leaves
   /// its line at once, and otherwise it stays as an ended entry that waits for that one. Where
@@ -953,9 +1034,14 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       }
     };
     queue.close(LOCKED);
+    let holder_left = record.member.is_some_and(|member| {
+      (by == Some(member) || self.mobility == MobilityKind::Pinned)
+        && !stands_in(&self.roster, member)
+    });
     let state = if !record.had_member
       || !queue.has_started(LOCKED)
       || !is_first(&self.lines, record.hash, id)
+      || holder_left
     {
       Dropper::Nobody
     } else if let Some(member) = record.member.filter(|&member| by == Some(member)) {
@@ -1022,6 +1108,44 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         self.tombstones -= 1;
       }
       None => self.remove(id, None, deferred),
+    }
+  }
+
+  /// The drop that the entry `id` waits for is made, or will never be: an ended entry leaves its
+  /// line, and a tombstone waits for nothing from then on, keeps no member, and hands back the
+  /// handle it kept.
+  fn stop_waiting(&mut self, id: StreamId, deferred: &mut Deferred<K, C, E>) {
+    let Some(record) = self.entries.get_mut(&id) else {
+      return;
+    };
+    match &mut record.kind {
+      Kind::Ended { .. } => self.remove(id, None, deferred),
+      Kind::Tombstone { awaits, .. } => {
+        if let Some((_, cells)) = awaits.take() {
+          if record.member.is_some() {
+            publish_member(&mut record.member, &cells, None);
+          }
+          deferred.removed.queues.push(cells);
+        }
+      }
+      Kind::Stream { .. } => {}
+    }
+  }
+
+  /// The stream `id`'s member has left, and its state rests in its entry: its member is cleared,
+  /// and its cells are told; where it then reads ready, it is listed as unassigned.
+  fn unassign(&mut self, id: StreamId, deferred: &mut Deferred<K, C, E>) {
+    if let Some(Record {
+      member,
+      kind: Kind::Stream { queue, .. },
+      ..
+    }) = self.entries.get_mut(&id)
+    {
+      // The member is published before the readiness is read.
+      publish_member(member, queue, None);
+      if queue.is_ready(LOCKED) {
+        deferred.actions.push(Action::List(queue.clone()));
+      }
     }
   }
 
@@ -1105,6 +1229,13 @@ fn is_first<K, C>(lines: &HashTable<Line<K, C>>, hash: u64, id: StreamId) -> boo
   lines
     .find(hash, |line| line.order.contains(&id))
     .is_some_and(|line| line.order.front() == Some(&id))
+}
+
+/// Whether `member`'s generation stands at its place in `roster`.
+fn stands_in(roster: &[Enlistment], member: Member) -> bool {
+  roster
+    .get(member.index().get() as usize)
+    .is_some_and(|place| place.standing == Some(member.generation()))
 }
 
 /// Whether `id` is the newest entry of its line, which is stored under `hash`.
