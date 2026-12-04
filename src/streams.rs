@@ -246,6 +246,10 @@ pub(crate) trait Cells {
 /// item, and what its driver does. It holds each stream's queue for its driver, and reaches that
 /// stream's cells through `Cells`: the same doors, with the same answers of the cells, give the
 /// same answers.
+///
+/// A key's and a scope's `Hash`, `Eq`, `Ord` and `Clone` are pure, and do not panic: they run in
+/// the table's doors, under its lock. Two scopes that compare equal are the same scope: nothing
+/// that tells them apart may decide a release.
 #[derive(Debug)]
 pub(crate) struct Streams<K, C, E> {
   /// Where the team's streams keep their state between two items.
