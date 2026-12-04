@@ -15,9 +15,8 @@ pub(crate) struct Reading {
   pub(crate) stage: Option<Stage>,
   /// Whether a call into the body is running.
   pub(crate) call: bool,
-  /// Whether a door is open. A door opened anew must publish a new reading, so that a sample never
-  /// reads two doors' stretches inside one poll as one (row S9d); that is the heartbeat writer's
-  /// contract, in a later part.
+  /// Whether a door is open. The stall rows read it for one thing: whom a fence blames. Row S9d
+  /// reads the cells' own word, `Sample::parked`.
   pub(crate) door: bool,
   /// Its count of progress.
   pub(crate) count: u64,
@@ -65,7 +64,8 @@ pub(crate) struct Sample {
   pub(crate) heartbeat: Reading,
   /// Its run word.
   pub(crate) run: Run,
-  /// Whether a door's wait is parked in one of its cells.
+  /// Whether a door's wait is parked in one of its cells: the downstream cell's word, or a reserve
+  /// in its request cell, also one that a let-go door left there.
   pub(crate) parked: bool,
   /// Its count of turns.
   pub(crate) turns: u64,
