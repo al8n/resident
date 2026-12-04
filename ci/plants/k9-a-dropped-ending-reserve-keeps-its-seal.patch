@@ -1,9 +1,9 @@
 diff --git a/src/streams.rs b/src/streams.rs
-index e0f2566..67f2832 100644
+index 5f79389..f8ec3c5 100644
 --- a/src/streams.rs
 +++ b/src/streams.rs
-@@ -563,7 +563,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
-             && scope_order(line.latest.as_ref(), scope.as_ref()) != Ordering::Greater
+@@ -575,7 +575,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+           line.order.back() == Some(&id) && line.epoch.is_some_and(|now| *epoch == Some(now))
          });
        let then = if reopens { None } else { Some(Seal::Closing) };
 -      publish_seal(seal, queue, then);
