@@ -1,14 +1,14 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 7c3647e..16dc9ec 100644
+index c28e33b..24d5455 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -558,9 +558,6 @@ impl Supervisor {
+@@ -524,9 +524,6 @@ impl Supervisor {
      reason: Utf8Bytes,
      actions: &mut Vec<Action>,
-   ) -> bool {
+   ) {
 -    if self.kind != MemberKind::Thread {
--      return false;
+-      return;
 -    }
      let Some(at) = self.building(member) else {
-       return false;
+       return;
      };

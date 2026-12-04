@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index c28e33b..26de053 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1443,7 +1443,7 @@ impl Supervisor {
+         actions.push(Action::Sweep(Unanswered::Stopped(Stopping::Graceful)));
+         actions.push(Action::Flush { last: true });
+       }
+-      Phase::Aborting if !leaving && !building => self.grace_over(actions),
++      Phase::Aborting if !leaving => self.grace_over(actions),
+       Phase::Launching
+       | Phase::Running
+       | Phase::Graceful

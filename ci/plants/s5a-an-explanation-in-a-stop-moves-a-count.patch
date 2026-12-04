@@ -1,10 +1,10 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index a59c48a..b2186ab 100644
+index c28e33b..9dadc37 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -581,9 +581,6 @@ impl Supervisor {
-   /// Row S5a: a suspect blamed alone explains the loss of `lost`. Outside `Running` it moves no
-   /// count, as no loss does there (D.101).
+@@ -616,9 +616,6 @@ impl Supervisor {
+   /// not told yet is forgiven: its generation is in service, builds, or was fenced by row S12. A
+   /// loss that was told is never forgiven (D.102).
    fn explain(&mut self, lost: Member) {
 -    if self.phase != Phase::Running {
 -      return;

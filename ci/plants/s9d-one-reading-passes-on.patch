@@ -1,15 +1,15 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 5834806..28c0f32 100644
+index c28e33b..7fd8233 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -868,8 +868,8 @@ impl Supervisor {
-     // period apart read the same: a sample before this one read it too, and inside one poll, one
-     // heartbeat as well. Once for a count of polls; but `Woken`, which alone hands off streams, may
-     // follow a pass of another standing on that count.
+@@ -926,8 +926,8 @@ impl Supervisor {
+     // heartbeat as well. Case (b) starts its measure again at each pass, and spends nothing of
+     // case (a)'s; the two never hold at one sample, since (b) refuses a member woken outside a
+     // poll (D.105).
 -    let a_period = |first: Option<Moment>, before: bool| {
 -      before && first.is_some_and(|first| now.saturating_since(first) >= period)
 +    let a_period = |first: Option<Moment>, _before: bool| {
 +      first.is_some_and(|first| now.saturating_since(first) >= period)
      };
-     let standing = if a_period(watching.woken, !woken_anew) {
-       Some(Standing::Woken)
+     if a_period(watching.woken, !woken_anew) && watching.passed_on != Some(run.polls) {
+       watching.passed_on = Some(run.polls);

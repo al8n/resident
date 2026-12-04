@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index c28e33b..6e5a29e 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -633,7 +633,7 @@ impl Supervisor {
+         Some(judged) if judged.untold.is_none() => {
+           if judged.counted {
+             judged.counted = false;
+-            record.losses.explain(generation);
++            record.losses.forgive(generation);
+           }
+         }
+         Some(_) | None => record.losses.forgive(generation),

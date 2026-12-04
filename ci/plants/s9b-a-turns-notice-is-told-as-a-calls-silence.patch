@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index c28e33b..3484b70 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -915,7 +915,7 @@ impl Supervisor {
+       }
+       if working && busy >= notice && !watching.told_turn {
+         watching.told_turn = true;
+-        let stall = Stall::busy(member, call.unwrap_or(Duration::ZERO), busy, in_hand);
++        let stall = Stall::in_call(member, call.unwrap_or(Duration::ZERO), busy, in_hand);
+         actions.push(Action::Tell(Event::Slow(stall)));
+       }
+     }

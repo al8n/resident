@@ -1,0 +1,20 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index c28e33b..6c0b027 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1438,7 +1438,14 @@ impl Supervisor {
+       .iter()
+       .any(|record| record.state == MemberState::Building);
+     match self.phase {
+-      Phase::Graceful if !self.last_flush && !leaving => {
++      Phase::Graceful
++        if !self.last_flush
++          && !leaving
++          && self
++            .members
++            .iter()
++            .all(|record| record.state != MemberState::Cancelling) =>
++      {
+         self.last_flush = true;
+         actions.push(Action::Sweep(Unanswered::Stopped(Stopping::Graceful)));
+         actions.push(Action::Flush { last: true });

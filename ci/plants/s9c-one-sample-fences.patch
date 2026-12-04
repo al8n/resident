@@ -1,8 +1,8 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 8e8e55e..0cf35cd 100644
+index c28e33b..00f476e 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -930,7 +930,7 @@ impl Supervisor {
+@@ -957,7 +957,7 @@ impl Supervisor {
      let Limit::After(limit) = self.numbers.stall_timeout.effective().value() else {
        return;
      };
@@ -11,8 +11,8 @@ index 8e8e55e..0cf35cd 100644
        return;
      }
      let one_heartbeat =
-@@ -947,12 +947,12 @@ impl Supervisor {
-         (standing, reported)
+@@ -971,12 +971,12 @@ impl Supervisor {
+         (standing, silence)
        })
      } else if let Some(silence) =
 -      one_heartbeat(watching.woken).filter(|&silence| !woken_anew && silence >= limit)

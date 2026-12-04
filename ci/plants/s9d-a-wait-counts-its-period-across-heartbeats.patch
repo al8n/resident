@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index c28e33b..acb30c3 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -936,7 +936,7 @@ impl Supervisor {
+         standing: Standing::Woken,
+       });
+     } else if a_period(
+-      watching.waiting.map(|first| first.max(seen.at)),
++      watching.waiting,
+       !waiting_anew && seen_before,
+     ) {
+       watching.waiting = None;

@@ -1,17 +1,17 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index a59c48a..f3a5b9b 100644
+index c28e33b..9851662 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -894,11 +894,7 @@ impl Supervisor {
-       // the stall it reports is that time alone.
+@@ -968,7 +968,11 @@ impl Supervisor {
+       // (D.108).
        call.filter(|&silence| silence >= limit).map(|silence| {
          let standing = before.map_or(Standing::Running, |before| Standing::between(before, run));
--        let reported = match standing {
--          Standing::Woken => starved.unwrap_or(silence),
--          Standing::InPoll | Standing::Parked | Standing::Running => silence,
--        };
--        (standing, reported)
-+        (standing, silence)
+-        (standing, silence)
++        let reported = match standing {
++          Standing::Woken => starved.unwrap_or(silence),
++          Standing::InPoll | Standing::Parked | Standing::Running => silence,
++        };
++        (standing, reported)
        })
      } else if let Some(silence) =
        one_heartbeat(watching.woken).filter(|&silence| !woken_anew && silence >= limit)
