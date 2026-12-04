@@ -1,4 +1,4 @@
-//! R12: the suspects of one lost batch, each blamed alone.
+//! The suspects of one lost batch, each blamed alone.
 
 use loom::{sync::Arc, thread};
 

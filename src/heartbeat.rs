@@ -15,8 +15,8 @@ pub(crate) struct Reading {
   pub(crate) stage: Option<Stage>,
   /// Whether a call into the body is running.
   pub(crate) call: bool,
-  /// Whether a door is open. The stall rows read it for one thing: whom a fence blames. Row S9d
-  /// reads the cells' own word, `Sample::parked`.
+  /// Whether a door is open. The stall watch reads it for one thing: whom a fence blames. The
+  /// pass-on of what a member's waits had parked reads the cells' own word, `Sample::parked`.
   pub(crate) door: bool,
   /// Its count of progress.
   pub(crate) count: u64,
