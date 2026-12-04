@@ -869,13 +869,19 @@ impl Supervisor {
     let (waiting, waiting_anew) = since(watching.waiting, unattended, same, now);
     watching.waiting = waiting;
     watching.run = Some(run);
+    // A sample that reads `Working` credits its turn the time since this generation's sample
+    // before it, and a sample period at most; a generation's first sample, a period (D.112).
+    let credit = watching
+      .sampled
+      .map_or(period, |last| now.saturating_since(last).min(period));
+    watching.sampled = Some(now);
     if watching.turns != Some(sample.turns) {
       watching.turns = Some(sample.turns);
       watching.busy = Duration::ZERO;
       watching.told_turn = false;
     }
     if working {
-      watching.busy = watching.busy.saturating_add(period);
+      watching.busy = watching.busy.saturating_add(credit);
     }
 
     let busy = watching.busy;
@@ -1805,6 +1811,9 @@ struct Watching {
   seen: Option<Seen>,
   /// The run word of the sample before.
   run: Option<Run>,
+  /// When the sample before was taken: a sample that reads `Working` credits its turn the time
+  /// since, and a sample period at most (D.112).
+  sampled: Option<Moment>,
   /// When a sample first read this count of polls woken, and outside a poll.
   woken: Option<Moment>,
   /// When a sample first read it inside a poll: rows S9 and S9f.
@@ -1816,8 +1825,8 @@ struct Watching {
   passed_on: Option<u64>,
   /// The count of turns last sampled.
   turns: Option<u64>,
-  /// How long its turn has worked since that count moved: a sample period for each sample that
-  /// read `Working`.
+  /// How long its turn has worked since that count moved: what the samples that read `Working`
+  /// credited it, each the time since the sample before, and a sample period at most (D.112).
   busy: Duration,
   /// Whether row S9 told its notice of a call's silence.
   told_call: bool,

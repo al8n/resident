@@ -2022,6 +2022,31 @@ fn s9b_a_turn_that_works_past_the_notice_is_told_once() {
   assert!(supervisor.handle(secs(13), progress(4)).is_empty());
 }
 
+/// D.112: a sample that reads `Working` credits its turn the time since that generation's sample
+/// before it, and a sample period at most. Two samples half a period apart credit half a period.
+#[test]
+fn s9b_a_sample_credits_no_more_than_the_time_since_the_sample_before() {
+  let team = team().with_stall_notice(Some(Duration::from_secs(2)));
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  let progress = |count| {
+    let heartbeat = Reading { count, ..CALL };
+    sampled(vec![read(member(0, 0), heartbeat, IN_CALL, 1)])
+  };
+  let half = Duration::from_millis(500);
+  assert!(supervisor.handle(secs(10), progress(1)).is_empty());
+  assert!(
+    supervisor
+      .handle(later(secs(10), half), progress(2))
+      .is_empty()
+  );
+  let stall = Stall::busy(member(0, 0), Duration::ZERO, Duration::from_secs(2), 1);
+  assert_eq!(
+    supervisor.handle(secs(11), progress(3)),
+    [Action::Tell(Event::Slow(stall))]
+  );
+  assert!(supervisor.handle(secs(12), progress(4)).is_empty());
+}
+
 #[test]
 fn s9b_a_turns_notice_differs_from_a_silences_at_one_sample() {
   let team = team().with_stall_notice(Some(Duration::from_secs(2)));
