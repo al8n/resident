@@ -1,0 +1,15 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index c28e33b..e61812f 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -938,7 +938,9 @@ impl Supervisor {
+     } else if a_period(
+       watching.waiting.map(|first| first.max(seen.at)),
+       !waiting_anew && seen_before,
+-    ) {
++    ) && watching.passed_on != Some(run.polls)
++    {
++      watching.passed_on = Some(run.polls);
+       watching.waiting = None;
+       let standing = if run.in_poll {
+         Standing::InPoll

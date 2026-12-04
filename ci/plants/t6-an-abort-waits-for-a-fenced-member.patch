@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index c28e33b..ca6c58a 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1436,7 +1436,7 @@ impl Supervisor {
+     let building = self
+       .members
+       .iter()
+-      .any(|record| record.state == MemberState::Building);
++      .any(|record| matches!(record.state, MemberState::Building | MemberState::Cancelling));
+     match self.phase {
+       Phase::Graceful if !self.last_flush && !leaving => {
+         self.last_flush = true;
