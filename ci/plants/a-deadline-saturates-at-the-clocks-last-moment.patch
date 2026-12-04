@@ -1,0 +1,15 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 4c004ff..3e2e584 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -2066,8 +2066,8 @@ fn displaced(loss: &Loss) -> Unanswered<Infallible> {
+ /// moment that the clock cannot read: by the team's clock the limit it would end never comes
+ /// (D.114).
+ fn later(now: Moment, by: Duration) -> Option<Moment> {
+-  let nanos = u64::try_from(by.as_nanos()).ok()?;
+-  now.as_nanos().checked_add(nanos).map(Moment::from_nanos)
++  let nanos = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
++  Some(Moment::from_nanos(now.as_nanos().saturating_add(nanos)))
+ }
+ 
+ /// A member's losses in a row: one count for each stage, one for the losses in no stage, the

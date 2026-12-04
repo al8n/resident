@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 4c004ff..157c1e5 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -889,7 +889,7 @@ impl Supervisor {
+       watching.told_turn = false;
+     }
+     if working {
+-      watching.busy = watching.busy.saturating_add(credit);
++      watching.busy = watching.busy.saturating_add(period);
+     }
+ 
+     let busy = watching.busy;

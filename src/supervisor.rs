@@ -658,9 +658,9 @@ impl Supervisor {
 
   /// Row S7: after a loss, the member leaves, retires, or waits for its rebuild. `limit` is the
   /// restart limit in force where the loss was counted, and `None` where it is not counted: the
-  /// member retires where its consecutive losses reach that limit (P3), and a limit changed since
-  /// the count moves nothing (row S15). Outside `Running`, in a stop or in a team that is dead, it
-  /// leaves, and nothing is armed.
+  /// member retires where its consecutive losses, as they then stand, reach that limit (P3;
+  /// D.111), and a limit changed since the count moves nothing (row S15). Outside `Running`, in a
+  /// stop or in a team that is dead, it leaves, and nothing is armed.
   fn after_loss(&mut self, now: Moment, at: usize, limit: Option<u32>, actions: &mut Vec<Action>) {
     if self.phase != Phase::Running {
       self.members[at].state = MemberState::Exited;
@@ -999,6 +999,8 @@ impl Supervisor {
     } else if let Some(silence) =
       one_heartbeat(watching.woken).filter(|&silence| !woken_anew && silence >= limit)
     {
+      // Rows S9e and S9f: the standing is the row's own measure, which the limit proved from two
+      // samples on one count of polls and one heartbeat; no sample period is asked of it (D.113).
       Some((Standing::Woken, silence))
     } else {
       one_heartbeat(watching.in_poll)

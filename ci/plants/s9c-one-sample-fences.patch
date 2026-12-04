@@ -1,8 +1,8 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index c28e33b..00f476e 100644
+index 4c004ff..a93e9b3 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -957,7 +957,7 @@ impl Supervisor {
+@@ -974,7 +974,7 @@ impl Supervisor {
      let Limit::After(limit) = self.numbers.stall_timeout.effective().value() else {
        return;
      };
@@ -11,13 +11,15 @@ index c28e33b..00f476e 100644
        return;
      }
      let one_heartbeat =
-@@ -971,12 +971,12 @@ impl Supervisor {
+@@ -997,14 +997,14 @@ impl Supervisor {
          (standing, silence)
        })
      } else if let Some(silence) =
 -      one_heartbeat(watching.woken).filter(|&silence| !woken_anew && silence >= limit)
 +      one_heartbeat(watching.woken).filter(|&silence| silence >= limit)
      {
+       // Rows S9e and S9f: the standing is the row's own measure, which the limit proved from two
+       // samples on one count of polls and one heartbeat; no sample period is asked of it (D.113).
        Some((Standing::Woken, silence))
      } else {
        one_heartbeat(watching.in_poll)

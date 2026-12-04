@@ -2428,6 +2428,50 @@ fn s7_a_fenced_loss_retires_by_the_limit_in_force_at_its_count() {
   assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Retired);
 }
 
+/// D.111: row S7 reads the count where it runs. A fence's count that reached the limit is no
+/// verdict: an explanation of an older loss of the member's, between the fence and the end, has
+/// left the count, and the member is built again.
+#[test]
+fn s7_a_fenced_end_reads_the_count_as_it_then_stands() {
+  let mut supervisor = running(&quiet().with_restart_limit(2), 2, MemberKind::Task);
+  supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 2, None));
+  let fenced = rebuilt(&mut supervisor, 0, secs(5));
+  supervisor.handle(secs(10), calling(fenced, 1));
+  supervisor.handle(secs(70), calling(fenced, 1));
+  let stalled = loss(fenced, LossKind::Stalled, 1, "");
+  assert_eq!(
+    supervisor.handle(secs(70), Input::Fenced(fenced)),
+    [
+      Action::Reclaim {
+        member: fenced,
+        outcome: Some(Unanswered::Blamed(stalled.clone())),
+      },
+      Action::Cancel(fenced),
+      told_lost(stalled, 2, secs(70)),
+    ]
+  );
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 2);
+  let suspect = panicked(member(1, 0), 1);
+  assert_eq!(
+    supervisor.handle(
+      secs(71),
+      lost(member(1, 0), TurnKind::Suspect, 1, Some(member(0, 0)))
+    ),
+    [
+      reclaimed(&suspect),
+      told_lost(suspect, 0, secs(71)),
+      rebuild_at(1, secs(71))
+    ]
+  );
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
+  assert_eq!(
+    supervisor.handle(secs(72), Input::Fact(Fact::Crashed(fenced))),
+    [rebuild_at(0, secs(72))]
+  );
+  assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Backoff);
+  assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
+}
+
 #[test]
 fn s11_a_cancelled_task_that_never_yields_goes_out_of_service() {
   let mut supervisor = fenced_in_a_call(2, MemberKind::Task, 1);
@@ -3171,6 +3215,50 @@ fn s9c_one_sample_never_fences_even_at_a_zero_stall_timeout() {
   assert_eq!(
     supervisor.handle(after(secs(10), Duration::from_millis(500)), once()),
     [fence(0, CALL), fence(1, EMITTING), fence(2, EMITTING)]
+  );
+}
+
+/// D.113: rows S9e and S9f fence the standing that their limit proved, from two samples on one
+/// count of polls and one heartbeat, and ask no sample period of it. Under a stall timeout shorter
+/// than the period, a wait woken and not run is told starved, and one inside a poll is told so.
+#[test]
+fn s9e_and_s9f_tell_the_standing_that_the_limit_proved() {
+  let team = quiet().with_stall_timeout(Override::Document, Limit::After(Duration::ZERO));
+  let mut supervisor = running(&team, 3, MemberKind::Thread);
+  let once = || {
+    sampled(vec![
+      read(member(0, 0), CALL, IN_CALL, 1),
+      read(member(1, 0), EMITTING, run(true, false, 4), 1),
+      read(member(2, 0), EMITTING, run(false, true, 7), 1),
+    ])
+  };
+  assert!(supervisor.handle(secs(10), once()).is_empty());
+  let half = Duration::from_millis(500);
+  let fence = |index, from| Action::Fence {
+    member: member(index, 0),
+    from,
+  };
+  assert_eq!(
+    supervisor.handle(after(secs(10), half), once()),
+    [fence(0, CALL), fence(1, EMITTING), fence(2, EMITTING)]
+  );
+  let starved = loss(member(1, 0), LossKind::Starved, 1, "");
+  let woken = Stall::starved(member(1, 0), half, Duration::ZERO, 1);
+  assert_eq!(
+    supervisor.handle(after(secs(10), half), Input::Fenced(member(1, 0))),
+    [
+      reclaimed(&starved),
+      Action::Tell(Event::OutOfService(woken))
+    ]
+  );
+  let stalled = loss(member(2, 0), LossKind::Stalled, 1, "");
+  let in_poll = Stall::in_poll(member(2, 0), half, Duration::ZERO, 1);
+  assert_eq!(
+    supervisor.handle(after(secs(10), half), Input::Fenced(member(2, 0))),
+    [
+      reclaimed(&stalled),
+      Action::Tell(Event::OutOfService(in_poll))
+    ]
   );
 }
 
