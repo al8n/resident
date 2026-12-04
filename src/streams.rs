@@ -340,6 +340,25 @@ impl Awaits {
   }
 }
 
+/// In whose turn a stream's queue is collected, for who drops the stream's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+  /// In no member's turn of the stream: a caller's door, or another stream's turn.
+  Outside,
+  /// In this member's turn: the stream's state may be lent to it.
+  Of(Member),
+  /// At the departure of a member that had the stream's state out in its hands: the state went
+  /// with it, whoever the table records as the stream's member.
+  Departed,
+}
+
+impl Turn {
+  /// The turn of `by`, where a door names one.
+  fn of(by: Option<Member>) -> Self {
+    by.map_or(Self::Outside, Self::Of)
+  }
+}
+
 /// What the table keeps of one member's place.
 #[derive(Debug, Clone, Copy, Default)]
 struct Enlistment {
@@ -621,7 +640,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       self.collect(
         id,
         Unanswered::Displaced(cause),
-        by,
+        Turn::of(by),
         tombstone,
         &mut deferred,
       );
@@ -805,18 +824,18 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       match &record.kind {
         Kind::Stream { seal, .. } => {
           let tombstone = if seal.is_none() { cause.clone() } else { None };
-          // The state is out in the member's hands, lent to its turn; or it is not in its hands,
+          // The state is out in the member's hands, and gone with it; or it is not in its hands,
           // and rests with it, or in the stream's entry.
-          let by = if hold == Some(Hold::State(id)) {
-            Some(member)
+          let turn = if hold == Some(Hold::State(id)) {
+            Turn::Departed
           } else if hold == Some(Hold::Item(id)) || self.mobility == MobilityKind::Pinned {
-            None
+            Turn::Outside
           } else {
             self.unassign(id, &mut deferred);
             handed_off += 1;
             continue;
           };
-          self.collect(id, closing.clone(), by, tombstone, &mut deferred);
+          self.collect(id, closing.clone(), turn, tombstone, &mut deferred);
           displaced += 1;
         }
         Kind::Ended { .. } | Kind::Tombstone { .. } => {
@@ -1123,16 +1142,17 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     by: Option<Member>,
     deferred: &mut Deferred<K, C, E>,
   ) {
-    self.collect(id, outcome, by, None, deferred);
+    self.collect(id, outcome, Turn::of(by), None, deferred);
   }
 
   /// The stream `id`'s cells are closed, and its queue is collected into one `Close` with
   /// `outcome`, and with who drops its state. Nobody does where the stream can hold no state: no
   /// member has had it, its cells read never started, or it waits in its line and so was never
-  /// open. Nobody does where the member that holds the state has left: the member in whose turn it
-  /// is lent, or the member it rests with. Otherwise `by` does, where it is the stream's member;
-  /// then its member, where the team's streams rest with their members; and then whoever is free
-  /// first, and the stream's member is cleared.
+  /// open. Nobody does where the member that holds the state has left: the member whose hands it
+  /// was out in, the member in whose turn it is lent, or the member it rests with. Otherwise the
+  /// member of `turn` does, where it is the stream's member; then its member, where the team's
+  /// streams rest with their members; and then whoever is free first, and the stream's member is
+  /// cleared.
   ///
   /// Where `tombstone` names no cause, the stream has ended: where nobody drops its state it leaves
   /// its line at once, and otherwise it stays as an ended entry that waits for that one. Where
@@ -1143,7 +1163,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     &mut self,
     id: StreamId,
     outcome: Unanswered<Infallible>,
-    by: Option<Member>,
+    turn: Turn,
     tombstone: Option<Displacement>,
     deferred: &mut Deferred<K, C, E>,
   ) {
@@ -1164,17 +1184,18 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       }
     };
     queue.close(LOCKED);
-    let holder_left = record.member.is_some_and(|member| {
-      (by == Some(member) || self.mobility == MobilityKind::Pinned)
-        && !stands_in(&self.roster, member)
-    });
+    let holder_left = turn == Turn::Departed
+      || record.member.is_some_and(|member| {
+        (turn == Turn::Of(member) || self.mobility == MobilityKind::Pinned)
+          && !stands_in(&self.roster, member)
+      });
     let state = if !record.had_member
       || !queue.has_started(LOCKED)
       || !is_first(&self.lines, record.hash, id)
       || holder_left
     {
       Dropper::Nobody
-    } else if let Some(member) = record.member.filter(|&member| by == Some(member)) {
+    } else if let Some(member) = record.member.filter(|&member| turn == Turn::Of(member)) {
       Dropper::Member(member)
     } else {
       match self.mobility {

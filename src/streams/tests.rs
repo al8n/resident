@@ -2537,3 +2537,18 @@ fn k13_reads_the_count_before_whether_the_stream_started() {
     [Call::IsDrained, Call::HasStarted, Call::Close]
   );
 }
+
+#[test]
+fn k17_a_state_in_the_hands_of_the_member_that_left_is_dropped_by_nobody() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M1));
+  // The driver read S0's state as out in m0's hands, whoever the table records as its member.
+  let (moved, step) = table.left(M0, Some(Hold::State(S0)), &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 1));
+  assert_eq!(step.actions, [close(S0, Lost(loss()), Nobody)]);
+  assert_eq!(table.streams.tombstones(), 1);
+  assert_eq!(table.streams.member(S0), None);
+  assert_eq!(table.probe(S0).told_member(), None);
+}
