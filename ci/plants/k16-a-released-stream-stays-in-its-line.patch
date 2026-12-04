@@ -1,0 +1,17 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 8baaaec..9442d8c 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -637,10 +637,11 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+     for id in hit {
+       match self.entries.get(&id).map(|record| &record.kind) {
+         Some(Kind::Stream { .. }) => {
+-          self.conclude(
++          self.collect(
+             id,
+             Unanswered::Displaced(Displacement::Released),
+             None,
++            Some(Displacement::Released),
+             &mut deferred,
+           );
+           ended += 1;

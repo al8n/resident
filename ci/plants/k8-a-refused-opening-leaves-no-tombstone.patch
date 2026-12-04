@@ -1,0 +1,13 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 8baaaec..e73706e 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -821,8 +821,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+           awaits: None,
+         },
+       };
+-      self.enter(key, id, record);
+-      self.tombstones += 1;
+     }
+     Lookup::Refused(Unanswered::Displaced(cause))
+   }

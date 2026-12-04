@@ -1,0 +1,13 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 8baaaec..60e9f94 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -1095,7 +1095,7 @@ fn scope_order<C: Ord>(scope: Option<&C>, latest: Option<&C>) -> Ordering {
+   match (scope, latest) {
+     (None, _) => Ordering::Equal,
+     (Some(_), None) => Ordering::Greater,
+-    (Some(scope), Some(latest)) => scope.cmp(latest),
++    (Some(scope), Some(latest)) => scope.cmp(latest).max(Ordering::Equal),
+   }
+ }
+ 

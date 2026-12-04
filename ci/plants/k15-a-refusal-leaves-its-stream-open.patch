@@ -1,0 +1,18 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 8baaaec..aefc981 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -591,13 +591,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+     }) = self.entries.get(&id)
+     {
+       let tombstone = seal.is_none().then(|| cause.clone());
+-      self.collect(
+-        id,
+-        Unanswered::Displaced(cause),
+-        by,
+-        tombstone,
+-        &mut deferred,
+-      );
+     }
+     deferred
+   }

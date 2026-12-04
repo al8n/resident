@@ -106,6 +106,26 @@ a-deadline-saturates-at-the-clocks-last-moment.patch supervisor::tests::a_deadli
 a-deadline-saturates-at-the-clocks-last-moment.patch supervisor::tests::b1_a_build_limit_past_the_clocks_last_moment_is_not_armed
 a-deadline-saturates-at-the-clocks-last-moment.patch supervisor::tests::no_timer_is_armed_for_a_moment_the_clock_cannot_read
 s9-a-wake-under-a-wait-is-measured-from-its-mark.patch supervisor::tests::s9_a_wake_under_a_wait_is_measured_on_one_heartbeat
+k15-a-refusal-leaves-its-stream-open.patch streams::tests::p8_a_refused_item_interrupts_its_stream
+k8-the-next-stream-opens-ready.patch streams::tests::p8_a_keys_next_stream_waits_for_the_earlier_ones_end
+k11-a-stream-ends-only-when-nothing-is-pending.patch streams::tests::p8_an_item_sent_after_its_streams_last_is_never_worked
+k16-a-release-ends-no-stream.patch streams::tests::p14_a_released_stream_leaves_its_line_once_its_state_is_dropped
+k16-a-released-stream-stays-in-its-line.patch streams::tests::p14_a_released_stream_leaves_its_line_once_its_state_is_dropped
+k13-a-stream-that-never-started-skips-the-way-out.patch streams::tests::p14_a_stream_that_never_started_leaves_nothing_behind
+k9-a-dropped-ending-reserve-keeps-its-seal.patch streams::tests::p15_a_dropped_ending_reserve_behind_a_later_stream_closes_its_own
+k9-a-dropped-ending-reserve-keeps-its-seal.patch streams::tests::p15_a_dropped_ending_reserve_of_the_newest_stream_withdraws_its_seal
+k12-a-seal-reads-no-count.patch streams::tests::p15_a_seal_ends_a_stream_that_holds_nothing
+k8-a-refused-opening-leaves-no-tombstone.patch streams::tests::p17_a_capped_stream_is_handed_no_item_until_its_own_end
+k8-a-refused-opening-leaves-no-tombstone.patch streams::tests::p17_a_stream_whose_queue_cannot_be_made_is_refused_until_its_own_end
+k8-an-ending-item-refused-at-its-opening-leaves-a-tombstone.patch streams::tests::k8_an_ending_item_refused_at_its_opening_leaves_no_tombstone
+k4-an-earlier-scope-joins-the-newest-stream.patch streams::tests::p23_an_earlier_scopes_late_item_is_superseded
+k19-a-line-goes-with-its-last-entry.patch streams::tests::p23_a_line_remembers_after_its_last_stream_has_left
+k16-a-line-is-forgotten-at-the-release-of-its-latest-scope.patch streams::tests::p23_a_release_forgets_the_scopes_it_covers_and_no_others
+k4-a-refused-scope-is-not-remembered.patch streams::tests::p23_a_refused_scope_is_remembered
+k1-a-released-latest-scope-opens-a-stream.patch streams::tests::p23_a_released_scopes_late_item_is_refused
+k14-an-ended-stream-waits-for-its-own-member.patch streams::tests::p27_an_ended_stream_at_rest_is_dropped_by_whoever_is_free
+k3-a-tombstone-leaves-with-its-state-still-out.patch streams::tests::k15_a_tombstone_that_waits_for_its_state_does_not_leave_its_line
+k19-a-removed-line-is-dropped-where-it-is-removed.patch streams::tests::k19_a_row_hands_back_what_it_lets_go
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom
