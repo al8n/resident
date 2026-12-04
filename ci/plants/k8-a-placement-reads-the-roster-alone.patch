@@ -1,0 +1,14 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index bb534dd..7d28ab6 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -440,9 +440,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+     if let Some(outcome) = &self.swept {
+       return (Lookup::Refused(outcome.clone()), deferred);
+     }
+-    // A placer's answer for a member that was passed over, and has taken no stream since, is no
+-    // answer: the stream waits for whoever is free.
+-    let placed = placed.filter(|&index| !self.is_passed_over(index));
+     let hash = self.hasher.hash_one(key);
+     let Some(line) = self.lines.find_mut(hash, |line| line.key == *key) else {
+       let lookup = self.opening(key, hash, scope, ends, placed, open);

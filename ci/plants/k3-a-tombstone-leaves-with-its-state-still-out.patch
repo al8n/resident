@@ -1,8 +1,8 @@
 diff --git a/src/streams.rs b/src/streams.rs
-index 8baaaec..d055c2d 100644
+index bb534dd..066055a 100644
 --- a/src/streams.rs
 +++ b/src/streams.rs
-@@ -1016,13 +1016,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+@@ -1217,13 +1217,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
      let Kind::Tombstone { awaits, .. } = &mut record.kind else {
        return;
      };
@@ -16,4 +16,4 @@ index 8baaaec..d055c2d 100644
 +    self.remove(id, None, deferred);
    }
  
-   /// The one way out of a line: the entry `id` leaves the table, and is handed back. A stream that
+   /// The drop that the entry `id` waits for is made, or will never be: an ended entry leaves its

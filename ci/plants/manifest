@@ -126,6 +126,18 @@ k1-a-released-latest-scope-opens-a-stream.patch streams::tests::p23_a_released_s
 k14-an-ended-stream-waits-for-its-own-member.patch streams::tests::p27_an_ended_stream_at_rest_is_dropped_by_whoever_is_free
 k3-a-tombstone-leaves-with-its-state-still-out.patch streams::tests::k15_a_tombstone_that_waits_for_its_state_does_not_leave_its_line
 k19-a-removed-line-is-dropped-where-it-is-removed.patch streams::tests::k19_a_row_hands_back_what_it_lets_go
+k17-an-ended-stream-waits-for-the-member-that-left.patch streams::tests::p27_a_sealed_stream_lent_to_a_member_that_left_leaves_at_once
+k17-an-ended-stream-waits-for-the-member-that-left.patch streams::tests::p27_a_pinned_stream_of_a_member_lost_in_another_turn_leaves_at_once
+k17-a-departed-members-streams-stay-its-own.patch streams::tests::p9_a_member_that_left_hands_its_resting_streams_off
+k17-a-handed-off-stream-is-not-told.patch streams::tests::p13_a_stream_that_is_handed_off_is_told_that_it_has_no_member
+k21-a-pass-leaves-a-members-own-streams.patch streams::tests::p9_a_pass_hands_a_starved_members_streams_off
+k21-a-pass-hands-off-the-ready-streams-alone.patch streams::tests::p9_a_pass_hands_off_an_idle_stream_too
+k21-a-pass-stops-at-its-first-stream.patch streams::tests::p9_a_pass_lists_every_ready_stream_that_it_hands_off
+k21-the-readiness-is-read-before-the-member-is-cleared.patch streams::tests::k21_clears_a_streams_member_before_it_reads_its_readiness
+k21-a-pass-clears-a-member-without-its-cell.patch streams::tests::k21_leaves_a_stream_whose_state_is_out
+k21-a-pass-hands-a-pinned-stream-off.patch streams::tests::k21_leaves_a_pinned_stream
+k8-a-placement-reads-the-roster-alone.patch streams::tests::k8_a_placement_on_a_member_that_was_passed_over_falls_back_to_pull
+k20-a-sweep-leaves-the-states-where-they-rest.patch streams::tests::k20_a_sweep_interrupts_every_stream_and_promotes_nothing
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom
