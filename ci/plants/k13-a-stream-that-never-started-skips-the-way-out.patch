@@ -1,10 +1,10 @@
 diff --git a/src/streams.rs b/src/streams.rs
-index 8baaaec..67bd710 100644
+index e0f2566..6b6d2f4 100644
 --- a/src/streams.rs
 +++ b/src/streams.rs
-@@ -895,11 +895,20 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+@@ -1150,11 +1150,20 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
        self.conclude(id, Unanswered::Displaced(Displacement::Ended), by, deferred);
-     } else if seal.is_none() && !queue.has_started(LOCKED) && queue.is_drained(LOCKED) {
+     } else if seal.is_none() && queue.is_drained(LOCKED) && !queue.has_started(LOCKED) {
        queue.close(LOCKED);
 -      self.remove(
 -        id,

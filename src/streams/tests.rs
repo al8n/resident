@@ -280,22 +280,23 @@ impl Table {
     placed: Option<u32>,
   ) -> (Lookup<Probe>, Deferred<u64, u64, Probe>) {
     let unopened = self.unopened;
-    let opener = &mut self.opener;
+    let calls = &mut self.opener;
     let probes = &mut self.probes;
+    let mut open = Some(|opening: Opening| {
+      *calls += 1;
+      if unopened {
+        return None;
+      }
+      let probe = Probe::new(opening);
+      probes.insert(opening.id, probe.clone());
+      Some(probe)
+    });
     let answer = self.streams.lookup(
       &key,
       scope.as_ref(),
       ends,
       placed.map(MemberIndex::new),
-      |opening| {
-        *opener += 1;
-        if unopened {
-          return None;
-        }
-        let probe = Probe::new(opening);
-        probes.insert(opening.id, probe.clone());
-        Some(probe)
-      },
+      &mut open,
     );
     self.streams.audit();
     answer
@@ -1195,7 +1196,13 @@ fn k19_a_row_hands_back_what_it_lets_go() {
     Streams::new(MobilityKind::Movable, width(2), None);
 
   // A line that leaves hands back its key, and drops it only with the step.
-  let (lookup, step) = streams.lookup(&k, None, false, None, |opening| Some(Probe::new(opening)));
+  let (lookup, step) = streams.lookup(
+    &k,
+    None,
+    false,
+    None,
+    &mut Some(|opening: Opening| Some(Probe::new(opening))),
+  );
   streams.audit();
   quiet(step);
   let Lookup::Opened { id, queue } = lookup else {
@@ -1211,16 +1218,24 @@ fn k19_a_row_hands_back_what_it_lets_go() {
   assert_eq!(drops.get(), before + 1);
 
   // So does a line's latest scope, where a later one replaces it.
-  let (lookup, step) = streams.lookup(&q, Some(&b1), false, None, |opening| {
-    Some(Probe::new(opening))
-  });
+  let (lookup, step) = streams.lookup(
+    &q,
+    Some(&b1),
+    false,
+    None,
+    &mut Some(|opening: Opening| Some(Probe::new(opening))),
+  );
   streams.audit();
   quiet(step);
   assert!(matches!(lookup, Lookup::Opened { .. }));
   let before = drops.get();
-  let (lookup, step) = streams.lookup(&q, Some(&b2), false, None, |opening| {
-    Some(Probe::new(opening))
-  });
+  let (lookup, step) = streams.lookup(
+    &q,
+    Some(&b2),
+    false,
+    None,
+    &mut Some(|opening: Opening| Some(Probe::new(opening))),
+  );
   streams.audit();
   assert!(matches!(lookup, Lookup::Opened { .. }));
   assert_eq!(drops.get(), before);
@@ -2028,6 +2043,8 @@ fn k20_a_swept_table_refuses_every_lookup_with_its_outcome_and_changes_nothing()
   quiet(step);
   assert!(table.streams.scopes().as_slice().is_empty());
   assert!(table.streams.stands(M0));
+  table.streams.set_max_streams(NonZeroUsize::new(1));
+  assert_eq!(table.streams.max_streams, None);
 }
 
 /// One step of the table's property, drawn as three numbers: its kind, a selector, and a number.
@@ -2180,9 +2197,9 @@ impl Drive {
   fn lookup(&mut self, selector: u8, number: u64) {
     let key = u64::from(selector % 3) + 1;
     let scope = Some(u64::from(selector / 3 % 4)).filter(|&scope| scope > 0);
-    let ends = number % 4 == 0;
+    let ends = number.is_multiple_of(4);
     let placed = Some((number / 4 % 5) as u32).filter(|&index| index < 3);
-    let unopened = number / 32 % 8 == 0;
+    let unopened = (number / 32).is_multiple_of(8);
     let before = self.table.streams.open_streams();
     let most = self.table.streams.max_streams;
     let counts: Vec<(StreamId, usize)> = self
@@ -2200,13 +2217,28 @@ impl Drive {
     if let Some(outcome) = &self.swept {
       assert_eq!(lookup, Lookup::Refused(outcome.clone()));
     }
+    // The queues that the door collected before its opening: a later scope ends its key's newest
+    // stream first, and where that stream is drained, its queue is collected at once. Each is one
+    // stream fewer that holds a queue.
+    let collected = step
+      .actions
+      .iter()
+      .filter(|action| matches!(action, Action::Close { .. }))
+      .count();
+    let added = usize::from(matches!(lookup, Lookup::Opened { .. }));
+    assert_eq!(
+      self.table.streams.open_streams() + collected,
+      before + added,
+      "the streams that hold a queue"
+    );
     let joined = match lookup {
       Lookup::Existing { id, .. } => Some(id),
       Lookup::Opened { id, .. } => {
-        // No stream opens where as many as `max_streams` hold a queue.
+        // No stream opens where as many as `max_streams` hold a queue when it opens.
+        let holding = before - collected;
         assert!(
-          most.is_none_or(|most| before < most.get()),
-          "{id:?} opened beside {before} streams"
+          most.is_none_or(|most| holding < most.get()),
+          "{id:?} opened beside {holding} streams"
         );
         assert_eq!(self.table.probe(id).pending(), 1);
         if !self.table.probe(id).opening().waits {
@@ -2283,7 +2315,7 @@ impl Drive {
         probe.set_ready(false);
       }
     }
-    let by = if selector % 2 == 0 {
+    let by = if selector.is_multiple_of(2) {
       self.table.streams.member(id)
     } else {
       None
@@ -2321,7 +2353,7 @@ impl Drive {
       1 => Quarantined(loss()),
       _ => Unopened,
     };
-    let by = if selector / 3 % 2 == 0 {
+    let by = if (selector / 3).is_multiple_of(2) {
       self.table.streams.member(id)
     } else {
       None
@@ -2413,7 +2445,7 @@ impl Drive {
   fn rest(&mut self, selector: u8, number: u64) {
     if let Some(id) = pick(self.table.probes.keys().copied().collect(), number) {
       for probe in self.probes(id) {
-        probe.set_out(selector % 2 == 0);
+        probe.set_out(selector.is_multiple_of(2));
       }
     }
   }
@@ -2480,7 +2512,7 @@ fn drive(mobility: MobilityKind, draws: &[Draw]) {
       26 => drive.rest(selector, number),
       _ => {
         // A sweep, now and then.
-        if number % 5 == 0 {
+        if number.is_multiple_of(5) {
           drive.sweep();
         }
       }
@@ -2501,4 +2533,163 @@ proptest! {
     drive(MobilityKind::Movable, &draws);
     drive(MobilityKind::Pinned, &draws);
   }
+}
+
+#[test]
+fn k9_a_dropped_ending_reserve_never_reopens_an_overtaken_scope() {
+  // A scoped stream, and one with no scope, which any scope is later than.
+  for (first, later) in [(Some(B1), Some(B2)), (None, Some(B1))] {
+    let mut table = Table::new();
+    assert_eq!(table.look(K, first, false), opened(S0));
+    table.commit(S0);
+    assert!(table.assign(S0, M0));
+    assert_eq!(table.look(K, first, true), existing(S0));
+    assert_eq!(table.look(K, later, false), opened(S1));
+    assert_eq!(table.dropped(S1, false).actions, [close(S1, Ended, Nobody)]);
+    // S0 is its key's newest now; a later scope has come all the same.
+    quiet(table.dropped(S0, true));
+    assert_eq!(table.probe(S0).told_seal(), Some(Seal::Closing));
+    assert_eq!(table.look(K, later, false), opened(S2));
+    assert!(table.probe(S2).opening().waits);
+    assert_eq!(
+      table.settled(S0, false, Some(M0)).actions,
+      [close(S0, Ended, Dropper::Member(M0))]
+    );
+  }
+
+  // A stream with no scope, opened behind another entry of a line that has seen a scope, and
+  // after which no later scope came: its item sent again joins it.
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  assert_eq!(table.look(K, Some(B1), true), existing(S0));
+  assert_eq!(table.look(K, None, false), opened(S1));
+  assert!(table.probe(S1).opening().waits);
+  assert_eq!(table.look(K, None, true), existing(S1));
+  quiet(table.dropped(S1, true));
+  assert_eq!(table.probe(S1).told_seal(), None);
+  assert_eq!(table.look(K, None, true), existing(S1));
+}
+
+#[test]
+fn k13_reads_the_count_before_whether_the_stream_started() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.probe(S0).calls();
+  assert_eq!(table.dropped(S0, false).actions, [close(S0, Ended, Nobody)]);
+  assert_eq!(
+    table.probe(S0).calls(),
+    [Call::IsDrained, Call::HasStarted, Call::Close]
+  );
+}
+
+#[test]
+fn k17_a_state_in_the_hands_of_the_member_that_left_is_dropped_by_nobody() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M1));
+  // The driver read S0's state as out in m0's hands, whoever the table records as its member.
+  let (moved, step) = table.left(M0, Some(Hold::State(S0)), &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 1));
+  assert_eq!(step.actions, [close(S0, Lost(loss()), Nobody)]);
+  assert_eq!(table.streams.tombstones(), 1);
+  assert_eq!(table.streams.member(S0), None);
+  assert_eq!(table.probe(S0).told_member(), None);
+}
+
+#[test]
+fn lookup_hands_an_unused_opener_back() {
+  let drops = Rc::new(Cell::new(0));
+  let owned = Tracked {
+    number: 9,
+    drops: Rc::clone(&drops),
+  };
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  // An opener that owns a value which counts its drops.
+  let mut open = Some(move |opening: Opening| {
+    drop(owned);
+    Some(Probe::new(opening))
+  });
+  let (lookup, step) = table.streams.lookup(&K, None, false, None, &mut open);
+  table.streams.audit();
+  assert_eq!(lookup, existing(S0));
+  quiet(step);
+  // Nothing was dropped inside the door: the opener is still the caller's.
+  assert_eq!(drops.get(), 0);
+  assert!(open.is_some());
+  drop(open);
+  assert_eq!(drops.get(), 1);
+}
+
+#[test]
+fn a_place_whose_generations_are_spent_enlists_none() {
+  let mut table = Table::new();
+  let last = member(0, u64::MAX);
+  let (moved, step) = table.left(M0, None, &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  quiet(step);
+  table.streams.enlisted(last);
+  table.streams.audit();
+  assert!(table.streams.stands(last));
+  let (moved, step) = table.left(last, None, &lost());
+  assert_eq!(moved, Reassignment::new(last, 0, 0));
+  quiet(step);
+  // No generation comes after the last: the place stays spent.
+  table.streams.enlisted(last);
+  table.streams.enlisted(M0);
+  table.streams.audit();
+  assert!(!table.streams.stands(last));
+  assert!(!table.streams.stands(M0));
+  assert_eq!(table.placed(K, 0), opened(S0));
+  assert_eq!(table.probe(S0).opening().member, None);
+}
+
+#[test]
+fn a_wide_team_allocates_no_roster_up_front() {
+  let mut streams: Streams<u64, u64, Probe> =
+    Streams::new(MobilityKind::Movable, width(u32::MAX as usize), None);
+  let last = member(u32::MAX - 1, 0);
+  streams.enlisted(last);
+  assert!(streams.stands(last));
+  // An index past the width names no place.
+  let past = member(u32::MAX, 0);
+  streams.enlisted(past);
+  assert!(!streams.stands(past));
+  let (moved, step) = streams.left(last, None, &lost());
+  assert_eq!(moved, Reassignment::new(last, 0, 0));
+  quiet(step);
+  streams.enlisted(last);
+  assert!(!streams.stands(last));
+  let next = member(u32::MAX - 1, 1);
+  streams.enlisted(next);
+  assert!(streams.stands(next));
+  streams.audit();
+}
+
+#[test]
+fn k8_a_later_scope_at_the_cap_opens_where_it_ended_its_predecessor() {
+  // The key's newest stream is drained: the later scope ends it, and its queue is collected, before
+  // the opening reads the cap.
+  let mut table = Table::with(MobilityKind::Movable, NonZeroUsize::new(1), &[M0, M1]);
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  table.commit(S0);
+  table.settle(S0);
+  let (lookup, step) = table.lookup(K, Some(B2), false, None);
+  assert_eq!(lookup, opened(S1));
+  assert_eq!(step.actions, [close(S0, Ended, Nobody)]);
+  assert!(!table.probe(S1).opening().waits);
+  assert_eq!(table.streams.open_streams(), 1);
+
+  // Where the newest still holds a pending item, it is sealed `Closing`, and stays: the later
+  // scope is refused at the cap, and the opener is not called.
+  let mut table = Table::with(MobilityKind::Movable, NonZeroUsize::new(1), &[M0, M1]);
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  let (lookup, step) = table.lookup(K, Some(B2), false, None);
+  assert_eq!(lookup, refused(Capped));
+  quiet(step);
+  assert_eq!(table.opener, 1);
+  assert_eq!(table.probe(S0).told_seal(), Some(Seal::Closing));
+  assert!(!table.probe(S0).is_closed());
+  assert_eq!(table.streams.open_streams(), 1);
 }

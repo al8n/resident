@@ -138,6 +138,13 @@ k21-a-pass-clears-a-member-without-its-cell.patch streams::tests::k21_leaves_a_s
 k21-a-pass-hands-a-pinned-stream-off.patch streams::tests::k21_leaves_a_pinned_stream
 k8-a-placement-reads-the-roster-alone.patch streams::tests::k8_a_placement_on_a_member_that_was_passed_over_falls_back_to_pull
 k20-a-sweep-leaves-the-states-where-they-rest.patch streams::tests::k20_a_sweep_interrupts_every_stream_and_promotes_nothing
+k9-a-dropped-ending-reserve-reopens-an-overtaken-scope.patch streams::tests::k9_a_dropped_ending_reserve_never_reopens_an_overtaken_scope
+k13-reads-whether-the-stream-started-before-the-count.patch streams::tests::k13_reads_the_count_before_whether_the_stream_started
+k17-a-state-that-left-with-its-member-waits-for-anyone.patch streams::tests::k17_a_state_in_the_hands_of_the_member_that_left_is_dropped_by_nobody
+lookup-drops-an-opener-it-did-not-call.patch streams::tests::lookup_hands_an_unused_opener_back
+a-place-whose-generations-are-spent-enlists-its-last-again.patch streams::tests::a_place_whose_generations_are_spent_enlists_none
+a-wide-team-enlists-past-its-width.patch streams::tests::a_wide_team_allocates_no_roster_up_front
+k8-the-cap-is-read-before-the-newest-is-ended.patch streams::tests::k8_a_later_scope_at_the_cap_opens_where_it_ended_its_predecessor
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom
