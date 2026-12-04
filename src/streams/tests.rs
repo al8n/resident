@@ -2725,3 +2725,31 @@ fn k8_a_later_scope_at_the_cap_opens_where_it_ended_its_predecessor() {
   assert!(!table.probe(S0).is_closed());
   assert_eq!(table.streams.open_streams(), 1);
 }
+
+#[test]
+fn a_generation_below_its_places_floor_takes_no_work() {
+  // A later generation of m0's place left: the floor is past m0, which still stands.
+  let mut table = Table::new();
+  let (moved, step) = table.left(member(0, 1), None, &lost());
+  assert_eq!(moved, Reassignment::new(member(0, 1), 0, 0));
+  quiet(step);
+  assert!(table.streams.stands(M0));
+  // A placement on m0's place names nobody, and an assignment does not take m0.
+  assert_eq!(table.placed(K, 0), opened(S0));
+  assert_eq!(table.probe(S0).opening().member, None);
+  assert!(!table.assign(S0, M0));
+  assert!(table.assign(S0, M1));
+
+  // The last generation that m0's place can number left: the place is spent, and m0, which still
+  // stands there, takes no work either.
+  let mut table = Table::new();
+  let last = member(0, u64::MAX);
+  let (moved, step) = table.left(last, None, &lost());
+  assert_eq!(moved, Reassignment::new(last, 0, 0));
+  quiet(step);
+  assert!(table.streams.stands(M0));
+  assert_eq!(table.placed(K, 0), opened(S0));
+  assert_eq!(table.probe(S0).opening().member, None);
+  assert!(!table.assign(S0, M0));
+  assert!(table.assign(S0, M1));
+}

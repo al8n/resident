@@ -738,10 +738,11 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
 
   /// An assignment on pull: `member` takes the stream. Whether it did.
   ///
-  /// It does where the entry is a stream, first in its line, with no member, and where `member`'s
-  /// generation stands. The stream has had a member from then on, and its cells are told.
+  /// It does where the entry is a stream, first in its line, with no member, and where `member`
+  /// may be given work: its generation stands, at or above its place's floor, and its place is
+  /// not spent. The stream has had a member from then on, and its cells are told.
   pub(crate) fn assign(&mut self, id: StreamId, member: Member) -> bool {
-    if self.swept.is_some() || !self.stands(member) {
+    if self.swept.is_some() || self.worker(member.index()) != Some(member) {
       return false;
     }
     let Some(record) = self.entries.get_mut(&id) else {
@@ -1020,7 +1021,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         .lines
         .find(hash, |line| line.key == *key)
         .is_some_and(|line| !line.order.is_empty());
-      let member = placed.and_then(|index| self.standing(index));
+      let member = placed.and_then(|index| self.worker(index));
       match open(Opening { id, waits, member }) {
         Some(queue) => {
           // The reserve is counted before its queue is handed out.
@@ -1101,12 +1102,13 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     usize::try_from(index.get()).is_ok_and(|index| index < self.width.get())
   }
 
-  /// The member that stands at `index`'s place, where one does.
-  fn standing(&self, index: MemberIndex) -> Option<Member> {
+  /// The member at `index`'s place that may be given work: its generation stands there, at or
+  /// above the place's floor, and the place is not spent. A generation that stands below the floor
+  /// stays recorded, so that its own departure still finds what it holds; it takes no work.
+  fn worker(&self, index: MemberIndex) -> Option<Member> {
     let place = self.roster.get(&index)?;
-    place
-      .standing
-      .map(|generation| Member::new(index, generation))
+    let generation = place.standing?;
+    (generation.get() >= place.floor && !place.spent).then(|| Member::new(index, generation))
   }
 
   /// Whether the generation that stands at `index`'s place was passed over since it last took a
