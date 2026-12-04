@@ -365,6 +365,9 @@ enum Turn {
   /// At the departure of a member that had the stream's state out in its hands: the state went
   /// with it, whoever the table records as the stream's member.
   Departed,
+  /// In a door's walk, for a stream that waited in its line when the door began: it was never
+  /// open, and holds no state, though an earlier step of the walk brought it to the front.
+  NeverOpen,
 }
 
 impl Turn {
@@ -686,11 +689,12 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// streams it ended.
   ///
   /// Over the entries, in the order of their ids: a covered stream ends as any stream ends, its
-  /// items read as released, and it is counted; a covered tombstone leaves as at its stream's own
-  /// end, and is not counted; an ended entry is left as it is. A stream opened under no scope is
-  /// covered by no release. Then every line forgets each covered scope it had seen, and a line
-  /// whose latest is covered refuses that scope from then on. A line that then holds no entry,
-  /// and has seen no scope, leaves. What is forgotten, and what leaves, is handed back.
+  /// items read as released, and it is counted, and one that waited in its line when the door
+  /// began holds no state; a covered tombstone leaves as at its stream's own end, and is not
+  /// counted; an ended entry is left as it is. A stream opened under no scope is covered by no
+  /// release. Then every line forgets each covered scope it had seen, and a line whose latest is
+  /// covered refuses that scope from then on. A line that then holds no entry, and has seen no
+  /// scope, leaves. What is forgotten, and what leaves, is handed back.
   pub(crate) fn release(&mut self, covered: &Covered<C>) -> (usize, Deferred<K, C, E>) {
     let mut deferred = Deferred::default();
     if self.swept.is_some() {
@@ -698,19 +702,27 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     }
     // `covered` is a part of what `scopes` answered, in its order, so it is searched by halves.
     let covers = |scope: &C| covered.0.binary_search(scope).is_ok();
-    let hit: Vec<StreamId> = self
+    // Each covered entry, and whether it was first in its line when the door began: the walk's own
+    // removals bring the entries behind them to the front.
+    let hit: Vec<(StreamId, bool)> = self
       .entries
       .iter()
       .filter(|(_, record)| record.scope.as_ref().is_some_and(covers))
-      .map(|(&id, _)| id)
+      .map(|(&id, record)| (id, is_first(&self.lines, record.hash, id)))
       .collect();
     let mut ended = 0;
-    for id in hit {
+    for (id, first) in hit {
       match self.entries.get(&id).map(|record| &record.kind) {
         Some(Kind::Stream { .. }) => {
-          self.conclude(
+          let turn = if first {
+            Turn::Outside
+          } else {
+            Turn::NeverOpen
+          };
+          self.collect(
             id,
             Unanswered::Displaced(Displacement::Released),
+            turn,
             None,
             &mut deferred,
           );
@@ -1188,12 +1200,12 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
 
   /// The stream `id`'s cells are closed, and its queue is collected into one `Close` with
   /// `outcome`, and with who drops its state. Nobody does where the stream can hold no state: no
-  /// member has had it, its cells read drained and never started, or it waits in its line and so
-  /// was never open. Nobody does where the member that holds the state has left: the member whose
-  /// hands it was out in, the member in whose turn it is lent, or the member it rests with.
-  /// Otherwise the member of `turn` does, where it is the stream's member; then its member, where
-  /// the team's streams rest with their members; and then whoever is free first, and the stream's
-  /// member is cleared.
+  /// member has had it, its cells read drained and never started, or it waits in its line, or
+  /// waited there when the door began, and so was never open. Nobody does where the member that
+  /// holds the state has left: the member whose hands it was out in, the member in whose turn it
+  /// is lent, or the member it rests with. Otherwise the member of `turn` does, where it is the
+  /// stream's member; then its member, where the team's streams rest with their members; and then
+  /// whoever is free first, and the stream's member is cleared.
   ///
   /// Where `tombstone` names no cause, the stream has ended: where nobody drops its state it leaves
   /// its line at once, and otherwise it stays as an ended entry that waits for that one. Where
@@ -1235,6 +1247,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     // decide.
     let state = if !record.had_member
       || (queue.is_drained(LOCKED) && !queue.has_started(LOCKED))
+      || turn == Turn::NeverOpen
       || !is_first(&self.lines, record.hash, id)
       || holder_left
     {

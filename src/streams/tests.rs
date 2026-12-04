@@ -2785,3 +2785,38 @@ fn k13_an_interrupted_stream_with_a_reserve_out_is_not_judged_never_started() {
     ]
   );
 }
+
+#[test]
+fn k16_a_release_judges_a_waiting_stream_as_it_stood_at_the_door() {
+  // One key's line, each stream under a scope of its own: S0, which no member has had; S1,
+  // waiting behind it, placed on a member that keeps its streams, with a reserve out; and S2.
+  let mut table = Table::with(MobilityKind::Pinned, None, &[M0, M1]);
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  let (lookup, step) = table.lookup(K, Some(B2), false, Some(0));
+  assert_eq!(lookup, opened(S1));
+  quiet(step);
+  assert!(table.probe(S1).opening().waits);
+  assert_eq!(table.probe(S1).opening().member, Some(M0));
+  assert_eq!(table.look(K, Some(B3), false), opened(S2));
+  // The walk takes S0 out first, which brings S1 to the front: S1 still never ran, and holds no
+  // state, and S2 is promoted in the same step.
+  let (ended, step) = table.release(&[B1, B2]);
+  assert_eq!(ended, 2);
+  assert_eq!(
+    step.actions,
+    [
+      close(S0, Released, Nobody),
+      promote(S1),
+      close(S1, Released, Nobody),
+      promote(S2)
+    ]
+  );
+  assert!(
+    table
+      .streams
+      .entries
+      .values()
+      .all(|record| record.awaits().is_none())
+  );
+  assert_eq!(table.streams.open_streams(), 1);
+}
