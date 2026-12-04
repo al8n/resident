@@ -251,7 +251,9 @@ pub(crate) trait Cells {
 ///
 /// A key's and a scope's `Hash`, `Eq`, `Ord` and `Clone` are pure, and do not panic: they run in
 /// the table's doors, under its lock. Two scopes that compare equal are the same scope: nothing
-/// that tells them apart may decide a release.
+/// that tells them apart may decide a release. The opener that `lookup` is given does not unwind
+/// either. An unwind out of any door is a defect of the crate, after which the table promises
+/// nothing.
 #[derive(Debug)]
 pub(crate) struct Streams<K, C, E> {
   /// Where the team's streams keep their state between two items.
@@ -469,7 +471,8 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// stream's cells, and answers `None` where its queue cannot be made. It stays its caller's: the
   /// table calls it through the reference, once at most, and only where a stream opens, and never
   /// moves it or drops it. What it holds is dropped by its caller, once the table's lock is let
-  /// go: no value of a caller's is dropped inside a door.
+  /// go: no value of a caller's is dropped inside a door. It does not unwind: an unwind out of any
+  /// door is a defect of the crate, after which the table promises nothing.
   ///
   /// An address with no scope is the same as whatever the key's line has seen, and a scope is
   /// later than no scope. A later scope ends the key's newest entry, and opens the next stream
