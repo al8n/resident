@@ -134,7 +134,7 @@ fn told_retired(retirement: &Retirement) -> Action {
   Action::Tell(Event::Retired(retirement.clone()))
 }
 
-/// Row D1's four actions, for a team that died with `death`.
+/// The four actions of a team that died with `death`.
 fn died(death: &Death) -> [Action; 4] {
   let stranded = Unanswered::Stranded(death.clone());
   [
@@ -1783,9 +1783,9 @@ fn p10_every_armed_timer_is_fired_or_disarmed() {
   assert!(armed.is_empty(), "{armed:?}");
 }
 
-/// D.114: a sample, a rebuild, a deadline and a grace whose moment lies past the clock's last one
-/// arm no timer. The grace is not over at once: it ends by row T6's other clause, once nobody is
-/// left that it waits for.
+/// A sample, a rebuild, a deadline and a grace whose moment lies past the clock's last one arm no
+/// timer. The grace is not over at once: it ends with the early end that follows an input, once
+/// nobody is left that it waits for.
 #[test]
 fn no_timer_is_armed_for_a_moment_the_clock_cannot_read() {
   let mut supervisor = running(&team(), 2, MemberKind::Task);
@@ -1947,8 +1947,8 @@ fn s9_a_member_woken_and_not_run_past_the_notice_is_told_starved() {
   );
 }
 
-/// D.113: under a wait's word row S9 measures a wake on one heartbeat, as row S9e's fence does. A
-/// new heartbeat starts the measure again, and its notice with it.
+/// Under a wait's word the notice measures a wake on one heartbeat, as the fence does. A new
+/// heartbeat starts the measure again, and its notice with it.
 #[test]
 fn s9_a_wake_under_a_wait_is_measured_on_one_heartbeat() {
   let team = quiet()
@@ -2115,8 +2115,8 @@ fn s9b_a_turn_that_works_past_the_notice_is_told_once() {
   assert!(supervisor.handle(secs(13), progress(4)).is_empty());
 }
 
-/// D.112: a sample that reads `Working` credits its turn the time since that generation's sample
-/// before it, and a sample period at most. Two samples half a period apart credit half a period.
+/// A sample that reads `Working` credits its turn the time since that generation's sample before
+/// it, and a sample period at most. Two samples half a period apart credit half a period.
 #[test]
 fn s9b_a_sample_credits_no_more_than_the_time_since_the_sample_before() {
   let team = team().with_stall_notice(Some(Duration::from_secs(2)));
@@ -2427,8 +2427,8 @@ fn s11_an_end_that_explains_a_loss_retires_nobody() {
   assert_eq!(supervisor.consecutive_losses(MemberIndex::new(1)), 0);
 }
 
-/// Row S15 reads the restart limit at the next counted loss, and a fence counts its loss: a limit
-/// changed between the fence and its generation's end does not move row S7's verdict (P3).
+/// The restart limit is read at the next counted loss, and a fence counts its loss: a limit changed
+/// between the fence and its generation's end does not move the member's verdict.
 #[test]
 fn s7_a_fenced_loss_retires_by_the_limit_in_force_at_its_count() {
   let mut supervisor = running(&quiet().with_restart_limit(1), 2, MemberKind::Task);
@@ -2459,7 +2459,7 @@ fn s7_a_fenced_loss_retires_by_the_limit_in_force_at_its_count() {
   assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Retired);
 }
 
-/// D.111: row S7 reads the count where it runs. A fence's count that reached the limit is no
+/// A member's verdict reads the count where it runs. A fence's count that reached the limit is no
 /// verdict: an explanation of an older loss of the member's, between the fence and the end, has
 /// left the count, and the member is built again.
 #[test]
@@ -2838,9 +2838,9 @@ fn b1_a_build_timeout_for_a_build_that_reported_is_dropped() {
   );
 }
 
-/// D.114: by the team's clock, a build whose limit lies past the clock's last moment is never past
-/// it, and no timer is armed for it. A limit that the clock can just read is exact: the fence comes
-/// at it, and its silence is the whole limit.
+/// By the team's clock, a build whose limit lies past the clock's last moment is never past it, and
+/// no timer is armed for it. A limit that the clock can just read is exact: the fence comes at it,
+/// and its silence is the whole limit.
 #[test]
 fn b1_a_build_limit_past_the_clocks_last_moment_is_not_armed() {
   let team = quiet().with_build_timeout(Override::Document, Limit::After(Duration::from_nanos(2)));
@@ -3249,9 +3249,10 @@ fn s9c_one_sample_never_fences_even_at_a_zero_stall_timeout() {
   );
 }
 
-/// D.113: rows S9e and S9f fence the standing that their limit proved, from two samples on one
-/// count of polls and one heartbeat, and ask no sample period of it. Under a stall timeout shorter
-/// than the period, a wait woken and not run is told starved, and one inside a poll is told so.
+/// Under a wait's word a fence stands on the standing that its limit proved, from two samples on
+/// one count of polls and one heartbeat, and asks no sample period of it. Under a stall timeout
+/// shorter than the period, a wait woken and not run is told starved, and one inside a poll is told
+/// so.
 #[test]
 fn s9e_and_s9f_tell_the_standing_that_the_limit_proved() {
   let team = quiet().with_stall_timeout(Override::Document, Limit::After(Duration::ZERO));
@@ -3512,9 +3513,9 @@ fn s12_a_call_woken_and_not_run_reports_the_calls_own_silence() {
   );
 }
 
-/// D.101: a proof reads where the member stood through its whole last sample period. Its count of
-/// polls moved within that period, so the member ran: a wake that two samples nearer than a period
-/// read is no starvation, the call's own code stands, and its lone item is blamed.
+/// A proof reads where the member stood through its whole last sample period. Its count of polls
+/// moved within that period, so the member ran: a wake that two samples nearer than a period read
+/// is no starvation, the call's own code stands, and its lone item is blamed.
 #[test]
 fn s9c_a_proof_reads_where_the_member_stood_through_a_whole_period() {
   let team = quiet().with_stall_timeout(Override::Document, Limit::After(Duration::from_secs(10)));
@@ -3557,10 +3558,10 @@ fn s9c_a_proof_reads_where_the_member_stood_through_a_whole_period() {
   );
 }
 
-/// D.101: no loss moves a count, or arms a rebuild, outside `Running`. Two threads are fenced in
-/// one sample, and the team is dead once both are out of service: the late return of one, and the
-/// death of the other, each tell the loss that its claims were settled with, with the count
-/// unmoved, and leave their member `Exited` (D.109).
+/// No loss moves a count, or arms a rebuild, outside `Running`. Two threads are fenced in one
+/// sample, and the team is dead once both are out of service: the late return of one, and the death
+/// of the other, each tell the loss that its claims were settled with, with the count unmoved, and
+/// leave their member `Exited`.
 #[test]
 fn s7_a_loss_in_a_dead_team_moves_no_count_and_arms_nothing() {
   let mut supervisor = running(&quiet(), 2, MemberKind::Thread);
@@ -3655,7 +3656,7 @@ fn p26_a_build_that_never_returns_is_refused_at_its_limit() {
   assert_eq!(supervisor.phase(), Phase::Dead);
 }
 
-/// P31's model of the cells: the generations whose cells are open, and those enlisted.
+/// The model of the cells: the generations whose cells are open, and those enlisted.
 #[derive(Debug, Default)]
 struct Cells {
   open: Vec<Member>,
@@ -3941,9 +3942,9 @@ fn drive(kind: MemberKind, draws: &[Draw]) {
       None => drawn(draw),
     };
     let actions = supervisor.handle(now, input());
-    // P11: the same moments and inputs give the same actions.
+    // The same moments and inputs give the same actions.
     assert_eq!(actions, twin.handle(now, input()));
-    // P7: nothing follows `Finish`, and `Finish` is the last action of its answer.
+    // Nothing follows `Finish`, and `Finish` is the last action of its answer.
     if finished {
       assert!(actions.is_empty(), "{actions:?} follows `Finish`");
     }
@@ -3958,9 +3959,9 @@ fn drive(kind: MemberKind, draws: &[Draw]) {
       match *action {
         Action::Spawn(member) => {
           let at = member.index().get() as usize;
-          // P4: a member is built again from its backoff alone.
+          // A member is built again from its backoff alone.
           assert_eq!(states[at], MemberState::Backoff, "{member:?} is spawned");
-          // P2: nothing is built once a stop began, the team died, or that member retired.
+          // Nothing is built once a stop began, the team died, or that member retired.
           assert!(
             phase == Phase::Running && !retired[at],
             "{member:?} is spawned in {phase:?}"
@@ -3974,7 +3975,7 @@ fn drive(kind: MemberKind, draws: &[Draw]) {
           retired[retirement.member().index().get() as usize] = true;
         }
         Action::Tell(Event::Died(_)) => deaths += 1,
-        // D.102: a loss is told with its member's count as it stands once the answer is taken.
+        // A loss is told with its member's count as it stands once the answer is taken.
         Action::Tell(Event::Lost(ref report)) => {
           let index = report.loss().member().index();
           assert_eq!(
@@ -3986,15 +3987,15 @@ fn drive(kind: MemberKind, draws: &[Draw]) {
         _ => {}
       }
     }
-    // P6: the team dies once at most.
+    // The team dies once at most.
     assert!(deaths <= 1, "the team died {deaths} times");
-    // P4: the generations only grow.
+    // The generations only grow.
     for (index, last) in (0..2).zip(generations.iter_mut()) {
       let current = supervisor.generation(MemberIndex::new(index)).get();
       assert!(current >= *last, "member {index} went back to {current}");
       *last = current;
     }
-    // P31: the cells follow the state, and none is open at `Finish`.
+    // The cells follow the state, and none is open at `Finish`.
     cells.answer(&actions);
     cells.follow(&supervisor);
     let fenced: Vec<Member> = actions
@@ -4015,10 +4016,8 @@ fn drive(kind: MemberKind, draws: &[Draw]) {
 }
 
 proptest! {
-  /// The machine is total, and its laws hold after every input: P2, P4, P6, P7, P11 and P31, no
-  /// rebuild armed outside `Running`, and each loss told with the count that stands once its
-  /// answer is taken, over random sequences of sixty inputs, for a team of two tasks and one of two
-  /// threads.
+  /// The machine is total, and the laws that `drive` checks hold after every input, over random
+  /// sequences of sixty inputs, for a team of two tasks and one of two threads.
   #[test]
   #[cfg_attr(miri, ignore)]
   fn the_machine_is_total_and_its_invariants_hold(

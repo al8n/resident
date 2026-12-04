@@ -118,7 +118,7 @@ fn overrides() -> impl Strategy<Value = Override> {
   prop_oneof![Just(Override::Declaration), Just(Override::Document)]
 }
 
-/// O1: a lower tier written after a higher one does not decide. The document wrote first, and
+/// A lower tier written after a higher one does not decide. The document wrote first, and
 /// the declaration after it: the document's word is in force.
 #[test]
 fn o1_a_declaration_written_after_the_document_does_not_decide() {
@@ -137,7 +137,7 @@ fn o1_a_declaration_written_after_the_document_does_not_decide() {
   assert_eq!(timeout.written(Tier::Default), Some(after(30)));
 }
 
-/// O1: a tier written twice keeps its later word.
+/// A tier written twice keeps its later word.
 #[test]
 fn o1_a_tier_written_twice_keeps_its_later_word() {
   let options = team()
@@ -153,7 +153,7 @@ fn o1_a_tier_written_twice_keeps_its_later_word() {
 }
 
 proptest! {
-  /// O1: over every set of tiers that write, in every order of writing, the highest tier that
+  /// Over every set of tiers that write, in every order of writing, the highest tier that
   /// wrote a word decides, and its tier is that tier. A tier written twice keeps its later word.
   #[test]
   #[cfg_attr(miri, ignore)]
@@ -184,7 +184,7 @@ proptest! {
     }
   }
 
-  /// O2: the effective limit is `Unlimited` exactly where the deciding tier wrote it, and a tier
+  /// The effective limit is `Unlimited` exactly where the deciding tier wrote it, and a tier
   /// that wrote nothing reads nothing.
   #[test]
   #[cfg_attr(miri, ignore)]
@@ -211,7 +211,7 @@ proptest! {
     prop_assert_eq!(timeout.written(Tier::Live), None);
   }
 
-  /// O2, the text: no text but `unlimited` reads as `Unlimited`.
+  /// The text: no text but `unlimited` reads as `Unlimited`.
   #[test]
   #[cfg_attr(miri, ignore)]
   fn o2_only_the_word_unlimited_reads_as_unlimited(text in any::<String>()) {
@@ -229,7 +229,7 @@ proptest! {
   }
 }
 
-/// O2: a default of 30 s, a declaration of 120 s, and a silent document. The document wrote
+/// A default of 30 s, a declaration of 120 s, and a silent document. The document wrote
 /// nothing, and reads nothing: the declaration's word is in force, and the team is watched.
 #[test]
 fn o2_a_silent_document_leaves_the_declaration_in_force() {
@@ -246,7 +246,7 @@ fn o2_a_silent_document_leaves_the_declaration_in_force() {
   );
 }
 
-/// O2: no constructor yields `Unlimited` unasked.
+/// No constructor yields `Unlimited` unasked.
 #[test]
 fn o2_no_constructor_yields_unlimited() {
   let options = team();
@@ -266,13 +266,13 @@ fn o2_no_constructor_yields_unlimited() {
   );
 }
 
-/// O2: `unlimited` is read by name.
+/// `unlimited` is read by name.
 #[test]
 fn o2_unlimited_is_read_by_name() {
   assert_eq!("unlimited".parse::<Limit>(), Ok(Limit::Unlimited));
 }
 
-/// O2: the word `none` is refused by name, and never reads as no limit.
+/// The word `none` is refused by name, and never reads as no limit.
 #[test]
 fn o2_none_is_refused_by_name() {
   let parsed = "none".parse::<Limit>();
@@ -283,19 +283,19 @@ fn o2_none_is_refused_by_name() {
   );
 }
 
-/// O2: an empty text is refused by name.
+/// An empty text is refused by name.
 #[test]
 fn o2_an_empty_text_is_refused_by_name() {
   assert_eq!("".parse::<Limit>(), Err(ParseLimitError::empty()));
 }
 
-/// O2: the word `null` is refused by name.
+/// The word `null` is refused by name.
 #[test]
 fn o2_null_is_refused_by_name() {
   assert_eq!("null".parse::<Limit>(), Err(ParseLimitError::word_null()));
 }
 
-/// O2: each refusal has a message of its own.
+/// Each refusal has a message of its own.
 #[test]
 fn o2_each_refusal_has_its_own_message() {
   let messages =
@@ -333,7 +333,7 @@ fn o2_words_are_matched_exactly() {
   }
 }
 
-/// O2, behind `serde`: a unit is refused with the `null` refusal.
+/// Behind `serde`, a unit is refused with the `null` refusal.
 #[cfg(feature = "serde")]
 #[test]
 fn o2_serde_refuses_a_unit_by_name() {
@@ -352,7 +352,7 @@ fn o2_serde_refuses_a_unit_by_name() {
   );
 }
 
-/// O2, behind `serde`: a `None` is refused with the `null` refusal.
+/// Behind `serde`, a `None` is refused with the `null` refusal.
 #[cfg(feature = "serde")]
 #[test]
 fn o2_serde_refuses_none_by_name() {
@@ -457,7 +457,7 @@ fn an_effective_limit_names_its_tier() {
   );
 }
 
-/// O5: each kind's `Resolved` answers the same two `Effective`s as its options, where the default,
+/// Each kind's `Resolved` answers the same two `Effective`s as its options, where the default,
 /// the declaration and the document decide in turn.
 #[test]
 fn o5_resolve_keeps_the_tiers() {

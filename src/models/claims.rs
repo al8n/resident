@@ -1,4 +1,4 @@
-//! R1 and R19: a turn's claims, between a member and its supervisor's driver.
+//! A turn's claims, between a member and its supervisor's driver.
 
 use loom::{
   sync::{
