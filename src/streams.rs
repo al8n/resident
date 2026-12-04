@@ -568,6 +568,105 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     (found, deferred)
   }
 
+  /// The stream is interrupted with `cause`: withdrawn, quarantined, or its state was never made.
+  /// `by`: the member in whose turn it runs.
+  ///
+  /// Its cells are closed, and its queue is collected with `cause`, and with who drops its state,
+  /// as at the stream's end. A sealed stream then ends. One that is not stays as a tombstone, which
+  /// refuses its later items for `cause` until its own end, and which waits for its state's drop
+  /// where anybody drops it.
+  pub(crate) fn interrupt(
+    &mut self,
+    id: StreamId,
+    cause: Displacement,
+    by: Option<Member>,
+  ) -> Deferred<K, C, E> {
+    let mut deferred = Deferred::default();
+    if self.swept.is_some() {
+      return deferred;
+    }
+    if let Some(Record {
+      kind: Kind::Stream { seal, .. },
+      ..
+    }) = self.entries.get(&id)
+    {
+      let tombstone = seal.is_none().then(|| cause.clone());
+      self.collect(
+        id,
+        Unanswered::Displaced(cause),
+        by,
+        tombstone,
+        &mut deferred,
+      );
+    }
+    deferred
+  }
+
+  /// Every scope the table knows, each once, in order: what a release asks its caller about. It
+  /// clones a scope once for each scope it answers.
+  pub(crate) fn scopes(&self) -> Scopes<C> {
+    let mut known: Vec<&C> = self.lines.iter().flat_map(|line| &line.seen).collect();
+    known.sort_unstable();
+    known.dedup();
+    Scopes(known.into_iter().cloned().collect())
+  }
+
+  /// Ends every stream under a scope that `covered` holds, and forgets each such scope. How many
+  /// streams it ended.
+  ///
+  /// Over the entries, in the order of their ids: a covered stream ends as any stream ends, its
+  /// items read as released, and it is counted; a covered tombstone leaves as at its stream's own
+  /// end, and is not counted; an ended entry is left as it is. A stream opened under no scope is
+  /// covered by no release. Then every line forgets each covered scope it had seen, and a line
+  /// whose latest is covered refuses that scope from then on. A line that then holds no entry,
+  /// and has seen no scope, leaves. What is forgotten, and what leaves, is handed back.
+  pub(crate) fn release(&mut self, covered: &Covered<C>) -> (usize, Deferred<K, C, E>) {
+    let mut deferred = Deferred::default();
+    if self.swept.is_some() {
+      return (0, deferred);
+    }
+    // `covered` is a part of what `scopes` answered, in its order, so it is searched by halves.
+    let covers = |scope: &C| covered.0.binary_search(scope).is_ok();
+    let hit: Vec<StreamId> = self
+      .entries
+      .iter()
+      .filter(|(_, record)| record.scope.as_ref().is_some_and(covers))
+      .map(|(&id, _)| id)
+      .collect();
+    let mut ended = 0;
+    for id in hit {
+      match self.entries.get(&id).map(|record| &record.kind) {
+        Some(Kind::Stream { .. }) => {
+          self.conclude(
+            id,
+            Unanswered::Displaced(Displacement::Released),
+            None,
+            &mut deferred,
+          );
+          ended += 1;
+        }
+        Some(Kind::Tombstone { .. }) => self.end_tombstone(id, &mut deferred),
+        Some(Kind::Ended { .. }) | None => {}
+      }
+    }
+    for line in self.lines.iter_mut() {
+      let (forgotten, kept): (Vec<C>, Vec<C>) =
+        mem::take(&mut line.seen).into_iter().partition(covers);
+      line.seen = kept;
+      deferred.removed.scopes.extend(forgotten);
+      if line.latest.as_ref().is_some_and(covers) {
+        line.released = true;
+      }
+    }
+    for line in self
+      .lines
+      .extract_if(|line| line.order.is_empty() && line.seen.is_empty())
+    {
+      deferred.removed.line(line);
+    }
+    (ended, deferred)
+  }
+
   /// An assignment on pull: `member` takes the stream. Whether it did.
   ///
   /// It does where the entry is a stream, first in its line, with no member, and where `member`'s
