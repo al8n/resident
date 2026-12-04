@@ -2093,7 +2093,10 @@ fn s9d_a_door_left_parked_under_working_for_a_period_is_passed_on() {
     standing: Standing::Parked,
   };
   assert!(supervisor.handle(secs(10), parked()).is_empty());
-  assert_eq!(supervisor.handle(secs(11), parked()), [passed.clone()]);
+  assert_eq!(
+    supervisor.handle(secs(11), parked()),
+    core::slice::from_ref(&passed)
+  );
   assert!(supervisor.handle(secs(12), parked()).is_empty());
   assert_eq!(supervisor.handle(secs(13), parked()), [passed]);
 }
@@ -3062,7 +3065,7 @@ fn s9d_a_second_doors_wait_in_one_poll_is_passed_on() {
   );
   assert_eq!(
     supervisor.handle(secs(11), waiting_in_a_poll(EMITTING)),
-    [passed.clone()]
+    core::slice::from_ref(&passed)
   );
   assert!(
     supervisor
