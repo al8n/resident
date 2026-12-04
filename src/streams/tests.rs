@@ -2217,13 +2217,28 @@ impl Drive {
     if let Some(outcome) = &self.swept {
       assert_eq!(lookup, Lookup::Refused(outcome.clone()));
     }
+    // The queues that the door collected before its opening: a later scope ends its key's newest
+    // stream first, and where that stream is drained, its queue is collected at once. Each is one
+    // stream fewer that holds a queue.
+    let collected = step
+      .actions
+      .iter()
+      .filter(|action| matches!(action, Action::Close { .. }))
+      .count();
+    let added = usize::from(matches!(lookup, Lookup::Opened { .. }));
+    assert_eq!(
+      self.table.streams.open_streams() + collected,
+      before + added,
+      "the streams that hold a queue"
+    );
     let joined = match lookup {
       Lookup::Existing { id, .. } => Some(id),
       Lookup::Opened { id, .. } => {
-        // No stream opens where as many as `max_streams` hold a queue.
+        // No stream opens where as many as `max_streams` hold a queue when it opens.
+        let holding = before - collected;
         assert!(
-          most.is_none_or(|most| before < most.get()),
-          "{id:?} opened beside {before} streams"
+          most.is_none_or(|most| holding < most.get()),
+          "{id:?} opened beside {holding} streams"
         );
         assert_eq!(self.table.probe(id).pending(), 1);
         if !self.table.probe(id).opening().waits {
@@ -2650,4 +2665,31 @@ fn a_wide_team_allocates_no_roster_up_front() {
   streams.enlisted(next);
   assert!(streams.stands(next));
   streams.audit();
+}
+
+#[test]
+fn k8_a_later_scope_at_the_cap_opens_where_it_ended_its_predecessor() {
+  // The key's newest stream is drained: the later scope ends it, and its queue is collected, before
+  // the opening reads the cap.
+  let mut table = Table::with(MobilityKind::Movable, NonZeroUsize::new(1), &[M0, M1]);
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  table.commit(S0);
+  table.settle(S0);
+  let (lookup, step) = table.lookup(K, Some(B2), false, None);
+  assert_eq!(lookup, opened(S1));
+  assert_eq!(step.actions, [close(S0, Ended, Nobody)]);
+  assert!(!table.probe(S1).opening().waits);
+  assert_eq!(table.streams.open_streams(), 1);
+
+  // Where the newest still holds a pending item, it is sealed `Closing`, and stays: the later
+  // scope is refused at the cap, and the opener is not called.
+  let mut table = Table::with(MobilityKind::Movable, NonZeroUsize::new(1), &[M0, M1]);
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  let (lookup, step) = table.lookup(K, Some(B2), false, None);
+  assert_eq!(lookup, refused(Capped));
+  quiet(step);
+  assert_eq!(table.opener, 1);
+  assert_eq!(table.probe(S0).told_seal(), Some(Seal::Closing));
+  assert!(!table.probe(S0).is_closed());
+  assert_eq!(table.streams.open_streams(), 1);
 }
