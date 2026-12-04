@@ -1,14 +1,14 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index c28e33b..a2f7bc7 100644
+index 3cf4bf9..0afc1a9 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -1165,9 +1165,6 @@ impl Supervisor {
-   fn count_fenced(&mut self, at: usize, stage: Option<Stage>) -> bool {
+@@ -1182,9 +1182,6 @@ impl Supervisor {
+   fn count_fenced(&mut self, at: usize, stage: Option<Stage>) -> Option<u32> {
      let generation = self.members[at].generation;
      let counted = self.phase == Phase::Running && !self.members[at].losses.is_forgiven(generation);
 -    if counted {
 -      self.members[at].losses.add(stage);
 -    }
-     counted
+     counted.then_some(self.numbers.restart_limit)
    }
  

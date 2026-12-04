@@ -1,11 +1,11 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index c28e33b..6e5a29e 100644
+index 3cf4bf9..00d3a10 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
 @@ -633,7 +633,7 @@ impl Supervisor {
+       match record.judged.as_mut() {
          Some(judged) if judged.untold.is_none() => {
-           if judged.counted {
-             judged.counted = false;
+           if judged.counted.take().is_some() {
 -            record.losses.explain(generation);
 +            record.losses.forgive(generation);
            }

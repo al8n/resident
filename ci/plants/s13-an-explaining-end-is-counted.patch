@@ -1,9 +1,9 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index c28e33b..a9557bd 100644
+index 3cf4bf9..e5a390e 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -1211,7 +1211,7 @@ impl Supervisor {
-     let counted = match untold {
+@@ -1229,7 +1229,7 @@ impl Supervisor {
+     let limit = match untold {
        Some(loss) => {
          let forgiven = self.members[at].losses.is_forgiven(generation);
 -        let counts = running && explains.is_none() && !forgiven;

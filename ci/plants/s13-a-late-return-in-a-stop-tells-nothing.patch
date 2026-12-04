@@ -1,8 +1,8 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index c28e33b..72377a0 100644
+index 3cf4bf9..aea6015 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -1219,7 +1219,9 @@ impl Supervisor {
+@@ -1237,7 +1237,9 @@ impl Supervisor {
            self.explain(lost);
          }
          let count = self.members[at].losses.total();
@@ -10,6 +10,6 @@ index c28e33b..72377a0 100644
 +        if running {
 +          actions.push(Action::Tell(Event::Lost(LossReport::new(loss, count, now))));
 +        }
-         counts
+         counts.then_some(self.numbers.restart_limit)
        }
        None => {

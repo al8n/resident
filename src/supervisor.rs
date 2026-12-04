@@ -605,7 +605,8 @@ impl Supervisor {
     }
     let count = self.members[at].losses.total();
     actions.push(Action::Tell(Event::Lost(LossReport::new(loss, count, now))));
-    self.after_loss(now, at, counted, actions);
+    let limit = counted.then_some(self.numbers.restart_limit);
+    self.after_loss(now, at, limit, actions);
   }
 
   /// Row S5a: a suspect blamed alone explains the loss of `lost`. Outside `Running` it moves no
@@ -631,8 +632,7 @@ impl Supervisor {
     } else if generation == record.generation {
       match record.judged.as_mut() {
         Some(judged) if judged.untold.is_none() => {
-          if judged.counted {
-            judged.counted = false;
+          if judged.counted.take().is_some() {
             record.losses.explain(generation);
           }
         }
@@ -654,9 +654,12 @@ impl Supervisor {
     }
   }
 
-  /// Row S7: after a loss, the member leaves, retires, or waits for its rebuild. Outside
-  /// `Running`, in a stop or in a team that is dead, it leaves, and nothing is armed.
-  fn after_loss(&mut self, now: Moment, at: usize, counted: bool, actions: &mut Vec<Action>) {
+  /// Row S7: after a loss, the member leaves, retires, or waits for its rebuild. `limit` is the
+  /// restart limit in force where the loss was counted, and `None` where it is not counted: the
+  /// member retires where its consecutive losses reach that limit (P3), and a limit changed since
+  /// the count moves nothing (row S15). Outside `Running`, in a stop or in a team that is dead, it
+  /// leaves, and nothing is armed.
+  fn after_loss(&mut self, now: Moment, at: usize, limit: Option<u32>, actions: &mut Vec<Action>) {
     if self.phase != Phase::Running {
       self.members[at].state = MemberState::Exited;
       return;
@@ -664,7 +667,7 @@ impl Supervisor {
     let total = self.members[at].losses.total();
     if !self.builds {
       self.retire(at, RetirementCause::Poisoned, actions);
-    } else if counted && total >= self.numbers.restart_limit {
+    } else if limit.is_some_and(|limit| total >= limit) {
       self.retire(at, RetirementCause::RestartLimit, actions);
     } else {
       self.members[at].state = MemberState::Backoff;
@@ -965,9 +968,18 @@ impl Supervisor {
     let proof = if working {
       // The call's silence decides, and is the silence its stall reports, whatever the proof's
       // last period read; where that read the member woken and not run, the stall is starved
-      // (D.108).
+      // (D.108). Where it stood through that period is read from the measures that span it: woken
+      // and not run, or inside one poll, held from a sample a whole period back to this one. A
+      // mark that two samples nearer than a period read held for less, and the period reads
+      // `Parked`, as mixed marks do (D.101); rows S10 and S12 read `Running` as `Parked`.
       call.filter(|&silence| silence >= limit).map(|silence| {
-        let standing = before.map_or(Standing::Running, |before| Standing::between(before, run));
+        let between = before.map_or(Standing::Running, |before| Standing::between(before, run));
+        let standing = match between {
+          Standing::Woken if a_period(watching.woken, !woken_anew) => Standing::Woken,
+          Standing::InPoll if a_period(watching.in_poll, !in_poll_anew) => Standing::InPoll,
+          Standing::Woken | Standing::InPoll | Standing::Parked => Standing::Parked,
+          Standing::Running => Standing::Running,
+        };
         (standing, silence)
       })
     } else if let Some(silence) =
@@ -1065,7 +1077,11 @@ impl Supervisor {
     if self.kind == MemberKind::Task {
       actions.push(Action::Cancel(member));
     }
-    let counted = !launching && self.count_fenced(at, None);
+    let counted = if launching {
+      None
+    } else {
+      self.count_fenced(at, None)
+    };
     if !launching {
       let loss = Loss::new(
         self.label.clone(),
@@ -1148,7 +1164,7 @@ impl Supervisor {
         self.members[at].judged = Some(Judged {
           stage,
           untold: Some(loss),
-          counted: false,
+          counted: None,
           limit: proof.limit,
           at: now,
           stall: stall.clone(),
@@ -1161,14 +1177,15 @@ impl Supervisor {
 
   /// Rows S10, B2 and B3: a fence that tells its member's loss counts it in that step, on `stage`:
   /// in `Running` alone, and not where that generation's loss was forgiven, which spends the mark
-  /// (D.102). It answers whether it counted.
-  fn count_fenced(&mut self, at: usize, stage: Option<Stage>) -> bool {
+  /// (D.102). Where it counts, it answers the restart limit then in force, which row S7 judges the
+  /// member by at the generation's end (P3; row S15); `None` where it counts nothing.
+  fn count_fenced(&mut self, at: usize, stage: Option<Stage>) -> Option<u32> {
     let generation = self.members[at].generation;
     let counted = self.phase == Phase::Running && !self.members[at].losses.is_forgiven(generation);
     if counted {
       self.members[at].losses.add(stage);
     }
-    counted
+    counted.then_some(self.numbers.restart_limit)
   }
 
   /// The end of a generation that a fence took out: rows S11, S13 and S13b, which an end fact of
@@ -1184,11 +1201,12 @@ impl Supervisor {
   /// is counted first, on the stage the fence kept, unless the fact explains another loss (rule
   /// r3), or the loss was forgiven.
   ///
-  /// Row S5a follows the count, where the fact explains a loss; row S7 is last, and reads whether
-  /// this generation's loss is still counted. A fenced build that answered `Never`, or panicked,
-  /// retires as an unfenced one does (rows S3 and S4), in every phase but the launch, which row L3
-  /// takes; its reclaim and its loss were the fence's, and are not answered again. Such an end of a
-  /// generation fenced in service is no build's outcome, and goes on to row S7.
+  /// Row S5a follows the count, where the fact explains a loss. Row S7 is last: it reads whether
+  /// this generation's loss is still counted, by the restart limit in force where it was counted
+  /// (P3; row S15). A fenced build that answered `Never`, or panicked, retires as an unfenced one
+  /// does (rows S3 and S4), in every phase but the launch, which row L3 takes; its reclaim and its
+  /// loss were the fence's, and are not answered again. Such an end of a generation fenced in
+  /// service is no build's outcome, and goes on to row S7.
   fn fenced_end(&mut self, now: Moment, at: usize, fact: EndFact, actions: &mut Vec<Action>) {
     let EndFact {
       end,
@@ -1208,7 +1226,7 @@ impl Supervisor {
     let generation = self.members[at].generation;
     self.members[at].done = true;
     let running = self.phase == Phase::Running;
-    let counted = match untold {
+    let limit = match untold {
       Some(loss) => {
         let forgiven = self.members[at].losses.is_forgiven(generation);
         let counts = running && explains.is_none() && !forgiven;
@@ -1220,19 +1238,19 @@ impl Supervisor {
         }
         let count = self.members[at].losses.total();
         actions.push(Action::Tell(Event::Lost(LossReport::new(loss, count, now))));
-        counts
+        counts.then_some(self.numbers.restart_limit)
       }
       None => {
         // Rule r3 takes the fence's count out before row S5a explains the loss the fact names.
         // Each takes one loss out through rule r4's one door, so the two commute.
-        let excepted = running && explains.is_some() && fenced;
+        let excepted = running && explains.is_some() && fenced.is_some();
         if excepted {
           self.members[at].losses.explain(generation);
         }
         if let Some(lost) = explains {
           self.explain(lost);
         }
-        fenced && !excepted
+        fenced.filter(|_| !excepted)
       }
     };
     let build = build && self.phase != Phase::Launching;
@@ -1244,7 +1262,7 @@ impl Supervisor {
         self.poison(actions);
       }
       End::Late | End::Never | End::Panicked | End::Other => {
-        self.after_loss(now, at, counted, actions);
+        self.after_loss(now, at, limit, actions);
       }
     }
   }
@@ -1897,8 +1915,10 @@ struct Judged {
   /// fence told none (row S12). `None` where the fence told its loss itself (rows S10, B2 and
   /// B3), and at the launch, where no loss is told.
   untold: Option<Loss>,
-  /// Whether the fence counted its loss, and that count stands still.
-  counted: bool,
+  /// Where the fence counted its loss, and that count stands still: the restart limit in force at
+  /// that count, which row S7 judges the member by at the generation's end (P3; row S15). `None`
+  /// where the fence counted nothing, or that count left again.
+  counted: Option<u32>,
   /// The limit the member was fenced at: row S11's second line.
   limit: Duration,
   /// When it was fenced.
