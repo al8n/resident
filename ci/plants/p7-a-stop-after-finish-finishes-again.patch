@@ -1,8 +1,8 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 67dfdd1..fe1e0e5 100644
+index 924933b..a9bff4b 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -299,6 +299,9 @@ impl Supervisor {
+@@ -314,6 +314,9 @@ impl Supervisor {
    pub(crate) fn handle(&mut self, now: Moment, input: Input) -> Vec<Action> {
      let mut actions = Vec::new();
      if self.phase == Phase::Stopped {
@@ -11,4 +11,4 @@ index 67dfdd1..fe1e0e5 100644
 +      }
        return actions;
      }
-     // A proof lives to the next input: where that is its `Fenced`, its row acts.
+     // A proof lives to the next input: where that is its `Fenced`, the fence takes effect.

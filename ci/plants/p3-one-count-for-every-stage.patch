@@ -1,10 +1,10 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 04776ec..8135968 100644
+index 924933b..cebc628 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -1157,7 +1157,7 @@ impl ConsecutiveLosses {
-   /// Rule r1: `stage` returned `Ok` in `generation`. That stage's count is 0, and is from that
-   /// generation; the count of the losses in no stage is 0 too.
+@@ -2121,7 +2121,7 @@ impl ConsecutiveLosses {
+   /// `stage` returned `Ok` in `generation`. That stage's count is 0, and is from that generation;
+   /// the count of the losses in no stage is 0 too.
    pub(crate) fn clear(&mut self, stage: Stage, generation: Generation) {
 -    self.stages[stage.slot()] = 0;
 +    self.stages = [0; 3];

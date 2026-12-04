@@ -1,10 +1,10 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 4c004ff..3e2e584 100644
+index 924933b..483caf5 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -2066,8 +2066,8 @@ fn displaced(loss: &Loss) -> Unanswered<Infallible> {
- /// moment that the clock cannot read: by the team's clock the limit it would end never comes
- /// (D.114).
+@@ -2078,8 +2078,8 @@ fn displaced(loss: &Loss) -> Unanswered<Infallible> {
+ /// than a `u64` holds, or where the sum passes the clock's last moment. No timer is armed for a
+ /// moment that the clock cannot read: by the team's clock the limit it would end never comes.
  fn later(now: Moment, by: Duration) -> Option<Moment> {
 -  let nanos = u64::try_from(by.as_nanos()).ok()?;
 -  now.as_nanos().checked_add(nanos).map(Moment::from_nanos)
