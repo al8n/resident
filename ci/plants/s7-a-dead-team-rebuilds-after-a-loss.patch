@@ -1,10 +1,10 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 3cf4bf9..fd6a1cf 100644
+index 4c004ff..6e8ddb5 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -660,7 +660,7 @@ impl Supervisor {
-   /// the count moves nothing (row S15). Outside `Running`, in a stop or in a team that is dead, it
-   /// leaves, and nothing is armed.
+@@ -662,7 +662,7 @@ impl Supervisor {
+   /// D.111), and a limit changed since the count moves nothing (row S15). Outside `Running`, in a
+   /// stop or in a team that is dead, it leaves, and nothing is armed.
    fn after_loss(&mut self, now: Moment, at: usize, limit: Option<u32>, actions: &mut Vec<Action>) {
 -    if self.phase != Phase::Running {
 +    if matches!(self.phase, Phase::Graceful | Phase::Aborting) {

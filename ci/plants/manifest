@@ -99,6 +99,12 @@ t2-the-last-flush-waits-for-a-cancelled-task.patch supervisor::tests::t3_the_las
 s11-a-cancelled-task-waits-for-a-sample-that-names-it.patch supervisor::tests::s11_a_cancelled_task_is_judged_at_a_sample_that_names_nobody
 s7-a-fenced-loss-reads-the-live-restart-limit.patch supervisor::tests::s7_a_fenced_loss_retires_by_the_limit_in_force_at_its_count
 s9c-a-proof-reads-its-last-two-samples.patch supervisor::tests::s9c_a_proof_reads_where_the_member_stood_through_a_whole_period
+s7-a-fenced-end-retires-by-the-count-at-its-fence.patch supervisor::tests::s7_a_fenced_end_reads_the_count_as_it_then_stands
+s9b-a-sample-credits-a-period-however-near-the-one-before.patch supervisor::tests::s9b_a_sample_credits_no_more_than_the_time_since_the_sample_before
+s9e-a-waits-standing-asks-a-whole-sample-period.patch supervisor::tests::s9e_and_s9f_tell_the_standing_that_the_limit_proved
+a-deadline-saturates-at-the-clocks-last-moment.patch supervisor::tests::a_deadline_past_the_clocks_last_moment_is_no_moment
+a-deadline-saturates-at-the-clocks-last-moment.patch supervisor::tests::b1_a_build_limit_past_the_clocks_last_moment_is_not_armed
+a-deadline-saturates-at-the-clocks-last-moment.patch supervisor::tests::no_timer_is_armed_for_a_moment_the_clock_cannot_read
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom
