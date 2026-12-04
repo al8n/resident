@@ -1,0 +1,13 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index e0f2566..fa11e6a 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -442,7 +442,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+   /// the width, where another generation stands at its place, where its generation is below that
+   /// place's floor, or where the place's generations are spent.
+   pub(crate) fn enlisted(&mut self, member: Member) {
+-    if self.swept.is_some() || !self.has_place(member.index()) {
++    if self.swept.is_some() {
+       return;
+     }
+     let place = self.roster.entry(member.index()).or_default();

@@ -1,0 +1,22 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index cb2081a..5880ed4 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -896,16 +896,8 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+           displaced += 1;
+         }
+         Kind::Ended { .. } | Kind::Tombstone { .. } => {
+-          if hold == Some(Hold::State(id)) {
+-            // The state was out in the member's hands, and went with it.
++          if hold == Some(Hold::State(id)) || record.member == Some(member) {
+             self.stop_waiting(id, &mut deferred);
+-          } else if record.member == Some(member) {
+-            match self.mobility {
+-              // The state rests with the member, and went with it.
+-              MobilityKind::Pinned => self.stop_waiting(id, &mut deferred),
+-              // The state still rests in the stream's cells.
+-              MobilityKind::Movable => self.wait_for_anyone(id),
+-            }
+           }
+         }
+       }

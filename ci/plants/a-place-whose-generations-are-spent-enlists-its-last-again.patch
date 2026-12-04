@@ -1,0 +1,16 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index e0f2566..22678aa 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -801,10 +801,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+         place.standing = None;
+         place.passed_over = false;
+       }
+-      match member.generation().get().checked_add(1) {
+-        Some(next) => place.floor = place.floor.max(next),
+-        None => place.spent = true,
+-      }
++      place.floor = place.floor.max(member.generation().get().saturating_add(1));
+     }
+     if !stood {
+       return (Reassignment::new(member, 0, 0), deferred);

@@ -1,0 +1,13 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index bb534dd..1253101 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -840,7 +840,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+       place.passed_over = true;
+     }
+     let mut handed_off = 0;
+-    if self.mobility == MobilityKind::Movable {
++    {
+       let held = hold.map(Hold::stream);
+       for (&id, record) in &mut self.entries {
+         if record.member != Some(member) || held == Some(id) {

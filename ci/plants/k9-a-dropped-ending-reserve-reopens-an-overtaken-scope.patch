@@ -1,0 +1,13 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 5f79389..0639224 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -572,7 +572,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+         .lines
+         .find(*hash, |line| line.order.contains(&id))
+         .is_some_and(|line| {
+-          line.order.back() == Some(&id) && line.epoch.is_some_and(|now| *epoch == Some(now))
++          line.order.back() == Some(&id)
+         });
+       let then = if reopens { None } else { Some(Seal::Closing) };
+       publish_seal(seal, queue, then);

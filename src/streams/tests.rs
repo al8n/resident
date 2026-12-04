@@ -1,0 +1,2918 @@
+use core::{
+  cell::{Cell, RefCell},
+  fmt,
+  hash::Hasher,
+};
+use std::{collections::BTreeSet, rc::Rc};
+
+use proptest::prelude::*;
+use smol_bytes::Utf8Bytes;
+
+use super::{
+  Dropper::{Anyone, Nobody},
+  *,
+};
+use crate::{
+  Displacement::{Capped, Ended, Lost, Quarantined, Released, Superseded, Unopened, Withdrawn},
+  Loss, LossKind, Stopping,
+};
+
+const K: u64 = 1;
+const Q: u64 = 2;
+const R: u64 = 3;
+const U: u64 = 4;
+const V: u64 = 5;
+
+const B1: u64 = 1;
+const B2: u64 = 2;
+const B3: u64 = 3;
+
+const S0: StreamId = StreamId(0);
+const S1: StreamId = StreamId(1);
+const S2: StreamId = StreamId(2);
+const S3: StreamId = StreamId(3);
+const S4: StreamId = StreamId(4);
+
+const M0: Member = member(0, 0);
+const M1: Member = member(1, 0);
+
+const fn member(index: u32, generation: u64) -> Member {
+  Member::new(MemberIndex::new(index), Generation::new(generation))
+}
+
+fn width(members: usize) -> NonZeroUsize {
+  NonZeroUsize::new(members).expect("a team has a member")
+}
+
+/// One loss of member 0's state.
+fn loss() -> Loss {
+  Loss::new(
+    Utf8Bytes::from("decode"),
+    M0,
+    LossKind::Panicked,
+    1,
+    Utf8Bytes::from("oops"),
+  )
+}
+
+/// One door of the port, as a probe's log names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Call {
+  Admit,
+  Seal(Option<Seal>),
+  IsDrained,
+  HasStarted,
+  Close,
+  SetMember(Option<Member>),
+  HandOff(Member),
+  IsReady,
+}
+
+/// What a probe holds: one stream's cells, as plain cells.
+#[derive(Debug)]
+struct Plain {
+  /// What the opening told the opener.
+  opening: Opening,
+  /// What is pending: the reserves admitted, less what the test lowered.
+  pending: Cell<usize>,
+  /// Whether an item was committed.
+  started: Cell<bool>,
+  /// Whether it reads ready.
+  ready: Cell<bool>,
+  /// Whether its state is out with its member.
+  out: Cell<bool>,
+  /// The seal it was last told.
+  seal: Cell<Option<Seal>>,
+  /// The member it was last told; its opening's, at first.
+  member: Cell<Option<Member>>,
+  /// Whether it was closed.
+  closed: Cell<bool>,
+  /// The port's calls, in order, since the test last read them.
+  log: RefCell<Vec<Call>>,
+}
+
+/// The tests' `Cells`: one stream's plain cells, shared by the table and by the test, which plays
+/// the driver's half with no lock. Two probes are equal where they were opened under one id.
+#[derive(Clone)]
+struct Probe(Rc<Plain>);
+
+impl Probe {
+  /// The cells of the stream that `opening` opens: nothing pending, and its opening's member.
+  fn new(opening: Opening) -> Self {
+    Self(Rc::new(Plain {
+      opening,
+      pending: Cell::new(0),
+      started: Cell::new(false),
+      ready: Cell::new(false),
+      out: Cell::new(false),
+      seal: Cell::new(None),
+      member: Cell::new(opening.member),
+      closed: Cell::new(false),
+      log: RefCell::new(Vec::new()),
+    }))
+  }
+
+  /// A probe equal to the one opened as `id`: what a law writes for that stream's queue.
+  fn of(id: StreamId) -> Self {
+    Self::new(Opening {
+      id,
+      waits: false,
+      member: None,
+    })
+  }
+
+  /// What its opening told the opener.
+  fn opening(&self) -> Opening {
+    self.0.opening
+  }
+
+  /// What is pending.
+  fn pending(&self) -> usize {
+    self.0.pending.get()
+  }
+
+  /// The seal its cells were last told.
+  fn told_seal(&self) -> Option<Seal> {
+    self.0.seal.get()
+  }
+
+  /// The member its cells were last told.
+  fn told_member(&self) -> Option<Member> {
+    self.0.member.get()
+  }
+
+  /// Whether its cells were closed.
+  fn is_closed(&self) -> bool {
+    self.0.closed.get()
+  }
+
+  /// The port's calls since the last reading, in order.
+  fn calls(&self) -> Vec<Call> {
+    self.0.log.take()
+  }
+
+  /// The driver lowers its count, with no lock: a reserve was dropped, or an item settled.
+  fn lower(&self) {
+    self.0.pending.set(self.0.pending.get() - 1);
+  }
+
+  /// An item of the stream is committed.
+  fn commit(&self) {
+    self.0.started.set(true);
+  }
+
+  /// The stream reads ready, or idle.
+  fn set_ready(&self, ready: bool) {
+    self.0.ready.set(ready);
+  }
+
+  /// Its state is out with its member, or at rest.
+  fn set_out(&self, out: bool) {
+    self.0.out.set(out);
+  }
+
+  fn record(&self, call: Call) {
+    self.0.log.borrow_mut().push(call);
+  }
+}
+
+impl Cells for Probe {
+  fn admit(&self, _: &Locked) {
+    self.record(Call::Admit);
+    self.0.pending.set(self.0.pending.get() + 1);
+  }
+
+  fn seal(&self, _: &Locked, seal: Option<Seal>) {
+    self.record(Call::Seal(seal));
+    self.0.seal.set(seal);
+  }
+
+  fn is_drained(&self, _: &Locked) -> bool {
+    self.record(Call::IsDrained);
+    self.0.pending.get() == 0
+  }
+
+  fn has_started(&self, _: &Locked) -> bool {
+    self.record(Call::HasStarted);
+    self.0.started.get()
+  }
+
+  fn close(&self, _: &Locked) {
+    self.record(Call::Close);
+    self.0.closed.set(true);
+  }
+
+  fn set_member(&self, _: &Locked, member: Option<Member>) {
+    self.record(Call::SetMember(member));
+    self.0.member.set(member);
+  }
+
+  fn hand_off(&self, _: &Locked, from: Member) -> bool {
+    self.record(Call::HandOff(from));
+    let at_rest = !self.0.out.get();
+    if at_rest {
+      self.0.member.set(None);
+    }
+    at_rest
+  }
+
+  fn is_ready(&self, _: &Locked) -> bool {
+    self.record(Call::IsReady);
+    self.0.ready.get()
+  }
+}
+
+impl PartialEq for Probe {
+  fn eq(&self, other: &Self) -> bool {
+    self.0.opening.id == other.0.opening.id
+  }
+}
+
+impl Eq for Probe {}
+
+impl fmt::Debug for Probe {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "S{}", self.0.opening.id.get())
+  }
+}
+
+/// The tests' driver: a table of `u64` keys and scopes, the probes its opener made, by id, and a
+/// count of the opener's calls. Each door is followed by the table's audit.
+struct Table {
+  streams: Streams<u64, u64, Probe>,
+  probes: BTreeMap<StreamId, Probe>,
+  /// How many times the opener was called.
+  opener: usize,
+  /// Whether the opener answers that a queue cannot be made.
+  unopened: bool,
+}
+
+impl Table {
+  /// A table of two members' places, where `enlisted` stand, whose streams keep their state as
+  /// `mobility` says, with `max_streams` at most.
+  fn with(mobility: MobilityKind, max_streams: Option<NonZeroUsize>, enlisted: &[Member]) -> Self {
+    let mut streams = Streams::new(mobility, width(2), max_streams);
+    for &member in enlisted {
+      streams.enlisted(member);
+    }
+    streams.audit();
+    Self {
+      streams,
+      probes: BTreeMap::new(),
+      opener: 0,
+      unopened: false,
+    }
+  }
+
+  /// The table of most laws: two members, both enlisted; no most of streams; and streams whose
+  /// state rests in their entries.
+  fn new() -> Self {
+    Self::with(MobilityKind::Movable, None, &[M0, M1])
+  }
+
+  /// A lookup of `key` under `scope`, of an item that ends its stream where `ends` says, with
+  /// `placed` as a placer's answer.
+  fn lookup(
+    &mut self,
+    key: u64,
+    scope: Option<u64>,
+    ends: bool,
+    placed: Option<u32>,
+  ) -> (Lookup<Probe>, Deferred<u64, u64, Probe>) {
+    let unopened = self.unopened;
+    let calls = &mut self.opener;
+    let probes = &mut self.probes;
+    let mut open = |opening: Opening| {
+      *calls += 1;
+      if unopened {
+        return None;
+      }
+      let probe = Probe::new(opening);
+      probes.insert(opening.id, probe.clone());
+      Some(probe)
+    };
+    let answer = self.streams.lookup(
+      &key,
+      scope.as_ref(),
+      ends,
+      placed.map(MemberIndex::new),
+      &mut open,
+    );
+    self.streams.audit();
+    answer
+  }
+
+  /// A lookup with no placer's answer, that leaves its driver no action.
+  fn look(&mut self, key: u64, scope: Option<u64>, ends: bool) -> Lookup<Probe> {
+    let (lookup, step) = self.lookup(key, scope, ends, None);
+    quiet(step);
+    lookup
+  }
+
+  /// A lookup of `key`, with no scope, whose placer named the member at `index`, and that leaves
+  /// its driver no action.
+  fn placed(&mut self, key: u64, index: u32) -> Lookup<Probe> {
+    let (lookup, step) = self.lookup(key, None, false, Some(index));
+    quiet(step);
+    lookup
+  }
+
+  /// The driver lowers the stream's count, and tells the table that a reserve of it was dropped.
+  fn dropped(&mut self, id: StreamId, ending: bool) -> Deferred<u64, u64, Probe> {
+    self.probe(id).lower();
+    let step = self.streams.dropped(id, ending);
+    self.streams.audit();
+    step
+  }
+
+  /// The driver lowers the stream's count, and tells the table that an item of it was settled.
+  fn settled(&mut self, id: StreamId, last: bool, by: Option<Member>) -> Deferred<u64, u64, Probe> {
+    self.probe(id).lower();
+    let step = self.streams.settled(id, last, by);
+    self.streams.audit();
+    step
+  }
+
+  /// An item of the stream is settled where the driver tells the table nothing: its count is
+  /// lowered.
+  fn settle(&self, id: StreamId) {
+    self.probe(id).lower();
+  }
+
+  /// An item of the stream is committed.
+  fn commit(&self, id: StreamId) {
+    self.probe(id).commit();
+  }
+
+  fn end(&mut self, key: u64, scope: Option<u64>) -> (bool, Deferred<u64, u64, Probe>) {
+    let answer = self.streams.end(&key, scope.as_ref());
+    self.streams.audit();
+    answer
+  }
+
+  fn interrupt(
+    &mut self,
+    id: StreamId,
+    cause: Displacement,
+    by: Option<Member>,
+  ) -> Deferred<u64, u64, Probe> {
+    let step = self.streams.interrupt(id, cause, by);
+    self.streams.audit();
+    step
+  }
+
+  /// A release of those of `scopes` that the table knows.
+  fn release(&mut self, scopes: &[u64]) -> (usize, Deferred<u64, u64, Probe>) {
+    let covered = self
+      .streams
+      .scopes()
+      .covered(|scope| scopes.contains(scope));
+    let answer = self.streams.release(&covered);
+    self.streams.audit();
+    answer
+  }
+
+  fn assign(&mut self, id: StreamId, member: Member) -> bool {
+    let assigned = self.streams.assign(id, member);
+    self.streams.audit();
+    assigned
+  }
+
+  fn ended(&mut self, id: StreamId, by: Member) -> Deferred<u64, u64, Probe> {
+    let step = self.streams.ended(id, by);
+    self.streams.audit();
+    step
+  }
+
+  fn left(
+    &mut self,
+    member: Member,
+    hold: Option<Hold>,
+    outcome: &Unanswered<Infallible>,
+  ) -> (Reassignment, Deferred<u64, u64, Probe>) {
+    let answer = self.streams.left(member, hold, outcome);
+    self.streams.audit();
+    answer
+  }
+
+  fn passed_over(
+    &mut self,
+    member: Member,
+    hold: Option<Hold>,
+  ) -> (Reassignment, Deferred<u64, u64, Probe>) {
+    let answer = self.streams.passed_over(member, hold);
+    self.streams.audit();
+    answer
+  }
+
+  fn swept(&mut self, outcome: Unanswered<Infallible>) -> Deferred<u64, u64, Probe> {
+    let step = self.streams.swept(outcome);
+    self.streams.audit();
+    step
+  }
+
+  /// The probe that the opener made for `id`.
+  fn probe(&self, id: StreamId) -> &Probe {
+    self
+      .probes
+      .get(&id)
+      .unwrap_or_else(|| panic!("no stream was opened as {id:?}"))
+  }
+}
+
+/// Asserts that a step leaves its driver no action, and lets it go.
+fn quiet<Key, Scope>(step: Deferred<Key, Scope, Probe>) {
+  assert!(step.actions.is_empty(), "{:?}", step.actions);
+}
+
+fn opened(id: StreamId) -> Lookup<Probe> {
+  Lookup::Opened {
+    id,
+    queue: Probe::of(id),
+  }
+}
+
+fn existing(id: StreamId) -> Lookup<Probe> {
+  Lookup::Existing {
+    id,
+    queue: Probe::of(id),
+  }
+}
+
+fn refused(displacement: Displacement) -> Lookup<Probe> {
+  Lookup::Refused(Unanswered::Displaced(displacement))
+}
+
+fn close(id: StreamId, displacement: Displacement, state: Dropper) -> Action<Probe> {
+  closed(id, Unanswered::Displaced(displacement), state)
+}
+
+fn closed(id: StreamId, outcome: Unanswered<Infallible>, state: Dropper) -> Action<Probe> {
+  Action::Close {
+    queue: Probe::of(id),
+    outcome,
+    state,
+  }
+}
+
+fn list(id: StreamId) -> Action<Probe> {
+  Action::List(Probe::of(id))
+}
+
+/// What a lost member's reclaim settles with.
+fn lost() -> Unanswered<Infallible> {
+  Unanswered::Displaced(Lost(loss()))
+}
+
+fn promote(id: StreamId) -> Action<Probe> {
+  Action::Promote(Probe::of(id))
+}
+
+/// A key, or a scope, that counts its drops: a number, and a count that the drop of each clone of
+/// it raises.
+#[derive(Debug, Clone)]
+struct Tracked {
+  number: u64,
+  drops: Rc<Cell<usize>>,
+}
+
+impl PartialEq for Tracked {
+  fn eq(&self, other: &Self) -> bool {
+    self.number == other.number
+  }
+}
+
+impl Eq for Tracked {}
+
+impl PartialOrd for Tracked {
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl Ord for Tracked {
+  fn cmp(&self, other: &Self) -> Ordering {
+    self.number.cmp(&other.number)
+  }
+}
+
+impl Hash for Tracked {
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    self.number.hash(state);
+  }
+}
+
+impl Drop for Tracked {
+  fn drop(&mut self) {
+    self.drops.set(self.drops.get() + 1);
+  }
+}
+
+#[test]
+fn k1_a_key_with_no_line_opens_its_first_stream() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  let opening = table.probe(S0).opening();
+  assert!(!opening.waits);
+  assert_eq!(opening.member, None);
+  assert_eq!(table.probe(S0).calls(), [Call::Admit]);
+  assert_eq!(table.probe(S0).pending(), 1);
+  assert_eq!(table.streams.open_streams(), 1);
+  assert_eq!(table.streams.tracked_keys(), 1);
+  assert_eq!(table.streams.member(S0), None);
+}
+
+#[test]
+fn k8_an_opening_for_an_ending_item_admits_it_and_then_seals_the_stream_last() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, true), opened(S0));
+  assert_eq!(
+    table.probe(S0).calls(),
+    [Call::Admit, Call::Seal(Some(Seal::Last))]
+  );
+  assert_eq!(table.probe(S0).pending(), 1);
+}
+
+#[test]
+fn k2_the_same_scope_joins_the_newest_stream_and_admits_once() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  assert_eq!(table.probe(S0).calls(), [Call::Admit]);
+  assert_eq!(table.look(K, None, false), existing(S0));
+  assert_eq!(table.probe(S0).calls(), [Call::Admit]);
+  assert_eq!(table.look(K, None, true), existing(S0));
+  assert_eq!(
+    table.probe(S0).calls(),
+    [Call::Admit, Call::Seal(Some(Seal::Last))]
+  );
+  assert_eq!(table.probe(S0).pending(), 3);
+  assert_eq!(table.streams.open_streams(), 1);
+}
+
+#[test]
+fn k2_a_stream_that_waits_in_its_line_takes_the_items_of_its_scope() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, true), opened(S0));
+  assert_eq!(table.look(K, None, false), opened(S1));
+  assert_eq!(table.look(K, None, false), existing(S1));
+  assert_eq!(table.probe(S1).pending(), 2);
+  assert_eq!(table.probe(S0).pending(), 1);
+}
+
+#[test]
+fn k5_the_same_scope_behind_a_sealed_stream_opens_the_next_one_which_waits() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, true), opened(S0));
+  assert!(!table.probe(S0).opening().waits);
+  assert_eq!(table.look(K, None, false), opened(S1));
+  assert!(table.probe(S1).opening().waits);
+  assert_eq!(table.streams.open_streams(), 2);
+  assert_eq!(table.streams.tracked_keys(), 1);
+}
+
+#[test]
+fn k1_an_address_with_no_scope_is_the_same_as_the_lines_latest() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  assert_eq!(table.look(K, None, false), existing(S0));
+  assert_eq!(table.probe(S0).pending(), 2);
+}
+
+#[test]
+fn k3_a_scope_after_no_scope_is_later() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  assert_eq!(table.look(K, Some(B1), false), opened(S1));
+  assert!(table.probe(S1).opening().waits);
+  assert_eq!(table.probe(S0).told_seal(), Some(Seal::Closing));
+}
+
+#[test]
+fn k3_a_later_scope_seals_the_newest_stream_and_checks_it() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  table.probe(S0).calls();
+  let (lookup, step) = table.lookup(K, Some(B2), false, None);
+  assert_eq!(lookup, opened(S1));
+  assert!(table.probe(S1).opening().waits);
+  // The latest scope before it is handed back.
+  assert_eq!(step.removed.scopes(), 1);
+  quiet(step);
+  assert_eq!(
+    table.probe(S0).calls(),
+    [Call::Seal(Some(Seal::Closing)), Call::IsDrained]
+  );
+}
+
+#[test]
+fn k3_a_later_scope_leaves_a_sealed_stream_as_it_is() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), true), opened(S0));
+  table.probe(S0).calls();
+  assert_eq!(table.look(K, Some(B2), false), opened(S1));
+  assert!(table.probe(S1).opening().waits);
+  assert!(table.probe(S0).calls().is_empty());
+  assert_eq!(table.probe(S0).told_seal(), Some(Seal::Last));
+}
+
+#[test]
+fn k3_a_later_scope_takes_out_a_tombstone_that_waits_for_nothing() {
+  let mut table = Table::new();
+  table.unopened = true;
+  assert_eq!(table.look(K, Some(B1), false), refused(Unopened));
+  table.unopened = false;
+  assert_eq!(table.streams.tombstones(), 1);
+  assert_eq!(table.look(K, Some(B2), false), opened(S1));
+  assert!(!table.probe(S1).opening().waits);
+  assert_eq!(table.streams.tombstones(), 0);
+}
+
+#[test]
+fn k3_a_later_scope_on_a_line_with_no_entry_opens_its_first_stream() {
+  let mut table = Table::new();
+  table.unopened = true;
+  assert_eq!(table.look(K, Some(B1), true), refused(Unopened));
+  table.unopened = false;
+  assert_eq!(table.streams.tombstones(), 0);
+  // The line is kept: it has seen a scope.
+  assert_eq!(table.streams.tracked_keys(), 1);
+  assert_eq!(table.look(K, Some(B2), false), opened(S1));
+  assert!(!table.probe(S1).opening().waits);
+}
+
+#[test]
+fn k1_the_same_scope_on_a_line_with_no_entry_opens_its_first_stream() {
+  let mut table = Table::new();
+  table.unopened = true;
+  assert_eq!(table.look(K, Some(B1), true), refused(Unopened));
+  table.unopened = false;
+  assert_eq!(table.look(K, Some(B1), false), opened(S1));
+  assert!(!table.probe(S1).opening().waits);
+}
+
+#[test]
+fn k1_an_ending_item_with_no_scope_refused_at_its_opening_leaves_no_line() {
+  let mut table = Table::new();
+  table.unopened = true;
+  assert_eq!(table.look(K, None, true), refused(Unopened));
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn k4_an_earlier_scope_is_refused_as_superseded() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B2), false), opened(S0));
+  table.probe(S0).calls();
+  assert_eq!(table.look(K, Some(B1), false), refused(Superseded));
+  assert!(table.probe(S0).calls().is_empty());
+  assert_eq!(table.probe(S0).pending(), 1);
+  assert_eq!(table.streams.open_streams(), 1);
+}
+
+#[test]
+fn k8_a_placers_answer_is_taken_for_a_member_that_stands() {
+  let mut table = Table::new();
+  assert_eq!(table.placed(K, 0), opened(S0));
+  assert_eq!(table.probe(S0).opening().member, Some(M0));
+  assert_eq!(table.probe(S0).told_member(), Some(M0));
+  assert_eq!(table.streams.member(S0), Some(M0));
+  assert_eq!(table.placed(Q, 1), opened(S1));
+  assert_eq!(table.probe(S1).opening().member, Some(M1));
+}
+
+#[test]
+fn k8_a_placers_answer_where_nobody_stands_is_no_answer() {
+  let mut table = Table::with(MobilityKind::Movable, None, &[M0]);
+  assert_eq!(table.placed(K, 1), opened(S0));
+  assert_eq!(table.probe(S0).opening().member, None);
+  assert_eq!(table.streams.member(S0), None);
+  // An index past the width.
+  assert_eq!(table.placed(Q, 2), opened(S1));
+  assert_eq!(table.probe(S1).opening().member, None);
+}
+
+#[test]
+fn k8_max_streams_lowered_beneath_the_streams_open_closes_none_and_refuses_the_next() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  assert_eq!(table.look(Q, None, false), opened(S1));
+  table.streams.set_max_streams(NonZeroUsize::new(1));
+  assert_eq!(table.streams.open_streams(), 2);
+  assert_eq!(table.look(R, None, false), refused(Capped));
+  assert_eq!(table.opener, 2);
+  assert_eq!(table.streams.open_streams(), 2);
+  assert_eq!(table.streams.tombstones(), 1);
+}
+
+#[test]
+fn enlisted_drops_a_generation_where_another_stands_and_a_place_past_the_width() {
+  let mut table = Table::with(MobilityKind::Movable, None, &[]);
+  table.streams.enlisted(member(0, 1));
+  table.streams.enlisted(member(0, 2));
+  table.streams.enlisted(member(2, 0));
+  table.streams.audit();
+  assert_eq!(table.placed(K, 0), opened(S0));
+  assert_eq!(table.probe(S0).opening().member, Some(member(0, 1)));
+  assert_eq!(table.placed(Q, 2), opened(S1));
+  assert_eq!(table.probe(S1).opening().member, None);
+}
+
+#[test]
+fn p17_a_stream_whose_queue_cannot_be_made_is_refused_until_its_own_end() {
+  let mut table = Table::new();
+  table.unopened = true;
+  assert_eq!(table.look(K, None, false), refused(Unopened));
+  table.unopened = false;
+  assert_eq!(table.streams.tombstones(), 1);
+  assert_eq!(table.streams.open_streams(), 0);
+  assert_eq!(table.look(K, None, false), refused(Unopened));
+  assert_eq!(table.opener, 1);
+  assert_eq!(table.look(K, None, true), refused(Unopened));
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.look(K, None, false), opened(S1));
+}
+
+#[test]
+fn p23_an_earlier_scopes_late_item_is_superseded() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  assert_eq!(table.look(K, Some(B2), false), opened(S1));
+  assert_eq!(table.look(K, Some(B1), false), refused(Superseded));
+  assert_eq!(table.probe(S0).pending(), 1);
+  assert_eq!(table.probe(S1).pending(), 1);
+}
+
+#[test]
+fn k9_and_k11_change_nothing_for_an_id_the_table_does_not_hold() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  let step = table.streams.dropped(S1, true);
+  assert!(step.removed.is_empty());
+  quiet(step);
+  let step = table.streams.settled(S1, true, Some(M0));
+  assert!(step.removed.is_empty());
+  quiet(step);
+  table.streams.audit();
+  assert_eq!(table.streams.open_streams(), 1);
+  assert_eq!(table.probe(S0).calls(), [Call::Admit]);
+}
+
+#[test]
+fn k9_and_k11_change_nothing_for_an_entry_that_is_no_stream() {
+  let mut table = Table::new();
+  table.unopened = true;
+  assert_eq!(table.look(K, None, false), refused(Unopened));
+  let step = table.streams.dropped(S0, true);
+  assert!(step.removed.is_empty());
+  quiet(step);
+  let step = table.streams.settled(S0, true, Some(M0));
+  assert!(step.removed.is_empty());
+  quiet(step);
+  table.streams.audit();
+  assert_eq!(table.streams.tombstones(), 1);
+  assert_eq!(table.streams.tracked_keys(), 1);
+}
+
+#[test]
+fn k9_a_dropped_reserve_that_would_not_have_ended_its_stream_moves_no_seal() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert_eq!(table.look(K, None, true), existing(S0));
+  quiet(table.dropped(S0, false));
+  assert_eq!(table.probe(S0).told_seal(), Some(Seal::Last));
+  assert_eq!(table.look(K, None, false), opened(S1));
+}
+
+#[test]
+fn k12_end_answers_false_where_its_key_has_no_line() {
+  let mut table = Table::new();
+  let (found, step) = table.end(K, None);
+  assert!(!found);
+  assert!(step.removed.is_empty());
+  quiet(step);
+}
+
+#[test]
+fn k12_end_seals_the_newest_stream_closing_and_checks_it() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  let (found, step) = table.end(K, None);
+  assert!(found);
+  quiet(step);
+  assert_eq!(table.probe(S0).told_seal(), Some(Seal::Closing));
+  // It ends once nothing of it is pending: it never started, so it leaves at once.
+  assert_eq!(table.dropped(S0, false).actions, [close(S0, Ended, Nobody)]);
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn k12_end_answers_false_for_a_sealed_stream_and_for_an_ended_entry() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, true), opened(S0));
+  let (found, step) = table.end(K, None);
+  assert!(!found);
+  quiet(step);
+  assert_eq!(table.probe(S0).told_seal(), Some(Seal::Last));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(
+    table.settled(S0, true, None).actions,
+    [close(S0, Ended, Anyone)]
+  );
+  let (found, step) = table.end(K, None);
+  assert!(!found);
+  quiet(step);
+}
+
+#[test]
+fn k12_end_reads_the_newest_entrys_own_scope() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  let (found, step) = table.end(K, Some(B2));
+  assert!(!found);
+  quiet(step);
+  assert_eq!(table.probe(S0).told_seal(), None);
+  let (found, step) = table.end(K, Some(B1));
+  assert!(found);
+  quiet(step);
+  assert_eq!(table.probe(S0).told_seal(), Some(Seal::Closing));
+}
+
+#[test]
+fn k12_end_takes_out_a_tombstone() {
+  let mut table = Table::new();
+  table.unopened = true;
+  assert_eq!(table.look(K, Some(B1), false), refused(Unopened));
+  let (found, step) = table.end(K, Some(B1));
+  assert!(found);
+  quiet(step);
+  assert_eq!(table.streams.tombstones(), 0);
+  // The line still remembers its scope.
+  assert_eq!(table.streams.tracked_keys(), 1);
+}
+
+#[test]
+fn k12_end_seals_a_stream_that_waits_in_its_line() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, true), opened(S0));
+  assert_eq!(table.look(K, None, false), opened(S1));
+  let (found, step) = table.end(K, None);
+  assert!(found);
+  quiet(step);
+  assert_eq!(table.probe(S1).told_seal(), Some(Seal::Closing));
+  assert_eq!(table.probe(S0).told_seal(), Some(Seal::Last));
+}
+
+#[test]
+fn k14_nobody_drops_the_state_of_a_stream_that_no_member_has_had() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, true), opened(S0));
+  table.commit(S0);
+  assert_eq!(
+    table.settled(S0, true, None).actions,
+    [close(S0, Ended, Nobody)]
+  );
+  assert!(table.probe(S0).is_closed());
+  assert_eq!(table.streams.open_streams(), 0);
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn k14_nobody_drops_the_state_of_a_stream_that_never_started() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  assert!(table.assign(S0, M0));
+  let (found, step) = table.end(K, None);
+  assert!(found);
+  quiet(step);
+  assert_eq!(table.dropped(S0, false).actions, [close(S0, Ended, Nobody)]);
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn k14_a_stream_that_waits_in_its_line_and_ends_leaves_from_the_middle() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, true), opened(S0));
+  let (lookup, step) = table.lookup(K, None, false, Some(0));
+  quiet(step);
+  assert_eq!(lookup, opened(S1));
+  assert!(table.probe(S1).opening().waits);
+  assert_eq!(table.probe(S1).opening().member, Some(M0));
+  table.commit(S1);
+  // It waits, and so was never open: nobody drops a state of it, and nothing is promoted.
+  assert_eq!(
+    table.settled(S1, true, Some(M0)).actions,
+    [close(S1, Ended, Nobody)]
+  );
+  assert_eq!(table.streams.open_streams(), 1);
+  assert_eq!(table.streams.tracked_keys(), 1);
+}
+
+#[test]
+fn k14_a_pinned_streams_own_member_drops_its_state() {
+  let mut table = Table::with(MobilityKind::Pinned, None, &[M0, M1]);
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  table.settle(S0);
+  let (found, step) = table.end(K, None);
+  assert!(found);
+  assert_eq!(step.actions, [close(S0, Ended, Dropper::Member(M0))]);
+  assert_eq!(table.probe(S0).told_member(), Some(M0));
+  assert_eq!(table.streams.member(S0), Some(M0));
+  assert_eq!(table.look(K, None, false), opened(S1));
+  assert!(table.probe(S1).opening().waits);
+  quiet(table.ended(S0, M1));
+  assert_eq!(table.ended(S0, M0).actions, [promote(S1)]);
+}
+
+#[test]
+fn k3_a_later_scope_ends_a_stream_that_holds_nothing() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  table.settle(S0);
+  let (lookup, step) = table.lookup(K, Some(B2), false, None);
+  assert_eq!(lookup, opened(S1));
+  assert_eq!(step.actions, [close(S0, Ended, Anyone)]);
+  assert!(table.probe(S1).opening().waits);
+  assert_eq!(table.ended(S0, M1).actions, [promote(S1)]);
+}
+
+#[test]
+fn k3_a_later_scope_leaves_an_ended_entry_as_it_is() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  table.settle(S0);
+  let (found, step) = table.end(K, Some(B1));
+  assert!(found);
+  assert_eq!(step.actions, [close(S0, Ended, Anyone)]);
+  table.probe(S0).calls();
+  assert_eq!(table.look(K, Some(B2), false), opened(S1));
+  assert!(table.probe(S1).opening().waits);
+  assert!(table.probe(S0).calls().is_empty());
+  assert_eq!(table.ended(S0, M0).actions, [promote(S1)]);
+}
+
+#[test]
+fn assign_refuses_an_entry_that_is_no_stream() {
+  let mut table = Table::new();
+  table.unopened = true;
+  assert_eq!(table.look(K, None, false), refused(Unopened));
+  assert!(!table.assign(S0, M0));
+  assert_eq!(table.streams.member(S0), None);
+}
+
+#[test]
+fn assign_refuses_a_stream_that_waits_in_its_line() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, true), opened(S0));
+  assert_eq!(table.look(K, None, false), opened(S1));
+  assert!(!table.assign(S1, M0));
+  assert_eq!(table.streams.member(S1), None);
+  assert_eq!(table.probe(S1).calls(), [Call::Admit]);
+}
+
+#[test]
+fn assign_refuses_a_stream_that_has_a_member() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.probe(S0).told_member(), Some(M0));
+  assert!(!table.assign(S0, M1));
+  assert_eq!(table.streams.member(S0), Some(M0));
+  assert_eq!(table.probe(S0).told_member(), Some(M0));
+}
+
+#[test]
+fn assign_refuses_a_generation_that_does_not_stand() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  assert!(!table.assign(S0, member(0, 1)));
+  assert!(!table.assign(S0, member(2, 0)));
+  assert_eq!(table.streams.member(S0), None);
+  assert!(table.assign(S0, M1));
+}
+
+#[test]
+fn ended_changes_nothing_for_another_member_or_for_a_stream() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(
+    table.settled(S0, true, Some(M0)).actions,
+    [close(S0, Ended, Dropper::Member(M0))]
+  );
+  let step = table.ended(S0, M1);
+  assert!(step.removed.is_empty());
+  quiet(step);
+  assert_eq!(table.look(Q, None, false), opened(S1));
+  let step = table.ended(S1, M0);
+  assert!(step.removed.is_empty());
+  quiet(step);
+  assert_eq!(table.streams.tracked_keys(), 2);
+  let step = table.ended(S0, M0);
+  assert_eq!(step.removed.queues(), 1);
+  quiet(step);
+  assert_eq!(table.streams.tracked_keys(), 1);
+}
+
+#[test]
+fn p8_a_keys_next_stream_waits_for_the_earlier_ones_end() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  assert!(!table.probe(S0).opening().waits);
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, None, true), existing(S0));
+  assert_eq!(table.probe(S0).told_seal(), Some(Seal::Last));
+  assert_eq!(table.look(K, None, false), opened(S1));
+  assert!(table.probe(S1).opening().waits);
+  table.settle(S0);
+  assert_eq!(
+    table.settled(S0, true, Some(M0)).actions,
+    [close(S0, Ended, Dropper::Member(M0))]
+  );
+  assert_eq!(table.ended(S0, M0).actions, [promote(S1)]);
+}
+
+#[test]
+fn p8_an_item_sent_after_its_streams_last_is_never_worked() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  assert_eq!(table.look(K, None, false), existing(S0));
+  assert_eq!(table.look(K, None, true), existing(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  table.settle(S0);
+  assert_eq!(
+    table.settled(S0, true, Some(M0)).actions,
+    [close(S0, Ended, Dropper::Member(M0))]
+  );
+  assert_eq!(table.probe(S0).pending(), 1);
+}
+
+#[test]
+fn p14_a_stream_that_never_started_leaves_nothing_behind() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  let step = table.dropped(S0, false);
+  assert_eq!(step.actions, [close(S0, Ended, Nobody)]);
+  assert_eq!(step.removed.keys(), 1);
+  assert_eq!(table.streams.open_streams(), 0);
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn p15_a_dropped_ending_reserve_behind_a_later_stream_closes_its_own() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, None, true), existing(S0));
+  assert_eq!(table.look(K, None, false), opened(S1));
+  assert!(table.probe(S1).opening().waits);
+  quiet(table.dropped(S0, true));
+  assert_eq!(table.probe(S0).told_seal(), Some(Seal::Closing));
+  assert_eq!(
+    table.settled(S0, false, Some(M0)).actions,
+    [close(S0, Ended, Dropper::Member(M0))]
+  );
+  assert_eq!(table.ended(S0, M0).actions, [promote(S1)]);
+}
+
+#[test]
+fn p15_a_dropped_ending_reserve_of_the_newest_stream_withdraws_its_seal() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert_eq!(table.look(K, None, true), existing(S0));
+  table.probe(S0).calls();
+  quiet(table.dropped(S0, true));
+  assert!(table.probe(S0).calls().contains(&Call::Seal(None)));
+  assert_eq!(table.probe(S0).told_seal(), None);
+  assert_eq!(table.look(K, None, true), existing(S0));
+}
+
+#[test]
+fn p15_a_seal_ends_a_stream_that_holds_nothing() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  table.settle(S0);
+  assert_eq!(table.probe(S0).pending(), 0);
+  table.probe(S0).calls();
+  let (found, step) = table.end(K, None);
+  assert!(found);
+  assert_eq!(step.actions, [close(S0, Ended, Anyone)]);
+  let calls = table.probe(S0).calls();
+  let sealed = calls
+    .iter()
+    .position(|call| *call == Call::Seal(Some(Seal::Closing)));
+  let read = calls.iter().position(|call| *call == Call::IsDrained);
+  assert!(
+    matches!((sealed, read), (Some(sealed), Some(read)) if sealed < read),
+    "{calls:?}"
+  );
+  let (found, step) = table.end(K, None);
+  assert!(!found);
+  quiet(step);
+}
+
+#[test]
+fn p17_a_capped_stream_is_handed_no_item_until_its_own_end() {
+  let mut table = Table::with(MobilityKind::Movable, NonZeroUsize::new(1), &[M0, M1]);
+  assert_eq!(table.look(K, None, false), opened(S0));
+  assert_eq!(table.look(Q, None, false), refused(Capped));
+  assert_eq!(table.opener, 1);
+  assert_eq!(table.streams.open_streams(), 1);
+  assert_eq!(table.streams.tombstones(), 1);
+  assert_eq!(table.dropped(S0, false).actions, [close(S0, Ended, Nobody)]);
+  assert_eq!(table.streams.open_streams(), 0);
+  assert_eq!(table.look(Q, None, false), refused(Capped));
+  assert_eq!(table.look(Q, None, true), refused(Capped));
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.look(Q, None, false), opened(S2));
+}
+
+#[test]
+fn k8_an_ending_item_refused_at_its_opening_leaves_no_tombstone() {
+  let mut table = Table::with(MobilityKind::Movable, NonZeroUsize::new(1), &[M0, M1]);
+  assert_eq!(table.look(K, None, false), opened(S0));
+  assert_eq!(table.look(Q, None, true), refused(Capped));
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.streams.tracked_keys(), 1);
+  assert_eq!(table.dropped(S0, false).actions, [close(S0, Ended, Nobody)]);
+  assert_eq!(table.look(Q, None, true), opened(S1));
+}
+
+#[test]
+fn p23_a_line_remembers_after_its_last_stream_has_left() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  assert_eq!(table.look(K, Some(B2), false), opened(S1));
+  assert_eq!(
+    table.dropped(S0, false).actions,
+    [close(S0, Ended, Nobody), promote(S1)]
+  );
+  assert_eq!(table.dropped(S1, false).actions, [close(S1, Ended, Nobody)]);
+  assert_eq!(table.streams.open_streams(), 0);
+  assert_eq!(table.streams.tracked_keys(), 1);
+  assert_eq!(table.look(K, Some(B1), false), refused(Superseded));
+}
+
+#[test]
+fn p27_an_ended_stream_at_rest_is_dropped_by_whoever_is_free() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  table.settle(S0);
+  let (found, step) = table.end(K, None);
+  assert!(found);
+  assert_eq!(step.actions, [close(S0, Ended, Anyone)]);
+  assert_eq!(table.probe(S0).told_member(), None);
+  assert_eq!(table.look(K, None, false), opened(S1));
+  assert!(table.probe(S1).opening().waits);
+  assert_eq!(table.ended(S0, M1).actions, [promote(S1)]);
+}
+
+#[test]
+fn k19_a_row_hands_back_what_it_lets_go() {
+  let drops = Rc::new(Cell::new(0));
+  let tracked = |number| Tracked {
+    number,
+    drops: Rc::clone(&drops),
+  };
+  let (k, q, b1, b2) = (tracked(1), tracked(2), tracked(1), tracked(2));
+  let mut streams: Streams<Tracked, Tracked, Probe> =
+    Streams::new(MobilityKind::Movable, width(2), None);
+
+  // A line that leaves hands back its key, and drops it only with the step.
+  let (lookup, step) = streams.lookup(&k, None, false, None, &mut |opening: Opening| {
+    Some(Probe::new(opening))
+  });
+  streams.audit();
+  quiet(step);
+  let Lookup::Opened { id, queue } = lookup else {
+    panic!("the key's first item opens its stream");
+  };
+  queue.lower();
+  let before = drops.get();
+  let step = streams.dropped(id, false);
+  streams.audit();
+  assert_eq!(drops.get(), before);
+  assert_eq!(step.removed.keys(), 1);
+  drop(step);
+  assert_eq!(drops.get(), before + 1);
+
+  // So does a line's latest scope, where a later one replaces it.
+  let (lookup, step) = streams.lookup(&q, Some(&b1), false, None, &mut |opening: Opening| {
+    Some(Probe::new(opening))
+  });
+  streams.audit();
+  quiet(step);
+  assert!(matches!(lookup, Lookup::Opened { .. }));
+  let before = drops.get();
+  let (lookup, step) = streams.lookup(&q, Some(&b2), false, None, &mut |opening: Opening| {
+    Some(Probe::new(opening))
+  });
+  streams.audit();
+  assert!(matches!(lookup, Lookup::Opened { .. }));
+  assert_eq!(drops.get(), before);
+  assert_eq!(step.removed.scopes(), 1);
+  quiet(step);
+  assert_eq!(drops.get(), before + 1);
+}
+
+#[test]
+fn k15_a_sealed_stream_with_no_state_ends_with_nobody_to_drop_one() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, true), opened(S0));
+  assert_eq!(
+    table.interrupt(S0, Withdrawn, None).actions,
+    [close(S0, Withdrawn, Nobody)]
+  );
+  assert!(table.probe(S0).is_closed());
+  assert_eq!(table.streams.open_streams(), 0);
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn k15_a_sealed_stream_ends_and_waits_for_the_member_in_whose_turn_it_was() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, None, true), existing(S0));
+  assert_eq!(
+    table.interrupt(S0, Withdrawn, Some(M0)).actions,
+    [close(S0, Withdrawn, Dropper::Member(M0))]
+  );
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.streams.member(S0), Some(M0));
+  quiet(table.ended(S0, M1));
+  quiet(table.ended(S0, M0));
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn k15_a_sealed_pinned_stream_ends_and_waits_for_its_own_member() {
+  let mut table = Table::with(MobilityKind::Pinned, None, &[M0, M1]);
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, None, true), existing(S0));
+  assert_eq!(
+    table.interrupt(S0, Withdrawn, None).actions,
+    [close(S0, Withdrawn, Dropper::Member(M0))]
+  );
+  assert_eq!(table.streams.member(S0), Some(M0));
+  quiet(table.ended(S0, M0));
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn k15_a_sealed_stream_at_rest_ends_and_waits_for_whoever_is_free() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, None, true), existing(S0));
+  assert_eq!(
+    table.interrupt(S0, Withdrawn, None).actions,
+    [close(S0, Withdrawn, Anyone)]
+  );
+  assert_eq!(table.probe(S0).told_member(), None);
+  assert_eq!(table.streams.member(S0), None);
+  quiet(table.ended(S0, M1));
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn k15_an_unsealed_stream_with_no_state_becomes_a_tombstone_that_waits_for_nothing() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  assert_eq!(
+    table.interrupt(S0, Withdrawn, None).actions,
+    [close(S0, Withdrawn, Nobody)]
+  );
+  assert_eq!(table.streams.open_streams(), 0);
+  assert_eq!(table.streams.tombstones(), 1);
+  assert_eq!(table.look(K, None, false), refused(Withdrawn));
+  assert_eq!(table.probe(S0).pending(), 1);
+  assert_eq!(table.look(K, None, true), refused(Withdrawn));
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn k15_an_unsealed_pinned_stream_becomes_a_tombstone_that_waits_for_its_member() {
+  let mut table = Table::with(MobilityKind::Pinned, None, &[M0, M1]);
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(
+    table.interrupt(S0, Withdrawn, None).actions,
+    [close(S0, Withdrawn, Dropper::Member(M0))]
+  );
+  assert_eq!(table.streams.tombstones(), 1);
+  assert_eq!(table.streams.member(S0), Some(M0));
+  // Its stream's own end comes before the drop: it waits on, as an ended entry.
+  assert_eq!(table.look(K, None, true), refused(Withdrawn));
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.streams.tracked_keys(), 1);
+  assert_eq!(table.look(K, None, false), opened(S1));
+  assert!(table.probe(S1).opening().waits);
+  assert_eq!(table.ended(S0, M0).actions, [promote(S1)]);
+}
+
+#[test]
+fn k18_a_state_that_could_not_be_made_interrupts_its_stream_as_unopened() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(
+    table.interrupt(S0, Unopened, Some(M0)).actions,
+    [close(S0, Unopened, Dropper::Member(M0))]
+  );
+  assert_eq!(table.look(K, None, false), refused(Unopened));
+  // Its member finds no state to drop, and tells the table so: the tombstone waits no more, and
+  // hands back the handle it kept.
+  let step = table.ended(S0, M0);
+  assert_eq!(step.removed.queues(), 1);
+  quiet(step);
+  assert_eq!(table.streams.tombstones(), 1);
+  assert_eq!(table.streams.member(S0), None);
+  assert_eq!(table.look(K, None, true), refused(Unopened));
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn k15_changes_nothing_for_an_entry_that_is_no_stream() {
+  let mut table = Table::new();
+  table.unopened = true;
+  assert_eq!(table.look(K, None, false), refused(Unopened));
+  let step = table.interrupt(S0, Withdrawn, Some(M0));
+  assert!(step.removed.is_empty());
+  quiet(step);
+  let step = table.interrupt(S1, Withdrawn, None);
+  assert!(step.removed.is_empty());
+  quiet(step);
+  assert_eq!(table.look(K, None, false), refused(Unopened));
+}
+
+#[test]
+fn scopes_answers_every_scope_the_table_knows_each_once_in_order() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B2), false), opened(S0));
+  assert_eq!(table.look(Q, Some(B1), false), opened(S1));
+  assert_eq!(table.look(Q, Some(B3), false), opened(S2));
+  assert_eq!(table.look(K, Some(B1), false), refused(Superseded));
+  assert_eq!(table.streams.scopes().as_slice(), [B1, B2, B3]);
+}
+
+#[test]
+fn scopes_answers_a_scope_that_many_keys_have_seen_once() {
+  let mut table = Table::new();
+  for key in 1..=16 {
+    for scope in [B1, B2, B3] {
+      assert!(matches!(
+        table.look(key, Some(scope), false),
+        Lookup::Opened { .. }
+      ));
+    }
+  }
+  assert_eq!(table.streams.scopes().as_slice(), [B1, B2, B3]);
+}
+
+#[test]
+fn k16_a_release_counts_what_it_ends_and_leaves_an_ended_entry_as_it_is() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  table.settle(S0);
+  let (found, step) = table.end(K, Some(B1));
+  assert!(found);
+  assert_eq!(step.actions, [close(S0, Ended, Anyone)]);
+  assert_eq!(table.look(Q, Some(B1), false), opened(S1));
+  let (ended, step) = table.release(&[B1]);
+  assert_eq!(ended, 1);
+  assert_eq!(step.actions, [close(S1, Released, Nobody)]);
+  assert_eq!(table.streams.tracked_keys(), 1);
+  quiet(table.ended(S0, M1));
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn k16_a_release_takes_out_a_covered_tombstone_and_does_not_count_it() {
+  let mut table = Table::new();
+  table.unopened = true;
+  assert_eq!(table.look(K, Some(B1), false), refused(Unopened));
+  let (ended, step) = table.release(&[B1]);
+  assert_eq!(ended, 0);
+  quiet(step);
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn k16_a_stream_opened_under_no_scope_is_covered_by_no_release() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  assert_eq!(table.look(Q, Some(B1), false), opened(S1));
+  let (ended, step) = table.release(&[B1]);
+  assert_eq!(ended, 1);
+  assert_eq!(step.actions, [close(S1, Released, Nobody)]);
+  assert_eq!(table.streams.open_streams(), 1);
+  assert_eq!(table.probe(S0).told_seal(), None);
+  assert!(!table.probe(S0).is_closed());
+}
+
+#[test]
+fn k7_the_released_latest_scope_is_refused_and_changes_nothing() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  assert_eq!(table.look(K, Some(B2), false), opened(S1));
+  let (ended, step) = table.release(&[B2]);
+  assert_eq!(ended, 1);
+  assert_eq!(step.actions, [close(S1, Released, Nobody)]);
+  assert_eq!(table.look(K, Some(B2), false), refused(Released));
+  // An address with no scope is the same as the latest.
+  assert_eq!(table.look(K, None, false), refused(Released));
+  assert_eq!(table.opener, 2);
+  assert_eq!(table.probe(S0).pending(), 1);
+  assert_eq!(table.streams.tombstones(), 0);
+}
+
+#[test]
+fn p8_a_refused_item_interrupts_its_stream() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, None, false), existing(S0));
+  assert_eq!(
+    table.interrupt(S0, Withdrawn, Some(M0)).actions,
+    [close(S0, Withdrawn, Dropper::Member(M0))]
+  );
+  assert_eq!(table.streams.open_streams(), 0);
+  assert_eq!(table.streams.tombstones(), 1);
+  assert_eq!(table.look(K, None, false), refused(Withdrawn));
+  assert_eq!(table.probe(S0).pending(), 2);
+  quiet(table.ended(S0, M0));
+  assert_eq!(table.look(K, None, false), refused(Withdrawn));
+  assert_eq!(table.look(K, None, true), refused(Withdrawn));
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.streams.tracked_keys(), 0);
+  assert_eq!(table.look(K, None, false), opened(S1));
+}
+
+#[test]
+fn p14_a_released_stream_leaves_its_line_once_its_state_is_dropped() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, Some(B1), false), existing(S0));
+  assert_eq!(table.look(K, Some(B2), false), opened(S1));
+  assert!(table.probe(S1).opening().waits);
+  assert_eq!(table.probe(S0).told_seal(), Some(Seal::Closing));
+  assert_eq!(table.streams.scopes().as_slice(), [B1, B2]);
+  let (ended, step) = table.release(&[B1]);
+  assert_eq!(ended, 1);
+  assert_eq!(step.actions, [close(S0, Released, Anyone)]);
+  assert_eq!(table.probe(S0).told_member(), None);
+  assert_eq!(table.look(K, Some(B1), false), refused(Superseded));
+  assert_eq!(table.ended(S0, M1).actions, [promote(S1)]);
+}
+
+#[test]
+fn p23_a_release_forgets_the_scopes_it_covers_and_no_others() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  assert_eq!(table.look(K, Some(B2), false), opened(S1));
+  assert_eq!(
+    table.dropped(S0, false).actions,
+    [close(S0, Ended, Nobody), promote(S1)]
+  );
+  assert_eq!(table.dropped(S1, false).actions, [close(S1, Ended, Nobody)]);
+  let (ended, step) = table.release(&[B2]);
+  assert_eq!(ended, 0);
+  quiet(step);
+  assert_eq!(table.streams.tracked_keys(), 1);
+  assert_eq!(table.look(K, Some(B1), false), refused(Superseded));
+  let (ended, step) = table.release(&[B1]);
+  assert_eq!(ended, 0);
+  assert_eq!(step.removed.keys(), 1);
+  quiet(step);
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn p23_a_refused_scope_is_remembered() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  assert_eq!(table.look(K, Some(B3), false), opened(S1));
+  assert_eq!(table.look(K, Some(B2), false), refused(Superseded));
+  assert_eq!(
+    table.dropped(S0, false).actions,
+    [close(S0, Ended, Nobody), promote(S1)]
+  );
+  assert_eq!(table.dropped(S1, false).actions, [close(S1, Ended, Nobody)]);
+  let (ended, step) = table.release(&[B1, B3]);
+  assert_eq!(ended, 0);
+  quiet(step);
+  assert_eq!(table.streams.tracked_keys(), 1);
+  assert_eq!(table.look(K, Some(B2), false), refused(Superseded));
+  let (ended, step) = table.release(&[B2]);
+  assert_eq!(ended, 0);
+  quiet(step);
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn p23_a_released_scopes_late_item_is_refused() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  assert_eq!(table.look(K, Some(B2), false), opened(S1));
+  let (ended, step) = table.release(&[B2]);
+  assert_eq!(ended, 1);
+  assert_eq!(step.actions, [close(S1, Released, Nobody)]);
+  assert_eq!(table.look(K, Some(B2), false), refused(Released));
+}
+
+#[test]
+fn k15_a_tombstone_that_waits_for_its_state_does_not_leave_its_line() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, Some(B1), false), existing(S0));
+  assert_eq!(
+    table.interrupt(S0, Quarantined(loss()), None).actions,
+    [close(S0, Quarantined(loss()), Anyone)]
+  );
+  assert_eq!(table.streams.tombstones(), 1);
+  assert_eq!(table.look(K, Some(B2), false), opened(S1));
+  assert!(table.probe(S1).opening().waits);
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.ended(S0, M0).actions, [promote(S1)]);
+}
+
+/// Drives one key's line through `draws`: each is a release of the scopes of 1 to 4 that its mask
+/// names, or a lookup under one of them, whose reserve is dropped at once, so that no stream
+/// outlives its step. The model is three values: the scopes seen and not released, the latest,
+/// and whether a release has covered the latest. Where no scope is left that is not released, the
+/// line is gone, and the model forgets the latest and its word too.
+fn p23_drive(draws: &[(u8, u64, u8)]) {
+  let mut table = Table::new();
+  let mut seen = BTreeSet::new();
+  let mut latest: Option<u64> = None;
+  let mut covered = false;
+  for &(kind, scope, mask) in draws {
+    if kind == 0 {
+      let scopes: Vec<u64> = (1..=4)
+        .filter(|&named| (mask >> (named - 1)) & 1 == 1)
+        .collect();
+      let (ended, step) = table.release(&scopes);
+      assert_eq!(ended, 0);
+      quiet(step);
+      seen.retain(|known| !scopes.contains(known));
+      if latest.is_some_and(|latest| scopes.contains(&latest)) {
+        covered = true;
+      }
+    } else {
+      let (lookup, step) = table.lookup(K, Some(scope), false, None);
+      quiet(step);
+      match latest {
+        Some(latest) if scope < latest => {
+          assert_eq!(lookup, refused(Superseded), "{scope} under {latest}");
+          seen.insert(scope);
+        }
+        Some(latest) if scope == latest && covered => {
+          assert_eq!(lookup, refused(Released), "{scope}, released");
+        }
+        _ => {
+          let Lookup::Opened { id, .. } = lookup else {
+            panic!("{scope} after {latest:?} opens no stream");
+          };
+          assert_eq!(table.dropped(id, false).actions, [close(id, Ended, Nobody)]);
+          if latest.is_none_or(|latest| scope > latest) {
+            latest = Some(scope);
+            covered = false;
+          }
+          seen.insert(scope);
+        }
+      }
+    }
+    if seen.is_empty() {
+      latest = None;
+      covered = false;
+    }
+    assert_eq!(
+      table.streams.tracked_keys(),
+      usize::from(!seen.is_empty()),
+      "{seen:?}"
+    );
+  }
+}
+
+proptest! {
+  /// A line remembers each scope it has seen until a release covers that scope, and keeps its
+  /// latest while it remembers any: over random lookups and releases of one key's scopes.
+  #[test]
+  #[cfg_attr(miri, ignore)]
+  fn p23_holds_over_random_addresses_and_releases(
+    draws in proptest::collection::vec((0_u8..3, 1_u64..=4, 0_u8..16), 64),
+  ) {
+    p23_drive(&draws);
+  }
+}
+
+#[test]
+fn k17_a_member_that_left_with_an_item_and_no_state_leaves_a_movable_stream_to_whoever_is_free() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, None, true), existing(S0));
+  let (moved, step) = table.left(M0, Some(Hold::Item(S0)), &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 1));
+  assert_eq!(step.actions, [close(S0, Lost(loss()), Anyone)]);
+  assert_eq!(table.probe(S0).told_member(), None);
+  quiet(table.ended(S0, M1));
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn k17_a_member_that_left_with_an_item_and_no_state_takes_its_pinned_streams_state_along() {
+  let mut table = Table::with(MobilityKind::Pinned, None, &[M0, M1]);
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  let (moved, step) = table.left(M0, Some(Hold::Item(S0)), &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 1));
+  assert_eq!(step.actions, [close(S0, Lost(loss()), Nobody)]);
+  assert_eq!(table.streams.tombstones(), 1);
+  assert_eq!(table.streams.member(S0), None);
+  assert_eq!(table.look(K, None, false), refused(Lost(loss())));
+}
+
+#[test]
+fn k17_an_entry_that_waits_for_a_pinned_member_that_left_waits_no_more() {
+  // Where the team's streams rest with their members, a state that an entry waits for rests with
+  // its member, and goes with it.
+  let mut table = Table::with(MobilityKind::Pinned, None, &[M0, M1]);
+  // An ended stream that waits for m0 to drop its state.
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, None, true), existing(S0));
+  assert_eq!(table.look(K, None, false), opened(S1));
+  table.settle(S0);
+  assert_eq!(
+    table.settled(S0, true, Some(M0)).actions,
+    [close(S0, Ended, Dropper::Member(M0))]
+  );
+  // A tombstone that waits so.
+  assert_eq!(table.look(Q, None, false), opened(S2));
+  table.commit(S2);
+  assert!(table.assign(S2, M0));
+  assert_eq!(
+    table.interrupt(S2, Withdrawn, Some(M0)).actions,
+    [close(S2, Withdrawn, Dropper::Member(M0))]
+  );
+  let (moved, step) = table.left(M0, None, &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  assert_eq!(step.actions, [promote(S1)]);
+  assert_eq!(step.removed.queues(), 2);
+  assert_eq!(table.streams.tombstones(), 1);
+  assert_eq!(table.streams.member(S2), None);
+  assert_eq!(table.look(Q, None, false), refused(Withdrawn));
+}
+
+#[test]
+fn k17_a_stops_outcome_leaves_no_tombstone() {
+  let stopped = Unanswered::Stopped(Stopping::Graceful);
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  let (moved, step) = table.left(M0, Some(Hold::State(S0)), &stopped);
+  assert_eq!(moved, Reassignment::new(M0, 0, 1));
+  assert_eq!(step.actions, [closed(S0, stopped.clone(), Nobody)]);
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.streams.tracked_keys(), 0);
+
+  // A pinned stream that is not in the member's hands is dealt with so too.
+  let mut table = Table::with(MobilityKind::Pinned, None, &[M0, M1]);
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  let (moved, step) = table.left(M0, None, &stopped);
+  assert_eq!(moved, Reassignment::new(M0, 0, 1));
+  assert_eq!(step.actions, [closed(S0, stopped, Nobody)]);
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn k17_a_member_that_never_stood_moves_nothing_and_raises_its_places_floor() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  let (moved, step) = table.left(member(0, 1), Some(Hold::State(S0)), &lost());
+  assert_eq!(moved, Reassignment::new(member(0, 1), 0, 0));
+  assert!(step.removed.is_empty());
+  quiet(step);
+  assert_eq!(table.streams.member(S0), Some(M0));
+  assert_eq!(
+    table.probe(S0).calls(),
+    [Call::Admit, Call::SetMember(Some(M0))]
+  );
+  // Generation 0 still stood, and leaves now; generation 1 is below its place's floor.
+  let (moved, step) = table.left(M0, None, &lost());
+  assert_eq!(moved, Reassignment::new(M0, 1, 0));
+  quiet(step);
+  table.streams.enlisted(member(0, 1));
+  table.streams.enlisted(member(0, 2));
+  table.streams.audit();
+  assert!(!table.assign(S0, member(0, 1)));
+  assert!(table.assign(S0, member(0, 2)));
+}
+
+#[test]
+fn enlisted_drops_a_generation_below_its_places_floor() {
+  let mut table = Table::new();
+  let (moved, step) = table.left(M0, None, &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  quiet(step);
+  table.streams.enlisted(M0);
+  table.streams.audit();
+  assert_eq!(table.placed(K, 0), opened(S0));
+  assert_eq!(table.probe(S0).opening().member, None);
+  table.streams.enlisted(member(0, 1));
+  table.streams.audit();
+  assert_eq!(table.placed(Q, 0), opened(S1));
+  assert_eq!(table.probe(S1).opening().member, Some(member(0, 1)));
+}
+
+#[test]
+fn p27_a_sealed_stream_lent_to_a_member_that_left_leaves_at_once() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, None, true), existing(S0));
+  assert_eq!(table.look(K, None, false), opened(S1));
+  assert!(table.probe(S1).opening().waits);
+  table.settle(S0);
+  let (moved, step) = table.left(M0, Some(Hold::State(S0)), &Unanswered::Blamed(loss()));
+  assert_eq!(moved, Reassignment::new(M0, 0, 1));
+  assert_eq!(step.actions, [close(S0, Lost(loss()), Nobody), promote(S1)]);
+}
+
+#[test]
+fn p27_a_pinned_stream_of_a_member_lost_in_another_turn_leaves_at_once() {
+  let mut table = Table::with(MobilityKind::Pinned, None, &[M0, M1]);
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, None, true), existing(S0));
+  assert_eq!(table.look(K, None, false), opened(S1));
+  assert_eq!(table.look(Q, None, false), opened(S2));
+  table.commit(S2);
+  assert!(table.assign(S2, M0));
+  let (moved, step) = table.left(M0, Some(Hold::State(S2)), &Unanswered::Blamed(loss()));
+  assert_eq!(moved, Reassignment::new(M0, 0, 2));
+  assert_eq!(
+    step.actions,
+    [
+      close(S0, Lost(loss()), Nobody),
+      promote(S1),
+      close(S2, Lost(loss()), Nobody)
+    ]
+  );
+  assert_eq!(table.look(Q, None, false), refused(Lost(loss())));
+}
+
+/// Three streams of m0's, each committed: S1 reads ready, and S2 does not.
+fn three_of_m0s() -> Table {
+  let mut table = Table::new();
+  for (key, id) in [(K, S0), (Q, S1), (R, S2)] {
+    assert_eq!(table.look(key, None, false), opened(id));
+    table.commit(id);
+    assert!(table.assign(id, M0));
+  }
+  table.probe(S1).set_ready(true);
+  table
+}
+
+#[test]
+fn p9_a_member_that_left_hands_its_resting_streams_off() {
+  let mut table = three_of_m0s();
+  let (moved, step) = table.left(M0, Some(Hold::State(S0)), &lost());
+  assert_eq!(moved, Reassignment::new(M0, 2, 1));
+  assert_eq!(step.actions, [close(S0, Lost(loss()), Nobody), list(S1)]);
+  assert_eq!(table.streams.member(S1), None);
+  assert_eq!(table.streams.member(S2), None);
+  assert!(!table.assign(S1, M0));
+  assert!(table.assign(S1, M1));
+}
+
+#[test]
+fn p13_a_stream_that_is_handed_off_is_told_that_it_has_no_member() {
+  let mut table = three_of_m0s();
+  table.probe(S1).calls();
+  let (moved, step) = table.left(M0, Some(Hold::State(S0)), &lost());
+  assert_eq!(moved, Reassignment::new(M0, 2, 1));
+  assert_eq!(step.actions.len(), 2);
+  assert_eq!(table.probe(S1).told_member(), None);
+  assert_eq!(table.probe(S2).told_member(), None);
+  let calls = table.probe(S1).calls();
+  let told = calls.iter().position(|call| *call == Call::SetMember(None));
+  let read = calls.iter().position(|call| *call == Call::IsReady);
+  assert!(
+    matches!((told, read), (Some(told), Some(read)) if told < read),
+    "{calls:?}"
+  );
+}
+
+/// Four streams of m0's, each committed: S0 and S1 read ready, S2 does not, and S3's state is out
+/// with m0.
+fn four_of_m0s() -> Table {
+  let mut table = Table::new();
+  for (key, id) in [(K, S0), (Q, S1), (R, S2), (U, S3)] {
+    assert_eq!(table.look(key, None, false), opened(id));
+    table.commit(id);
+    assert!(table.assign(id, M0));
+  }
+  table.probe(S0).set_ready(true);
+  table.probe(S1).set_ready(true);
+  table.probe(S3).set_out(true);
+  table
+}
+
+#[test]
+fn p9_a_pass_hands_a_starved_members_streams_off() {
+  let mut table = four_of_m0s();
+  let (moved, step) = table.passed_over(M0, Some(Hold::State(S3)));
+  assert_eq!(moved, Reassignment::new(M0, 3, 0));
+  assert_eq!(step.actions, [list(S0), list(S1)]);
+  assert_eq!(table.streams.member(S0), None);
+  // Nothing is repeated.
+  let (moved, step) = table.passed_over(M0, Some(Hold::State(S3)));
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  quiet(step);
+}
+
+#[test]
+fn p9_a_pass_hands_off_an_idle_stream_too() {
+  let mut table = four_of_m0s();
+  let (moved, step) = table.passed_over(M0, Some(Hold::State(S3)));
+  assert_eq!(moved, Reassignment::new(M0, 3, 0));
+  assert_eq!(table.streams.member(S2), None);
+  assert_eq!(table.probe(S2).told_member(), None);
+  assert!(!step.actions.contains(&list(S2)));
+}
+
+#[test]
+fn p9_a_pass_lists_every_ready_stream_that_it_hands_off() {
+  let mut table = four_of_m0s();
+  table.probe(S3).calls();
+  let (moved, step) = table.passed_over(M0, Some(Hold::State(S3)));
+  assert_eq!(moved, Reassignment::new(M0, 3, 0));
+  assert_eq!(step.actions, [list(S0), list(S1)]);
+  assert_eq!(table.streams.member(S3), Some(M0));
+  assert!(table.probe(S3).calls().is_empty());
+}
+
+/// One stream of m0's, S0, committed, which reads ready, in a team whose streams rest as
+/// `mobility` says.
+fn one_of_m0s(mobility: MobilityKind) -> Table {
+  let mut table = Table::with(mobility, None, &[M0, M1]);
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  table.probe(S0).set_ready(true);
+  table.probe(S0).calls();
+  table
+}
+
+#[test]
+fn k21_clears_a_streams_member_before_it_reads_its_readiness() {
+  let mut table = one_of_m0s(MobilityKind::Movable);
+  let (moved, step) = table.passed_over(M0, None);
+  assert_eq!(moved, Reassignment::new(M0, 1, 0));
+  assert_eq!(step.actions, [list(S0)]);
+  assert_eq!(table.probe(S0).calls(), [Call::HandOff(M0), Call::IsReady]);
+}
+
+#[test]
+fn k21_leaves_a_stream_whose_state_is_out() {
+  let mut table = one_of_m0s(MobilityKind::Movable);
+  table.probe(S0).set_out(true);
+  let (moved, step) = table.passed_over(M0, None);
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  quiet(step);
+  assert_eq!(table.streams.member(S0), Some(M0));
+  assert_eq!(table.probe(S0).calls(), [Call::HandOff(M0)]);
+}
+
+#[test]
+fn k21_leaves_a_pinned_stream() {
+  let mut table = one_of_m0s(MobilityKind::Pinned);
+  let (moved, step) = table.passed_over(M0, None);
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  quiet(step);
+  assert!(table.probe(S0).calls().is_empty());
+  assert_eq!(table.streams.member(S0), Some(M0));
+}
+
+#[test]
+fn k21_changes_nothing_for_a_member_that_does_not_stand() {
+  let mut table = one_of_m0s(MobilityKind::Movable);
+  let (moved, step) = table.passed_over(member(0, 1), None);
+  assert_eq!(moved, Reassignment::new(member(0, 1), 0, 0));
+  quiet(step);
+  assert!(table.probe(S0).calls().is_empty());
+  assert_eq!(table.streams.member(S0), Some(M0));
+  // Nor is the generation that stands marked: a placer's answer for it is still taken.
+  assert_eq!(table.placed(Q, 0), opened(S1));
+  assert_eq!(table.probe(S1).opening().member, Some(M0));
+}
+
+#[test]
+fn k8_a_placement_on_a_member_that_was_passed_over_falls_back_to_pull() {
+  let mut table = Table::new();
+  assert_eq!(table.placed(K, 0), opened(S0));
+  assert_eq!(table.probe(S0).opening().member, Some(M0));
+  let (moved, step) = table.passed_over(M0, None);
+  assert_eq!(moved, Reassignment::new(M0, 1, 0));
+  quiet(step);
+  assert_eq!(table.placed(Q, 0), opened(S1));
+  assert_eq!(table.probe(S1).opening().member, None);
+  // Taking a stream clears the mark.
+  assert!(table.assign(S1, M0));
+  assert_eq!(table.placed(R, 0), opened(S2));
+  assert_eq!(table.probe(S2).opening().member, Some(M0));
+  let (moved, step) = table.left(M0, None, &lost());
+  assert_eq!(moved, Reassignment::new(M0, 2, 0));
+  quiet(step);
+  assert_eq!(table.placed(U, 0), opened(S3));
+  assert_eq!(table.probe(S3).opening().member, None);
+  // A generation built after it starts with no mark.
+  table.streams.enlisted(member(0, 1));
+  table.streams.audit();
+  assert_eq!(table.placed(V, 0), opened(S4));
+  assert_eq!(table.probe(S4).opening().member, Some(member(0, 1)));
+}
+
+#[test]
+fn k20_a_sweep_interrupts_every_stream_and_promotes_nothing() {
+  let stopped = Unanswered::Stopped(Stopping::Aborting);
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, None, true), existing(S0));
+  assert_eq!(table.look(K, None, false), opened(S1));
+  assert_eq!(table.look(Q, None, false), opened(S2));
+  table.commit(S2);
+  assert!(table.assign(S2, M0));
+  table.settle(S2);
+  let (found, step) = table.end(Q, None);
+  assert!(found);
+  assert_eq!(step.actions, [close(S2, Ended, Anyone)]);
+  let step = table.swept(stopped.clone());
+  assert_eq!(
+    step.actions,
+    [
+      closed(S0, stopped.clone(), Dropper::Sweep),
+      closed(S1, stopped.clone(), Dropper::Sweep),
+      closed(S2, stopped.clone(), Dropper::Sweep)
+    ]
+  );
+  assert_eq!(table.streams.open_streams(), 0);
+  assert_eq!(table.streams.tracked_keys(), 0);
+  assert_eq!(table.look(K, None, false), Lookup::Refused(stopped.clone()));
+  let (found, step) = table.end(K, None);
+  assert!(!found);
+  quiet(step);
+  assert!(!table.assign(S1, M0));
+  quiet(table.settled(S0, true, None));
+  quiet(table.ended(S2, M0));
+  quiet(table.swept(stopped));
+}
+
+#[test]
+fn k20_a_swept_table_refuses_every_lookup_with_its_outcome_and_changes_nothing() {
+  let stopped = Unanswered::Stopped(Stopping::Graceful);
+  let mut table = Table::new();
+  table.unopened = true;
+  assert_eq!(table.look(K, Some(B1), false), refused(Unopened));
+  table.unopened = false;
+  assert_eq!(table.look(Q, Some(B1), false), opened(S1));
+  let step = table.swept(stopped.clone());
+  // The tombstone waits for no drop, and keeps no handle: there is nothing of it to collect.
+  assert_eq!(step.actions, [closed(S1, stopped.clone(), Dropper::Sweep)]);
+  assert_eq!(step.removed.keys(), 2);
+  assert!(table.probe(S1).is_closed());
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.look(R, None, false), Lookup::Refused(stopped.clone()));
+  assert_eq!(table.opener, 2);
+  quiet(table.dropped(S1, false));
+  quiet(table.interrupt(S1, Withdrawn, None));
+  let (ended, step) = table.release(&[B1]);
+  assert_eq!(ended, 0);
+  quiet(step);
+  let (moved, step) = table.left(M0, None, &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  quiet(step);
+  let (moved, step) = table.passed_over(M1, None);
+  assert_eq!(moved, Reassignment::new(M1, 0, 0));
+  quiet(step);
+  assert!(table.streams.scopes().as_slice().is_empty());
+  assert!(table.streams.stands(M0));
+  table.streams.set_max_streams(NonZeroUsize::new(1));
+  assert_eq!(table.streams.max_streams, None);
+}
+
+/// One step of the table's property, drawn as three numbers: its kind, a selector, and a number.
+type Draw = (u8, u8, u64);
+
+/// What the property's driver holds of one stream: the reserves it took, each with whether it
+/// ends the stream; and the items it committed and has not seen settled, in order, each with
+/// whether it is the stream's last.
+#[derive(Debug, Default)]
+struct Held {
+  reserves: Vec<bool>,
+  items: VecDeque<bool>,
+}
+
+/// The `number`th of `ids`, counted round; none where there is none.
+fn pick(ids: Vec<StreamId>, number: u64) -> Option<StreamId> {
+  if ids.is_empty() {
+    return None;
+  }
+  ids.get((number % ids.len() as u64) as usize).copied()
+}
+
+/// The property's driver: a table and its twin, fed the same doors over probes of their own; what
+/// it holds of each stream; and what it has seen.
+struct Drive {
+  table: Table,
+  twin: Table,
+  held: BTreeMap<StreamId, Held>,
+  /// At each place, the generation that stands there, or that stood there last.
+  generations: [u64; 2],
+  /// The streams announced as open: by an opening that did not wait, or by a promotion.
+  announced: BTreeSet<StreamId>,
+  /// The streams whose queue a door collected, other than a sweep.
+  collected: BTreeSet<StreamId>,
+  /// The sweep's outcome, once the table is swept.
+  swept: Option<Unanswered<Infallible>>,
+}
+
+impl Drive {
+  fn new(mobility: MobilityKind) -> Self {
+    Self {
+      table: Table::with(mobility, None, &[M0, M1]),
+      twin: Table::with(mobility, None, &[M0, M1]),
+      held: BTreeMap::new(),
+      generations: [0; 2],
+      announced: BTreeSet::new(),
+      collected: BTreeSet::new(),
+      swept: None,
+    }
+  }
+
+  /// Both tables' probes of `id`: the driver's half that takes no lock acts on both.
+  fn probes(&self, id: StreamId) -> [&Probe; 2] {
+    [self.table.probe(id), self.twin.probe(id)]
+  }
+
+  /// The member at the place that `selector` names: the generation that stands there, or that
+  /// stood there last.
+  fn member_at(&self, selector: u8) -> Member {
+    let index = selector % 2;
+    member(u32::from(index), self.generations[usize::from(index)])
+  }
+
+  /// The streams of which the driver holds an item, where `items` says so, or a reserve.
+  fn holding(&self, items: bool) -> Vec<StreamId> {
+    self
+      .held
+      .iter()
+      .filter(|(_, held)| {
+        if items {
+          !held.items.is_empty()
+        } else {
+          !held.reserves.is_empty()
+        }
+      })
+      .map(|(&id, _)| id)
+      .collect()
+  }
+
+  /// What `member` has of a stream in its hands: nothing; the state of one of its own streams; or
+  /// an item of one.
+  fn hold(&self, member: Member, selector: u8, number: u64) -> Option<Hold> {
+    let own = self
+      .table
+      .streams
+      .entries
+      .iter()
+      .filter(|(_, record)| record.member == Some(member))
+      .map(|(&id, _)| id)
+      .collect();
+    let id = pick(own, number)?;
+    match selector % 3 {
+      0 => None,
+      1 => Some(Hold::State(id)),
+      _ => Some(Hold::Item(id)),
+    }
+  }
+
+  /// Reads one door's steps from the two tables: they are the same; a door after the sweep leaves
+  /// nothing; and what the actions announce, and collect, is kept.
+  fn step(
+    &mut self,
+    step: &Deferred<u64, u64, Probe>,
+    twin: &Deferred<u64, u64, Probe>,
+    sweep: bool,
+  ) {
+    assert_eq!(step.actions, twin.actions);
+    assert_eq!(
+      (
+        step.removed.keys(),
+        step.removed.scopes(),
+        step.removed.queues()
+      ),
+      (
+        twin.removed.keys(),
+        twin.removed.scopes(),
+        twin.removed.queues()
+      )
+    );
+    if self.swept.is_some() {
+      assert!(
+        step.actions.is_empty() && step.removed.is_empty(),
+        "a door after the sweep: {:?}",
+        step.actions
+      );
+    }
+    for action in &step.actions {
+      match action {
+        Action::Promote(queue) => {
+          self.announced.insert(queue.opening().id);
+        }
+        Action::Close { queue, .. } => {
+          let id = queue.opening().id;
+          if !sweep {
+            assert!(
+              self.collected.insert(id),
+              "{id:?}'s queue is collected twice"
+            );
+          }
+          // What its queue held is settled with it.
+          if let Some(held) = self.held.get_mut(&id) {
+            held.items.clear();
+          }
+        }
+        Action::List(_) => {}
+      }
+    }
+  }
+
+  fn lookup(&mut self, selector: u8, number: u64) {
+    let key = u64::from(selector % 3) + 1;
+    let scope = Some(u64::from(selector / 3 % 4)).filter(|&scope| scope > 0);
+    let ends = number.is_multiple_of(4);
+    let placed = Some((number / 4 % 5) as u32).filter(|&index| index < 3);
+    let unopened = (number / 32).is_multiple_of(8);
+    let before = self.table.streams.open_streams();
+    let most = self.table.streams.max_streams;
+    let next = self.table.streams.next;
+    let calls = self.table.opener;
+    let counts: Vec<(StreamId, usize)> = self
+      .table
+      .probes
+      .iter()
+      .map(|(&id, probe)| (id, probe.pending()))
+      .collect();
+    self.table.unopened = unopened;
+    self.twin.unopened = unopened;
+    let (lookup, step) = self.table.lookup(key, scope, ends, placed);
+    let (twin_lookup, twin) = self.twin.lookup(key, scope, ends, placed);
+    assert_eq!(lookup, twin_lookup);
+    self.step(&step, &twin, false);
+    // An id is spent exactly where the opener is called, or where an entry takes it.
+    let called = self.table.opener - calls;
+    assert!(called <= 1, "the opener was called {called} times");
+    let entered =
+      next.is_some_and(|count| self.table.streams.entries.contains_key(&StreamId(count)));
+    let spent = if called == 1 || entered {
+      next.and_then(|count| count.checked_add(1))
+    } else {
+      next
+    };
+    assert_eq!(self.table.streams.next, spent, "the next id");
+    if let Some(outcome) = &self.swept {
+      assert_eq!(lookup, Lookup::Refused(outcome.clone()));
+    }
+    // The queues that the door collected before its opening: a later scope ends its key's newest
+    // stream first, and where that stream is drained, its queue is collected at once. Each is one
+    // stream fewer that holds a queue.
+    let collected = step
+      .actions
+      .iter()
+      .filter(|action| matches!(action, Action::Close { .. }))
+      .count();
+    let added = usize::from(matches!(lookup, Lookup::Opened { .. }));
+    assert_eq!(
+      self.table.streams.open_streams() + collected,
+      before + added,
+      "the streams that hold a queue"
+    );
+    let joined = match lookup {
+      Lookup::Existing { id, .. } => Some(id),
+      Lookup::Opened { id, .. } => {
+        // No stream opens where as many as `max_streams` hold a queue when it opens.
+        let holding = before - collected;
+        assert!(
+          most.is_none_or(|most| holding < most.get()),
+          "{id:?} opened beside {holding} streams"
+        );
+        assert_eq!(self.table.probe(id).pending(), 1);
+        if !self.table.probe(id).opening().waits {
+          self.announced.insert(id);
+        }
+        Some(id)
+      }
+      Lookup::Refused(_) => None,
+    };
+    // A reserve is counted on its own stream, and on no other.
+    for (id, count) in counts {
+      assert_eq!(
+        self.table.probe(id).pending(),
+        count + usize::from(joined == Some(id)),
+        "{id:?}'s count"
+      );
+    }
+    if let Some(id) = joined {
+      self.held.entry(id).or_default().reserves.push(ends);
+    }
+  }
+
+  /// An item is committed on a stream that the driver holds a reserve of. Where its queue was
+  /// closed meanwhile, the reserve is dropped unsent instead.
+  fn commit(&mut self, number: u64) {
+    let Some(id) = pick(self.holding(false), number) else {
+      return;
+    };
+    if self.table.probe(id).is_closed() {
+      self.drop_reserve(id);
+      return;
+    }
+    let held = self.held.entry(id).or_default();
+    let ends = held.reserves.pop().unwrap_or(false);
+    held.items.push_back(ends);
+    for probe in self.probes(id) {
+      probe.commit();
+      probe.set_ready(true);
+    }
+  }
+
+  /// A reserve that the driver holds is dropped unsent.
+  fn drop_one(&mut self, number: u64) {
+    if let Some(id) = pick(self.holding(false), number) {
+      self.drop_reserve(id);
+    }
+  }
+
+  /// A reserve of `id` is dropped unsent: its count is lowered, and the table is told.
+  fn drop_reserve(&mut self, id: StreamId) {
+    let Some(ends) = self.held.get_mut(&id).and_then(|held| held.reserves.pop()) else {
+      return;
+    };
+    let step = self.table.dropped(id, ends);
+    let twin = self.twin.dropped(id, ends);
+    self.step(&step, &twin, false);
+  }
+
+  /// An item of a stream is settled, in its member's turn or in nobody's: its count is lowered,
+  /// and the table is told.
+  fn settle(&mut self, selector: u8, number: u64) {
+    let Some(id) = pick(self.holding(true), number) else {
+      return;
+    };
+    let Some(last) = self
+      .held
+      .get_mut(&id)
+      .and_then(|held| held.items.pop_front())
+    else {
+      return;
+    };
+    if self.held.get(&id).is_some_and(|held| held.items.is_empty()) {
+      for probe in self.probes(id) {
+        probe.set_ready(false);
+      }
+    }
+    let by = if selector.is_multiple_of(2) {
+      self.table.streams.member(id)
+    } else {
+      None
+    };
+    let step = self.table.settled(id, last, by);
+    let twin = self.twin.settled(id, last, by);
+    self.step(&step, &twin, false);
+  }
+
+  fn end(&mut self, selector: u8) {
+    let key = u64::from(selector % 3) + 1;
+    let scope = Some(u64::from(selector / 3 % 4)).filter(|&scope| scope > 0);
+    let (found, step) = self.table.end(key, scope);
+    let (twin_found, twin) = self.twin.end(key, scope);
+    assert_eq!(found, twin_found);
+    assert!(self.swept.is_none() || !found);
+    self.step(&step, &twin, false);
+  }
+
+  fn release(&mut self, selector: u8) {
+    let scopes: Vec<u64> = (1..=3)
+      .filter(|&scope| (selector >> (scope - 1)) & 1 == 1)
+      .collect();
+    let (ended, step) = self.table.release(&scopes);
+    let (twin_ended, twin) = self.twin.release(&scopes);
+    assert_eq!(ended, twin_ended);
+    assert!(self.swept.is_none() || ended == 0);
+    self.step(&step, &twin, false);
+  }
+
+  fn interrupt(&mut self, selector: u8, number: u64) {
+    let id = StreamId(number % 32);
+    let cause = match selector % 3 {
+      0 => Withdrawn,
+      1 => Quarantined(loss()),
+      _ => Unopened,
+    };
+    let by = if (selector / 3).is_multiple_of(2) {
+      self.table.streams.member(id)
+    } else {
+      None
+    };
+    let step = self.table.interrupt(id, cause.clone(), by);
+    let twin = self.twin.interrupt(id, cause, by);
+    self.step(&step, &twin, false);
+  }
+
+  fn ended(&mut self, selector: u8, number: u64) {
+    let id = StreamId(number % 32);
+    let by = self.member_at(selector);
+    let step = self.table.ended(id, by);
+    let twin = self.twin.ended(id, by);
+    self.step(&step, &twin, false);
+  }
+
+  fn assign(&mut self, selector: u8, number: u64) {
+    let id = StreamId(number % 32);
+    let current = self.member_at(selector);
+    let member = if selector / 2 % 3 == 2 {
+      member(current.index().get(), current.generation().get() + 1)
+    } else {
+      current
+    };
+    let had = self.table.streams.member(id);
+    let stood = self.table.streams.stands(member);
+    let assigned = self.table.assign(id, member);
+    assert_eq!(assigned, self.twin.assign(id, member));
+    // A stream is taken only where it had no member, and only by a member that stands.
+    assert!(
+      !assigned || (had.is_none() && stood),
+      "{id:?} was assigned to {member:?}"
+    );
+    assert!(self.swept.is_none() || !assigned);
+  }
+
+  /// The next generation of a member's place is enlisted: it stands where the one before it left.
+  fn enlisted(&mut self, selector: u8) {
+    let index = selector % 2;
+    let next = member(u32::from(index), self.generations[usize::from(index)] + 1);
+    for table in [&mut self.table, &mut self.twin] {
+      table.streams.enlisted(next);
+      table.streams.audit();
+    }
+    let stands = self.table.streams.stands(next);
+    assert_eq!(stands, self.twin.streams.stands(next));
+    if stands {
+      self.generations[usize::from(index)] += 1;
+    }
+  }
+
+  fn left(&mut self, selector: u8, number: u64) {
+    let member = self.member_at(selector);
+    let hold = self.hold(member, selector / 2, number);
+    let outcome = match selector / 8 % 3 {
+      0 => lost(),
+      1 => Unanswered::Blamed(loss()),
+      _ => Unanswered::Stopped(Stopping::Graceful),
+    };
+    let (moved, step) = self.table.left(member, hold, &outcome);
+    let (twin_moved, twin) = self.twin.left(member, hold, &outcome);
+    assert_eq!(moved, twin_moved);
+    if self.swept.is_some() {
+      assert_eq!(moved, Reassignment::new(member, 0, 0));
+    }
+    self.step(&step, &twin, false);
+  }
+
+  fn passed_over(&mut self, selector: u8, number: u64) {
+    let member = self.member_at(selector);
+    let hold = self.hold(member, selector / 2, number);
+    let (moved, step) = self.table.passed_over(member, hold);
+    let (twin_moved, twin) = self.twin.passed_over(member, hold);
+    assert_eq!(moved, twin_moved);
+    if self.swept.is_some() {
+      assert_eq!(moved, Reassignment::new(member, 0, 0));
+    }
+    self.step(&step, &twin, false);
+  }
+
+  fn max_streams(&mut self, number: u64) {
+    let most = NonZeroUsize::new((number % 4) as usize);
+    self.table.streams.set_max_streams(most);
+    self.twin.streams.set_max_streams(most);
+  }
+
+  /// A stream's state is taken out by its member, or checked back in.
+  fn rest(&mut self, selector: u8, number: u64) {
+    if let Some(id) = pick(self.table.probes.keys().copied().collect(), number) {
+      for probe in self.probes(id) {
+        probe.set_out(selector.is_multiple_of(2));
+      }
+    }
+  }
+
+  fn sweep(&mut self) {
+    let outcome = Unanswered::Stopped(Stopping::Aborting);
+    let step = self.table.swept(outcome.clone());
+    let twin = self.twin.swept(outcome.clone());
+    self.step(&step, &twin, true);
+    assert_eq!(
+      (
+        self.table.streams.open_streams(),
+        self.table.streams.tombstones(),
+        self.table.streams.tracked_keys()
+      ),
+      (0, 0, 0)
+    );
+    self.swept.get_or_insert(outcome);
+  }
+
+  /// Reads what holds after every step: each entry's cells were told the member that the table
+  /// keeps for it; and the first entry of each line, where it is a stream, was announced as open.
+  fn read(&self) {
+    for table in [&self.table, &self.twin] {
+      for (id, probe) in &table.probes {
+        if table.streams.entries.contains_key(id) {
+          assert_eq!(
+            probe.told_member(),
+            table.streams.member(*id),
+            "{id:?}'s member"
+          );
+        }
+      }
+    }
+    let fronts = self.table.streams.fronts();
+    for id in &fronts {
+      assert!(
+        self.announced.contains(id),
+        "{id:?} is first in its line, and was never announced"
+      );
+    }
+    assert_eq!(fronts, self.twin.streams.fronts());
+  }
+}
+
+/// Drives a table of `mobility`, and its twin, through `draws`, and reads the laws after each.
+fn drive(mobility: MobilityKind, draws: &[Draw]) {
+  let mut drive = Drive::new(mobility);
+  for &(kind, selector, number) in draws {
+    match kind {
+      0..=7 => drive.lookup(selector, number),
+      8..=10 => drive.commit(number),
+      11..=12 => drive.drop_one(number),
+      13..=15 => drive.settle(selector, number),
+      16 => drive.end(selector),
+      17 => drive.release(selector),
+      18 => drive.interrupt(selector, number),
+      19 => drive.ended(selector, number),
+      20..=21 => drive.assign(selector, number),
+      22 => drive.enlisted(selector),
+      23 => drive.left(selector, number),
+      24 => drive.passed_over(selector, number),
+      25 => drive.max_streams(number),
+      26 => drive.rest(selector, number),
+      _ => {
+        // A sweep, now and then.
+        if number.is_multiple_of(5) {
+          drive.sweep();
+        }
+      }
+    }
+    drive.read();
+  }
+}
+
+proptest! {
+  /// The table is total, and its invariants hold after every door, over random sequences of 80
+  /// steps: on a team whose streams rest in their entries, and on one whose streams rest with
+  /// their members.
+  #[test]
+  #[cfg_attr(miri, ignore)]
+  fn the_table_is_total_and_its_invariants_hold(
+    draws in proptest::collection::vec((0_u8..28, any::<u8>(), any::<u64>()), 80),
+  ) {
+    drive(MobilityKind::Movable, &draws);
+    drive(MobilityKind::Pinned, &draws);
+  }
+}
+
+#[test]
+fn k9_a_dropped_ending_reserve_never_reopens_an_overtaken_scope() {
+  // A scoped stream, and one with no scope, which any scope is later than.
+  for (first, later) in [(Some(B1), Some(B2)), (None, Some(B1))] {
+    let mut table = Table::new();
+    assert_eq!(table.look(K, first, false), opened(S0));
+    table.commit(S0);
+    assert!(table.assign(S0, M0));
+    assert_eq!(table.look(K, first, true), existing(S0));
+    assert_eq!(table.look(K, later, false), opened(S1));
+    assert_eq!(table.dropped(S1, false).actions, [close(S1, Ended, Nobody)]);
+    // S0 is its key's newest now; a later scope has come all the same.
+    quiet(table.dropped(S0, true));
+    assert_eq!(table.probe(S0).told_seal(), Some(Seal::Closing));
+    assert_eq!(table.look(K, later, false), opened(S2));
+    assert!(table.probe(S2).opening().waits);
+    assert_eq!(
+      table.settled(S0, false, Some(M0)).actions,
+      [close(S0, Ended, Dropper::Member(M0))]
+    );
+  }
+
+  // A stream with no scope, opened behind another entry of a line that has seen a scope, and
+  // after which no later scope came: its item sent again joins it.
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  assert_eq!(table.look(K, Some(B1), true), existing(S0));
+  assert_eq!(table.look(K, None, false), opened(S1));
+  assert!(table.probe(S1).opening().waits);
+  assert_eq!(table.look(K, None, true), existing(S1));
+  quiet(table.dropped(S1, true));
+  assert_eq!(table.probe(S1).told_seal(), None);
+  assert_eq!(table.look(K, None, true), existing(S1));
+}
+
+#[test]
+fn k13_reads_the_count_before_whether_the_stream_started() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.probe(S0).calls();
+  assert_eq!(table.dropped(S0, false).actions, [close(S0, Ended, Nobody)]);
+  assert_eq!(
+    table.probe(S0).calls(),
+    [Call::IsDrained, Call::HasStarted, Call::Close]
+  );
+}
+
+#[test]
+fn k17_a_state_in_the_hands_of_the_member_that_left_is_dropped_by_nobody() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M1));
+  // The driver read S0's state as out in m0's hands, whoever the table records as its member.
+  let (moved, step) = table.left(M0, Some(Hold::State(S0)), &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 1));
+  assert_eq!(step.actions, [close(S0, Lost(loss()), Nobody)]);
+  assert_eq!(table.streams.tombstones(), 1);
+  assert_eq!(table.streams.member(S0), None);
+  assert_eq!(table.probe(S0).told_member(), None);
+}
+
+#[test]
+fn lookup_calls_its_opener_only_to_open_and_drops_none_of_it() {
+  let drops = Rc::new(Cell::new(0));
+  let owned = Tracked {
+    number: 9,
+    drops: Rc::clone(&drops),
+  };
+  let calls = Rc::new(Cell::new(0));
+  let refuse = Rc::new(Cell::new(false));
+  // An opener that owns a value which counts its drops, and reads it at each call.
+  let mut open = {
+    let (calls, refuse) = (Rc::clone(&calls), Rc::clone(&refuse));
+    move |opening: Opening| {
+      assert_eq!(owned.number, 9);
+      calls.set(calls.get() + 1);
+      (!refuse.get()).then(|| Probe::new(opening))
+    }
+  };
+  let mut streams: Streams<u64, u64, Probe> =
+    Streams::new(MobilityKind::Movable, width(2), NonZeroUsize::new(1));
+
+  // Called: a stream opens.
+  let (lookup, step) = streams.lookup(&K, None, false, None, &mut open);
+  streams.audit();
+  assert_eq!(lookup, opened(S0));
+  quiet(step);
+  assert_eq!((calls.get(), drops.get()), (1, 0));
+
+  // Not called: the item joins its stream.
+  let (lookup, step) = streams.lookup(&K, None, false, None, &mut open);
+  streams.audit();
+  assert_eq!(lookup, existing(S0));
+  quiet(step);
+  assert_eq!((calls.get(), drops.get()), (1, 0));
+
+  // Not called: as many streams as the most hold a queue.
+  let (lookup, step) = streams.lookup(&Q, None, false, None, &mut open);
+  streams.audit();
+  assert_eq!(lookup, refused(Capped));
+  quiet(step);
+  assert_eq!((calls.get(), drops.get()), (1, 0));
+
+  // Called, and it cannot make a queue: the opening is refused.
+  streams.set_max_streams(None);
+  refuse.set(true);
+  let (lookup, step) = streams.lookup(&R, None, false, None, &mut open);
+  streams.audit();
+  assert_eq!(lookup, refused(Unopened));
+  quiet(step);
+  assert_eq!((calls.get(), drops.get()), (2, 0));
+
+  // What the opener holds is its caller's to drop.
+  drop(open);
+  assert_eq!(drops.get(), 1);
+}
+
+#[test]
+fn a_place_whose_generations_are_spent_enlists_none() {
+  let mut table = Table::new();
+  let last = member(0, u64::MAX);
+  let (moved, step) = table.left(M0, None, &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  quiet(step);
+  table.streams.enlisted(last);
+  table.streams.audit();
+  assert!(table.streams.stands(last));
+  let (moved, step) = table.left(last, None, &lost());
+  assert_eq!(moved, Reassignment::new(last, 0, 0));
+  quiet(step);
+  // No generation comes after the last: the place stays spent.
+  table.streams.enlisted(last);
+  table.streams.enlisted(M0);
+  table.streams.audit();
+  assert!(!table.streams.stands(last));
+  assert!(!table.streams.stands(M0));
+  assert_eq!(table.placed(K, 0), opened(S0));
+  assert_eq!(table.probe(S0).opening().member, None);
+}
+
+#[test]
+fn a_wide_team_allocates_no_roster_up_front() {
+  let mut streams: Streams<u64, u64, Probe> =
+    Streams::new(MobilityKind::Movable, width(u32::MAX as usize), None);
+  let last = member(u32::MAX - 1, 0);
+  streams.enlisted(last);
+  assert!(streams.stands(last));
+  // An index past the width names no place.
+  let past = member(u32::MAX, 0);
+  streams.enlisted(past);
+  assert!(!streams.stands(past));
+  let (moved, step) = streams.left(last, None, &lost());
+  assert_eq!(moved, Reassignment::new(last, 0, 0));
+  quiet(step);
+  streams.enlisted(last);
+  assert!(!streams.stands(last));
+  let next = member(u32::MAX - 1, 1);
+  streams.enlisted(next);
+  assert!(streams.stands(next));
+  streams.audit();
+}
+
+#[test]
+fn k8_a_later_scope_at_the_cap_opens_where_it_ended_its_predecessor() {
+  // The key's newest stream is drained: the later scope ends it, and its queue is collected, before
+  // the opening reads the cap.
+  let mut table = Table::with(MobilityKind::Movable, NonZeroUsize::new(1), &[M0, M1]);
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  table.commit(S0);
+  table.settle(S0);
+  let (lookup, step) = table.lookup(K, Some(B2), false, None);
+  assert_eq!(lookup, opened(S1));
+  assert_eq!(step.actions, [close(S0, Ended, Nobody)]);
+  assert!(!table.probe(S1).opening().waits);
+  assert_eq!(table.streams.open_streams(), 1);
+
+  // Where the newest still holds a pending item, it is sealed `Closing`, and stays: the later
+  // scope is refused at the cap, and the opener is not called.
+  let mut table = Table::with(MobilityKind::Movable, NonZeroUsize::new(1), &[M0, M1]);
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  let (lookup, step) = table.lookup(K, Some(B2), false, None);
+  assert_eq!(lookup, refused(Capped));
+  quiet(step);
+  assert_eq!(table.opener, 1);
+  assert_eq!(table.probe(S0).told_seal(), Some(Seal::Closing));
+  assert!(!table.probe(S0).is_closed());
+  assert_eq!(table.streams.open_streams(), 1);
+}
+
+#[test]
+fn a_generation_below_its_places_floor_takes_no_work() {
+  // A later generation of m0's place left: the floor is past m0, which still stands.
+  let mut table = Table::new();
+  let (moved, step) = table.left(member(0, 1), None, &lost());
+  assert_eq!(moved, Reassignment::new(member(0, 1), 0, 0));
+  quiet(step);
+  assert!(table.streams.stands(M0));
+  // A placement on m0's place names nobody, and an assignment does not take m0.
+  assert_eq!(table.placed(K, 0), opened(S0));
+  assert_eq!(table.probe(S0).opening().member, None);
+  assert!(!table.assign(S0, M0));
+  assert!(table.assign(S0, M1));
+
+  // The last generation that m0's place can number left: the place is spent, and m0, which still
+  // stands there, takes no work either.
+  let mut table = Table::new();
+  let last = member(0, u64::MAX);
+  let (moved, step) = table.left(last, None, &lost());
+  assert_eq!(moved, Reassignment::new(last, 0, 0));
+  quiet(step);
+  assert!(table.streams.stands(M0));
+  assert_eq!(table.placed(K, 0), opened(S0));
+  assert_eq!(table.probe(S0).opening().member, None);
+  assert!(!table.assign(S0, M0));
+  assert!(table.assign(S0, M1));
+}
+
+#[test]
+fn k13_an_interrupted_stream_with_a_reserve_out_is_not_judged_never_started() {
+  // A reserve is still out, and nothing is committed yet: the count is read first, and does not
+  // read drained, so whether the stream started is not read at all.
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  assert!(table.assign(S0, M0));
+  table.probe(S0).calls();
+  let step = table.interrupt(S0, Withdrawn, Some(M0));
+  assert_eq!(step.actions, [close(S0, Withdrawn, Dropper::Member(M0))]);
+  assert_eq!(table.probe(S0).calls(), [Call::Close, Call::IsDrained]);
+
+  // Its only reserve was dropped, and its driver has lowered the count: drained, and never
+  // started, it holds no state, and nobody drops one.
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  assert!(table.assign(S0, M0));
+  table.settle(S0);
+  table.probe(S0).calls();
+  let step = table.interrupt(S0, Withdrawn, Some(M0));
+  assert_eq!(step.actions, [close(S0, Withdrawn, Nobody)]);
+  assert_eq!(
+    table.probe(S0).calls(),
+    [
+      Call::Close,
+      Call::IsDrained,
+      Call::HasStarted,
+      Call::SetMember(None)
+    ]
+  );
+}
+
+#[test]
+fn k16_a_release_judges_a_waiting_stream_as_it_stood_at_the_door() {
+  // One key's line, each stream under a scope of its own: S0, which no member has had; S1,
+  // waiting behind it, placed on a member that keeps its streams, with a reserve out; and S2.
+  let mut table = Table::with(MobilityKind::Pinned, None, &[M0, M1]);
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  let (lookup, step) = table.lookup(K, Some(B2), false, Some(0));
+  assert_eq!(lookup, opened(S1));
+  quiet(step);
+  assert!(table.probe(S1).opening().waits);
+  assert_eq!(table.probe(S1).opening().member, Some(M0));
+  assert_eq!(table.look(K, Some(B3), false), opened(S2));
+  // The walk takes S0 out first, which brings S1 to the front: S1 still never ran, and holds no
+  // state, and S2 is promoted in the same step.
+  let (ended, step) = table.release(&[B1, B2]);
+  assert_eq!(ended, 2);
+  assert_eq!(
+    step.actions,
+    [
+      close(S0, Released, Nobody),
+      promote(S1),
+      close(S1, Released, Nobody),
+      promote(S2)
+    ]
+  );
+  assert!(
+    table
+      .streams
+      .entries
+      .values()
+      .all(|record| record.awaits().is_none())
+  );
+  assert_eq!(table.streams.open_streams(), 1);
+}
+
+#[test]
+fn k17_a_departure_judges_a_waiting_stream_as_it_stood_at_the_door() {
+  // The team's streams rest with their members. S0 ended, and waits for m0 to drop its state; S1
+  // waits behind it, placed on m1, with a reserve out. m0's hands are read as holding an item of
+  // S1.
+  let mut table = Table::with(MobilityKind::Pinned, None, &[M0, M1]);
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(
+    table.settled(S0, true, Some(M0)).actions,
+    [close(S0, Ended, Dropper::Member(M0))]
+  );
+  let (lookup, step) = table.lookup(K, None, false, Some(1));
+  assert_eq!(lookup, opened(S1));
+  quiet(step);
+  assert!(table.probe(S1).opening().waits);
+  // The walk lets S0 go first, which brings S1 to the front: S1 still never ran, and nobody
+  // drops a state of it.
+  let (moved, step) = table.left(M0, Some(Hold::Item(S1)), &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 1));
+  assert_eq!(step.actions, [promote(S1), close(S1, Lost(loss()), Nobody)]);
+  assert_eq!(table.streams.member(S1), None);
+  assert_eq!(table.streams.tombstones(), 1);
+}
+
+#[test]
+fn k17_a_departure_leaves_a_state_at_rest_for_anyone_to_drop() {
+  // S0's state rests in its cells, its ending item came, and S1 waits behind it. m0 refuses that
+  // item before it takes the state: S0 has ended, and waits for m0 to drop its state.
+  fn refused_at_rest() -> Table {
+    let mut table = Table::new();
+    assert_eq!(table.look(K, None, false), opened(S0));
+    table.commit(S0);
+    assert!(table.assign(S0, M0));
+    assert_eq!(table.look(K, None, true), existing(S0));
+    assert_eq!(table.look(K, None, false), opened(S1));
+    assert_eq!(
+      table.interrupt(S0, Withdrawn, Some(M0)).actions,
+      [close(S0, Withdrawn, Dropper::Member(M0))]
+    );
+    table
+  }
+
+  // m0 leaves with an item of S0 in its hands, and not its state: the state still rests in S0's
+  // cells, and S0 waits for whoever is free to drop it. S1 is not promoted before that drop.
+  let mut table = refused_at_rest();
+  let (moved, step) = table.left(M0, Some(Hold::Item(S0)), &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  quiet(step);
+  assert_eq!(table.streams.entries[&S0].awaits(), Some(Awaits::Anyone));
+  assert_eq!(table.streams.member(S0), None);
+  assert_eq!(table.probe(S0).told_member(), None);
+  assert_eq!(table.ended(S0, M1).actions, [promote(S1)]);
+
+  // Its hands held the state: the state went with m0, S0 leaves at once, and S1 is promoted.
+  let mut table = refused_at_rest();
+  let (moved, step) = table.left(M0, Some(Hold::State(S0)), &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  assert_eq!(step.actions, [promote(S1)]);
+
+  // A tombstone that waits for m0 waits so for whoever is free, too.
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(
+    table.interrupt(S0, Withdrawn, Some(M0)).actions,
+    [close(S0, Withdrawn, Dropper::Member(M0))]
+  );
+  let (moved, step) = table.left(M0, Some(Hold::Item(S0)), &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  quiet(step);
+  assert_eq!(table.streams.entries[&S0].awaits(), Some(Awaits::Anyone));
+  assert_eq!(table.streams.member(S0), None);
+  quiet(table.ended(S0, M1));
+  assert_eq!(table.streams.entries[&S0].awaits(), None);
+  assert_eq!(table.streams.tombstones(), 1);
+}
