@@ -119,17 +119,24 @@ fn a_watch_reads_each_timeout_with_its_tier() {
 }
 
 #[test]
-fn a_stall_has_one_of_three_causes() {
+fn a_stall_has_one_of_four_causes() {
   let (silence, busy) = (Duration::from_secs(9), Duration::from_secs(4));
   let in_call = Stall::in_call(member(1), silence, busy, 2);
   assert!(!in_call.is_starved());
   assert!(!in_call.is_in_poll());
+  assert!(!in_call.is_busy());
   let starved = Stall::starved(member(1), silence, busy, 2);
   assert!(starved.is_starved());
   assert!(!starved.is_in_poll());
+  assert!(!starved.is_busy());
   let in_poll = Stall::in_poll(member(1), silence, busy, 2);
   assert!(!in_poll.is_starved());
   assert!(in_poll.is_in_poll());
+  assert!(!in_poll.is_busy());
+  let turn = Stall::busy(member(1), silence, busy, 2);
+  assert!(turn.is_busy());
+  assert!(!turn.is_starved());
+  assert!(!turn.is_in_poll());
   assert_eq!(in_poll.member(), member(1));
   assert_eq!(in_poll.silence(), silence);
   assert_eq!(in_poll.busy_duration(), busy);
