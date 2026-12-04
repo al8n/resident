@@ -1359,64 +1359,88 @@ fn t6_no_member_is_fenced_in_an_aborting_stop() {
 }
 
 #[test]
-fn t6_a_sample_that_takes_a_task_out_of_service_leaves_the_grace() {
-  let team = quiet().with_stall_timeout(Override::Document, Limit::After(Duration::from_secs(1)));
-  let mut supervisor = running(&team, 1, MemberKind::Task);
+fn t6_an_abort_waits_for_no_fenced_member() {
+  let short = quiet().with_stall_timeout(Override::Document, Limit::After(Duration::from_secs(1)));
+  let mut supervisor = running(&short, 1, MemberKind::Task);
   supervisor.handle(secs(10), calling(member(0, 0), 1));
   supervisor.handle(secs(11), calling(member(0, 0), 1));
   supervisor.handle(secs(11), Input::Fenced(member(0, 0)));
-  supervisor.handle(secs(11), stop(Stopping::Aborting, Some(30)));
+  let aborted = Unanswered::Stopped(Stopping::Aborting);
+  assert_eq!(
+    supervisor.handle(secs(11), stop(Stopping::Aborting, Some(30))),
+    [
+      Action::Refuse(aborted.clone()),
+      Action::Close,
+      Action::Sweep(aborted),
+      Action::Signal(member(0, 0)),
+      Action::Arm(Timer::Grace, secs(41)),
+      Action::Disarm(Timer::Sample),
+      Action::Disarm(Timer::Grace),
+      finish(0, 0),
+    ]
+  );
+  assert_eq!(supervisor.phase(), Phase::Stopped);
+}
+
+#[test]
+fn t6_the_grace_ends_at_the_last_leaving_members_end_beside_a_fenced_peer() {
+  let short = quiet().with_stall_timeout(Override::Document, Limit::After(Duration::from_secs(1)));
+  let mut supervisor = running(&short, 2, MemberKind::Task);
+  supervisor.handle(secs(10), calling(member(0, 0), 1));
+  supervisor.handle(secs(11), calling(member(0, 0), 1));
+  supervisor.handle(secs(11), Input::Fenced(member(0, 0)));
+  let aborted = Unanswered::Stopped(Stopping::Aborting);
+  assert_eq!(
+    supervisor.handle(secs(11), stop(Stopping::Aborting, Some(10))),
+    [
+      Action::Refuse(aborted.clone()),
+      Action::Close,
+      Action::Sweep(aborted),
+      Action::Signal(member(0, 0)),
+      Action::Signal(member(1, 0)),
+      Action::Arm(Timer::Grace, secs(21)),
+    ]
+  );
+  // No sample comes between: one at 12 s would take member 0 out of service.
+  assert_eq!(
+    supervisor.handle(secs(12), exited(member(1, 0), 0)),
+    [
+      stopped(member(1, 0), Stopping::Aborting),
+      Action::Disarm(Timer::Sample),
+      Action::Disarm(Timer::Grace),
+      finish(0, 0),
+    ]
+  );
   assert_eq!(
     supervisor.state(MemberIndex::new(0)),
     MemberState::Cancelling
   );
-  let stall = Stall::in_call(
-    member(0, 0),
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    1,
-  );
-  assert_eq!(
-    supervisor.handle(secs(12), calling(member(0, 0), 1)),
-    [Action::Tell(Event::OutOfService(stall))]
-  );
-  assert_eq!(supervisor.phase(), Phase::Aborting);
-  assert_eq!(
-    supervisor.handle(secs(41), fired(Timer::Grace)),
-    [Action::Disarm(Timer::Sample), finish(0, 0)]
-  );
 }
 
 #[test]
-fn t6_the_grace_ends_early_once_every_awaited_member_has_ended() {
-  let team = quiet().with_stall_timeout(Override::Document, Limit::After(Duration::from_secs(1)));
-  let mut supervisor = running(&team, 2, MemberKind::Task);
-  let both = || {
-    sampled(vec![
-      read(member(0, 0), CALL, IN_CALL, 1),
-      read(member(1, 0), CALL, IN_CALL, 1),
-    ])
-  };
-  supervisor.handle(secs(10), both());
-  supervisor.handle(secs(11), both());
-  supervisor.handle(secs(11), Input::Fenced(member(0, 0)));
-  supervisor.handle(secs(11), Input::Fenced(member(1, 0)));
-  supervisor.handle(secs(11), stop(Stopping::Aborting, Some(10)));
-  supervisor.handle(secs(12), both());
-  for index in 0..2 {
-    assert_eq!(
-      supervisor.state(MemberIndex::new(index)),
-      MemberState::OutOfService
-    );
-  }
-  assert!(
-    supervisor
-      .handle(secs(13), Input::Fact(Fact::Crashed(member(0, 0))))
-      .is_empty()
+fn t6_the_grace_waits_for_a_member_that_still_builds() {
+  let mut supervisor = rebuilding(2);
+  let aborted = Unanswered::Stopped(Stopping::Aborting);
+  assert_eq!(
+    supervisor.handle(secs(6), stop(Stopping::Aborting, Some(10))),
+    [
+      Action::Refuse(aborted.clone()),
+      Action::Close,
+      Action::Sweep(aborted),
+      Action::Signal(member(0, 1)),
+      Action::Signal(member(1, 0)),
+      Action::Arm(Timer::Grace, secs(16)),
+    ]
   );
   assert_eq!(
-    supervisor.handle(secs(14), Input::Fact(Fact::Crashed(member(1, 0)))),
+    supervisor.handle(secs(7), exited(member(1, 0), 0)),
+    [stopped(member(1, 0), Stopping::Aborting)]
+  );
+  assert_eq!(supervisor.phase(), Phase::Aborting);
+  assert_eq!(
+    supervisor.handle(secs(8), exited(member(0, 1), 0)),
     [
+      never_enlisted(member(0, 1)),
       Action::Disarm(Timer::Sample),
       Action::Disarm(Timer::Grace),
       finish(0, 0),
@@ -1426,19 +1450,10 @@ fn t6_the_grace_ends_early_once_every_awaited_member_has_ended() {
 
 #[test]
 fn t6_a_stale_end_fact_leaves_the_grace() {
-  let team = quiet().with_stall_timeout(Override::Document, Limit::After(Duration::from_secs(1)));
-  let mut supervisor = running(&team, 1, MemberKind::Task);
+  let mut supervisor = running(&team(), 2, MemberKind::Task);
   supervisor.handle(secs(5), Input::Fact(Fact::Crashed(member(0, 0))));
   let next = rebuilt(&mut supervisor, 0, secs(5));
-  supervisor.handle(secs(10), calling(next, 1));
-  supervisor.handle(secs(11), calling(next, 1));
-  supervisor.handle(secs(11), Input::Fenced(next));
   supervisor.handle(secs(11), stop(Stopping::Aborting, Some(30)));
-  supervisor.handle(secs(12), calling(next, 1));
-  assert_eq!(
-    supervisor.state(MemberIndex::new(0)),
-    MemberState::OutOfService
-  );
   assert!(
     supervisor
       .handle(secs(13), Input::Fact(Fact::Crashed(member(0, 0))))
@@ -1446,8 +1461,17 @@ fn t6_a_stale_end_fact_leaves_the_grace() {
   );
   assert_eq!(supervisor.phase(), Phase::Aborting);
   assert_eq!(
-    supervisor.handle(secs(41), fired(Timer::Grace)),
-    [Action::Disarm(Timer::Sample), finish(0, 0)]
+    supervisor.handle(secs(14), exited(next, 0)),
+    [stopped(next, Stopping::Aborting)]
+  );
+  assert_eq!(
+    supervisor.handle(secs(15), exited(member(1, 0), 0)),
+    [
+      stopped(member(1, 0), Stopping::Aborting),
+      Action::Disarm(Timer::Sample),
+      Action::Disarm(Timer::Grace),
+      finish(0, 0),
+    ]
   );
 }
 
@@ -2338,6 +2362,28 @@ fn s12_a_thread_fenced_in_a_graceful_stop_lets_the_stop_flush_last() {
         outcome: Some(Unanswered::Blamed(stalled)),
       },
       Action::Tell(Event::OutOfService(stalled_in_a_call(member(0, 0), 1))),
+      Action::Sweep(Unanswered::Stopped(Stopping::Graceful)),
+      Action::Flush { last: true },
+    ]
+  );
+}
+
+#[test]
+fn s10_a_task_fenced_in_a_graceful_stop_lets_the_stop_flush_last() {
+  let mut supervisor = running(&quiet(), 1, MemberKind::Task);
+  supervisor.handle(secs(5), stop(Stopping::Graceful, None));
+  supervisor.handle(secs(10), calling(member(0, 0), 1));
+  supervisor.handle(secs(70), calling(member(0, 0), 1));
+  let stalled = loss(member(0, 0), LossKind::Stalled, 1, "");
+  assert_eq!(
+    supervisor.handle(secs(70), Input::Fenced(member(0, 0))),
+    [
+      Action::Reclaim {
+        member: member(0, 0),
+        outcome: Some(Unanswered::Blamed(stalled.clone())),
+      },
+      Action::Cancel(member(0, 0)),
+      told_lost(stalled, 0, secs(70)),
       Action::Sweep(Unanswered::Stopped(Stopping::Graceful)),
       Action::Flush { last: true },
     ]
