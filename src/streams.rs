@@ -808,9 +808,13 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// streams, one whose state rests in its entry is handed off: its member is cleared and told,
   /// and it is listed where it then reads ready. One whose state rests with the member is
   /// interrupted, and nobody drops its state. An entry that waits for this member to drop a state
-  /// waits for that drop no more. Each stream is judged as it stood when the door began: one that
-  /// waited in its line was never open, and nobody drops a state of it, though the walk brings it
-  /// to the front.
+  /// waits for that drop no more where the state went with the member: where the team's streams
+  /// rest with their members. Where they rest in their entries, and its hands did not hold that
+  /// state, the state still rests in its stream's cells: the entry stays, waits for whoever is
+  /// free to drop it, and keeps no member, and its cells are told; nothing behind it is promoted
+  /// before that drop. Each stream is judged as it stood when the door began: one that waited in
+  /// its line was never open, and nobody drops a state of it, though the walk brings it to the
+  /// front.
   ///
   /// An interruption's cause is the outcome's displacement: the loss of a blamed item, or the
   /// displacement itself. Any other outcome is a stop's: a queue is closed with that outcome, and
@@ -893,8 +897,16 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
           displaced += 1;
         }
         Kind::Ended { .. } | Kind::Tombstone { .. } => {
-          if hold == Some(Hold::State(id)) || record.member == Some(member) {
+          if hold == Some(Hold::State(id)) {
+            // The state was out in the member's hands, and went with it.
             self.stop_waiting(id, &mut deferred);
+          } else if record.member == Some(member) {
+            match self.mobility {
+              // The state rests with the member, and went with it.
+              MobilityKind::Pinned => self.stop_waiting(id, &mut deferred),
+              // The state still rests in the stream's cells.
+              MobilityKind::Movable => self.wait_for_anyone(id),
+            }
           }
         }
       }
@@ -1349,6 +1361,27 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       }
       Kind::Stream { .. } => {}
     }
+  }
+
+  /// The member that the entry `id` waits for has left, and the state it was to drop still rests in
+  /// its stream's cells: the entry waits for whoever is free to drop it, keeps no member, and its
+  /// cells are told.
+  fn wait_for_anyone(&mut self, id: StreamId) {
+    let Some(record) = self.entries.get_mut(&id) else {
+      return;
+    };
+    let cells = match &mut record.kind {
+      Kind::Ended { cells, awaits }
+      | Kind::Tombstone {
+        awaits: Some((awaits, cells)),
+        ..
+      } => {
+        *awaits = Awaits::Anyone;
+        cells
+      }
+      Kind::Tombstone { awaits: None, .. } | Kind::Stream { .. } => return,
+    };
+    publish_member(&mut record.member, cells, None);
   }
 
   /// The stream `id`'s member has left, and its state rests in its entry: its member is cleared,

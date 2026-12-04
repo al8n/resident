@@ -1657,8 +1657,10 @@ fn k17_a_member_that_left_with_an_item_and_no_state_takes_its_pinned_streams_sta
 }
 
 #[test]
-fn k17_an_entry_that_waits_for_the_member_that_left_waits_no_more() {
-  let mut table = Table::new();
+fn k17_an_entry_that_waits_for_a_pinned_member_that_left_waits_no_more() {
+  // Where the team's streams rest with their members, a state that an entry waits for rests with
+  // its member, and goes with it.
+  let mut table = Table::with(MobilityKind::Pinned, None, &[M0, M1]);
   // An ended stream that waits for m0 to drop its state.
   assert_eq!(table.look(K, None, false), opened(S0));
   table.commit(S0);
@@ -2823,9 +2825,10 @@ fn k16_a_release_judges_a_waiting_stream_as_it_stood_at_the_door() {
 
 #[test]
 fn k17_a_departure_judges_a_waiting_stream_as_it_stood_at_the_door() {
-  // S0 ended, and waits for m0 to drop its state; S1 waits behind it, placed on m1, with a
-  // reserve out. m0's hands are read as holding an item of S1.
-  let mut table = Table::new();
+  // The team's streams rest with their members. S0 ended, and waits for m0 to drop its state; S1
+  // waits behind it, placed on m1, with a reserve out. m0's hands are read as holding an item of
+  // S1.
+  let mut table = Table::with(MobilityKind::Pinned, None, &[M0, M1]);
   assert_eq!(table.look(K, None, false), opened(S0));
   table.commit(S0);
   assert!(table.assign(S0, M0));
@@ -2843,5 +2846,59 @@ fn k17_a_departure_judges_a_waiting_stream_as_it_stood_at_the_door() {
   assert_eq!(moved, Reassignment::new(M0, 0, 1));
   assert_eq!(step.actions, [promote(S1), close(S1, Lost(loss()), Nobody)]);
   assert_eq!(table.streams.member(S1), None);
+  assert_eq!(table.streams.tombstones(), 1);
+}
+
+#[test]
+fn k17_a_departure_leaves_a_state_at_rest_for_anyone_to_drop() {
+  // S0's state rests in its cells, its ending item came, and S1 waits behind it. m0 refuses that
+  // item before it takes the state: S0 has ended, and waits for m0 to drop its state.
+  fn refused_at_rest() -> Table {
+    let mut table = Table::new();
+    assert_eq!(table.look(K, None, false), opened(S0));
+    table.commit(S0);
+    assert!(table.assign(S0, M0));
+    assert_eq!(table.look(K, None, true), existing(S0));
+    assert_eq!(table.look(K, None, false), opened(S1));
+    assert_eq!(
+      table.interrupt(S0, Withdrawn, Some(M0)).actions,
+      [close(S0, Withdrawn, Dropper::Member(M0))]
+    );
+    table
+  }
+
+  // m0 leaves with an item of S0 in its hands, and not its state: the state still rests in S0's
+  // cells, and S0 waits for whoever is free to drop it. S1 is not promoted before that drop.
+  let mut table = refused_at_rest();
+  let (moved, step) = table.left(M0, Some(Hold::Item(S0)), &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  quiet(step);
+  assert_eq!(table.streams.entries[&S0].awaits(), Some(Awaits::Anyone));
+  assert_eq!(table.streams.member(S0), None);
+  assert_eq!(table.probe(S0).told_member(), None);
+  assert_eq!(table.ended(S0, M1).actions, [promote(S1)]);
+
+  // Its hands held the state: the state went with m0, S0 leaves at once, and S1 is promoted.
+  let mut table = refused_at_rest();
+  let (moved, step) = table.left(M0, Some(Hold::State(S0)), &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  assert_eq!(step.actions, [promote(S1)]);
+
+  // A tombstone that waits for m0 waits so for whoever is free, too.
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(
+    table.interrupt(S0, Withdrawn, Some(M0)).actions,
+    [close(S0, Withdrawn, Dropper::Member(M0))]
+  );
+  let (moved, step) = table.left(M0, Some(Hold::Item(S0)), &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  quiet(step);
+  assert_eq!(table.streams.entries[&S0].awaits(), Some(Awaits::Anyone));
+  assert_eq!(table.streams.member(S0), None);
+  quiet(table.ended(S0, M1));
+  assert_eq!(table.streams.entries[&S0].awaits(), None);
   assert_eq!(table.streams.tombstones(), 1);
 }
