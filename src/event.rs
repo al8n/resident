@@ -32,7 +32,7 @@ pub enum Event {
   /// A member will not be built again.
   Retired(Retirement),
   /// A member has been silent for longer than the stall notice, or its turn has worked for
-  /// longer. A notice changes nothing.
+  /// longer: [`Stall::is_busy`] says which. A notice changes nothing.
   Slow(Stall),
   /// A member was taken out of service: a thread silent past its stall timeout or its build
   /// timeout, or a task that did not yield once it was cancelled. Nothing is built in its place
@@ -291,19 +291,21 @@ pub struct Stall {
   silence: Duration,
   busy_duration: Duration,
   in_hand: usize,
-  kind: SilenceKind,
+  kind: StallKind,
 }
 
-/// What a member's silence is: one of three.
+/// What a stall is: one of three silences, or a turn's working time.
 #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SilenceKind {
+enum StallKind {
   /// A call's own: the code that stands is its body's.
   InCall,
   /// A member that was woken, and not run.
   Starved,
   /// One poll that does not return.
   InPoll,
+  /// A turn's working time: no silence.
+  Busy,
 }
 
 impl Stall {
@@ -330,12 +332,19 @@ impl Stall {
   /// Whether the silence is a member's that was woken, and not run: in a wait, or in a call whose
   /// last sample period read it woken and not run.
   pub const fn is_starved(&self) -> bool {
-    matches!(self.kind, SilenceKind::Starved)
+    matches!(self.kind, StallKind::Starved)
   }
 
   /// Whether the silence is one poll that does not return.
   pub const fn is_in_poll(&self) -> bool {
-    matches!(self.kind, SilenceKind::InPoll)
+    matches!(self.kind, StallKind::InPoll)
+  }
+
+  /// Whether this is a turn's working time, and no silence: the turn has worked for longer than
+  /// the stall notice, and [`busy_duration`](Self::busy_duration) is what passed it. Only a
+  /// [`Slow`](Event::Slow) notice reads so.
+  pub const fn is_busy(&self) -> bool {
+    matches!(self.kind, StallKind::Busy)
   }
 
   /// A silence of `member`'s in a call of its own, as one sample read it.
@@ -351,7 +360,7 @@ impl Stall {
       silence,
       busy_duration,
       in_hand,
-      kind: SilenceKind::InCall,
+      kind: StallKind::InCall,
     }
   }
 
@@ -368,7 +377,7 @@ impl Stall {
       silence,
       busy_duration,
       in_hand,
-      kind: SilenceKind::Starved,
+      kind: StallKind::Starved,
     }
   }
 
@@ -385,7 +394,24 @@ impl Stall {
       silence,
       busy_duration,
       in_hand,
-      kind: SilenceKind::InPoll,
+      kind: StallKind::InPoll,
+    }
+  }
+
+  /// A turn of `member`'s that has worked for longer than the stall notice, as one sample read it.
+  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
+  pub(crate) const fn busy(
+    member: Member,
+    silence: Duration,
+    busy_duration: Duration,
+    in_hand: usize,
+  ) -> Self {
+    Self {
+      member,
+      silence,
+      busy_duration,
+      in_hand,
+      kind: StallKind::Busy,
     }
   }
 }
