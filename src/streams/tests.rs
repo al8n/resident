@@ -280,22 +280,23 @@ impl Table {
     placed: Option<u32>,
   ) -> (Lookup<Probe>, Deferred<u64, u64, Probe>) {
     let unopened = self.unopened;
-    let opener = &mut self.opener;
+    let calls = &mut self.opener;
     let probes = &mut self.probes;
+    let mut open = Some(|opening: Opening| {
+      *calls += 1;
+      if unopened {
+        return None;
+      }
+      let probe = Probe::new(opening);
+      probes.insert(opening.id, probe.clone());
+      Some(probe)
+    });
     let answer = self.streams.lookup(
       &key,
       scope.as_ref(),
       ends,
       placed.map(MemberIndex::new),
-      |opening| {
-        *opener += 1;
-        if unopened {
-          return None;
-        }
-        let probe = Probe::new(opening);
-        probes.insert(opening.id, probe.clone());
-        Some(probe)
-      },
+      &mut open,
     );
     self.streams.audit();
     answer
@@ -1195,7 +1196,13 @@ fn k19_a_row_hands_back_what_it_lets_go() {
     Streams::new(MobilityKind::Movable, width(2), None);
 
   // A line that leaves hands back its key, and drops it only with the step.
-  let (lookup, step) = streams.lookup(&k, None, false, None, |opening| Some(Probe::new(opening)));
+  let (lookup, step) = streams.lookup(
+    &k,
+    None,
+    false,
+    None,
+    &mut Some(|opening: Opening| Some(Probe::new(opening))),
+  );
   streams.audit();
   quiet(step);
   let Lookup::Opened { id, queue } = lookup else {
@@ -1211,16 +1218,24 @@ fn k19_a_row_hands_back_what_it_lets_go() {
   assert_eq!(drops.get(), before + 1);
 
   // So does a line's latest scope, where a later one replaces it.
-  let (lookup, step) = streams.lookup(&q, Some(&b1), false, None, |opening| {
-    Some(Probe::new(opening))
-  });
+  let (lookup, step) = streams.lookup(
+    &q,
+    Some(&b1),
+    false,
+    None,
+    &mut Some(|opening: Opening| Some(Probe::new(opening))),
+  );
   streams.audit();
   quiet(step);
   assert!(matches!(lookup, Lookup::Opened { .. }));
   let before = drops.get();
-  let (lookup, step) = streams.lookup(&q, Some(&b2), false, None, |opening| {
-    Some(Probe::new(opening))
-  });
+  let (lookup, step) = streams.lookup(
+    &q,
+    Some(&b2),
+    false,
+    None,
+    &mut Some(|opening: Opening| Some(Probe::new(opening))),
+  );
   streams.audit();
   assert!(matches!(lookup, Lookup::Opened { .. }));
   assert_eq!(drops.get(), before);
@@ -2551,4 +2566,29 @@ fn k17_a_state_in_the_hands_of_the_member_that_left_is_dropped_by_nobody() {
   assert_eq!(table.streams.tombstones(), 1);
   assert_eq!(table.streams.member(S0), None);
   assert_eq!(table.probe(S0).told_member(), None);
+}
+
+#[test]
+fn lookup_hands_an_unused_opener_back() {
+  let drops = Rc::new(Cell::new(0));
+  let owned = Tracked {
+    number: 9,
+    drops: Rc::clone(&drops),
+  };
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  // An opener that owns a value which counts its drops.
+  let mut open = Some(move |opening: Opening| {
+    drop(owned);
+    Some(Probe::new(opening))
+  });
+  let (lookup, step) = table.streams.lookup(&K, None, false, None, &mut open);
+  table.streams.audit();
+  assert_eq!(lookup, existing(S0));
+  quiet(step);
+  // Nothing was dropped inside the door: the opener is still the caller's.
+  assert_eq!(drops.get(), 0);
+  assert!(open.is_some());
+  drop(open);
+  assert_eq!(drops.get(), 1);
 }

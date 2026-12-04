@@ -445,8 +445,10 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   }
 
   /// Finds the stream that takes an item of `key` under `scope`, or opens one. `ends`: the item is
-  /// its stream's last. `placed`: a placer's answer. `open`: makes a new stream's cells; `None`:
-  /// its queue cannot be made.
+  /// its stream's last. `placed`: a placer's answer. `open` holds the opener, which makes a new
+  /// stream's cells, and answers `None` where its queue cannot be made. An opening takes it out of
+  /// `open` to call it; an opener that this lookup does not call is left there, and its caller
+  /// drops it once the table's lock is let go: no value of a caller's is dropped inside a door.
   ///
   /// An address with no scope is the same as whatever the key's line has seen, and a scope is
   /// later than no scope. A later scope ends the key's newest entry, and opens the next stream
@@ -454,13 +456,13 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// is refused where a release has covered it; otherwise it joins the newest stream where that
   /// stream has no seal, it is refused for a tombstone's cause, and it opens the next stream behind
   /// any other entry.
-  pub(crate) fn lookup(
+  pub(crate) fn lookup<F: FnOnce(Opening) -> Option<E>>(
     &mut self,
     key: &K,
     scope: Option<&C>,
     ends: bool,
     placed: Option<MemberIndex>,
-    open: impl FnOnce(Opening) -> Option<E>,
+    open: &mut Option<F>,
   ) -> (Lookup<E>, Deferred<K, C, E>) {
     let mut deferred = Deferred::default();
     if let Some(outcome) = &self.swept {
@@ -965,17 +967,18 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// stored under `hash`, whose latest is `scope`, and which has seen it.
   ///
   /// It is refused where the count of ids is spent; where as many streams as `max_streams` hold a
-  /// queue, and `open` is not called; and where `open` cannot make the stream's queue. A refused
-  /// opening leaves a tombstone, which refuses the stream's later items for the same cause until
-  /// the stream's own end. An item that ends its stream leaves none: that end came with it.
-  fn opening(
+  /// queue, and the opener is not called; and where the opener cannot make the stream's queue, or
+  /// there is none. A refused opening leaves a tombstone, which refuses the stream's later items
+  /// for the same cause until the stream's own end. An item that ends its stream leaves none: that
+  /// end came with it.
+  fn opening<F: FnOnce(Opening) -> Option<E>>(
     &mut self,
     key: &K,
     hash: u64,
     scope: Option<&C>,
     ends: bool,
     placed: Option<MemberIndex>,
-    open: impl FnOnce(Opening) -> Option<E>,
+    open: &mut Option<F>,
   ) -> Lookup<E> {
     let Some(count) = self.next else {
       return Lookup::Refused(Unanswered::Displaced(Displacement::Unopened));
@@ -991,7 +994,10 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         .find(hash, |line| line.key == *key)
         .is_some_and(|line| !line.order.is_empty());
       let member = placed.and_then(|index| self.standing(index));
-      match open(Opening { id, waits, member }) {
+      match open
+        .take()
+        .and_then(|make| make(Opening { id, waits, member }))
+      {
         Some(queue) => {
           // The reserve is counted before its queue is handed out.
           let mut seal = None;
