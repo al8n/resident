@@ -1,10 +1,10 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index c28e33b..9dadc37 100644
+index 924933b..2b28e60 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -616,9 +616,6 @@ impl Supervisor {
-   /// not told yet is forgiven: its generation is in service, builds, or was fenced by row S12. A
-   /// loss that was told is never forgiven (D.102).
+@@ -620,9 +620,6 @@ impl Supervisor {
+   /// told yet is forgiven: its generation is in service, builds, or was fenced in a thread's stall,
+   /// which tells its loss only at the late return. A loss that was told is never forgiven.
    fn explain(&mut self, lost: Member) {
 -    if self.phase != Phase::Running {
 -      return;

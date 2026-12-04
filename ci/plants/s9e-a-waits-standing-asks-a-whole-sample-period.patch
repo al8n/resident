@@ -1,11 +1,11 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 4c004ff..f0b4713 100644
+index 924933b..3099e4a 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -1001,11 +1001,15 @@ impl Supervisor {
+@@ -1017,11 +1017,15 @@ impl Supervisor {
      {
-       // Rows S9e and S9f: the standing is the row's own measure, which the limit proved from two
-       // samples on one count of polls and one heartbeat; no sample period is asked of it (D.113).
+       // Under a wait's word the standing is the measure's own, which the limit proved from two
+       // samples on one count of polls and one heartbeat; no sample period is asked of it.
 -      Some((Standing::Woken, silence))
 +      let whole = a_period(watching.woken, !woken_anew);
 +      Some((if whole { Standing::Woken } else { Standing::Parked }, silence))

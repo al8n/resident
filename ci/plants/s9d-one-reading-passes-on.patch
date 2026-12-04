@@ -1,11 +1,11 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index c28e33b..7fd8233 100644
+index 924933b..8e54a04 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -926,8 +926,8 @@ impl Supervisor {
-     // heartbeat as well. Case (b) starts its measure again at each pass, and spends nothing of
-     // case (a)'s; the two never hold at one sample, since (b) refuses a member woken outside a
-     // poll (D.105).
+@@ -959,8 +959,8 @@ impl Supervisor {
+     // any heartbeat, once for that count; or (b) an unattended wait, on one heartbeat as well. Case
+     // (b) starts its measure again at each pass, and spends nothing of case (a)'s; the two never
+     // hold at one sample, since (b) refuses a member woken outside a poll.
 -    let a_period = |first: Option<Moment>, before: bool| {
 -      before && first.is_some_and(|first| now.saturating_since(first) >= period)
 +    let a_period = |first: Option<Moment>, _before: bool| {
