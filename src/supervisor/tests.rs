@@ -2306,6 +2306,38 @@ fn s11_an_end_that_explains_a_loss_retires_nobody() {
   assert_eq!(supervisor.consecutive_losses(MemberIndex::new(1)), 0);
 }
 
+/// Row S15 reads the restart limit at the next counted loss, and a fence counts its loss: a limit
+/// changed between the fence and its generation's end does not move row S7's verdict (P3).
+#[test]
+fn s7_a_fenced_loss_retires_by_the_limit_in_force_at_its_count() {
+  let mut supervisor = running(&quiet().with_restart_limit(1), 2, MemberKind::Task);
+  supervisor.handle(secs(10), calling(member(0, 0), 1));
+  supervisor.handle(secs(70), calling(member(0, 0), 1));
+  let stalled = loss(member(0, 0), LossKind::Stalled, 1, "");
+  assert_eq!(
+    supervisor.handle(secs(70), Input::Fenced(member(0, 0))),
+    [
+      Action::Reclaim {
+        member: member(0, 0),
+        outcome: Some(Unanswered::Blamed(stalled.clone())),
+      },
+      Action::Cancel(member(0, 0)),
+      told_lost(stalled, 1, secs(70)),
+    ]
+  );
+  assert!(
+    supervisor
+      .handle(secs(71), Input::Changed(Change::RestartLimit(2)))
+      .is_empty()
+  );
+  let retirement = retired(member(0, 0), RetirementCause::RestartLimit);
+  assert_eq!(
+    supervisor.handle(secs(72), Input::Fact(Fact::Crashed(member(0, 0)))),
+    [told_retired(&retirement)]
+  );
+  assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Retired);
+}
+
 #[test]
 fn s11_a_cancelled_task_that_never_yields_goes_out_of_service() {
   let mut supervisor = fenced_in_a_call(2, MemberKind::Task, 1);
