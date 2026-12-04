@@ -861,6 +861,11 @@ impl Supervisor {
     let before = watching.run;
     let same = before.is_some_and(|before| before.polls == run.polls);
     let working = sample.heartbeat.activity == Activity::Working;
+    // Under a wait's word row S9 measures a wake on one heartbeat, as row S9e's fence does: a new
+    // heartbeat starts that notice again, as it starts the others (D.113).
+    if !working && !seen_before {
+      watching.told_woken = false;
+    }
     let (woken, woken_anew) = since(watching.woken, run.woken && !run.in_poll, same, now);
     watching.woken = woken;
     if woken_anew {
@@ -894,7 +899,17 @@ impl Supervisor {
 
     let busy = watching.busy;
     let call = working.then(|| now.saturating_since(seen.at));
-    let starved = watching.woken.map(|first| now.saturating_since(first));
+    // A wake is measured from its mark: under a call, from the mark alone; under a wait's word, on
+    // one heartbeat as well, once a sample before this one read it, as row S9e's fence measures it
+    // (D.113).
+    let starved = if working {
+      watching.woken.map(|first| now.saturating_since(first))
+    } else {
+      watching
+        .woken
+        .filter(|_| seen_before)
+        .map(|first| now.saturating_since(first.max(seen.at)))
+    };
     let stood = if working {
       None
     } else {
