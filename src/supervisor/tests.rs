@@ -1851,7 +1851,7 @@ fn s9_a_call_woken_on_every_count_is_told_at_its_notice() {
   let woken = |polls| sampled(vec![read(member(0, 0), CALL, run(true, false, polls), 1)]);
   assert!(supervisor.handle(secs(10), woken(1)).is_empty());
   assert!(supervisor.handle(secs(11), woken(2)).is_empty());
-  let turn = Stall::in_call(
+  let turn = Stall::busy(
     member(0, 0),
     Duration::from_secs(2),
     Duration::from_secs(3),
@@ -1979,12 +1979,31 @@ fn s9b_a_turn_that_works_past_the_notice_is_told_once() {
   };
   assert!(supervisor.handle(secs(10), progress(1)).is_empty());
   assert!(supervisor.handle(secs(11), progress(2)).is_empty());
-  let stall = Stall::in_call(member(0, 0), Duration::ZERO, Duration::from_secs(3), 1);
+  let stall = Stall::busy(member(0, 0), Duration::ZERO, Duration::from_secs(3), 1);
   assert_eq!(
     supervisor.handle(secs(12), progress(3)),
     [Action::Tell(Event::Slow(stall))]
   );
   assert!(supervisor.handle(secs(13), progress(4)).is_empty());
+}
+
+#[test]
+fn s9b_a_turns_notice_differs_from_a_silences_at_one_sample() {
+  let team = team().with_stall_notice(Some(Duration::from_secs(2)));
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  assert!(
+    supervisor
+      .handle(secs(10), calling(member(0, 0), 1))
+      .is_empty()
+  );
+  let two = Duration::from_secs(2);
+  assert_eq!(
+    supervisor.handle(secs(12), calling(member(0, 0), 1)),
+    [
+      Action::Tell(Event::Slow(Stall::in_call(member(0, 0), two, two, 1))),
+      Action::Tell(Event::Slow(Stall::busy(member(0, 0), two, two, 1))),
+    ]
+  );
 }
 
 #[test]

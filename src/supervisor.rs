@@ -952,7 +952,7 @@ impl Supervisor {
       }
       if working && busy >= notice && !watching.told_turn {
         watching.told_turn = true;
-        let stall = Stall::in_call(member, call.unwrap_or(Duration::ZERO), busy, in_hand);
+        let stall = Stall::busy(member, call.unwrap_or(Duration::ZERO), busy, in_hand);
         actions.push(Action::Tell(Event::Slow(stall)));
       }
     }
