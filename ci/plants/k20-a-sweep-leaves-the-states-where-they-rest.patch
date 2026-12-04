@@ -1,0 +1,13 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index bb534dd..6688b8d 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -894,7 +894,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+         deferred.actions.push(Action::Close {
+           queue,
+           outcome: outcome.clone(),
+-          state: Dropper::Sweep,
++          state: Dropper::Nobody,
+         });
+       }
+     }

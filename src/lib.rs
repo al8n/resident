@@ -52,6 +52,7 @@ mod options;
 mod outcome;
 mod permit;
 mod requests;
+mod streams;
 mod supervisor;
 mod sync;
 mod team;

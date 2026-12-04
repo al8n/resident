@@ -1,0 +1,12 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 8baaaec..0077dd4 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -868,7 +868,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+       Some(Kind::Stream { queue, seal }) if seal.is_none() => {
+         // The seal is published before the count is read.
+         publish_seal(seal, queue, Some(Seal::Closing));
+-        self.check(id, None, deferred);
+         true
+       }
+       Some(Kind::Tombstone { .. }) => {
