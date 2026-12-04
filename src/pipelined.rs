@@ -13,9 +13,9 @@ use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions, keye
 /// A pipelined team's options: a keyed team's, and the window.
 ///
 /// A door that takes a lane panics as a keyed team's does, with a vocabulary that breaks `Lane`'s
-/// contract. [`resolve`](Self::resolve) refuses such a vocabulary by name first, where it can see
-/// it, as a keyed team's does: a lane whose index is not below the count, and that no index
-/// answers, is invisible to it, and a door that takes that lane panics.
+/// contract, and so do [`new`](Self::new) and [`resolve`](Self::resolve): see [`keyed::Options`].
+/// A lane whose index is not below the count, and that no index answers, is invisible to `resolve`,
+/// which succeeds, and a door that takes that lane panics.
 #[derive(Debug, Clone)]
 pub struct Options<L: TeamLane> {
   keyed: keyed::Options<L>,
@@ -27,6 +27,10 @@ impl<L: TeamLane> Options<L> {
   ///
   /// No window is written, so it is the width, read at `resolve`. No most streams is written. Each
   /// lane's pass limit and longest wait are `fairlane`'s own defaults.
+  ///
+  /// # Panics
+  ///
+  /// As [`keyed::Options::new`].
   pub fn new(team: TeamOptions, depth: PerLane<NonZeroUsize, L>) -> Self {
     Self {
       keyed: keyed::Options::new(team, depth),
@@ -38,6 +42,10 @@ impl<L: TeamLane> Options<L> {
   /// written, is the width.
   ///
   /// # Errors
+  ///
+  /// As [`keyed::Options::resolve`].
+  ///
+  /// # Panics
   ///
   /// As [`keyed::Options::resolve`].
   pub fn resolve(&self, machine: &Machine) -> Result<Resolved<L>, ResolveError> {
@@ -112,8 +120,8 @@ impl<L: TeamLane> Options<L> {
   }
 }
 
-/// A pipelined team's options, resolved against a machine: a machine's fact. Its two constructors
-/// take it, and no other kind's.
+/// A pipelined team's options, resolved against a machine: a machine's fact. Its constructor takes
+/// it, and no other kind's.
 #[derive(Debug, Clone)]
 pub struct Resolved<L: TeamLane> {
   keyed: keyed::Resolved<L>,
