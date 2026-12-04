@@ -58,6 +58,15 @@ pub(crate) enum Hold {
   Item(StreamId),
 }
 
+impl Hold {
+  /// The stream it names.
+  const fn stream(self) -> StreamId {
+    match self {
+      Self::State(id) | Self::Item(id) => id,
+    }
+  }
+}
+
 /// Who drops the state of a stream whose queue is collected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Dropper {
@@ -331,6 +340,9 @@ struct Enlistment {
   standing: Option<Generation>,
   /// No generation below it is ever enlisted there.
   floor: u64,
+  /// Whether the generation that stands there was passed over since it last took a stream: a
+  /// placer's answer for it is not taken.
+  passed_over: bool,
 }
 
 impl<C, E> Record<C, E> {
@@ -402,6 +414,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       && member.generation().get() >= place.floor
     {
       place.standing = Some(member.generation());
+      place.passed_over = false;
     }
   }
 
@@ -427,6 +440,9 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     if let Some(outcome) = &self.swept {
       return (Lookup::Refused(outcome.clone()), deferred);
     }
+    // A placer's answer for a member that was passed over, and has taken no stream since, is no
+    // answer: the stream waits for whoever is free.
+    let placed = placed.filter(|&index| !self.is_passed_over(index));
     let hash = self.hasher.hash_one(key);
     let Some(line) = self.lines.find_mut(hash, |line| line.key == *key) else {
       let lookup = self.opening(key, hash, scope, ends, placed, open);
@@ -686,6 +702,10 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     }
     record.had_member = true;
     publish_member(&mut record.member, queue, Some(member));
+    // It has taken a stream: a placer's answer for it is taken again.
+    if let Some(place) = self.roster.get_mut(member.index().get() as usize) {
+      place.passed_over = false;
+    }
     true
   }
 
@@ -737,6 +757,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     if let Some(place) = self.roster.get_mut(member.index().get() as usize) {
       if stood {
         place.standing = None;
+        place.passed_over = false;
       }
       place.floor = place.floor.max(member.generation().get().saturating_add(1));
     }
@@ -758,9 +779,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       Some(cause) => Unanswered::Displaced(cause.clone()),
       None => outcome.clone(),
     };
-    let held = hold.map(|hold| match hold {
-      Hold::State(id) | Hold::Item(id) => id,
-    });
+    let held = hold.map(Hold::stream);
     let ids: Vec<StreamId> = self
       .entries
       .iter()
@@ -797,6 +816,51 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       }
     }
     (Reassignment::new(member, handed_off, displaced), deferred)
+  }
+
+  /// A member was passed over: it is woken, and not run. `hold`: what it has of a stream in its
+  /// hands, as its driver read it.
+  ///
+  /// The member is marked as passed over until it next takes a stream. Where the team's streams
+  /// rest in their entries, each stream that is the member's, but the one in its hands, is handed
+  /// off, in the order of their ids: under its state cell's lock its member is cleared, where its
+  /// state reads at rest, and its readiness is read only after that; where it reads ready, it is
+  /// listed as unassigned. A stream whose state is out stays the member's. Nothing else is
+  /// touched, and nothing leaves the table. Where the member does not stand, nothing changes.
+  pub(crate) fn passed_over(
+    &mut self,
+    member: Member,
+    hold: Option<Hold>,
+  ) -> (Reassignment, Deferred<K, C, E>) {
+    let mut deferred = Deferred::default();
+    if self.swept.is_some() || !self.stands(member) {
+      return (Reassignment::new(member, 0, 0), deferred);
+    }
+    if let Some(place) = self.roster.get_mut(member.index().get() as usize) {
+      place.passed_over = true;
+    }
+    let mut handed_off = 0;
+    if self.mobility == MobilityKind::Movable {
+      let held = hold.map(Hold::stream);
+      for (&id, record) in &mut self.entries {
+        if record.member != Some(member) || held == Some(id) {
+          continue;
+        }
+        let Kind::Stream { queue, .. } = &record.kind else {
+          continue;
+        };
+        // The member first, and the readiness after: in the other order, an item committed
+        // between the two would list the stream where no member looks for it.
+        if queue.hand_off(LOCKED, member) {
+          record.member = None;
+          handed_off += 1;
+          if queue.is_ready(LOCKED) {
+            deferred.actions.push(Action::List(queue.clone()));
+          }
+        }
+      }
+    }
+    (Reassignment::new(member, handed_off, 0), deferred)
   }
 
   /// Takes a new number of streams that may hold a queue at once, for the next opening: `None`
@@ -934,6 +998,15 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     place
       .standing
       .map(|generation| Member::new(index, generation))
+  }
+
+  /// Whether the generation that stands at `index`'s place was passed over since it last took a
+  /// stream.
+  fn is_passed_over(&self, index: MemberIndex) -> bool {
+    self
+      .roster
+      .get(index.get() as usize)
+      .is_some_and(|place| place.passed_over)
   }
 
   /// Whether `member`'s generation stands at its place.

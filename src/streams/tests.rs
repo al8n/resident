@@ -20,6 +20,8 @@ use crate::{
 const K: u64 = 1;
 const Q: u64 = 2;
 const R: u64 = 3;
+const U: u64 = 4;
+const V: u64 = 5;
 
 const B1: u64 = 1;
 const B2: u64 = 2;
@@ -28,6 +30,8 @@ const B3: u64 = 3;
 const S0: StreamId = StreamId(0);
 const S1: StreamId = StreamId(1);
 const S2: StreamId = StreamId(2);
+const S3: StreamId = StreamId(3);
+const S4: StreamId = StreamId(4);
 
 const M0: Member = member(0, 0);
 const M1: Member = member(1, 0);
@@ -160,6 +164,11 @@ impl Probe {
   /// The stream reads ready, or idle.
   fn set_ready(&self, ready: bool) {
     self.0.ready.set(ready);
+  }
+
+  /// Its state is out with its member, or at rest.
+  fn set_out(&self, out: bool) {
+    self.0.out.set(out);
   }
 
   fn record(&self, call: Call) {
@@ -381,6 +390,16 @@ impl Table {
     outcome: &Unanswered<Infallible>,
   ) -> (Reassignment, Deferred<u64, u64, Probe>) {
     let answer = self.streams.left(member, hold, outcome);
+    self.streams.audit();
+    answer
+  }
+
+  fn passed_over(
+    &mut self,
+    member: Member,
+    hold: Option<Hold>,
+  ) -> (Reassignment, Deferred<u64, u64, Probe>) {
+    let answer = self.streams.passed_over(member, hold);
     self.streams.audit();
     answer
   }
@@ -1805,4 +1824,134 @@ fn p13_a_stream_that_is_handed_off_is_told_that_it_has_no_member() {
     matches!((told, read), (Some(told), Some(read)) if told < read),
     "{calls:?}"
   );
+}
+
+/// Four streams of m0's, each committed: S0 and S1 read ready, S2 does not, and S3's state is out
+/// with m0.
+fn four_of_m0s() -> Table {
+  let mut table = Table::new();
+  for (key, id) in [(K, S0), (Q, S1), (R, S2), (U, S3)] {
+    assert_eq!(table.look(key, None, false), opened(id));
+    table.commit(id);
+    assert!(table.assign(id, M0));
+  }
+  table.probe(S0).set_ready(true);
+  table.probe(S1).set_ready(true);
+  table.probe(S3).set_out(true);
+  table
+}
+
+#[test]
+fn p9_a_pass_hands_a_starved_members_streams_off() {
+  let mut table = four_of_m0s();
+  let (moved, step) = table.passed_over(M0, Some(Hold::State(S3)));
+  assert_eq!(moved, Reassignment::new(M0, 3, 0));
+  assert_eq!(step.actions, [list(S0), list(S1)]);
+  assert_eq!(table.streams.member(S0), None);
+  // Nothing is repeated.
+  let (moved, step) = table.passed_over(M0, Some(Hold::State(S3)));
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  quiet(step);
+}
+
+#[test]
+fn p9_a_pass_hands_off_an_idle_stream_too() {
+  let mut table = four_of_m0s();
+  let (moved, step) = table.passed_over(M0, Some(Hold::State(S3)));
+  assert_eq!(moved, Reassignment::new(M0, 3, 0));
+  assert_eq!(table.streams.member(S2), None);
+  assert_eq!(table.probe(S2).told_member(), None);
+  assert!(!step.actions.contains(&list(S2)));
+}
+
+#[test]
+fn p9_a_pass_lists_every_ready_stream_that_it_hands_off() {
+  let mut table = four_of_m0s();
+  table.probe(S3).calls();
+  let (moved, step) = table.passed_over(M0, Some(Hold::State(S3)));
+  assert_eq!(moved, Reassignment::new(M0, 3, 0));
+  assert_eq!(step.actions, [list(S0), list(S1)]);
+  assert_eq!(table.streams.member(S3), Some(M0));
+  assert!(table.probe(S3).calls().is_empty());
+}
+
+/// One stream of m0's, S0, committed, which reads ready, in a team whose streams rest as
+/// `mobility` says.
+fn one_of_m0s(mobility: MobilityKind) -> Table {
+  let mut table = Table::with(mobility, None, &[M0, M1]);
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  table.probe(S0).set_ready(true);
+  table.probe(S0).calls();
+  table
+}
+
+#[test]
+fn k21_clears_a_streams_member_before_it_reads_its_readiness() {
+  let mut table = one_of_m0s(MobilityKind::Movable);
+  let (moved, step) = table.passed_over(M0, None);
+  assert_eq!(moved, Reassignment::new(M0, 1, 0));
+  assert_eq!(step.actions, [list(S0)]);
+  assert_eq!(table.probe(S0).calls(), [Call::HandOff(M0), Call::IsReady]);
+}
+
+#[test]
+fn k21_leaves_a_stream_whose_state_is_out() {
+  let mut table = one_of_m0s(MobilityKind::Movable);
+  table.probe(S0).set_out(true);
+  let (moved, step) = table.passed_over(M0, None);
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  quiet(step);
+  assert_eq!(table.streams.member(S0), Some(M0));
+  assert_eq!(table.probe(S0).calls(), [Call::HandOff(M0)]);
+}
+
+#[test]
+fn k21_leaves_a_pinned_stream() {
+  let mut table = one_of_m0s(MobilityKind::Pinned);
+  let (moved, step) = table.passed_over(M0, None);
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  quiet(step);
+  assert!(table.probe(S0).calls().is_empty());
+  assert_eq!(table.streams.member(S0), Some(M0));
+}
+
+#[test]
+fn k21_changes_nothing_for_a_member_that_does_not_stand() {
+  let mut table = one_of_m0s(MobilityKind::Movable);
+  let (moved, step) = table.passed_over(member(0, 1), None);
+  assert_eq!(moved, Reassignment::new(member(0, 1), 0, 0));
+  quiet(step);
+  assert!(table.probe(S0).calls().is_empty());
+  assert_eq!(table.streams.member(S0), Some(M0));
+  // Nor is the generation that stands marked: a placer's answer for it is still taken.
+  assert_eq!(table.placed(Q, 0), opened(S1));
+  assert_eq!(table.probe(S1).opening().member, Some(M0));
+}
+
+#[test]
+fn k8_a_placement_on_a_member_that_was_passed_over_falls_back_to_pull() {
+  let mut table = Table::new();
+  assert_eq!(table.placed(K, 0), opened(S0));
+  assert_eq!(table.probe(S0).opening().member, Some(M0));
+  let (moved, step) = table.passed_over(M0, None);
+  assert_eq!(moved, Reassignment::new(M0, 1, 0));
+  quiet(step);
+  assert_eq!(table.placed(Q, 0), opened(S1));
+  assert_eq!(table.probe(S1).opening().member, None);
+  // Taking a stream clears the mark.
+  assert!(table.assign(S1, M0));
+  assert_eq!(table.placed(R, 0), opened(S2));
+  assert_eq!(table.probe(S2).opening().member, Some(M0));
+  let (moved, step) = table.left(M0, None, &lost());
+  assert_eq!(moved, Reassignment::new(M0, 2, 0));
+  quiet(step);
+  assert_eq!(table.placed(U, 0), opened(S3));
+  assert_eq!(table.probe(S3).opening().member, None);
+  // A generation built after it starts with no mark.
+  table.streams.enlisted(member(0, 1));
+  table.streams.audit();
+  assert_eq!(table.placed(V, 0), opened(S4));
+  assert_eq!(table.probe(S4).opening().member, Some(member(0, 1)));
 }
