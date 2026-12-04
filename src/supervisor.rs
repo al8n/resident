@@ -785,11 +785,17 @@ impl Supervisor {
     self.arm_build_timeout(now, member, actions);
   }
 
-  /// What one sample read of each member, walked by index: the stall watch of each one in
-  /// service, and row S11's second line of each one cancelled. A sample of a member in any other
+  /// What one sample read of each member, walked by index: row S11's second line of each one
+  /// cancelled, and the stall watch of each one in service. A sample of a member in any other
   /// state is dropped.
   fn sampled(&mut self, now: Moment, members: &[Sample], actions: &mut Vec<Action>) {
     for at in 0..self.members.len() {
+      // Row S11's second line reads the clock, and no word of the member's: it is looked at
+      // whether or not this sample names the member (D.108).
+      if self.members[at].state == MemberState::Cancelling {
+        self.never_yields(now, at, actions);
+        continue;
+      }
       let index = self.members[at].index;
       let Some(sample) = members.iter().find(|sample| sample.member.index() == index) else {
         continue;
@@ -799,9 +805,9 @@ impl Supervisor {
       }
       match self.members[at].state {
         MemberState::Serving | MemberState::Leaving => self.watch(now, at, sample, actions),
-        MemberState::Cancelling => self.never_yields(now, at, actions),
         MemberState::Building
         | MemberState::Backoff
+        | MemberState::Cancelling
         | MemberState::OutOfService
         | MemberState::Retired
         | MemberState::Exited
