@@ -863,6 +863,48 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     (Reassignment::new(member, handed_off, 0), deferred)
   }
 
+  /// The team is swept, at a stop or at its death: every stream is interrupted with `outcome`, and
+  /// nothing changes after.
+  ///
+  /// In the order of the ids: each stream's cells are closed, and its queue is collected with
+  /// `outcome`; a state that rests is taken out, and dropped with what the sweep lets go. Each entry
+  /// that waits for its state's drop is collected so too, with the handle it kept. Nothing is
+  /// promoted. Every entry and every line leaves the table, and is handed back. From then on a
+  /// lookup is refused with `outcome`, and no door changes anything.
+  pub(crate) fn swept(&mut self, outcome: Unanswered<Infallible>) -> Deferred<K, C, E> {
+    let mut deferred = Deferred::default();
+    if self.swept.is_some() {
+      return deferred;
+    }
+    for record in mem::take(&mut self.entries).into_values() {
+      deferred.removed.scopes.extend(record.scope);
+      let cells = match record.kind {
+        Kind::Stream { queue, .. } => {
+          self.open -= 1;
+          queue.close(LOCKED);
+          Some(queue)
+        }
+        Kind::Ended { cells, .. } => Some(cells),
+        Kind::Tombstone { awaits, .. } => {
+          self.tombstones -= 1;
+          awaits.map(|(_, cells)| cells)
+        }
+      };
+      if let Some(queue) = cells {
+        deferred.actions.push(Action::Close {
+          queue,
+          outcome: outcome.clone(),
+          state: Dropper::Sweep,
+        });
+      }
+    }
+    for line in self.lines.drain() {
+      deferred.removed.line(line);
+    }
+    self.swept = Some(outcome);
+    deferred
+  }
+
   /// Takes a new number of streams that may hold a queue at once, for the next opening: `None`
   /// sets no most. It closes nothing.
   pub(crate) fn set_max_streams(&mut self, max_streams: Option<NonZeroUsize>) {

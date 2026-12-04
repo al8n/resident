@@ -404,6 +404,12 @@ impl Table {
     answer
   }
 
+  fn swept(&mut self, outcome: Unanswered<Infallible>) -> Deferred<u64, u64, Probe> {
+    let step = self.streams.swept(outcome);
+    self.streams.audit();
+    step
+  }
+
   /// The probe that the opener made for `id`.
   fn probe(&self, id: StreamId) -> &Probe {
     self
@@ -1954,4 +1960,72 @@ fn k8_a_placement_on_a_member_that_was_passed_over_falls_back_to_pull() {
   table.streams.audit();
   assert_eq!(table.placed(V, 0), opened(S4));
   assert_eq!(table.probe(S4).opening().member, Some(member(0, 1)));
+}
+
+#[test]
+fn k20_a_sweep_interrupts_every_stream_and_promotes_nothing() {
+  let stopped = Unanswered::Stopped(Stopping::Aborting);
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, None, true), existing(S0));
+  assert_eq!(table.look(K, None, false), opened(S1));
+  assert_eq!(table.look(Q, None, false), opened(S2));
+  table.commit(S2);
+  assert!(table.assign(S2, M0));
+  table.settle(S2);
+  let (found, step) = table.end(Q, None);
+  assert!(found);
+  assert_eq!(step.actions, [close(S2, Ended, Anyone)]);
+  let step = table.swept(stopped.clone());
+  assert_eq!(
+    step.actions,
+    [
+      closed(S0, stopped.clone(), Dropper::Sweep),
+      closed(S1, stopped.clone(), Dropper::Sweep),
+      closed(S2, stopped.clone(), Dropper::Sweep)
+    ]
+  );
+  assert_eq!(table.streams.open_streams(), 0);
+  assert_eq!(table.streams.tracked_keys(), 0);
+  assert_eq!(table.look(K, None, false), Lookup::Refused(stopped.clone()));
+  let (found, step) = table.end(K, None);
+  assert!(!found);
+  quiet(step);
+  assert!(!table.assign(S1, M0));
+  quiet(table.settled(S0, true, None));
+  quiet(table.ended(S2, M0));
+  quiet(table.swept(stopped));
+}
+
+#[test]
+fn k20_a_swept_table_refuses_every_lookup_with_its_outcome_and_changes_nothing() {
+  let stopped = Unanswered::Stopped(Stopping::Graceful);
+  let mut table = Table::new();
+  table.unopened = true;
+  assert_eq!(table.look(K, Some(B1), false), refused(Unopened));
+  table.unopened = false;
+  assert_eq!(table.look(Q, Some(B1), false), opened(S1));
+  let step = table.swept(stopped.clone());
+  // The tombstone waits for no drop, and keeps no handle: there is nothing of it to collect.
+  assert_eq!(step.actions, [closed(S1, stopped.clone(), Dropper::Sweep)]);
+  assert_eq!(step.removed.keys(), 2);
+  assert!(table.probe(S1).is_closed());
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.look(R, None, false), Lookup::Refused(stopped.clone()));
+  assert_eq!(table.opener, 2);
+  quiet(table.dropped(S1, false));
+  quiet(table.interrupt(S1, Withdrawn, None));
+  let (ended, step) = table.release(&[B1]);
+  assert_eq!(ended, 0);
+  quiet(step);
+  let (moved, step) = table.left(M0, None, &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  quiet(step);
+  let (moved, step) = table.passed_over(M1, None);
+  assert_eq!(moved, Reassignment::new(M1, 0, 0));
+  quiet(step);
+  assert!(table.streams.scopes().as_slice().is_empty());
+  assert!(table.streams.stands(M0));
 }
