@@ -1,0 +1,15 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 4c004ff..0d23401 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1201,7 +1201,9 @@ impl Supervisor {
+     if counted {
+       self.members[at].losses.add(stage);
+     }
+-    counted.then_some(self.numbers.restart_limit)
++    let limit = self.numbers.restart_limit;
++    let reached = self.members[at].losses.total() >= limit;
++    counted.then_some(if reached { 0 } else { limit })
+   }
+ 
+   /// The end of a generation that a fence took out: rows S11, S13 and S13b, which an end fact of

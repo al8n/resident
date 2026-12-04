@@ -1,0 +1,22 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 4c004ff..f0b4713 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1001,11 +1001,15 @@ impl Supervisor {
+     {
+       // Rows S9e and S9f: the standing is the row's own measure, which the limit proved from two
+       // samples on one count of polls and one heartbeat; no sample period is asked of it (D.113).
+-      Some((Standing::Woken, silence))
++      let whole = a_period(watching.woken, !woken_anew);
++      Some((if whole { Standing::Woken } else { Standing::Parked }, silence))
+     } else {
+       one_heartbeat(watching.in_poll)
+         .filter(|&silence| !in_poll_anew && silence >= limit)
+-        .map(|silence| (Standing::InPoll, silence))
++        .map(|silence| {
++          let whole = a_period(watching.in_poll, !in_poll_anew);
++          (if whole { Standing::InPoll } else { Standing::Parked }, silence)
++        })
+     };
+     if let Some((standing, silence)) = proof {
+       self.proofs.push(Proof {
