@@ -294,6 +294,9 @@ struct Line<K, C> {
   released: bool,
   /// Each scope it has seen that no release has covered, in order.
   seen: Vec<C>,
+  /// Its scope epoch: how many times a later scope has become its latest. `None` once that count
+  /// is spent.
+  epoch: Option<u64>,
 }
 
 /// What the table keeps of one entry of a line.
@@ -307,6 +310,9 @@ struct Record<C, E> {
   member: Option<Member>,
   /// Whether a member has had it.
   had_member: bool,
+  /// Its line's scope epoch when it entered the line: `enter` gives it. A stream whose epoch is no
+  /// longer its line's was overtaken by a later scope.
+  epoch: Option<u64>,
   /// What it is now.
   kind: Kind<E>,
 }
@@ -401,6 +407,7 @@ impl<K, C: Ord + Clone> Line<K, C> {
       latest: scope.cloned(),
       released: false,
       seen: scope.cloned().into_iter().collect(),
+      epoch: Some(0),
     }
   }
 
@@ -490,6 +497,10 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         // The line first: it has seen this scope from now on, so it stays whatever leaves it.
         let before = mem::replace(&mut line.latest, scope.cloned());
         deferred.removed.scopes.extend(before);
+        // A later scope opens the line's next epoch. Past the last epoch it can number, the epoch
+        // is spent, and every stream of the line is judged overtaken: the end of the envelope, as
+        // for stream ids.
+        line.epoch = line.epoch.and_then(|epoch| epoch.checked_add(1));
         line.released = false;
         line.see(scope);
         if let Some(newest) = newest {
@@ -549,18 +560,19 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     if ending
       && let Some(Record {
         hash,
-        scope,
+        epoch,
         kind: Kind::Stream { queue, seal },
         ..
       }) = self.entries.get_mut(&id)
       && *seal == Some(Seal::Last)
     {
+      // Overtaken: a later scope came to the line since the stream opened, and its epoch is no
+      // longer the line's. A spent epoch matches none, so every stream of its line is overtaken.
       let reopens = self
         .lines
         .find(*hash, |line| line.order.contains(&id))
         .is_some_and(|line| {
-          line.order.back() == Some(&id)
-            && scope_order(line.latest.as_ref(), scope.as_ref()) != Ordering::Greater
+          line.order.back() == Some(&id) && line.epoch.is_some_and(|now| *epoch == Some(now))
         });
       let then = if reopens { None } else { Some(Seal::Closing) };
       publish_seal(seal, queue, then);
@@ -1029,6 +1041,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
             scope: scope.cloned(),
             member,
             had_member: member.is_some(),
+            epoch: None,
             kind: Kind::Stream { queue, seal },
           };
           self.enter(key, id, record);
@@ -1053,6 +1066,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         scope: scope.cloned(),
         member: None,
         had_member: false,
+        epoch: None,
         kind: Kind::Tombstone {
           cause: cause.clone(),
           awaits: None,
@@ -1064,12 +1078,12 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     Lookup::Refused(Unanswered::Displaced(cause))
   }
 
-  /// Puts the entry `id` last in `key`'s line, which is made where the key has none.
-  fn enter(&mut self, key: &K, id: StreamId, record: Record<C, E>) {
-    self
-      .line_of(key, record.hash, record.scope.as_ref())
-      .order
-      .push_back(id);
+  /// Puts the entry `id` last in `key`'s line, which is made where the key has none, and gives it
+  /// the line's scope epoch.
+  fn enter(&mut self, key: &K, id: StreamId, mut record: Record<C, E>) {
+    let line = self.line_of(key, record.hash, record.scope.as_ref());
+    line.order.push_back(id);
+    record.epoch = line.epoch;
     self.entries.insert(id, record);
   }
 

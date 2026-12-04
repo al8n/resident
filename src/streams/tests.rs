@@ -2541,6 +2541,18 @@ fn k9_a_dropped_ending_reserve_never_reopens_an_overtaken_scope() {
       [close(S0, Ended, Dropper::Member(M0))]
     );
   }
+
+  // A stream with no scope, opened behind another entry of a line that has seen a scope, and
+  // after which no later scope came: its item sent again joins it.
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  assert_eq!(table.look(K, Some(B1), true), existing(S0));
+  assert_eq!(table.look(K, None, false), opened(S1));
+  assert!(table.probe(S1).opening().waits);
+  assert_eq!(table.look(K, None, true), existing(S1));
+  quiet(table.dropped(S1, true));
+  assert_eq!(table.probe(S1).told_seal(), None);
+  assert_eq!(table.look(K, None, true), existing(S1));
 }
 
 #[test]
