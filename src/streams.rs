@@ -482,6 +482,144 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     (lookup, deferred)
   }
 
+  /// A reserve of the stream was dropped; `ending`: it would have ended the stream. Its driver has
+  /// lowered the stream's count.
+  ///
+  /// Where it would have ended a stream that is sealed `Last`, that last item will not come. Where
+  /// the stream is its key's newest, its seal is withdrawn, and the item sent again joins it; where
+  /// a later stream of its key was opened, it is sealed `Closing`, and ends once nothing of it is
+  /// pending. Then the stream is checked.
+  pub(crate) fn dropped(&mut self, id: StreamId, ending: bool) -> Deferred<K, C, E> {
+    let mut deferred = Deferred::default();
+    if self.swept.is_some() {
+      return deferred;
+    }
+    if ending
+      && let Some(Record {
+        hash,
+        kind: Kind::Stream { queue, seal },
+        ..
+      }) = self.entries.get_mut(&id)
+      && *seal == Some(Seal::Last)
+    {
+      let then = if is_newest(&self.lines, *hash, id) {
+        None
+      } else {
+        Some(Seal::Closing)
+      };
+      publish_seal(seal, queue, then);
+    }
+    self.check(id, None, &mut deferred);
+    deferred
+  }
+
+  /// An item of the stream was settled; `last`: it was the stream's last. Its driver has lowered
+  /// the stream's count. `by`: the member in whose turn it runs.
+  ///
+  /// After its last item the stream ends, whatever is still pending: that was sent after its end.
+  /// After any other item it is checked.
+  pub(crate) fn settled(
+    &mut self,
+    id: StreamId,
+    last: bool,
+    by: Option<Member>,
+  ) -> Deferred<K, C, E> {
+    let mut deferred = Deferred::default();
+    if self.swept.is_some() {
+      return deferred;
+    }
+    if last {
+      self.conclude(
+        id,
+        Unanswered::Displaced(Displacement::Ended),
+        by,
+        &mut deferred,
+      );
+    } else {
+      self.check(id, by, &mut deferred);
+    }
+    deferred
+  }
+
+  /// Ends the newest stream of `key` under `scope`: no later item joins it. Whether it found one.
+  ///
+  /// It reads the key's newest entry, where that entry's own scope is `scope`, or `scope` is none.
+  /// A stream with no seal is sealed `Closing`, and checked, also where it waits in its line; a
+  /// tombstone leaves, since its stream's own end has come. Any other entry is left as it is.
+  pub(crate) fn end(&mut self, key: &K, scope: Option<&C>) -> (bool, Deferred<K, C, E>) {
+    let mut deferred = Deferred::default();
+    if self.swept.is_some() {
+      return (false, deferred);
+    }
+    let hash = self.hasher.hash_one(key);
+    let newest = self
+      .lines
+      .find(hash, |line| line.key == *key)
+      .and_then(|line| line.order.back().copied())
+      .filter(|id| {
+        scope.is_none_or(|scope| {
+          self
+            .entries
+            .get(id)
+            .is_some_and(|record| record.scope.as_ref() == Some(scope))
+        })
+      });
+    let found = newest.is_some_and(|id| self.end_entry(id, &mut deferred));
+    (found, deferred)
+  }
+
+  /// An assignment on pull: `member` takes the stream. Whether it did.
+  ///
+  /// It does where the entry is a stream, first in its line, with no member, and where `member`'s
+  /// generation stands. The stream has had a member from then on, and its cells are told.
+  pub(crate) fn assign(&mut self, id: StreamId, member: Member) -> bool {
+    if self.swept.is_some() || !self.stands(member) {
+      return false;
+    }
+    let Some(record) = self.entries.get_mut(&id) else {
+      return false;
+    };
+    let Kind::Stream { queue, .. } = &record.kind else {
+      return false;
+    };
+    if record.member.is_some() || !is_first(&self.lines, record.hash, id) {
+      return false;
+    }
+    record.had_member = true;
+    publish_member(&mut record.member, queue, Some(member));
+    true
+  }
+
+  /// A stream's state was dropped at its end, by `by`.
+  ///
+  /// An ended entry that waits for anyone, or for `by`, leaves its line. A tombstone that waits so
+  /// waits no more, and the handle it kept is handed back. Anything else changes nothing.
+  pub(crate) fn ended(&mut self, id: StreamId, by: Member) -> Deferred<K, C, E> {
+    let mut deferred = Deferred::default();
+    if self.swept.is_some() {
+      return deferred;
+    }
+    let Some(record) = self.entries.get_mut(&id) else {
+      return deferred;
+    };
+    match &mut record.kind {
+      Kind::Ended { awaits, .. } if awaits.is_for(by) => self.remove(id, None, &mut deferred),
+      Kind::Tombstone { awaits, .. }
+        if awaits.as_ref().is_some_and(|(awaits, _)| awaits.is_for(by)) =>
+      {
+        // It waits for nobody now, so it keeps no member.
+        if let Some((_, cells)) = awaits.take() {
+          if record.member.is_some() {
+            publish_member(&mut record.member, &cells, None);
+          }
+          deferred.removed.queues.push(cells);
+        }
+      }
+      Kind::Stream { .. } | Kind::Ended { .. } | Kind::Tombstone { .. } => {}
+    }
+    deferred
+  }
+
   /// Takes a new number of streams that may hold a queue at once, for the next opening: `None`
   /// sets no most. It closes nothing.
   pub(crate) fn set_max_streams(&mut self, max_streams: Option<NonZeroUsize>) {
@@ -868,6 +1006,13 @@ fn is_first<K, C>(lines: &HashTable<Line<K, C>>, hash: u64, id: StreamId) -> boo
   lines
     .find(hash, |line| line.order.contains(&id))
     .is_some_and(|line| line.order.front() == Some(&id))
+}
+
+/// Whether `id` is the newest entry of its line, which is stored under `hash`.
+fn is_newest<K, C>(lines: &HashTable<Line<K, C>>, hash: u64, id: StreamId) -> bool {
+  lines
+    .find(hash, |line| line.order.contains(&id))
+    .is_some_and(|line| line.order.back() == Some(&id))
 }
 
 /// Writes `seal` into a stream's record, and publishes it to the stream's cells. No seal is
