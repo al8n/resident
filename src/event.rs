@@ -143,11 +143,13 @@ impl LossReport {
     &self.loss
   }
 
-  /// The member's consecutive losses after this loss was taken in: what the restart limit reads.
+  /// The member's consecutive losses as they stand when this loss is told, this loss taken in.
   ///
   /// It is not always one more than the last loss's count: the supervision rule may leave out a
-  /// loss that an earlier one already explained. Once a stop has begun, or the team is dead, a loss
-  /// is told and not taken in: this then reads the count as it stood.
+  /// loss that an earlier one already explained. Nor is it always the count that the restart limit
+  /// is held against: a loss that is told before its member's generation ends is judged at that
+  /// end, and an explanation that comes between the two lowers the count. Once a stop has begun,
+  /// or the team is dead, a loss is told and not taken in: this then reads the count as it stood.
   pub const fn consecutive_losses(&self) -> u32 {
     self.consecutive_losses
   }
