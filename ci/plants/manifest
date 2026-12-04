@@ -97,6 +97,8 @@ t2-the-last-flush-waits-for-a-cancelled-task.patch supervisor::tests::s10_a_task
 t2-the-last-flush-waits-for-a-cancelled-task.patch supervisor::tests::t3_the_last_leaving_member_to_exit_flushes_last_beside_a_cancelling_peer
 t2-the-last-flush-waits-for-a-cancelled-task.patch supervisor::tests::t3_the_last_leaving_member_lost_in_a_graceful_stop_flushes_last
 s11-a-cancelled-task-waits-for-a-sample-that-names-it.patch supervisor::tests::s11_a_cancelled_task_is_judged_at_a_sample_that_names_nobody
+s7-a-fenced-loss-reads-the-live-restart-limit.patch supervisor::tests::s7_a_fenced_loss_retires_by_the_limit_in_force_at_its_count
+s9c-a-proof-reads-its-last-two-samples.patch supervisor::tests::s9c_a_proof_reads_where_the_member_stood_through_a_whole_period
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom

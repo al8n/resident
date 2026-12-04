@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 3cf4bf9..ce58f75 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1250,7 +1250,7 @@ impl Supervisor {
+         if let Some(lost) = explains {
+           self.explain(lost);
+         }
+-        fenced.filter(|_| !excepted)
++        fenced.filter(|_| !excepted).map(|_| self.numbers.restart_limit)
+       }
+     };
+     let build = build && self.phase != Phase::Launching;

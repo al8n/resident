@@ -1,9 +1,9 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index c28e33b..bb443c0 100644
+index 3cf4bf9..fc588ad 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -1235,7 +1235,7 @@ impl Supervisor {
-         fenced && !excepted
+@@ -1253,7 +1253,7 @@ impl Supervisor {
+         fenced.filter(|_| !excepted)
        }
      };
 -    let build = build && self.phase != Phase::Launching;

@@ -1,15 +1,15 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 04776ec..ec344f2 100644
+index 3cf4bf9..fdc779c 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -555,9 +555,7 @@ impl Supervisor {
+@@ -665,9 +665,7 @@ impl Supervisor {
        return;
      }
      let total = self.members[at].losses.total();
 -    if !self.builds {
 -      self.retire(at, RetirementCause::Poisoned, actions);
--    } else if counted && total >= self.numbers.restart_limit {
-+    if counted && total >= self.numbers.restart_limit {
+-    } else if limit.is_some_and(|limit| total >= limit) {
++    if limit.is_some_and(|limit| total >= limit) {
        self.retire(at, RetirementCause::RestartLimit, actions);
      } else {
        self.members[at].state = MemberState::Backoff;
