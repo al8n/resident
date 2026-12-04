@@ -1,11 +1,11 @@
 diff --git a/src/streams.rs b/src/streams.rs
-index 8baaaec..c7debdb 100644
+index e0f2566..67f2832 100644
 --- a/src/streams.rs
 +++ b/src/streams.rs
-@@ -507,7 +507,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
-       } else {
-         Some(Seal::Closing)
-       };
+@@ -563,7 +563,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+             && scope_order(line.latest.as_ref(), scope.as_ref()) != Ordering::Greater
+         });
+       let then = if reopens { None } else { Some(Seal::Closing) };
 -      publish_seal(seal, queue, then);
      }
      self.check(id, None, &mut deferred);
