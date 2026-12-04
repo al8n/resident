@@ -396,26 +396,18 @@ impl Supervisor {
       {
         return false;
       }
-      // What the end fact explains, its own text, the reason of the loss its end tells, and what a
-      // `Lost` left in hand.
+      // What the end fact explains, and a build's own text, which rows S3 and S4 retire with.
       let fact = match fact {
-        Fact::Lost {
-          explains,
-          reason,
-          left,
-          ..
-        } => EndFact {
+        Fact::Lost { explains, .. } => EndFact {
           end,
           explains,
-          reason,
-          left: Some(left),
+          reason: Utf8Bytes::new(),
         },
         Fact::Unbuilt(_, Ok(Unbuilt::Later(reason) | Unbuilt::Never(reason)) | Err(reason)) => {
           EndFact {
             end,
             explains: None,
             reason,
-            left: None,
           }
         }
         Fact::Exited { finished, .. } => {
@@ -678,7 +670,7 @@ impl Supervisor {
       record.losses.explain(generation);
     } else if generation == record.generation {
       match record.judged.as_mut() {
-        Some(judged) if judged.told => {
+        Some(judged) if judged.untold.is_none() => {
           if judged.counted {
             judged.counted = false;
             record.losses.explain(generation);
@@ -1135,7 +1127,7 @@ impl Supervisor {
     }
     self.members[at].judged = Some(Judged {
       stage: None,
-      told: !launching,
+      untold: None,
       counted,
       limit: proof.limit,
       at: now,
@@ -1159,7 +1151,8 @@ impl Supervisor {
 
   /// Rows S10 and S12: a member fenced at its stall timeout. Its claims settle by whom the fence
   /// blames. A task is cancelled, and its loss told and counted now (D.102); a thread goes out of
-  /// service, and its loss is told and counted at its late return.
+  /// service, and its loss is told and counted at its late return, as the `Loss` its claims were
+  /// settled with (D.109).
   fn stall_fenced(&mut self, now: Moment, at: usize, proof: &Proof, actions: &mut Vec<Action>) {
     let member = proof.member;
     let (kind, stage, blames) = blame(proof.heartbeat, proof.standing);
@@ -1188,7 +1181,7 @@ impl Supervisor {
         self.members[at].state = MemberState::Cancelling;
         self.members[at].judged = Some(Judged {
           stage,
-          told: true,
+          untold: None,
           counted,
           limit: proof.limit,
           at: now,
@@ -1201,7 +1194,7 @@ impl Supervisor {
         self.members[at].state = MemberState::OutOfService;
         self.members[at].judged = Some(Judged {
           stage,
-          told: false,
+          untold: Some(loss),
           counted: false,
           limit: proof.limit,
           at: now,
@@ -1226,21 +1219,24 @@ impl Supervisor {
   }
 
   /// The end of a generation that a fence took out: rows S11, S13 and S13b, which an end fact of
-  /// another kind reaches too.
+  /// another kind reaches too. It is one rule for every kind of end fact: the fact's own kind, its
+  /// text and what it says it held are not told (D.109).
   ///
   /// Where the fence told the loss (rows S10, B2 and B3), it counted it too: the end adds nothing,
   /// and tells nothing. Where the end fact explains another loss, rule r3 excepts this one, as it
-  /// would its own fact: the fence's count leaves again, by rule r4 (D.102). Where the fence told
-  /// none, the loss is counted now, in `Running` alone, and not where the fact explains another
-  /// loss (rule r3); it is told with the end fact's own text as its reason. What its claims held is
-  /// a `Lost`'s own count, the fence's last reading at a crash, and 0 for a `Late`, for any other
-  /// end, and for a build. Row S5a follows the count, where the fact explains a loss; row S7 is
-  /// last, and reads whether this generation's loss is still counted.
+  /// would its own fact: the fence's count leaves again, by rule r4 (D.102).
   ///
-  /// A fenced build that answered `Never`, or panicked, retires as an unfenced one does (rows S3
-  /// and S4), in every phase but the launch, which row L3 takes; its reclaim and its loss were the
-  /// fence's, and are not answered again. Such an end of a generation fenced in service is no
-  /// build's outcome, and goes on to row S7. It answers whether it ended the member.
+  /// Where the fence told none (row S12), the end tells the `Loss` that the fence settled the
+  /// claims with, in every phase, with the count as it then stands (D.109). In `Running` that loss
+  /// is counted first, on the stage the fence kept, unless the fact explains another loss (rule
+  /// r3), or the loss was forgiven.
+  ///
+  /// Row S5a follows the count, where the fact explains a loss; row S7 is last, and reads whether
+  /// this generation's loss is still counted. A fenced build that answered `Never`, or panicked,
+  /// retires as an unfenced one does (rows S3 and S4), in every phase but the launch, which row L3
+  /// takes; its reclaim and its loss were the fence's, and are not answered again. Such an end of a
+  /// generation fenced in service is no build's outcome, and goes on to row S7. It answers whether
+  /// it ended the member.
   fn fenced_end(
     &mut self,
     now: Moment,
@@ -1252,49 +1248,48 @@ impl Supervisor {
       end,
       explains,
       reason,
-      left,
     } = fact;
-    let Some(judged) = self.members[at].judged.clone() else {
+    let Some(Judged {
+      stage,
+      untold,
+      counted: fenced,
+      build,
+      ..
+    }) = self.members[at].judged.clone()
+    else {
       return false;
     };
-    let member = self.members[at].member();
+    let generation = self.members[at].generation;
     self.members[at].done = true;
     let running = self.phase == Phase::Running;
-    let counted = if judged.told {
-      // Rule r3 takes the fence's count out before row S5a explains the loss the fact names. Each
-      // takes one loss out through rule r4's one door, so the two commute.
-      let excepted = running && explains.is_some() && judged.counted;
-      if excepted {
-        self.members[at].losses.explain(member.generation());
+    let counted = match untold {
+      Some(loss) => {
+        let forgiven = self.members[at].losses.is_forgiven(generation);
+        let counts = running && explains.is_none() && !forgiven;
+        if counts {
+          self.members[at].losses.add(stage);
+        }
+        if let Some(lost) = explains {
+          self.explain(lost);
+        }
+        let count = self.members[at].losses.total();
+        actions.push(Action::Tell(Event::Lost(LossReport::new(loss, count, now))));
+        counts
       }
-      judged.counted && !excepted
-    } else {
-      let forgiven = self.members[at].losses.is_forgiven(member.generation());
-      let counts = running && explains.is_none() && !forgiven;
-      if counts {
-        self.members[at].losses.add(judged.stage);
+      None => {
+        // Rule r3 takes the fence's count out before row S5a explains the loss the fact names.
+        // Each takes one loss out through rule r4's one door, so the two commute.
+        let excepted = running && explains.is_some() && fenced;
+        if excepted {
+          self.members[at].losses.explain(generation);
+        }
+        if let Some(lost) = explains {
+          self.explain(lost);
+        }
+        fenced && !excepted
       }
-      counts
     };
-    if let Some(lost) = explains {
-      self.explain(lost);
-    }
-    if running && !judged.told {
-      let kind = match end {
-        End::Crashed => LossKind::Crashed,
-        End::Late | End::Never | End::Panicked | End::Other => LossKind::Late,
-      };
-      let in_hand = match (left, end) {
-        _ if judged.build => 0,
-        (Some(left), _) => left,
-        (None, End::Crashed) => judged.stall.in_hand(),
-        (None, End::Late | End::Never | End::Panicked | End::Other) => 0,
-      };
-      let loss = Loss::new(self.label.clone(), member, kind, in_hand, reason.clone());
-      let count = self.members[at].losses.total();
-      actions.push(Action::Tell(Event::Lost(LossReport::new(loss, count, now))));
-    }
-    let build = judged.build && self.phase != Phase::Launching;
+    let build = build && self.phase != Phase::Launching;
     match end {
       End::Never if build => self.retire(at, RetirementCause::Never(reason), actions),
       End::Panicked if build => {
@@ -1302,7 +1297,7 @@ impl Supervisor {
         self.retire(at, RetirementCause::Panicked(reason), actions);
         self.poison(actions);
       }
-      End::Late | End::Crashed | End::Never | End::Panicked | End::Other => {
+      End::Late | End::Never | End::Panicked | End::Other => {
         self.after_loss(now, at, counted, actions);
       }
     }
@@ -1981,8 +1976,10 @@ struct Judged {
   /// The stage its loss is counted on: at the fence where the fence told it, and at the end where
   /// it did not.
   stage: Option<Stage>,
-  /// Whether the fence told the loss: the end tells nothing again.
-  told: bool,
+  /// The loss that the generation's end tells: what its claims were settled with, where the
+  /// fence told none (row S12). `None` where the fence told its loss itself (rows S10, B2 and
+  /// B3), and at the launch, where no loss is told.
+  untold: Option<Loss>,
   /// Whether the fence counted its loss, and that count stands still.
   counted: bool,
   /// The limit the member was fenced at: row S11's second line.
@@ -1999,27 +1996,24 @@ struct Judged {
 /// How a fenced generation ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
-  /// A thread returned late.
+  /// A thread returned late: row S13.
   Late,
-  /// It ended, and stated no end.
-  Crashed,
   /// Its build answered `Unbuilt::Never`: it is not built again (row S3).
   Never,
   /// Its build panicked: the team builds no more (row S4).
   Panicked,
-  /// An end fact of another kind, read as its end: a `Lost`, an `Exited`, or a build that answered
-  /// `Unbuilt::Later`.
+  /// It ended, and stated no end; or an end fact of another kind, read as its end: a `Lost`, an
+  /// `Exited`, or a build that answered `Unbuilt::Later`.
   Other,
 }
 
-/// An end fact of a fenced generation, as its end reads it: its kind, the loss it explains, its own
-/// text, and what a `Lost` left in hand.
+/// An end fact of a fenced generation, as its end reads it: its kind, the loss it explains, and a
+/// build's own text, which rows S3 and S4 put in a `RetirementCause`.
 #[derive(Debug)]
 struct EndFact {
   end: End,
   explains: Option<Member>,
   reason: Utf8Bytes,
-  left: Option<usize>,
 }
 
 impl EndFact {
@@ -2029,7 +2023,6 @@ impl EndFact {
       end,
       explains: None,
       reason: Utf8Bytes::new(),
-      left: None,
     }
   }
 }
@@ -2038,11 +2031,11 @@ impl EndFact {
 /// outcome is kept.
 fn ending(fact: &Fact) -> Option<(Member, End)> {
   match *fact {
-    Fact::Crashed(member) => Some((member, End::Crashed)),
     Fact::Late(member) => Some((member, End::Late)),
     Fact::Unbuilt(member, Ok(Unbuilt::Never(_))) => Some((member, End::Never)),
     Fact::Unbuilt(member, Err(_)) => Some((member, End::Panicked)),
-    Fact::Lost { member, .. }
+    Fact::Crashed(member)
+    | Fact::Lost { member, .. }
     | Fact::Unbuilt(member, Ok(Unbuilt::Later(_)))
     | Fact::Exited { member, .. } => Some((member, End::Other)),
     Fact::Built(_) | Fact::Recovered { .. } | Fact::Flushed(_) | Fact::FlusherEnded(_) => None,

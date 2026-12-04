@@ -2323,30 +2323,50 @@ fn s12_a_thread_fenced_in_a_graceful_stop_lets_the_stop_flush_last() {
 #[test]
 fn s13_a_late_return_is_the_loss_and_the_member_is_rebuilt() {
   let mut supervisor = fenced_in_a_call(2, MemberKind::Thread, 1);
+  let stalled = loss(member(0, 0), LossKind::Stalled, 1, "");
   assert_eq!(
     supervisor.handle(secs(80), Input::Fact(Fact::Late(member(0, 0)))),
-    [
-      told_lost(loss(member(0, 0), LossKind::Late, 0, ""), 1, secs(80)),
-      rebuild_at(0, secs(80)),
-    ]
+    [told_lost(stalled, 1, secs(80)), rebuild_at(0, secs(80))]
   );
 }
 
 #[test]
-fn s13_a_late_return_in_a_stop_builds_and_tells_nothing() {
+fn s13_a_late_return_tells_the_very_loss_its_claims_read() {
+  let mut supervisor = running(&quiet(), 2, MemberKind::Thread);
+  supervisor.handle(secs(10), calling(member(0, 0), 1));
+  supervisor.handle(secs(70), calling(member(0, 0), 1));
+  let stalled = loss(member(0, 0), LossKind::Stalled, 1, "");
+  assert_eq!(
+    supervisor.handle(secs(70), Input::Fenced(member(0, 0))),
+    [
+      Action::Reclaim {
+        member: member(0, 0),
+        outcome: Some(Unanswered::Blamed(stalled.clone())),
+      },
+      Action::Tell(Event::OutOfService(stalled_in_a_call(member(0, 0), 1))),
+    ]
+  );
+  assert_eq!(
+    supervisor.handle(secs(80), Input::Fact(Fact::Late(member(0, 0)))),
+    [told_lost(stalled, 1, secs(80)), rebuild_at(0, secs(80))]
+  );
+}
+
+#[test]
+fn s13_a_late_return_in_a_stop_tells_its_loss_with_the_count_unmoved() {
   let mut supervisor = fenced_in_a_call(2, MemberKind::Thread, 1);
   supervisor.handle(secs(75), stop(Stopping::Graceful, None));
-  assert!(
-    supervisor
-      .handle(secs(80), Input::Fact(Fact::Late(member(0, 0))))
-      .is_empty()
+  let stalled = loss(member(0, 0), LossKind::Stalled, 1, "");
+  assert_eq!(
+    supervisor.handle(secs(80), Input::Fact(Fact::Late(member(0, 0)))),
+    [told_lost(stalled, 0, secs(80))]
   );
   assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Exited);
   assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 0);
 }
 
 #[test]
-fn s13_a_lost_read_as_the_end_keeps_its_reason() {
+fn s13_a_lost_read_as_the_end_tells_the_fences_loss() {
   let mut supervisor = running(&quiet(), 2, MemberKind::Thread);
   let idle = Reading {
     activity: Activity::Idle,
@@ -2377,11 +2397,7 @@ fn s13_a_lost_read_as_the_end_keeps_its_reason() {
   assert_eq!(
     supervisor.handle(secs(80), lost),
     [
-      told_lost(
-        loss(member(0, 0), LossKind::Late, 0, "decode failed"),
-        1,
-        secs(80)
-      ),
+      told_lost(loss(member(0, 0), LossKind::Stalled, 0, ""), 1, secs(80)),
       rebuild_at(0, secs(80)),
     ]
   );
@@ -2393,7 +2409,7 @@ fn s13b_an_end_tells_what_the_fenced_claims_held() {
   assert_eq!(
     supervisor.handle(secs(80), Input::Fact(Fact::Crashed(member(0, 0)))),
     [
-      told_lost(loss(member(0, 0), LossKind::Crashed, 2, ""), 1, secs(80)),
+      told_lost(loss(member(0, 0), LossKind::Stalled, 2, ""), 1, secs(80)),
       rebuild_at(0, secs(80)),
     ]
   );
@@ -2401,7 +2417,7 @@ fn s13b_an_end_tells_what_the_fenced_claims_held() {
   assert_eq!(
     supervisor.handle(secs(80), lost(member(0, 0), TurnKind::Fresh, 3, None)),
     [
-      told_lost(loss(member(0, 0), LossKind::Late, 3, "oops"), 1, secs(80)),
+      told_lost(loss(member(0, 0), LossKind::Stalled, 2, ""), 1, secs(80)),
       rebuild_at(0, secs(80)),
     ]
   );
@@ -2442,12 +2458,10 @@ fn s13b_the_end_of_a_task_that_never_yielded_counts_its_loss_once() {
 #[test]
 fn s13b_a_thread_out_of_service_that_dies_is_its_loss() {
   let mut supervisor = fenced_in_a_call(2, MemberKind::Thread, 1);
+  let stalled = loss(member(0, 0), LossKind::Stalled, 1, "");
   assert_eq!(
     supervisor.handle(secs(80), Input::Fact(Fact::Crashed(member(0, 0)))),
-    [
-      told_lost(loss(member(0, 0), LossKind::Crashed, 1, ""), 1, secs(80)),
-      rebuild_at(0, secs(80)),
-    ]
+    [told_lost(stalled, 1, secs(80)), rebuild_at(0, secs(80))]
   );
 }
 
@@ -2455,10 +2469,10 @@ fn s13b_a_thread_out_of_service_that_dies_is_its_loss() {
 fn s13b_the_end_of_a_member_out_of_service_in_a_stop_builds_nothing() {
   let mut supervisor = fenced_in_a_call(2, MemberKind::Thread, 1);
   supervisor.handle(secs(75), stop(Stopping::Graceful, None));
-  assert!(
-    supervisor
-      .handle(secs(80), Input::Fact(Fact::Crashed(member(0, 0))))
-      .is_empty()
+  let stalled = loss(member(0, 0), LossKind::Stalled, 1, "");
+  assert_eq!(
+    supervisor.handle(secs(80), Input::Fact(Fact::Crashed(member(0, 0)))),
+    [told_lost(stalled, 0, secs(80))]
   );
   assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Exited);
 }
@@ -2733,12 +2747,10 @@ fn p4_nothing_is_built_beside_a_thread_out_of_service() {
       .iter()
       .any(|action| matches!(action, Action::Arm(Timer::Rebuild(_), _) | Action::Spawn(_)))
   );
+  let stalled = loss(member(0, 0), LossKind::Stalled, 1, "");
   assert_eq!(
     supervisor.handle(secs(80), Input::Fact(Fact::Late(member(0, 0)))),
-    [
-      told_lost(loss(member(0, 0), LossKind::Late, 0, ""), 1, secs(80)),
-      rebuild_at(0, secs(80)),
-    ]
+    [told_lost(stalled, 1, secs(80)), rebuild_at(0, secs(80))]
   );
   assert_eq!(supervisor.consecutive_losses(MemberIndex::new(0)), 1);
 }
@@ -2955,7 +2967,7 @@ fn s13_an_end_that_explains_a_loss_is_not_counted() {
   assert_eq!(
     supervisor.handle(secs(80), suspect),
     [
-      told_lost(loss(fenced, LossKind::Late, 1, "oops"), 1, secs(80)),
+      told_lost(loss(fenced, LossKind::Stalled, 1, ""), 1, secs(80)),
       rebuild_at(0, secs(80)),
     ]
   );
@@ -3058,7 +3070,8 @@ fn s12_a_call_woken_and_not_run_reports_the_time_it_was_woken() {
 
 /// D.101: no loss moves a count, or arms a rebuild, outside `Running`. Two threads are fenced in
 /// one sample, and the team is dead once both are out of service: the late return of one, and the
-/// death of the other, each leave their member `Exited`, with nothing answered.
+/// death of the other, each tell the loss that its claims were settled with, with the count
+/// unmoved, and leave their member `Exited` (D.109).
 #[test]
 fn s7_a_loss_in_a_dead_team_moves_no_count_and_arms_nothing() {
   let mut supervisor = running(&quiet(), 2, MemberKind::Thread);
@@ -3085,15 +3098,18 @@ fn s7_a_loss_in_a_dead_team_moves_no_count_and_arms_nothing() {
   supervisor.handle(secs(70), Input::Fenced(member(0, 0)));
   supervisor.handle(secs(70), Input::Fenced(member(1, 0)));
   assert_eq!(supervisor.phase(), Phase::Dead);
-  assert!(
-    supervisor
-      .handle(secs(80), Input::Fact(Fact::Late(member(0, 0))))
-      .is_empty()
+  let stalled = loss(member(0, 0), LossKind::Stalled, 1, "");
+  assert_eq!(
+    supervisor.handle(secs(80), Input::Fact(Fact::Late(member(0, 0)))),
+    [told_lost(stalled, 0, secs(80))]
   );
-  assert!(
-    supervisor
-      .handle(secs(81), Input::Fact(Fact::Crashed(member(1, 0))))
-      .is_empty()
+  assert_eq!(
+    supervisor.handle(secs(81), Input::Fact(Fact::Crashed(member(1, 0)))),
+    [told_lost(
+      loss(member(1, 0), LossKind::Stalled, 1, ""),
+      0,
+      secs(81)
+    )]
   );
   for index in 0..2 {
     assert_eq!(
