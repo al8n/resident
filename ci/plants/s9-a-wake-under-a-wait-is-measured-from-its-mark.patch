@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index be5a205..3effbff 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -908,7 +908,7 @@ impl Supervisor {
+       watching
+         .woken
+         .filter(|_| seen_before)
+-        .map(|first| now.saturating_since(first.max(seen.at)))
++        .map(|first| now.saturating_since(first))
+     };
+     let stood = if working {
+       None
