@@ -2197,9 +2197,9 @@ impl Drive {
   fn lookup(&mut self, selector: u8, number: u64) {
     let key = u64::from(selector % 3) + 1;
     let scope = Some(u64::from(selector / 3 % 4)).filter(|&scope| scope > 0);
-    let ends = number % 4 == 0;
+    let ends = number.is_multiple_of(4);
     let placed = Some((number / 4 % 5) as u32).filter(|&index| index < 3);
-    let unopened = number / 32 % 8 == 0;
+    let unopened = (number / 32).is_multiple_of(8);
     let before = self.table.streams.open_streams();
     let most = self.table.streams.max_streams;
     let counts: Vec<(StreamId, usize)> = self
@@ -2300,7 +2300,7 @@ impl Drive {
         probe.set_ready(false);
       }
     }
-    let by = if selector % 2 == 0 {
+    let by = if selector.is_multiple_of(2) {
       self.table.streams.member(id)
     } else {
       None
@@ -2338,7 +2338,7 @@ impl Drive {
       1 => Quarantined(loss()),
       _ => Unopened,
     };
-    let by = if selector / 3 % 2 == 0 {
+    let by = if (selector / 3).is_multiple_of(2) {
       self.table.streams.member(id)
     } else {
       None
@@ -2430,7 +2430,7 @@ impl Drive {
   fn rest(&mut self, selector: u8, number: u64) {
     if let Some(id) = pick(self.table.probes.keys().copied().collect(), number) {
       for probe in self.probes(id) {
-        probe.set_out(selector % 2 == 0);
+        probe.set_out(selector.is_multiple_of(2));
       }
     }
   }
@@ -2497,7 +2497,7 @@ fn drive(mobility: MobilityKind, draws: &[Draw]) {
       26 => drive.rest(selector, number),
       _ => {
         // A sweep, now and then.
-        if number % 5 == 0 {
+        if number.is_multiple_of(5) {
           drive.sweep();
         }
       }
