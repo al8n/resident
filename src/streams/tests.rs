@@ -2753,3 +2753,35 @@ fn a_generation_below_its_places_floor_takes_no_work() {
   assert!(!table.assign(S0, M0));
   assert!(table.assign(S0, M1));
 }
+
+#[test]
+fn k13_an_interrupted_stream_with_a_reserve_out_is_not_judged_never_started() {
+  // A reserve is still out, and nothing is committed yet: the count is read first, and does not
+  // read drained, so whether the stream started is not read at all.
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  assert!(table.assign(S0, M0));
+  table.probe(S0).calls();
+  let step = table.interrupt(S0, Withdrawn, Some(M0));
+  assert_eq!(step.actions, [close(S0, Withdrawn, Dropper::Member(M0))]);
+  assert_eq!(table.probe(S0).calls(), [Call::Close, Call::IsDrained]);
+
+  // Its only reserve was dropped, and its driver has lowered the count: drained, and never
+  // started, it holds no state, and nobody drops one.
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  assert!(table.assign(S0, M0));
+  table.settle(S0);
+  table.probe(S0).calls();
+  let step = table.interrupt(S0, Withdrawn, Some(M0));
+  assert_eq!(step.actions, [close(S0, Withdrawn, Nobody)]);
+  assert_eq!(
+    table.probe(S0).calls(),
+    [
+      Call::Close,
+      Call::IsDrained,
+      Call::HasStarted,
+      Call::SetMember(None)
+    ]
+  );
+}

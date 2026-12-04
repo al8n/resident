@@ -221,7 +221,9 @@ const LOCKED: &Locked = &Locked(());
 /// - a seal is published, by `seal`, before the count is read, by `is_drained`;
 /// - a stream's member is published, by `set_member`, before `is_ready` is read to list it;
 /// - a pass clears a stream's member, by `hand_off`, before it reads `is_ready`;
-/// - the count is read, by `is_drained`, before whether the stream started, by `has_started`.
+/// - the count is read, by `is_drained`, before whether the stream started, by `has_started`:
+///   wherever the table decides that a stream holds no state because it never started, a reading
+///   that it never started counts only after its count has read drained.
 pub(crate) trait Cells {
   /// One more is pending: a reserve joined the stream.
   fn admit(&self, locked: &Locked);
@@ -1186,12 +1188,12 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
 
   /// The stream `id`'s cells are closed, and its queue is collected into one `Close` with
   /// `outcome`, and with who drops its state. Nobody does where the stream can hold no state: no
-  /// member has had it, its cells read never started, or it waits in its line and so was never
-  /// open. Nobody does where the member that holds the state has left: the member whose hands it
-  /// was out in, the member in whose turn it is lent, or the member it rests with. Otherwise the
-  /// member of `turn` does, where it is the stream's member; then its member, where the team's
-  /// streams rest with their members; and then whoever is free first, and the stream's member is
-  /// cleared.
+  /// member has had it, its cells read drained and never started, or it waits in its line and so
+  /// was never open. Nobody does where the member that holds the state has left: the member whose
+  /// hands it was out in, the member in whose turn it is lent, or the member it rests with.
+  /// Otherwise the member of `turn` does, where it is the stream's member; then its member, where
+  /// the team's streams rest with their members; and then whoever is free first, and the stream's
+  /// member is cleared.
   ///
   /// Where `tombstone` names no cause, the stream has ended: where nobody drops its state it leaves
   /// its line at once, and otherwise it stays as an ended entry that waits for that one. Where
@@ -1228,8 +1230,11 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         (turn == Turn::Of(member) || self.mobility == MobilityKind::Pinned)
           && !stands_in(&self.roster, member)
       });
+    // Whether the stream never started is known only once its count reads drained: an item
+    // committed, and one settled, take no lock. Where a reserve is still out, the other rules
+    // decide.
     let state = if !record.had_member
-      || !queue.has_started(LOCKED)
+      || (queue.is_drained(LOCKED) && !queue.has_started(LOCKED))
       || !is_first(&self.lines, record.hash, id)
       || holder_left
     {
