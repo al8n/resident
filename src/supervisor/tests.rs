@@ -230,6 +230,15 @@ const EMITTING: Reading = Reading {
   count: 6,
 };
 
+/// A wait on a service, inside a call, with its door open.
+const REQUESTING: Reading = Reading {
+  activity: Activity::Requesting,
+  stage: Some(Stage::Work),
+  call: true,
+  door: true,
+  count: 7,
+};
+
 const fn run(woken: bool, in_poll: bool, polls: u64) -> Run {
   Run {
     woken,
@@ -263,6 +272,14 @@ fn sampled(members: Vec<Sample>) -> Input {
 /// `member` read inside a call that does not move, holding `in_hand`.
 fn calling(member: Member, in_hand: usize) -> Input {
   sampled(vec![read(member, CALL, IN_CALL, in_hand)])
+}
+
+/// Member 0 read inside one poll under `heartbeat`, with a door's wait parked in one of its cells.
+fn waiting_in_a_poll(heartbeat: Reading) -> Input {
+  sampled(vec![Sample {
+    parked: true,
+    ..read(member(0, 0), heartbeat, run(false, true, 7), 1)
+  }])
 }
 
 /// A team that tells no notice: its stall watch fences alone.
@@ -1883,13 +1900,7 @@ fn s9_a_polls_silence_is_read_within_one_heartbeat() {
   assert!(supervisor.handle(secs(10), progress(1)).is_empty());
   assert!(supervisor.handle(secs(19), progress(2)).is_empty());
   assert!(supervisor.handle(secs(20), polling(EMITTING)).is_empty());
-  assert_eq!(
-    supervisor.handle(secs(21), polling(EMITTING)),
-    [Action::PassOn {
-      member: member(0, 0),
-      standing: Standing::InPoll
-    }]
-  );
+  assert!(supervisor.handle(secs(21), polling(EMITTING)).is_empty());
   let stall = Stall::in_poll(
     member(0, 0),
     Duration::from_secs(10),
@@ -2053,14 +2064,14 @@ fn s9d_a_door_left_parked_under_working_for_a_period_is_passed_on() {
       ..read(member(0, 0), open, run(false, false, 3), 1)
     }])
   };
+  let passed = Action::PassOn {
+    member: member(0, 0),
+    standing: Standing::Parked,
+  };
   assert!(supervisor.handle(secs(10), parked()).is_empty());
-  assert_eq!(
-    supervisor.handle(secs(11), parked()),
-    [Action::PassOn {
-      member: member(0, 0),
-      standing: Standing::Parked
-    }]
-  );
+  assert_eq!(supervisor.handle(secs(11), parked()), [passed.clone()]);
+  assert!(supervisor.handle(secs(12), parked()).is_empty());
+  assert_eq!(supervisor.handle(secs(13), parked()), [passed]);
 }
 
 #[test]
@@ -2099,13 +2110,7 @@ fn s9f_a_poll_that_stands_under_a_wait_past_the_stall_timeout_is_fenced() {
   let mut supervisor = running(&quiet(), 1, MemberKind::Task);
   let polling = || sampled(vec![read(member(0, 0), EMITTING, run(false, true, 7), 1)]);
   assert!(supervisor.handle(secs(10), polling()).is_empty());
-  assert_eq!(
-    supervisor.handle(secs(11), polling()),
-    [Action::PassOn {
-      member: member(0, 0),
-      standing: Standing::InPoll
-    }]
-  );
+  assert!(supervisor.handle(secs(11), polling()).is_empty());
   assert_eq!(
     supervisor.handle(secs(70), polling()),
     [Action::Fence {
@@ -2930,18 +2935,79 @@ fn s9c_one_sample_never_fences_even_at_a_zero_stall_timeout() {
 }
 
 #[test]
-fn s9d_a_poll_counts_its_period_from_when_its_door_opened() {
+fn s9d_a_wait_counts_its_period_from_when_it_stood_parked() {
   let mut supervisor = running(&quiet(), 1, MemberKind::Task);
-  let polling = |heartbeat| sampled(vec![read(member(0, 0), heartbeat, run(false, true, 7), 1)]);
-  assert!(supervisor.handle(secs(10), polling(CALL)).is_empty());
-  assert!(supervisor.handle(secs(11), polling(EMITTING)).is_empty());
+  let polling = sampled(vec![read(member(0, 0), EMITTING, run(false, true, 7), 1)]);
+  assert!(supervisor.handle(secs(10), polling).is_empty());
+  assert!(
+    supervisor
+      .handle(secs(11), waiting_in_a_poll(EMITTING))
+      .is_empty()
+  );
   assert_eq!(
-    supervisor.handle(secs(12), polling(EMITTING)),
+    supervisor.handle(secs(12), waiting_in_a_poll(EMITTING)),
     [Action::PassOn {
       member: member(0, 0),
       standing: Standing::InPoll
     }]
   );
+}
+
+#[test]
+fn s9d_a_second_doors_wait_in_one_poll_is_passed_on() {
+  let mut supervisor = running(&quiet(), 1, MemberKind::Task);
+  let passed = Action::PassOn {
+    member: member(0, 0),
+    standing: Standing::InPoll,
+  };
+  assert!(
+    supervisor
+      .handle(secs(10), waiting_in_a_poll(EMITTING))
+      .is_empty()
+  );
+  assert_eq!(
+    supervisor.handle(secs(11), waiting_in_a_poll(EMITTING)),
+    [passed.clone()]
+  );
+  assert!(
+    supervisor
+      .handle(secs(12), waiting_in_a_poll(REQUESTING))
+      .is_empty()
+  );
+  assert_eq!(
+    supervisor.handle(secs(13), waiting_in_a_poll(REQUESTING)),
+    [passed]
+  );
+}
+
+/// A door that was let go clears the door bit at once, and the reserve it parked rests in its cell
+/// until the member's next act: `CALL` has no door open.
+#[test]
+fn s9d_a_let_go_doors_reserve_is_passed_on() {
+  let mut supervisor = running(&quiet(), 1, MemberKind::Task);
+  let reserved = || {
+    sampled(vec![Sample {
+      parked: true,
+      ..read(member(0, 0), CALL, IN_CALL, 1)
+    }])
+  };
+  assert!(supervisor.handle(secs(10), reserved()).is_empty());
+  assert_eq!(
+    supervisor.handle(secs(11), reserved()),
+    [Action::PassOn {
+      member: member(0, 0),
+      standing: Standing::InPoll
+    }]
+  );
+}
+
+#[test]
+fn s9d_a_poll_with_no_wait_parked_passes_nothing_on() {
+  let mut supervisor = running(&quiet(), 1, MemberKind::Task);
+  let polling = || sampled(vec![read(member(0, 0), EMITTING, run(false, true, 7), 1)]);
+  for second in 10..13 {
+    assert!(supervisor.handle(secs(second), polling()).is_empty());
+  }
 }
 
 #[test]
@@ -3022,26 +3088,26 @@ fn s9d_a_member_woken_after_a_parked_pass_is_passed_on_once_more() {
 }
 
 #[test]
-fn s9d_a_poll_counts_its_period_within_one_heartbeat() {
+fn s9d_a_wait_counts_its_period_within_one_heartbeat() {
   let mut supervisor = running(&quiet(), 1, MemberKind::Task);
-  let requesting = Reading {
-    activity: Activity::Requesting,
-    stage: Some(Stage::Work),
-    call: true,
-    door: true,
-    count: 7,
-  };
-  let polling = |heartbeat| sampled(vec![read(member(0, 0), heartbeat, run(false, true, 7), 1)]);
   let half = Duration::from_millis(500);
-  assert!(supervisor.handle(secs(10), polling(EMITTING)).is_empty());
   assert!(
     supervisor
-      .handle(later(secs(10), half), polling(requesting))
+      .handle(secs(10), waiting_in_a_poll(EMITTING))
       .is_empty()
   );
-  assert!(supervisor.handle(secs(11), polling(requesting)).is_empty());
+  assert!(
+    supervisor
+      .handle(later(secs(10), half), waiting_in_a_poll(REQUESTING))
+      .is_empty()
+  );
+  assert!(
+    supervisor
+      .handle(secs(11), waiting_in_a_poll(REQUESTING))
+      .is_empty()
+  );
   assert_eq!(
-    supervisor.handle(later(secs(11), half), polling(requesting)),
+    supervisor.handle(later(secs(11), half), waiting_in_a_poll(REQUESTING)),
     [Action::PassOn {
       member: member(0, 0),
       standing: Standing::InPoll

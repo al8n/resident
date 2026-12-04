@@ -886,7 +886,6 @@ impl Supervisor {
     let before = watching.run;
     let same = before.is_some_and(|before| before.polls == run.polls);
     let working = sample.heartbeat.activity == Activity::Working;
-    let parked = !run.woken && !run.in_poll && working && sample.heartbeat.door && sample.parked;
     let (woken, woken_anew) = since(watching.woken, run.woken && !run.in_poll, same, now);
     watching.woken = woken;
     if woken_anew {
@@ -897,11 +896,11 @@ impl Supervisor {
     if in_poll_anew {
       watching.told_in_poll = false;
     }
-    let open = run.in_poll && sample.heartbeat.door;
-    let (open_in_poll, open_anew) = since(watching.open_in_poll, open, same, now);
-    watching.open_in_poll = open_in_poll;
-    let (parked_since, parked_anew) = since(watching.parked, parked, same, now);
-    watching.parked = parked_since;
+    // A door's wait parked in one of the cells, by the cells' own word, while the member stands
+    // inside a poll, or parked under `Working`: nobody attends to it (row S9d's case (b)).
+    let unattended = sample.parked && (run.in_poll || (working && !run.woken));
+    let (waiting, waiting_anew) = since(watching.waiting, unattended, same, now);
+    watching.waiting = waiting;
     watching.run = Some(run);
     if watching.turns != Some(sample.turns) {
       watching.turns = Some(sample.turns);
@@ -958,38 +957,30 @@ impl Supervisor {
     }
 
     // Row S9d: what this generation's waits had parked is passed on, where two samples a whole
-    // period apart read the same: a sample before this one read it too, and inside one poll, one
-    // heartbeat as well. Once for a count of polls; but `Woken`, which alone hands off streams, may
-    // follow a pass of another standing on that count.
+    // period apart, a sample before this one among them, read one count of polls: (a) woken and
+    // not run, under any heartbeat, once for that count; or (b) an unattended wait, on one
+    // heartbeat as well. Case (b) starts its measure again at each pass, and spends nothing of
+    // case (a)'s; the two never hold at one sample, since (b) refuses a member woken outside a
+    // poll (D.105).
     let a_period = |first: Option<Moment>, before: bool| {
       before && first.is_some_and(|first| now.saturating_since(first) >= period)
     };
-    let standing = if a_period(watching.woken, !woken_anew) {
-      Some(Standing::Woken)
+    if a_period(watching.woken, !woken_anew) && watching.passed_on != Some(run.polls) {
+      watching.passed_on = Some(run.polls);
+      actions.push(Action::PassOn {
+        member,
+        standing: Standing::Woken,
+      });
     } else if a_period(
-      watching.open_in_poll.map(|first| first.max(seen.at)),
-      !open_anew && seen_before,
+      watching.waiting.map(|first| first.max(seen.at)),
+      !waiting_anew && seen_before,
     ) {
-      Some(Standing::InPoll)
-    } else if a_period(watching.parked, !parked_anew) {
-      Some(Standing::Parked)
-    } else {
-      None
-    };
-    let passed = watching
-      .passed_on
-      .filter(|&(polls, _)| polls == run.polls)
-      .map(|(_, standing)| standing);
-    if let Some(standing) = standing
-      && match passed {
-        None => true,
-        Some(Standing::Woken) => false,
-        Some(Standing::InPoll | Standing::Parked | Standing::Running) => {
-          standing == Standing::Woken
-        }
-      }
-    {
-      watching.passed_on = Some((run.polls, standing));
+      watching.waiting = None;
+      let standing = if run.in_poll {
+        Standing::InPoll
+      } else {
+        Standing::Parked
+      };
       actions.push(Action::PassOn { member, standing });
     }
     self.members[at].watch = watching;
@@ -1866,16 +1857,13 @@ struct Watching {
   run: Option<Run>,
   /// When a sample first read this count of polls woken, and outside a poll.
   woken: Option<Moment>,
-  /// When a sample first read it inside a poll.
+  /// When a sample first read it inside a poll: rows S9 and S9f.
   in_poll: Option<Moment>,
-  /// When a sample first read it inside a poll with a door open: both at once. A door opened anew
-  /// publishes a new heartbeat, so the period is read within one heartbeat as well.
-  open_in_poll: Option<Moment>,
-  /// When a sample first read it parked, under `Working` with the door bit set, and with a door's
-  /// wait parked in a cell.
-  parked: Option<Moment>,
-  /// The count of polls that `PassOn` was last answered for, with its standing.
-  passed_on: Option<(u64, Standing)>,
+  /// When a sample first read a door's wait parked in one of its cells while it stood inside a
+  /// poll, or parked under `Working`: row S9d's case (b). Its pass starts it again.
+  waiting: Option<Moment>,
+  /// The count of polls of the last pass of row S9d's case (a), woken and not run.
+  passed_on: Option<u64>,
   /// The count of turns last sampled.
   turns: Option<u64>,
   /// How long its turn has worked since that count moved: a sample period for each sample that
