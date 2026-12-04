@@ -1947,6 +1947,37 @@ fn s9_a_member_woken_and_not_run_past_the_notice_is_told_starved() {
   );
 }
 
+/// D.113: under a wait's word row S9 measures a wake on one heartbeat, as row S9e's fence does. A
+/// new heartbeat starts the measure again, and its notice with it.
+#[test]
+fn s9_a_wake_under_a_wait_is_measured_on_one_heartbeat() {
+  let team = quiet()
+    .with_stall_notice(Some(Duration::from_secs(10)))
+    .with_stall_timeout(Override::Document, Limit::Unlimited);
+  let (mut supervisor, _) = Supervisor::launch(&team, width(1), MemberKind::Task, secs(0));
+  supervisor.handle(secs(0), built(member(0, 0)));
+  let woken = |heartbeat| sampled(vec![read(member(0, 0), heartbeat, run(true, false, 7), 1)]);
+  assert!(supervisor.handle(secs(0), woken(EMITTING)).is_empty());
+  assert_eq!(
+    supervisor.handle(secs(9), woken(REQUESTING)),
+    [Action::PassOn {
+      member: member(0, 0),
+      standing: Standing::Woken
+    }]
+  );
+  assert!(supervisor.handle(secs(10), woken(REQUESTING)).is_empty());
+  let starved = Stall::starved(member(0, 0), Duration::from_secs(10), Duration::ZERO, 1);
+  assert_eq!(
+    supervisor.handle(secs(19), woken(REQUESTING)),
+    [Action::Tell(Event::Slow(starved.clone()))]
+  );
+  assert!(supervisor.handle(secs(20), woken(EMITTING)).is_empty());
+  assert_eq!(
+    supervisor.handle(secs(30), woken(EMITTING)),
+    [Action::Tell(Event::Slow(starved))]
+  );
+}
+
 #[test]
 fn s9_a_call_woken_on_every_count_is_told_at_its_notice() {
   let team = team().with_stall_notice(Some(Duration::from_secs(3)));
