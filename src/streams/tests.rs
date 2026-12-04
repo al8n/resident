@@ -2190,6 +2190,8 @@ impl Drive {
     let unopened = (number / 32).is_multiple_of(8);
     let before = self.table.streams.open_streams();
     let most = self.table.streams.max_streams;
+    let next = self.table.streams.next;
+    let calls = self.table.opener;
     let counts: Vec<(StreamId, usize)> = self
       .table
       .probes
@@ -2202,6 +2204,17 @@ impl Drive {
     let (twin_lookup, twin) = self.twin.lookup(key, scope, ends, placed);
     assert_eq!(lookup, twin_lookup);
     self.step(&step, &twin, false);
+    // An id is spent exactly where the opener is called, or where an entry takes it.
+    let called = self.table.opener - calls;
+    assert!(called <= 1, "the opener was called {called} times");
+    let entered =
+      next.is_some_and(|count| self.table.streams.entries.contains_key(&StreamId(count)));
+    let spent = if called == 1 || entered {
+      next.and_then(|count| count.checked_add(1))
+    } else {
+      next
+    };
+    assert_eq!(self.table.streams.next, spent, "the next id");
     if let Some(outcome) = &self.swept {
       assert_eq!(lookup, Lookup::Refused(outcome.clone()));
     }
