@@ -2029,3 +2029,476 @@ fn k20_a_swept_table_refuses_every_lookup_with_its_outcome_and_changes_nothing()
   assert!(table.streams.scopes().as_slice().is_empty());
   assert!(table.streams.stands(M0));
 }
+
+/// One step of the table's property, drawn as three numbers: its kind, a selector, and a number.
+type Draw = (u8, u8, u64);
+
+/// What the property's driver holds of one stream: the reserves it took, each with whether it
+/// ends the stream; and the items it committed and has not seen settled, in order, each with
+/// whether it is the stream's last.
+#[derive(Debug, Default)]
+struct Held {
+  reserves: Vec<bool>,
+  items: VecDeque<bool>,
+}
+
+/// The `number`th of `ids`, counted round; none where there is none.
+fn pick(ids: Vec<StreamId>, number: u64) -> Option<StreamId> {
+  if ids.is_empty() {
+    return None;
+  }
+  ids.get((number % ids.len() as u64) as usize).copied()
+}
+
+/// The property's driver: a table and its twin, fed the same doors over probes of their own; what
+/// it holds of each stream; and what it has seen.
+struct Drive {
+  table: Table,
+  twin: Table,
+  held: BTreeMap<StreamId, Held>,
+  /// At each place, the generation that stands there, or that stood there last.
+  generations: [u64; 2],
+  /// The streams announced as open: by an opening that did not wait, or by a promotion.
+  announced: BTreeSet<StreamId>,
+  /// The streams whose queue a door collected, other than a sweep.
+  collected: BTreeSet<StreamId>,
+  /// The sweep's outcome, once the table is swept.
+  swept: Option<Unanswered<Infallible>>,
+}
+
+impl Drive {
+  fn new(mobility: MobilityKind) -> Self {
+    Self {
+      table: Table::with(mobility, None, &[M0, M1]),
+      twin: Table::with(mobility, None, &[M0, M1]),
+      held: BTreeMap::new(),
+      generations: [0; 2],
+      announced: BTreeSet::new(),
+      collected: BTreeSet::new(),
+      swept: None,
+    }
+  }
+
+  /// Both tables' probes of `id`: the driver's half that takes no lock acts on both.
+  fn probes(&self, id: StreamId) -> [&Probe; 2] {
+    [self.table.probe(id), self.twin.probe(id)]
+  }
+
+  /// The member at the place that `selector` names: the generation that stands there, or that
+  /// stood there last.
+  fn member_at(&self, selector: u8) -> Member {
+    let index = selector % 2;
+    member(u32::from(index), self.generations[usize::from(index)])
+  }
+
+  /// The streams of which the driver holds an item, where `items` says so, or a reserve.
+  fn holding(&self, items: bool) -> Vec<StreamId> {
+    self
+      .held
+      .iter()
+      .filter(|(_, held)| {
+        if items {
+          !held.items.is_empty()
+        } else {
+          !held.reserves.is_empty()
+        }
+      })
+      .map(|(&id, _)| id)
+      .collect()
+  }
+
+  /// What `member` has of a stream in its hands: nothing; the state of one of its own streams; or
+  /// an item of one.
+  fn hold(&self, member: Member, selector: u8, number: u64) -> Option<Hold> {
+    let own = self
+      .table
+      .streams
+      .entries
+      .iter()
+      .filter(|(_, record)| record.member == Some(member))
+      .map(|(&id, _)| id)
+      .collect();
+    let id = pick(own, number)?;
+    match selector % 3 {
+      0 => None,
+      1 => Some(Hold::State(id)),
+      _ => Some(Hold::Item(id)),
+    }
+  }
+
+  /// Reads one door's steps from the two tables: they are the same; a door after the sweep leaves
+  /// nothing; and what the actions announce, and collect, is kept.
+  fn step(
+    &mut self,
+    step: &Deferred<u64, u64, Probe>,
+    twin: &Deferred<u64, u64, Probe>,
+    sweep: bool,
+  ) {
+    assert_eq!(step.actions, twin.actions);
+    assert_eq!(
+      (
+        step.removed.keys(),
+        step.removed.scopes(),
+        step.removed.queues()
+      ),
+      (
+        twin.removed.keys(),
+        twin.removed.scopes(),
+        twin.removed.queues()
+      )
+    );
+    if self.swept.is_some() {
+      assert!(
+        step.actions.is_empty() && step.removed.is_empty(),
+        "a door after the sweep: {:?}",
+        step.actions
+      );
+    }
+    for action in &step.actions {
+      match action {
+        Action::Promote(queue) => {
+          self.announced.insert(queue.opening().id);
+        }
+        Action::Close { queue, .. } => {
+          let id = queue.opening().id;
+          if !sweep {
+            assert!(
+              self.collected.insert(id),
+              "{id:?}'s queue is collected twice"
+            );
+          }
+          // What its queue held is settled with it.
+          if let Some(held) = self.held.get_mut(&id) {
+            held.items.clear();
+          }
+        }
+        Action::List(_) => {}
+      }
+    }
+  }
+
+  fn lookup(&mut self, selector: u8, number: u64) {
+    let key = u64::from(selector % 3) + 1;
+    let scope = Some(u64::from(selector / 3 % 4)).filter(|&scope| scope > 0);
+    let ends = number % 4 == 0;
+    let placed = Some((number / 4 % 5) as u32).filter(|&index| index < 3);
+    let unopened = number / 32 % 8 == 0;
+    let before = self.table.streams.open_streams();
+    let most = self.table.streams.max_streams;
+    let counts: Vec<(StreamId, usize)> = self
+      .table
+      .probes
+      .iter()
+      .map(|(&id, probe)| (id, probe.pending()))
+      .collect();
+    self.table.unopened = unopened;
+    self.twin.unopened = unopened;
+    let (lookup, step) = self.table.lookup(key, scope, ends, placed);
+    let (twin_lookup, twin) = self.twin.lookup(key, scope, ends, placed);
+    assert_eq!(lookup, twin_lookup);
+    self.step(&step, &twin, false);
+    if let Some(outcome) = &self.swept {
+      assert_eq!(lookup, Lookup::Refused(outcome.clone()));
+    }
+    let joined = match lookup {
+      Lookup::Existing { id, .. } => Some(id),
+      Lookup::Opened { id, .. } => {
+        // No stream opens where as many as `max_streams` hold a queue.
+        assert!(
+          most.is_none_or(|most| before < most.get()),
+          "{id:?} opened beside {before} streams"
+        );
+        assert_eq!(self.table.probe(id).pending(), 1);
+        if !self.table.probe(id).opening().waits {
+          self.announced.insert(id);
+        }
+        Some(id)
+      }
+      Lookup::Refused(_) => None,
+    };
+    // A reserve is counted on its own stream, and on no other.
+    for (id, count) in counts {
+      assert_eq!(
+        self.table.probe(id).pending(),
+        count + usize::from(joined == Some(id)),
+        "{id:?}'s count"
+      );
+    }
+    if let Some(id) = joined {
+      self.held.entry(id).or_default().reserves.push(ends);
+    }
+  }
+
+  /// An item is committed on a stream that the driver holds a reserve of. Where its queue was
+  /// closed meanwhile, the reserve is dropped unsent instead.
+  fn commit(&mut self, number: u64) {
+    let Some(id) = pick(self.holding(false), number) else {
+      return;
+    };
+    if self.table.probe(id).is_closed() {
+      self.drop_reserve(id);
+      return;
+    }
+    let held = self.held.entry(id).or_default();
+    let ends = held.reserves.pop().unwrap_or(false);
+    held.items.push_back(ends);
+    for probe in self.probes(id) {
+      probe.commit();
+      probe.set_ready(true);
+    }
+  }
+
+  /// A reserve that the driver holds is dropped unsent.
+  fn drop_one(&mut self, number: u64) {
+    if let Some(id) = pick(self.holding(false), number) {
+      self.drop_reserve(id);
+    }
+  }
+
+  /// A reserve of `id` is dropped unsent: its count is lowered, and the table is told.
+  fn drop_reserve(&mut self, id: StreamId) {
+    let Some(ends) = self.held.get_mut(&id).and_then(|held| held.reserves.pop()) else {
+      return;
+    };
+    let step = self.table.dropped(id, ends);
+    let twin = self.twin.dropped(id, ends);
+    self.step(&step, &twin, false);
+  }
+
+  /// An item of a stream is settled, in its member's turn or in nobody's: its count is lowered,
+  /// and the table is told.
+  fn settle(&mut self, selector: u8, number: u64) {
+    let Some(id) = pick(self.holding(true), number) else {
+      return;
+    };
+    let Some(last) = self
+      .held
+      .get_mut(&id)
+      .and_then(|held| held.items.pop_front())
+    else {
+      return;
+    };
+    if self.held.get(&id).is_some_and(|held| held.items.is_empty()) {
+      for probe in self.probes(id) {
+        probe.set_ready(false);
+      }
+    }
+    let by = if selector % 2 == 0 {
+      self.table.streams.member(id)
+    } else {
+      None
+    };
+    let step = self.table.settled(id, last, by);
+    let twin = self.twin.settled(id, last, by);
+    self.step(&step, &twin, false);
+  }
+
+  fn end(&mut self, selector: u8) {
+    let key = u64::from(selector % 3) + 1;
+    let scope = Some(u64::from(selector / 3 % 4)).filter(|&scope| scope > 0);
+    let (found, step) = self.table.end(key, scope);
+    let (twin_found, twin) = self.twin.end(key, scope);
+    assert_eq!(found, twin_found);
+    assert!(self.swept.is_none() || !found);
+    self.step(&step, &twin, false);
+  }
+
+  fn release(&mut self, selector: u8) {
+    let scopes: Vec<u64> = (1..=3)
+      .filter(|&scope| (selector >> (scope - 1)) & 1 == 1)
+      .collect();
+    let (ended, step) = self.table.release(&scopes);
+    let (twin_ended, twin) = self.twin.release(&scopes);
+    assert_eq!(ended, twin_ended);
+    assert!(self.swept.is_none() || ended == 0);
+    self.step(&step, &twin, false);
+  }
+
+  fn interrupt(&mut self, selector: u8, number: u64) {
+    let id = StreamId(number % 32);
+    let cause = match selector % 3 {
+      0 => Withdrawn,
+      1 => Quarantined(loss()),
+      _ => Unopened,
+    };
+    let by = if selector / 3 % 2 == 0 {
+      self.table.streams.member(id)
+    } else {
+      None
+    };
+    let step = self.table.interrupt(id, cause.clone(), by);
+    let twin = self.twin.interrupt(id, cause, by);
+    self.step(&step, &twin, false);
+  }
+
+  fn ended(&mut self, selector: u8, number: u64) {
+    let id = StreamId(number % 32);
+    let by = self.member_at(selector);
+    let step = self.table.ended(id, by);
+    let twin = self.twin.ended(id, by);
+    self.step(&step, &twin, false);
+  }
+
+  fn assign(&mut self, selector: u8, number: u64) {
+    let id = StreamId(number % 32);
+    let current = self.member_at(selector);
+    let member = if selector / 2 % 3 == 2 {
+      member(current.index().get(), current.generation().get() + 1)
+    } else {
+      current
+    };
+    let had = self.table.streams.member(id);
+    let stood = self.table.streams.stands(member);
+    let assigned = self.table.assign(id, member);
+    assert_eq!(assigned, self.twin.assign(id, member));
+    // A stream is taken only where it had no member, and only by a member that stands.
+    assert!(
+      !assigned || (had.is_none() && stood),
+      "{id:?} was assigned to {member:?}"
+    );
+    assert!(self.swept.is_none() || !assigned);
+  }
+
+  /// The next generation of a member's place is enlisted: it stands where the one before it left.
+  fn enlisted(&mut self, selector: u8) {
+    let index = selector % 2;
+    let next = member(u32::from(index), self.generations[usize::from(index)] + 1);
+    for table in [&mut self.table, &mut self.twin] {
+      table.streams.enlisted(next);
+      table.streams.audit();
+    }
+    let stands = self.table.streams.stands(next);
+    assert_eq!(stands, self.twin.streams.stands(next));
+    if stands {
+      self.generations[usize::from(index)] += 1;
+    }
+  }
+
+  fn left(&mut self, selector: u8, number: u64) {
+    let member = self.member_at(selector);
+    let hold = self.hold(member, selector / 2, number);
+    let outcome = match selector / 8 % 3 {
+      0 => lost(),
+      1 => Unanswered::Blamed(loss()),
+      _ => Unanswered::Stopped(Stopping::Graceful),
+    };
+    let (moved, step) = self.table.left(member, hold, &outcome);
+    let (twin_moved, twin) = self.twin.left(member, hold, &outcome);
+    assert_eq!(moved, twin_moved);
+    if self.swept.is_some() {
+      assert_eq!(moved, Reassignment::new(member, 0, 0));
+    }
+    self.step(&step, &twin, false);
+  }
+
+  fn passed_over(&mut self, selector: u8, number: u64) {
+    let member = self.member_at(selector);
+    let hold = self.hold(member, selector / 2, number);
+    let (moved, step) = self.table.passed_over(member, hold);
+    let (twin_moved, twin) = self.twin.passed_over(member, hold);
+    assert_eq!(moved, twin_moved);
+    if self.swept.is_some() {
+      assert_eq!(moved, Reassignment::new(member, 0, 0));
+    }
+    self.step(&step, &twin, false);
+  }
+
+  fn max_streams(&mut self, number: u64) {
+    let most = NonZeroUsize::new((number % 4) as usize);
+    self.table.streams.set_max_streams(most);
+    self.twin.streams.set_max_streams(most);
+  }
+
+  /// A stream's state is taken out by its member, or checked back in.
+  fn rest(&mut self, selector: u8, number: u64) {
+    if let Some(id) = pick(self.table.probes.keys().copied().collect(), number) {
+      for probe in self.probes(id) {
+        probe.set_out(selector % 2 == 0);
+      }
+    }
+  }
+
+  fn sweep(&mut self) {
+    let outcome = Unanswered::Stopped(Stopping::Aborting);
+    let step = self.table.swept(outcome.clone());
+    let twin = self.twin.swept(outcome.clone());
+    self.step(&step, &twin, true);
+    assert_eq!(
+      (
+        self.table.streams.open_streams(),
+        self.table.streams.tombstones(),
+        self.table.streams.tracked_keys()
+      ),
+      (0, 0, 0)
+    );
+    self.swept.get_or_insert(outcome);
+  }
+
+  /// Reads what holds after every step: each entry's cells were told the member that the table
+  /// keeps for it; and the first entry of each line, where it is a stream, was announced as open.
+  fn read(&self) {
+    for table in [&self.table, &self.twin] {
+      for (id, probe) in &table.probes {
+        if table.streams.entries.contains_key(id) {
+          assert_eq!(
+            probe.told_member(),
+            table.streams.member(*id),
+            "{id:?}'s member"
+          );
+        }
+      }
+    }
+    let fronts = self.table.streams.fronts();
+    for id in &fronts {
+      assert!(
+        self.announced.contains(id),
+        "{id:?} is first in its line, and was never announced"
+      );
+    }
+    assert_eq!(fronts, self.twin.streams.fronts());
+  }
+}
+
+/// Drives a table of `mobility`, and its twin, through `draws`, and reads the laws after each.
+fn drive(mobility: MobilityKind, draws: &[Draw]) {
+  let mut drive = Drive::new(mobility);
+  for &(kind, selector, number) in draws {
+    match kind {
+      0..=7 => drive.lookup(selector, number),
+      8..=10 => drive.commit(number),
+      11..=12 => drive.drop_one(number),
+      13..=15 => drive.settle(selector, number),
+      16 => drive.end(selector),
+      17 => drive.release(selector),
+      18 => drive.interrupt(selector, number),
+      19 => drive.ended(selector, number),
+      20..=21 => drive.assign(selector, number),
+      22 => drive.enlisted(selector),
+      23 => drive.left(selector, number),
+      24 => drive.passed_over(selector, number),
+      25 => drive.max_streams(number),
+      26 => drive.rest(selector, number),
+      _ => {
+        // A sweep, now and then.
+        if number % 5 == 0 {
+          drive.sweep();
+        }
+      }
+    }
+    drive.read();
+  }
+}
+
+proptest! {
+  /// The table is total, and its invariants hold after every door, over random sequences of 80
+  /// steps: on a team whose streams rest in their entries, and on one whose streams rest with
+  /// their members.
+  #[test]
+  #[cfg_attr(miri, ignore)]
+  fn the_table_is_total_and_its_invariants_hold(
+    draws in proptest::collection::vec((0_u8..28, any::<u8>(), any::<u64>()), 80),
+  ) {
+    drive(MobilityKind::Movable, &draws);
+    drive(MobilityKind::Pinned, &draws);
+  }
+}

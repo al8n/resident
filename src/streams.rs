@@ -1466,6 +1466,26 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       }
     }
   }
+
+  /// The id of each line's first entry, where that is a stream, in order.
+  fn fronts(&self) -> Vec<StreamId> {
+    let mut fronts: Vec<StreamId> = self
+      .lines
+      .iter()
+      .filter_map(|line| line.order.front().copied())
+      .filter(|id| {
+        matches!(
+          self.entries.get(id),
+          Some(Record {
+            kind: Kind::Stream { .. },
+            ..
+          })
+        )
+      })
+      .collect();
+    fronts.sort_unstable();
+    fronts
+  }
 }
 
 #[cfg(test)]
