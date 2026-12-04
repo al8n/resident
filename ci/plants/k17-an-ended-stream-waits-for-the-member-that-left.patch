@@ -1,10 +1,10 @@
 diff --git a/src/streams.rs b/src/streams.rs
-index 878303d..a407c43 100644
+index e5a111c..2e3e84e 100644
 --- a/src/streams.rs
 +++ b/src/streams.rs
-@@ -1236,7 +1236,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
-     let state = if !record.had_member
+@@ -1260,7 +1260,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
        || (queue.is_drained(LOCKED) && !queue.has_started(LOCKED))
+       || turn == Turn::NeverOpen
        || !is_first(&self.lines, record.hash, id)
 -      || holder_left
      {

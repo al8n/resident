@@ -147,6 +147,8 @@ a-wide-team-enlists-past-its-width.patch streams::tests::a_wide_team_allocates_n
 k8-the-cap-is-read-before-the-newest-is-ended.patch streams::tests::k8_a_later_scope_at_the_cap_opens_where_it_ended_its_predecessor
 a-generation-below-its-places-floor-is-assigned.patch streams::tests::a_generation_below_its_places_floor_takes_no_work
 k13-collect-reads-whether-the-stream-started-alone.patch streams::tests::k13_an_interrupted_stream_with_a_reserve_out_is_not_judged_never_started
+k16-a-release-reads-first-in-line-live.patch streams::tests::k16_a_release_judges_a_waiting_stream_as_it_stood_at_the_door
+k17-a-departure-reads-first-in-line-live.patch streams::tests::k17_a_departure_judges_a_waiting_stream_as_it_stood_at_the_door
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom
