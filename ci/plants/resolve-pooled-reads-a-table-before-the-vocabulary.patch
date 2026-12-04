@@ -1,9 +1,9 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index bb2b72a..6663544 100644
+index dd563c1..93b32c3 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -58,12 +58,6 @@ impl<L: TeamLane> Options<L> {
-   /// times the largest batch ceiling, too large for a ring.
+@@ -78,12 +78,6 @@ impl<L: TeamLane> Options<L> {
+   /// breaks the trait's contract: the vocabulary is probed through [`PerLane::from_fn`].
    pub fn resolve(&self, machine: &Machine) -> Result<Resolved<L>, ResolveError> {
      let width = self.team.width().resolve(machine)?;
 -    // The vocabulary, as `fairlane` refuses it, before any table below is read at a lane's index:
@@ -15,7 +15,7 @@ index bb2b72a..6663544 100644
      let mut largest = NonZeroUsize::MIN;
      for (lane, &batch) in self.batch.iter() {
        let ceiling = self.batch_ceiling(lane);
-@@ -72,6 +66,12 @@ impl<L: TeamLane> Options<L> {
+@@ -92,6 +86,12 @@ impl<L: TeamLane> Options<L> {
        }
        largest = largest.max(ceiling);
      }

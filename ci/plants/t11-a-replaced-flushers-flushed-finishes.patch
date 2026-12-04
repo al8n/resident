@@ -1,10 +1,10 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index a59c48a..684f2e9 100644
+index 924933b..0ecc468 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -419,7 +419,7 @@ impl Supervisor {
-       // Row T11: the last flush of the flusher that runs has returned, and the stop is over. One of
-       // a flusher that was replaced is dropped (row S0).
+@@ -448,7 +448,7 @@ impl Supervisor {
+       // The last flush of the flusher that runs has returned, and the stop is over. One of a
+       // flusher that was replaced is dropped.
        Fact::Flushed(generation) => {
 -        if self.flusher.generation == Some(generation)
 +        if self.flusher.generation.is_some()
