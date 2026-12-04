@@ -2820,3 +2820,28 @@ fn k16_a_release_judges_a_waiting_stream_as_it_stood_at_the_door() {
   );
   assert_eq!(table.streams.open_streams(), 1);
 }
+
+#[test]
+fn k17_a_departure_judges_a_waiting_stream_as_it_stood_at_the_door() {
+  // S0 ended, and waits for m0 to drop its state; S1 waits behind it, placed on m1, with a
+  // reserve out. m0's hands are read as holding an item of S1.
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(
+    table.settled(S0, true, Some(M0)).actions,
+    [close(S0, Ended, Dropper::Member(M0))]
+  );
+  let (lookup, step) = table.lookup(K, None, false, Some(1));
+  assert_eq!(lookup, opened(S1));
+  quiet(step);
+  assert!(table.probe(S1).opening().waits);
+  // The walk lets S0 go first, which brings S1 to the front: S1 still never ran, and nobody
+  // drops a state of it.
+  let (moved, step) = table.left(M0, Some(Hold::Item(S1)), &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 1));
+  assert_eq!(step.actions, [promote(S1), close(S1, Lost(loss()), Nobody)]);
+  assert_eq!(table.streams.member(S1), None);
+  assert_eq!(table.streams.tombstones(), 1);
+}

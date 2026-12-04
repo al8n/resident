@@ -805,7 +805,9 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// streams, one whose state rests in its entry is handed off: its member is cleared and told,
   /// and it is listed where it then reads ready. One whose state rests with the member is
   /// interrupted, and nobody drops its state. An entry that waits for this member to drop a state
-  /// waits for that drop no more.
+  /// waits for that drop no more. Each stream is judged as it stood when the door began: one that
+  /// waited in its line was never open, and nobody drops a state of it, though the walk brings it
+  /// to the front.
   ///
   /// An interruption's cause is the outcome's displacement: the loss of a blamed item, or the
   /// displacement itself. Any other outcome is a stop's: a queue is closed with that outcome, and
@@ -853,14 +855,16 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       None => outcome.clone(),
     };
     let held = hold.map(Hold::stream);
-    let ids: Vec<StreamId> = self
+    // Each entry the departure reaches, and whether it was first in its line when the door began:
+    // the walk's own removals bring the entries behind them to the front.
+    let ids: Vec<(StreamId, bool)> = self
       .entries
       .iter()
       .filter(|&(&id, record)| held == Some(id) || record.member == Some(member))
-      .map(|(&id, _)| id)
+      .map(|(&id, record)| (id, is_first(&self.lines, record.hash, id)))
       .collect();
     let (mut handed_off, mut displaced) = (0, 0);
-    for id in ids {
+    for (id, first) in ids {
       let Some(record) = self.entries.get(&id) else {
         continue;
       };
@@ -872,7 +876,11 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
           let turn = if hold == Some(Hold::State(id)) {
             Turn::Departed
           } else if hold == Some(Hold::Item(id)) || self.mobility == MobilityKind::Pinned {
-            Turn::Outside
+            if first {
+              Turn::Outside
+            } else {
+              Turn::NeverOpen
+            }
           } else {
             self.unassign(id, &mut deferred);
             handed_off += 1;
