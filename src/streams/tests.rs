@@ -1383,6 +1383,20 @@ fn scopes_answers_every_scope_the_table_knows_each_once_in_order() {
 }
 
 #[test]
+fn scopes_answers_a_scope_that_many_keys_have_seen_once() {
+  let mut table = Table::new();
+  for key in 1..=16 {
+    for scope in [B1, B2, B3] {
+      assert!(matches!(
+        table.look(key, Some(scope), false),
+        Lookup::Opened { .. }
+      ));
+    }
+  }
+  assert_eq!(table.streams.scopes().as_slice(), [B1, B2, B3]);
+}
+
+#[test]
 fn k16_a_release_counts_what_it_ends_and_leaves_an_ended_entry_as_it_is() {
   let mut table = Table::new();
   assert_eq!(table.look(K, Some(B1), false), opened(S0));

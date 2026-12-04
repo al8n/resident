@@ -11,7 +11,7 @@ use core::{
   num::NonZeroUsize,
 };
 use std::{
-  collections::{BTreeMap, VecDeque},
+  collections::{BTreeMap, BTreeSet, VecDeque},
   hash::RandomState,
 };
 
@@ -680,11 +680,10 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   }
 
   /// Every scope the table knows, each once, in order: what a release asks its caller about. It
-  /// clones a scope once for each scope it answers.
+  /// clones a scope once for each scope it answers. What it gathers on the way grows with the
+  /// scopes it answers, not with how many lines have seen each.
   pub(crate) fn scopes(&self) -> Scopes<C> {
-    let mut known: Vec<&C> = self.lines.iter().flat_map(|line| &line.seen).collect();
-    known.sort_unstable();
-    known.dedup();
+    let known: BTreeSet<&C> = self.lines.iter().flat_map(|line| &line.seen).collect();
     Scopes(known.into_iter().cloned().collect())
   }
 
