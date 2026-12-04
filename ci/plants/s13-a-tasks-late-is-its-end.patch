@@ -1,8 +1,8 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 7c3647e..c97a438 100644
+index c28e33b..81464c1 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -383,13 +383,6 @@ impl Supervisor {
+@@ -369,13 +369,6 @@ impl Supervisor {
          MemberState::Cancelling | MemberState::OutOfService
        )
      {
@@ -11,8 +11,8 @@ index 7c3647e..c97a438 100644
 -      if end == End::Late
 -        && (self.kind != MemberKind::Thread || self.members[at].state != MemberState::OutOfService)
 -      {
--        return false;
+-        return;
 -      }
-       // What the end fact explains, its own text, the reason of the loss its end tells, and what a
-       // `Lost` left in hand.
+       // What the end fact explains, and a build's own text, which rows S3 and S4 retire with.
        let fact = match fact {
+         Fact::Lost { explains, .. } => EndFact {

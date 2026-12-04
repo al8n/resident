@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index c28e33b..cc111e8 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -862,7 +862,7 @@ impl Supervisor {
+     }
+     // A door's wait parked in one of the cells, by the cells' own word, while the member stands
+     // inside a poll, or parked under `Working`: nobody attends to it (row S9d's case (b)).
+-    let unattended = sample.parked && (run.in_poll || (working && !run.woken));
++    let unattended = run.in_poll || (working && !run.woken);
+     let (waiting, waiting_anew) = since(watching.waiting, unattended, same, now);
+     watching.waiting = waiting;
+     watching.run = Some(run);

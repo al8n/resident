@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index c28e33b..4cd7cad 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -2079,8 +2079,6 @@ impl ConsecutiveLosses {
+     }
+     if self.stages[work] > 0 {
+       self.stages[work] -= 1;
+-    } else {
+-      self.outside = self.outside.saturating_sub(1);
+     }
+   }
+ 

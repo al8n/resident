@@ -1,19 +1,17 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 271502d..98b937c 100644
+index c28e33b..792f779 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -1891,11 +1891,9 @@ fn ending(fact: &Fact) -> Option<(Member, End)> {
+@@ -1949,11 +1949,9 @@ impl EndFact {
+ fn ending(fact: &Fact) -> Option<(Member, End)> {
    match *fact {
-     Fact::Crashed(member) => Some((member, End::Crashed)),
      Fact::Late(member) => Some((member, End::Late)),
 -    Fact::Unbuilt(member, Ok(Unbuilt::Never(_))) => Some((member, End::Never)),
 -    Fact::Unbuilt(member, Err(_)) => Some((member, End::Panicked)),
--    Fact::Lost { member, .. }
+     Fact::Crashed(member)
+     | Fact::Lost { member, .. }
 -    | Fact::Unbuilt(member, Ok(Unbuilt::Later(_)))
--    | Fact::Exited { member, .. } => Some((member, End::Other)),
-+    Fact::Lost { member, .. } | Fact::Unbuilt(member, _) | Fact::Exited { member, .. } => {
-+      Some((member, End::Other))
-+    }
++    | Fact::Unbuilt(member, _)
+     | Fact::Exited { member, .. } => Some((member, End::Other)),
      Fact::Built(_) | Fact::Recovered { .. } | Fact::Flushed(_) | Fact::FlusherEnded(_) => None,
    }
- }

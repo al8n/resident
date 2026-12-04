@@ -2329,6 +2329,23 @@ fn s11_a_cancelled_task_that_never_yields_goes_out_of_service() {
 }
 
 #[test]
+fn s11_a_cancelled_task_is_judged_at_a_sample_that_names_nobody() {
+  let mut supervisor = fenced_in_a_call(2, MemberKind::Task, 1);
+  assert!(supervisor.handle(secs(129), sampled(Vec::new())).is_empty());
+  assert_eq!(
+    supervisor.handle(secs(130), sampled(Vec::new())),
+    [Action::Tell(Event::OutOfService(stalled_in_a_call(
+      member(0, 0),
+      1
+    )))]
+  );
+  assert_eq!(
+    supervisor.state(MemberIndex::new(0)),
+    MemberState::OutOfService
+  );
+}
+
+#[test]
 fn s12_a_thread_fenced_in_its_call_goes_out_of_service() {
   let mut supervisor = running(&quiet(), 2, MemberKind::Thread);
   supervisor.handle(secs(10), calling(member(0, 0), 2));
@@ -3306,7 +3323,8 @@ struct Cells {
 
 impl Cells {
   /// Takes one answer in: a `Spawn` opens a generation's cells, an `Enlist` fills an open
-  /// generation's, a `Reclaim` closes them, and `Finish` finds none open.
+  /// generation's, a `Reclaim` closes an open generation's, so that each is reclaimed once, and
+  /// `Finish` finds none open.
   fn answer(&mut self, actions: &[Action]) {
     for action in actions {
       match *action {
@@ -3319,6 +3337,10 @@ impl Cells {
           self.enlisted.push(member);
         }
         Action::Reclaim { member, .. } => {
+          assert!(
+            self.open.contains(&member),
+            "{member:?} is reclaimed, and its cells are not open"
+          );
           self.open.retain(|open| *open != member);
           self.enlisted.retain(|enlisted| *enlisted != member);
         }
@@ -3611,6 +3633,15 @@ fn drive(kind: MemberKind, draws: &[Draw]) {
           retired[retirement.member().index().get() as usize] = true;
         }
         Action::Tell(Event::Died(_)) => deaths += 1,
+        // D.102: a loss is told with its member's count as it stands once the answer is taken.
+        Action::Tell(Event::Lost(ref report)) => {
+          let index = report.loss().member().index();
+          assert_eq!(
+            report.consecutive_losses(),
+            supervisor.consecutive_losses(index),
+            "{report:?} tells a count that does not stand"
+          );
+        }
         _ => {}
       }
     }
@@ -3643,9 +3674,10 @@ fn drive(kind: MemberKind, draws: &[Draw]) {
 }
 
 proptest! {
-  /// The machine is total, and its laws hold after every input: P2, P4, P6, P7, P11 and P31, and
-  /// no rebuild armed outside `Running`, over random sequences of sixty inputs, for a team of two
-  /// tasks and one of two threads.
+  /// The machine is total, and its laws hold after every input: P2, P4, P6, P7, P11 and P31, no
+  /// rebuild armed outside `Running`, and each loss told with the count that stands once its
+  /// answer is taken, over random sequences of sixty inputs, for a team of two tasks and one of two
+  /// threads.
   #[test]
   #[cfg_attr(miri, ignore)]
   fn the_machine_is_total_and_its_invariants_hold(

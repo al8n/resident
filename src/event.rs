@@ -36,7 +36,9 @@ pub enum Event {
   Slow(Stall),
   /// A member was taken out of service: a thread silent past its stall timeout or its build
   /// timeout, or a task that did not yield once it was cancelled. Nothing is built in its place
-  /// until it ends.
+  /// until it ends. A thread that was taken out at its stall timeout is told [`Lost`](Event::Lost)
+  /// when it returns, with the loss that its items were settled with; a team that has finished by
+  /// then tells nothing.
   OutOfService(Stall),
   /// A lost member's streams were dealt with: handed off, or displaced.
   Reassigned(Reassignment),
@@ -144,7 +146,8 @@ impl LossReport {
   /// The member's consecutive losses after this loss was taken in: what the restart limit reads.
   ///
   /// It is not always one more than the last loss's count: the supervision rule may leave out a
-  /// loss that an earlier one already explained.
+  /// loss that an earlier one already explained. Once a stop has begun, or the team is dead, a loss
+  /// is told and not taken in: this then reads the count as it stood.
   pub const fn consecutive_losses(&self) -> u32 {
     self.consecutive_losses
   }

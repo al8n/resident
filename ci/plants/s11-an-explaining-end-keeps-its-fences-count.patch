@@ -1,0 +1,16 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index c28e33b..601261d 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1225,10 +1225,7 @@ impl Supervisor {
+       None => {
+         // Rule r3 takes the fence's count out before row S5a explains the loss the fact names.
+         // Each takes one loss out through rule r4's one door, so the two commute.
+-        let excepted = running && explains.is_some() && fenced;
+-        if excepted {
+-          self.members[at].losses.explain(generation);
+-        }
++        let excepted = false;
+         if let Some(lost) = explains {
+           self.explain(lost);
+         }

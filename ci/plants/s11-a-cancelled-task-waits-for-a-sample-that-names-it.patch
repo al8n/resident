@@ -1,0 +1,17 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index c28e33b..47c4a63 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -792,7 +792,11 @@ impl Supervisor {
+     for at in 0..self.members.len() {
+       // Row S11's second line reads the clock, and no word of the member's: it is looked at
+       // whether or not this sample names the member (D.108).
+-      if self.members[at].state == MemberState::Cancelling {
++      if self.members[at].state == MemberState::Cancelling
++        && members
++          .iter()
++          .any(|sample| sample.member.index() == self.members[at].index)
++      {
+         self.never_yields(now, at, actions);
+         continue;
+       }
