@@ -951,9 +951,11 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   }
 
   /// Takes a new number of streams that may hold a queue at once, for the next opening: `None`
-  /// sets no most. It closes nothing.
+  /// sets no most. It closes nothing, and changes nothing once the table is swept.
   pub(crate) fn set_max_streams(&mut self, max_streams: Option<NonZeroUsize>) {
-    self.max_streams = max_streams;
+    if self.swept.is_none() {
+      self.max_streams = max_streams;
+    }
   }
 
   /// How many streams hold a queue.

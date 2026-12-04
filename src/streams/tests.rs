@@ -2043,6 +2043,8 @@ fn k20_a_swept_table_refuses_every_lookup_with_its_outcome_and_changes_nothing()
   quiet(step);
   assert!(table.streams.scopes().as_slice().is_empty());
   assert!(table.streams.stands(M0));
+  table.streams.set_max_streams(NonZeroUsize::new(1));
+  assert_eq!(table.streams.max_streams, None);
 }
 
 /// One step of the table's property, drawn as three numbers: its kind, a selector, and a number.
