@@ -200,7 +200,7 @@ jobs:
       # so that dependency choice does not rest on the floor's own cargo and picks releases the
       # floor can build, dev-dependencies included. Edition 2024 resolves that way by default
       # (resolver 3); the variable keeps it true if the crate goes back to edition 2021. The
-      # lockfile it writes is version 4 for this floor, which cargo 1.85 reads.
+      # lockfile it writes is version 4 for this floor, which the floor's own cargo reads.
       - name: Resolve dependencies for the declared MSRV
         env:
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
