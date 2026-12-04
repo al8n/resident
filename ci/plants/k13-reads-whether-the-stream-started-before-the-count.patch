@@ -1,0 +1,13 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index e0f2566..c3ad46a 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -1148,7 +1148,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+     };
+     if *seal == Some(Seal::Closing) && queue.is_drained(LOCKED) {
+       self.conclude(id, Unanswered::Displaced(Displacement::Ended), by, deferred);
+-    } else if seal.is_none() && queue.is_drained(LOCKED) && !queue.has_started(LOCKED) {
++    } else if seal.is_none() && !queue.has_started(LOCKED) && queue.is_drained(LOCKED) {
+       queue.close(LOCKED);
+       self.remove(
+         id,
