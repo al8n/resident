@@ -282,7 +282,7 @@ impl Table {
     let unopened = self.unopened;
     let calls = &mut self.opener;
     let probes = &mut self.probes;
-    let mut open = Some(|opening: Opening| {
+    let mut open = |opening: Opening| {
       *calls += 1;
       if unopened {
         return None;
@@ -290,7 +290,7 @@ impl Table {
       let probe = Probe::new(opening);
       probes.insert(opening.id, probe.clone());
       Some(probe)
-    });
+    };
     let answer = self.streams.lookup(
       &key,
       scope.as_ref(),
@@ -1196,13 +1196,9 @@ fn k19_a_row_hands_back_what_it_lets_go() {
     Streams::new(MobilityKind::Movable, width(2), None);
 
   // A line that leaves hands back its key, and drops it only with the step.
-  let (lookup, step) = streams.lookup(
-    &k,
-    None,
-    false,
-    None,
-    &mut Some(|opening: Opening| Some(Probe::new(opening))),
-  );
+  let (lookup, step) = streams.lookup(&k, None, false, None, &mut |opening: Opening| {
+    Some(Probe::new(opening))
+  });
   streams.audit();
   quiet(step);
   let Lookup::Opened { id, queue } = lookup else {
@@ -1218,24 +1214,16 @@ fn k19_a_row_hands_back_what_it_lets_go() {
   assert_eq!(drops.get(), before + 1);
 
   // So does a line's latest scope, where a later one replaces it.
-  let (lookup, step) = streams.lookup(
-    &q,
-    Some(&b1),
-    false,
-    None,
-    &mut Some(|opening: Opening| Some(Probe::new(opening))),
-  );
+  let (lookup, step) = streams.lookup(&q, Some(&b1), false, None, &mut |opening: Opening| {
+    Some(Probe::new(opening))
+  });
   streams.audit();
   quiet(step);
   assert!(matches!(lookup, Lookup::Opened { .. }));
   let before = drops.get();
-  let (lookup, step) = streams.lookup(
-    &q,
-    Some(&b2),
-    false,
-    None,
-    &mut Some(|opening: Opening| Some(Probe::new(opening))),
-  );
+  let (lookup, step) = streams.lookup(&q, Some(&b2), false, None, &mut |opening: Opening| {
+    Some(Probe::new(opening))
+  });
   streams.audit();
   assert!(matches!(lookup, Lookup::Opened { .. }));
   assert_eq!(drops.get(), before);
@@ -2598,26 +2586,57 @@ fn k17_a_state_in_the_hands_of_the_member_that_left_is_dropped_by_nobody() {
 }
 
 #[test]
-fn lookup_hands_an_unused_opener_back() {
+fn lookup_calls_its_opener_only_to_open_and_drops_none_of_it() {
   let drops = Rc::new(Cell::new(0));
   let owned = Tracked {
     number: 9,
     drops: Rc::clone(&drops),
   };
-  let mut table = Table::new();
-  assert_eq!(table.look(K, None, false), opened(S0));
-  // An opener that owns a value which counts its drops.
-  let mut open = Some(move |opening: Opening| {
-    drop(owned);
-    Some(Probe::new(opening))
-  });
-  let (lookup, step) = table.streams.lookup(&K, None, false, None, &mut open);
-  table.streams.audit();
+  let calls = Rc::new(Cell::new(0));
+  let refuse = Rc::new(Cell::new(false));
+  // An opener that owns a value which counts its drops, and reads it at each call.
+  let mut open = {
+    let (calls, refuse) = (Rc::clone(&calls), Rc::clone(&refuse));
+    move |opening: Opening| {
+      assert_eq!(owned.number, 9);
+      calls.set(calls.get() + 1);
+      (!refuse.get()).then(|| Probe::new(opening))
+    }
+  };
+  let mut streams: Streams<u64, u64, Probe> =
+    Streams::new(MobilityKind::Movable, width(2), NonZeroUsize::new(1));
+
+  // Called: a stream opens.
+  let (lookup, step) = streams.lookup(&K, None, false, None, &mut open);
+  streams.audit();
+  assert_eq!(lookup, opened(S0));
+  quiet(step);
+  assert_eq!((calls.get(), drops.get()), (1, 0));
+
+  // Not called: the item joins its stream.
+  let (lookup, step) = streams.lookup(&K, None, false, None, &mut open);
+  streams.audit();
   assert_eq!(lookup, existing(S0));
   quiet(step);
-  // Nothing was dropped inside the door: the opener is still the caller's.
-  assert_eq!(drops.get(), 0);
-  assert!(open.is_some());
+  assert_eq!((calls.get(), drops.get()), (1, 0));
+
+  // Not called: as many streams as the most hold a queue.
+  let (lookup, step) = streams.lookup(&Q, None, false, None, &mut open);
+  streams.audit();
+  assert_eq!(lookup, refused(Capped));
+  quiet(step);
+  assert_eq!((calls.get(), drops.get()), (1, 0));
+
+  // Called, and it cannot make a queue: the opening is refused.
+  streams.set_max_streams(None);
+  refuse.set(true);
+  let (lookup, step) = streams.lookup(&R, None, false, None, &mut open);
+  streams.audit();
+  assert_eq!(lookup, refused(Unopened));
+  quiet(step);
+  assert_eq!((calls.get(), drops.get()), (2, 0));
+
+  // What the opener holds is its caller's to drop.
   drop(open);
   assert_eq!(drops.get(), 1);
 }
