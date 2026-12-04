@@ -3248,6 +3248,51 @@ fn s12_a_call_woken_and_not_run_reports_the_calls_own_silence() {
   );
 }
 
+/// D.101: a proof reads where the member stood through its whole last sample period. Its count of
+/// polls moved within that period, so the member ran: a wake that two samples nearer than a period
+/// read is no starvation, the call's own code stands, and its lone item is blamed.
+#[test]
+fn s9c_a_proof_reads_where_the_member_stood_through_a_whole_period() {
+  let team = quiet().with_stall_timeout(Override::Document, Limit::After(Duration::from_secs(10)));
+  let (mut supervisor, _) = Supervisor::launch(&team, width(1), MemberKind::Task, secs(0));
+  supervisor.handle(secs(0), built(member(0, 0)));
+  let call = |woken, in_poll, polls| {
+    sampled(vec![read(
+      member(0, 0),
+      CALL,
+      run(woken, in_poll, polls),
+      1,
+    )])
+  };
+  assert!(supervisor.handle(secs(0), call(false, true, 7)).is_empty());
+  assert!(supervisor.handle(secs(9), call(false, true, 7)).is_empty());
+  let half = Duration::from_millis(500);
+  assert!(
+    supervisor
+      .handle(later(secs(9), half), call(true, false, 8))
+      .is_empty()
+  );
+  assert_eq!(
+    supervisor.handle(secs(10), call(true, false, 8)),
+    [Action::Fence {
+      member: member(0, 0),
+      from: CALL
+    }]
+  );
+  let stalled = loss(member(0, 0), LossKind::Stalled, 1, "");
+  assert_eq!(
+    supervisor.handle(secs(10), Input::Fenced(member(0, 0))),
+    [
+      Action::Reclaim {
+        member: member(0, 0),
+        outcome: Some(Unanswered::Blamed(stalled.clone())),
+      },
+      Action::Cancel(member(0, 0)),
+      told_lost(stalled, 1, secs(10)),
+    ]
+  );
+}
+
 /// D.101: no loss moves a count, or arms a rebuild, outside `Running`. Two threads are fenced in
 /// one sample, and the team is dead once both are out of service: the late return of one, and the
 /// death of the other, each tell the loss that its claims were settled with, with the count

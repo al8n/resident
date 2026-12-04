@@ -968,9 +968,18 @@ impl Supervisor {
     let proof = if working {
       // The call's silence decides, and is the silence its stall reports, whatever the proof's
       // last period read; where that read the member woken and not run, the stall is starved
-      // (D.108).
+      // (D.108). Where it stood through that period is read from the measures that span it: woken
+      // and not run, or inside one poll, held from a sample a whole period back to this one. A
+      // mark that two samples nearer than a period read held for less, and the period reads
+      // `Parked`, as mixed marks do (D.101); rows S10 and S12 read `Running` as `Parked`.
       call.filter(|&silence| silence >= limit).map(|silence| {
-        let standing = before.map_or(Standing::Running, |before| Standing::between(before, run));
+        let between = before.map_or(Standing::Running, |before| Standing::between(before, run));
+        let standing = match between {
+          Standing::Woken if a_period(watching.woken, !woken_anew) => Standing::Woken,
+          Standing::InPoll if a_period(watching.in_poll, !in_poll_anew) => Standing::InPoll,
+          Standing::Woken | Standing::InPoll | Standing::Parked => Standing::Parked,
+          Standing::Running => Standing::Running,
+        };
         (standing, silence)
       })
     } else if let Some(silence) =
