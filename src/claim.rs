@@ -94,7 +94,7 @@ impl<G: Claim> Drop for Guarded<G> {
 /// anything but its own locals, which an unwind drops after the lock.
 ///
 /// The global allocator is not a caller's code. A door may allocate under the lock, as std's own
-/// collections do: an allocation that fails aborts, and never unwinds (`fairlane`'s ruling 63).
+/// collections do: an allocation that fails aborts, and never unwinds.
 /// Cloning the outcome that closed the cell allocates there, for one.
 #[allow(dead_code, reason = "driven from part 1e")]
 pub(crate) struct Claims<G: Claim> {
