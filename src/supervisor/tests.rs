@@ -11,6 +11,13 @@ const fn secs(seconds: u64) -> Moment {
   Moment::from_nanos(seconds * 1_000_000_000)
 }
 
+/// The moment `by` after `now`, for a law's own inputs: they stand far from the clock's last
+/// moment, where the supervisor's own deadlines answer none.
+fn after(now: Moment, by: Duration) -> Moment {
+  let nanos = u64::try_from(by.as_nanos()).expect("a law's duration fits a clock");
+  Moment::from_nanos(now.as_nanos() + nanos)
+}
+
 const fn member(index: u32, generation: u64) -> Member {
   Member::new(MemberIndex::new(index), Generation::new(generation))
 }
@@ -457,6 +464,20 @@ fn the_delay_saturates() {
     delay(u32::MAX, Duration::from_secs(1), Duration::from_secs(60)),
     Duration::from_secs(60)
   );
+}
+
+#[test]
+fn a_deadline_past_the_clocks_last_moment_is_no_moment() {
+  let last = Moment::from_nanos(u64::MAX);
+  let two = Duration::from_nanos(2);
+  assert_eq!(later(Moment::from_nanos(u64::MAX - 1), two), None);
+  assert_eq!(later(Moment::from_nanos(u64::MAX - 2), two), Some(last));
+  assert_eq!(later(Moment::from_nanos(0), Duration::MAX), None);
+  assert_eq!(
+    later(Moment::from_nanos(0), Duration::from_nanos(u64::MAX)),
+    Some(last)
+  );
+  assert_eq!(later(last, Duration::ZERO), Some(last));
 }
 
 #[test]
@@ -1762,6 +1783,47 @@ fn p10_every_armed_timer_is_fired_or_disarmed() {
   assert!(armed.is_empty(), "{armed:?}");
 }
 
+/// D.114: a sample, a rebuild, a deadline and a grace whose moment lies past the clock's last one
+/// arm no timer. The grace is not over at once: it ends by row T6's other clause, once nobody is
+/// left that it waits for.
+#[test]
+fn no_timer_is_armed_for_a_moment_the_clock_cannot_read() {
+  let mut supervisor = running(&team(), 2, MemberKind::Task);
+  supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 1, None));
+  let next = rebuilt(&mut supervisor, 0, secs(5));
+  let eve = Moment::from_nanos(u64::MAX - 1);
+  let last = Moment::from_nanos(u64::MAX);
+  assert!(supervisor.handle(eve, fired(Timer::Sample)).is_empty());
+  let own = panicked(next, 1);
+  assert_eq!(
+    supervisor.handle(eve, lost(next, TurnKind::Fresh, 1, None)),
+    [reclaimed(&own), told_lost(own, 2, eve)]
+  );
+  assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Backoff);
+  assert_eq!(
+    supervisor.handle(eve, stop(Stopping::Graceful, Some(5))),
+    [
+      Action::Refuse(Unanswered::Stopped(Stopping::Graceful)),
+      Action::Close,
+    ]
+  );
+  let aborted = Unanswered::Stopped(Stopping::Aborting);
+  assert_eq!(
+    supervisor.handle(eve, stop(Stopping::Aborting, Some(30))),
+    [
+      Action::Refuse(aborted.clone()),
+      Action::Close,
+      Action::Sweep(aborted),
+      Action::Signal(member(1, 0)),
+    ]
+  );
+  assert_eq!(supervisor.phase(), Phase::Aborting);
+  assert_eq!(
+    supervisor.handle(last, exited(member(1, 0), 0)),
+    [stopped(member(1, 0), Stopping::Aborting), finish(0, 0)]
+  );
+}
+
 #[test]
 fn o3_the_first_event_is_watched() {
   let team = team();
@@ -1999,7 +2061,7 @@ fn s9_a_wait_inside_a_poll_once_is_not_yet_silent() {
   let half = Duration::from_millis(500);
   let silent = Stall::in_poll(member(0, 0), half, Duration::ZERO, 1);
   assert_eq!(
-    supervisor.handle(later(secs(10), half), polling()),
+    supervisor.handle(after(secs(10), half), polling()),
     [Action::Tell(Event::Slow(silent))]
   );
 }
@@ -2020,6 +2082,31 @@ fn s9b_a_turn_that_works_past_the_notice_is_told_once() {
     [Action::Tell(Event::Slow(stall))]
   );
   assert!(supervisor.handle(secs(13), progress(4)).is_empty());
+}
+
+/// D.112: a sample that reads `Working` credits its turn the time since that generation's sample
+/// before it, and a sample period at most. Two samples half a period apart credit half a period.
+#[test]
+fn s9b_a_sample_credits_no_more_than_the_time_since_the_sample_before() {
+  let team = team().with_stall_notice(Some(Duration::from_secs(2)));
+  let mut supervisor = running(&team, 1, MemberKind::Task);
+  let progress = |count| {
+    let heartbeat = Reading { count, ..CALL };
+    sampled(vec![read(member(0, 0), heartbeat, IN_CALL, 1)])
+  };
+  let half = Duration::from_millis(500);
+  assert!(supervisor.handle(secs(10), progress(1)).is_empty());
+  assert!(
+    supervisor
+      .handle(after(secs(10), half), progress(2))
+      .is_empty()
+  );
+  let stall = Stall::busy(member(0, 0), Duration::ZERO, Duration::from_secs(2), 1);
+  assert_eq!(
+    supervisor.handle(secs(11), progress(3)),
+    [Action::Tell(Event::Slow(stall))]
+  );
+  assert!(supervisor.handle(secs(12), progress(4)).is_empty());
 }
 
 #[test]
@@ -2676,6 +2763,61 @@ fn b1_a_build_timeout_for_a_build_that_reported_is_dropped() {
   );
 }
 
+/// D.114: by the team's clock, a build whose limit lies past the clock's last moment is never past
+/// it, and no timer is armed for it. A limit that the clock can just read is exact: the fence comes
+/// at it, and its silence is the whole limit.
+#[test]
+fn b1_a_build_limit_past_the_clocks_last_moment_is_not_armed() {
+  let team = quiet().with_build_timeout(Override::Document, Limit::After(Duration::from_nanos(2)));
+  let last = Moment::from_nanos(u64::MAX);
+  let eve = Moment::from_nanos(u64::MAX - 1);
+  let mut supervisor = running(&team, 2, MemberKind::Thread);
+  supervisor.handle(eve, lost(member(0, 0), TurnKind::Fresh, 1, None));
+  assert_eq!(
+    supervisor.handle(eve, fired(Timer::Rebuild(MemberIndex::new(0)))),
+    [Action::Spawn(member(0, 1))]
+  );
+  assert!(
+    supervisor
+      .handle(last, fired(Timer::BuildTimeout(member(0, 1))))
+      .is_empty()
+  );
+  assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Building);
+
+  let sooner = Moment::from_nanos(u64::MAX - 2);
+  let mut supervisor = running(&team, 2, MemberKind::Thread);
+  supervisor.handle(sooner, lost(member(0, 0), TurnKind::Fresh, 1, None));
+  assert_eq!(
+    supervisor.handle(sooner, fired(Timer::Rebuild(MemberIndex::new(0)))),
+    [
+      Action::Spawn(member(0, 1)),
+      Action::Arm(Timer::BuildTimeout(member(0, 1)), last),
+    ]
+  );
+  assert_eq!(
+    supervisor.handle(last, fired(Timer::BuildTimeout(member(0, 1)))),
+    [Action::Fence {
+      member: member(0, 1),
+      from: Reading::BUILD
+    }]
+  );
+  let refused = loss(member(0, 1), LossKind::BuildTimedOut, 0, "");
+  let two = Duration::from_nanos(2);
+  assert_eq!(
+    supervisor.handle(last, Input::Fenced(member(0, 1))),
+    [
+      never_enlisted(member(0, 1)),
+      told_lost(refused, 2, last),
+      Action::Tell(Event::OutOfService(Stall::in_call(
+        member(0, 1),
+        two,
+        two,
+        0
+      ))),
+    ]
+  );
+}
+
 #[test]
 fn b2_a_task_fenced_in_its_first_build_is_a_report_not_built() {
   let team = quiet().with_build_timeout(Override::Document, Limit::After(Duration::from_secs(10)));
@@ -3027,7 +3169,7 @@ fn s9c_one_sample_never_fences_even_at_a_zero_stall_timeout() {
     from,
   };
   assert_eq!(
-    supervisor.handle(later(secs(10), Duration::from_millis(500)), once()),
+    supervisor.handle(after(secs(10), Duration::from_millis(500)), once()),
     [fence(0, CALL), fence(1, EMITTING), fence(2, EMITTING)]
   );
 }
@@ -3196,7 +3338,7 @@ fn s9d_a_wait_counts_its_period_within_one_heartbeat() {
   );
   assert!(
     supervisor
-      .handle(later(secs(10), half), waiting_in_a_poll(REQUESTING))
+      .handle(after(secs(10), half), waiting_in_a_poll(REQUESTING))
       .is_empty()
   );
   assert!(
@@ -3205,7 +3347,7 @@ fn s9d_a_wait_counts_its_period_within_one_heartbeat() {
       .is_empty()
   );
   assert_eq!(
-    supervisor.handle(later(secs(11), half), waiting_in_a_poll(REQUESTING)),
+    supervisor.handle(after(secs(11), half), waiting_in_a_poll(REQUESTING)),
     [Action::PassOn {
       member: member(0, 0),
       standing: Standing::InPoll
@@ -3220,7 +3362,7 @@ fn s9d_a_zero_period_passes_on_at_the_second_matching_reading() {
   let woken = || sampled(vec![read(member(0, 0), EMITTING, run(true, false, 4), 1)]);
   assert!(supervisor.handle(secs(10), woken()).is_empty());
   assert_eq!(
-    supervisor.handle(later(secs(10), Duration::from_millis(1)), woken()),
+    supervisor.handle(after(secs(10), Duration::from_millis(1)), woken()),
     [Action::PassOn {
       member: member(0, 0),
       standing: Standing::Woken
@@ -3272,7 +3414,7 @@ fn s9c_a_proof_reads_where_the_member_stood_through_a_whole_period() {
   let half = Duration::from_millis(500);
   assert!(
     supervisor
-      .handle(later(secs(9), half), call(true, false, 8))
+      .handle(after(secs(9), half), call(true, false, 8))
       .is_empty()
   );
   assert_eq!(
@@ -3357,7 +3499,7 @@ fn p26_a_build_that_never_returns_is_refused_at_its_limit() {
   for generation in 1..=4 {
     let building = member(0, generation);
     supervisor.handle(now, fired(Timer::Rebuild(MemberIndex::new(0))));
-    now = later(now, Duration::from_secs(10));
+    now = after(now, Duration::from_secs(10));
     assert_eq!(
       supervisor.handle(now, fired(Timer::BuildTimeout(building))),
       [Action::Fence {
@@ -3668,7 +3810,7 @@ fn drive(kind: MemberKind, draws: &[Draw]) {
   let mut finished = false;
   let mut fences: Vec<Member> = Vec::new();
   for &draw in start.iter().chain(draws) {
-    now = later(now, Duration::from_millis(draw.4));
+    now = after(now, Duration::from_millis(draw.4));
     let phase = supervisor.phase();
     let states = [
       supervisor.state(MemberIndex::new(0)),
