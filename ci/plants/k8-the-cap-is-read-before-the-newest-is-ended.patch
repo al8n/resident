@@ -1,0 +1,17 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 5f79389..9a61466 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -503,10 +503,11 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+         line.epoch = line.epoch.and_then(|epoch| epoch.checked_add(1));
+         line.released = false;
+         line.see(scope);
++        let opened = self.opening(key, hash, scope, ends, placed, open);
+         if let Some(newest) = newest {
+           self.end_entry(newest, &mut deferred);
+         }
+-        self.opening(key, hash, scope, ends, placed, open)
++        opened
+       }
+       Ordering::Less => {
+         line.see(scope);
