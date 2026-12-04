@@ -1,0 +1,16 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 8baaaec..1fc04e9 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -770,10 +770,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+       Displacement::Capped
+     } else {
+       self.next = count.checked_add(1);
+-      let waits = self
+-        .lines
+-        .find(hash, |line| line.key == *key)
+-        .is_some_and(|line| !line.order.is_empty());
++      let waits = false;
+       let member = placed.and_then(|index| self.standing(index));
+       match open(Opening { id, waits, member }) {
+         Some(queue) => {

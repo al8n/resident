@@ -1,0 +1,17 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index bb534dd..36343f2 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -851,10 +851,11 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+         };
+         // The member first, and the readiness after: in the other order, an item committed
+         // between the two would list the stream where no member looks for it.
++        let ready = queue.is_ready(LOCKED);
+         if queue.hand_off(LOCKED, member) {
+           record.member = None;
+           handed_off += 1;
+-          if queue.is_ready(LOCKED) {
++          if ready {
+             deferred.actions.push(Action::List(queue.clone()));
+           }
+         }

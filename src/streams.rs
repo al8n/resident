@@ -1,0 +1,1492 @@
+#![allow(dead_code, reason = "driven from step 3")]
+//! A keyed team's stream table: the pure machine that is told what happened to an item's stream,
+//! and answers which stream takes an item, which streams end, which one is next in its key's line,
+//! and what its driver closes and lists.
+
+use core::{
+  cmp::Ordering,
+  convert::Infallible,
+  hash::{BuildHasher, Hash},
+  mem,
+  num::NonZeroUsize,
+};
+use std::{
+  collections::{BTreeMap, VecDeque},
+  hash::RandomState,
+};
+
+use hashbrown::HashTable;
+
+use crate::{Displacement, Generation, Member, MemberIndex, Reassignment, Unanswered};
+
+/// One stream's name: a count, never used again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct StreamId(u64);
+
+impl StreamId {
+  /// The count.
+  pub(crate) const fn get(self) -> u64 {
+    self.0
+  }
+}
+
+/// Why no later item may join a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Seal {
+  /// Its last item is on its way.
+  Last,
+  /// None will come: it ends once nothing of it is pending.
+  Closing,
+}
+
+/// Where a team's streams keep their state between two items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MobilityKind {
+  /// The state rests in the stream's own entry.
+  Movable,
+  /// The state rests with the stream's member.
+  Pinned,
+}
+
+/// What a member has of a stream in its hands, as its driver read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Hold {
+  /// The stream's state is out with the member: lent to its turn, or taken to be dropped.
+  State(StreamId),
+  /// An item of the stream, and no state: held for `prepare`, claimed for a take, or taken and not
+  /// yet lent.
+  Item(StreamId),
+}
+
+impl Hold {
+  /// The stream it names.
+  const fn stream(self) -> StreamId {
+    match self {
+      Self::State(id) | Self::Item(id) => id,
+    }
+  }
+}
+
+/// Who drops the state of a stream whose queue is collected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Dropper {
+  /// Nobody: the stream has no state, or the member that holds it has left.
+  Nobody,
+  /// That member: at the boundary of the turn it is in, or at its next.
+  Member(Member),
+  /// Whoever is free first: the state rests in the stream's entry.
+  Anyone,
+  /// The sweep: a state that rests is taken out, and dropped with what the sweep lets go.
+  Sweep,
+}
+
+/// What an opening tells whoever makes the stream's cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Opening {
+  /// The new stream's id.
+  pub(crate) id: StreamId,
+  /// Whether an earlier entry of its key stands before it in its line: it waits for that one.
+  pub(crate) waits: bool,
+  /// The member that a placer's answer named, where that answer was taken.
+  pub(crate) member: Option<Member>,
+}
+
+/// What a lookup answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Lookup<E> {
+  /// The key's stream takes the item.
+  Existing { id: StreamId, queue: E },
+  /// A new stream was opened for it.
+  Opened { id: StreamId, queue: E },
+  /// The item is refused, so.
+  Refused(Unanswered<Infallible>),
+}
+
+/// What the table answers: a verb, for its driver to do once the table's lock is let go, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Action<E> {
+  /// Close this stream's queue, and settle what it holds with `outcome`. `state`: who drops its
+  /// state.
+  Close {
+    queue: E,
+    outcome: Unanswered<Infallible>,
+    state: Dropper,
+  },
+  /// The stream is first in its key's line now: it is ready where it holds items.
+  Promote(E),
+  /// The stream has no member, and reads ready: list it as unassigned.
+  List(E),
+}
+
+/// What one door leaves for its driver: its actions, in order; and what the door took out of the
+/// table, which whoever called the door drops once the table's lock is let go.
+#[derive(Debug)]
+#[must_use = "its actions are the driver's to run, and what it removed is dropped after the table's lock"]
+pub(crate) struct Deferred<K, C, E> {
+  /// What the driver does once the table's lock is let go, in order.
+  pub(crate) actions: Vec<Action<E>>,
+  /// What the door took out of the table: no key, scope or handle is dropped under its lock.
+  pub(crate) removed: Removed<K, C, E>,
+}
+
+impl<K, C, E> Default for Deferred<K, C, E> {
+  fn default() -> Self {
+    Self {
+      actions: Vec::new(),
+      removed: Removed::default(),
+    }
+  }
+}
+
+/// Every scope the table knows, each once, in order: what `scopes()` answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Scopes<C>(Vec<C>);
+
+impl<C> Scopes<C> {
+  /// The scopes, in order.
+  pub(crate) fn as_slice(&self) -> &[C] {
+    &self.0
+  }
+
+  /// The scopes that `is_covered` answers `true` for, in their order: what `release` takes.
+  pub(crate) fn covered(self, is_covered: impl FnMut(&C) -> bool) -> Covered<C> {
+    Covered(self.0.into_iter().filter(is_covered).collect())
+  }
+}
+
+/// The scopes a release covers: some of `scopes()`'s answer, each once, in its order. Only
+/// `Scopes::covered` makes one, so `release` may search it by halves.
+#[derive(Debug)]
+pub(crate) struct Covered<C>(Vec<C>);
+
+/// The keys, the scopes and the handles that a door took out of the table. They have no order.
+#[derive(Debug)]
+pub(crate) struct Removed<K, C, E> {
+  keys: Vec<K>,
+  scopes: Vec<C>,
+  queues: Vec<E>,
+}
+
+impl<K, C, E> Default for Removed<K, C, E> {
+  fn default() -> Self {
+    Self {
+      keys: Vec::new(),
+      scopes: Vec::new(),
+      queues: Vec::new(),
+    }
+  }
+}
+
+impl<K, C, E> Removed<K, C, E> {
+  /// How many keys it holds.
+  pub(crate) fn keys(&self) -> usize {
+    self.keys.len()
+  }
+
+  /// How many scopes it holds.
+  pub(crate) fn scopes(&self) -> usize {
+    self.scopes.len()
+  }
+
+  /// How many handles on a stream's cells it holds.
+  pub(crate) fn queues(&self) -> usize {
+    self.queues.len()
+  }
+
+  /// Whether it holds nothing.
+  pub(crate) fn is_empty(&self) -> bool {
+    self.keys.is_empty() && self.scopes.is_empty() && self.queues.is_empty()
+  }
+
+  /// Hands back a line that left the table: its key, its latest scope, and the scopes it had seen.
+  fn line(&mut self, line: Line<K, C>) {
+    self.keys.push(line.key);
+    self.scopes.extend(line.latest);
+    self.scopes.extend(line.seen);
+  }
+}
+
+/// The proof that the table's lock is held. Only `streams` makes one, inside a door, and hands it
+/// to `Cells`: no other code can call a door of a stream's cells.
+pub(crate) struct Locked(());
+
+/// What the table hands a stream's cells: each of its steps runs inside a door, under its lock.
+const LOCKED: &Locked = &Locked(());
+
+/// One stream's cells, as the table reaches them under its lock. Its doors are the table's alone,
+/// and `hand_off` is `passed_over`'s alone.
+pub(crate) trait Cells {
+  /// One more is pending: a reserve joined the stream.
+  fn admit(&self, locked: &Locked);
+  /// Publishes the stream's seal, or its withdrawal.
+  fn seal(&self, locked: &Locked, seal: Option<Seal>);
+  /// Whether nothing of the stream is pending.
+  fn is_drained(&self, locked: &Locked) -> bool;
+  /// Whether an item of the stream was ever committed.
+  fn has_started(&self, locked: &Locked) -> bool;
+  /// The stream is closed: its member works no later item of it.
+  fn close(&self, locked: &Locked);
+  /// Publishes the stream's member, or that it has none.
+  fn set_member(&self, locked: &Locked, member: Option<Member>);
+  /// Under the stream's state cell's lock: where the state reads at rest, the stream's member is
+  /// cleared. Whether it was.
+  fn hand_off(&self, locked: &Locked, from: Member) -> bool;
+  /// Whether the stream reads ready.
+  fn is_ready(&self, locked: &Locked) -> bool;
+}
+
+/// A keyed team's stream table: told what happened to a stream, it answers which stream takes an
+/// item, and what its driver does. It holds each stream's queue for its driver, and reaches that
+/// stream's cells through `Cells`: the same doors, with the same answers of the cells, give the
+/// same answers.
+#[derive(Debug)]
+pub(crate) struct Streams<K, C, E> {
+  /// Where the team's streams keep their state between two items.
+  mobility: MobilityKind,
+  /// What a key's hash is made with.
+  hasher: RandomState,
+  /// One line for each key, under its key's stored hash. It is seeded at random, so no answer
+  /// walks it for its order.
+  lines: HashTable<Line<K, C>>,
+  /// Every entry, by its id: walked in the order the entries were made.
+  entries: BTreeMap<StreamId, Record<C, E>>,
+  /// The next entry's id; `None` once the count is spent.
+  next: Option<u64>,
+  /// How many entries are streams that hold a queue.
+  open: usize,
+  /// How many entries are tombstones.
+  tombstones: usize,
+  /// How many streams may hold a queue at once; `None` sets no most.
+  max_streams: Option<NonZeroUsize>,
+  /// What is enlisted at each member's place, by its index.
+  roster: Vec<Enlistment>,
+  /// The sweep's outcome, once the table is swept: from then on no door changes anything.
+  swept: Option<Unanswered<Infallible>>,
+}
+
+/// One key's line: its entries, first to newest, and the scopes it has seen. Its first entry is
+/// the one that may run: a stream that is first is open, and every stream behind it waits.
+#[derive(Debug)]
+struct Line<K, C> {
+  /// The key's hash, under which the line is stored.
+  hash: u64,
+  /// The key.
+  key: K,
+  /// Its entries' ids, first to newest.
+  order: VecDeque<StreamId>,
+  /// The latest scope it has seen: what an address's scope is compared with.
+  latest: Option<C>,
+  /// Whether a release has covered that latest scope.
+  released: bool,
+  /// Each scope it has seen that no release has covered, in order.
+  seen: Vec<C>,
+}
+
+/// What the table keeps of one entry of a line.
+#[derive(Debug)]
+struct Record<C, E> {
+  /// Its key's hash: its line is found by it, and by the entry's id.
+  hash: u64,
+  /// The scope that its first address carried.
+  scope: Option<C>,
+  /// A stream's member. An entry of another kind keeps one only where it waits for that member.
+  member: Option<Member>,
+  /// Whether a member has had it.
+  had_member: bool,
+  /// What it is now.
+  kind: Kind<E>,
+}
+
+/// What an entry is: a stream, an ended entry, or a tombstone.
+#[derive(Debug)]
+enum Kind<E> {
+  /// It holds a queue.
+  Stream { queue: E, seal: Option<Seal> },
+  /// Its queue is collected, and its state is still to be dropped: it keeps a handle on its cells
+  /// until then.
+  Ended { cells: E, awaits: Awaits },
+  /// It was interrupted, or refused at its opening: its later items are refused for `cause`, until
+  /// its own end. Where its state is still to be dropped, it keeps a handle on its cells until
+  /// then.
+  Tombstone {
+    cause: Displacement,
+    awaits: Option<(Awaits, E)>,
+  },
+}
+
+/// Whom an entry waits for, to drop its state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Awaits {
+  /// That member.
+  Member(Member),
+  /// Whoever is free first.
+  Anyone,
+}
+
+impl Awaits {
+  /// Whether a drop by `by` is the one it waits for.
+  fn is_for(self, by: Member) -> bool {
+    match self {
+      Self::Member(member) => member == by,
+      Self::Anyone => true,
+    }
+  }
+}
+
+/// What the table keeps of one member's place.
+#[derive(Debug, Clone, Copy, Default)]
+struct Enlistment {
+  /// The generation that stands there: it was enlisted, and has not left.
+  standing: Option<Generation>,
+  /// No generation below it is ever enlisted there.
+  floor: u64,
+  /// Whether the generation that stands there was passed over since it last took a stream: a
+  /// placer's answer for it is not taken.
+  passed_over: bool,
+}
+
+impl<C, E> Record<C, E> {
+  /// Whom the entry waits for to drop its state, where it waits.
+  fn awaits(&self) -> Option<Awaits> {
+    match &self.kind {
+      Kind::Stream { .. } => None,
+      Kind::Ended { awaits, .. } => Some(*awaits),
+      Kind::Tombstone { awaits, .. } => awaits.as_ref().map(|(awaits, _)| *awaits),
+    }
+  }
+}
+
+impl<K, C: Ord + Clone> Line<K, C> {
+  /// A new line of `key`, stored under `hash`, whose latest is `scope`, and which has seen it.
+  fn new(hash: u64, key: K, scope: Option<&C>) -> Self {
+    Self {
+      hash,
+      key,
+      order: VecDeque::new(),
+      latest: scope.cloned(),
+      released: false,
+      seen: scope.cloned().into_iter().collect(),
+    }
+  }
+
+  /// The line has seen `scope`: a clone of it joins `seen`, in its order, where the line has not
+  /// seen it yet. No scope is nothing to see.
+  fn see(&mut self, scope: Option<&C>) {
+    if let Some(scope) = scope
+      && let Err(at) = self.seen.binary_search(scope)
+    {
+      self.seen.insert(at, scope.clone());
+    }
+  }
+}
+
+impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+  /// A table of `width` members' places, where nobody stands yet, whose streams keep their state
+  /// as `mobility` says, and of which `max_streams` at most hold a queue at once.
+  pub(crate) fn new(
+    mobility: MobilityKind,
+    width: NonZeroUsize,
+    max_streams: Option<NonZeroUsize>,
+  ) -> Self {
+    Self {
+      mobility,
+      hasher: RandomState::new(),
+      lines: HashTable::new(),
+      entries: BTreeMap::new(),
+      next: Some(0),
+      open: 0,
+      tombstones: 0,
+      max_streams,
+      roster: vec![Enlistment::default(); width.get()],
+      swept: None,
+    }
+  }
+
+  /// A member's state stands, and it takes work. It is dropped where the member's index is past
+  /// the width, where another generation stands at its place, or where its generation is below
+  /// that place's floor.
+  pub(crate) fn enlisted(&mut self, member: Member) {
+    if self.swept.is_some() {
+      return;
+    }
+    if let Some(place) = self.roster.get_mut(member.index().get() as usize)
+      && place.standing.is_none()
+      && member.generation().get() >= place.floor
+    {
+      place.standing = Some(member.generation());
+      place.passed_over = false;
+    }
+  }
+
+  /// Finds the stream that takes an item of `key` under `scope`, or opens one. `ends`: the item is
+  /// its stream's last. `placed`: a placer's answer. `open`: makes a new stream's cells; `None`:
+  /// its queue cannot be made.
+  ///
+  /// An address with no scope is the same as whatever the key's line has seen, and a scope is
+  /// later than no scope. A later scope ends the key's newest entry, and opens the next stream
+  /// behind it. An earlier one is refused as superseded, and the line remembers it. The same scope
+  /// is refused where a release has covered it; otherwise it joins the newest stream where that
+  /// stream has no seal, it is refused for a tombstone's cause, and it opens the next stream behind
+  /// any other entry.
+  pub(crate) fn lookup(
+    &mut self,
+    key: &K,
+    scope: Option<&C>,
+    ends: bool,
+    placed: Option<MemberIndex>,
+    open: impl FnOnce(Opening) -> Option<E>,
+  ) -> (Lookup<E>, Deferred<K, C, E>) {
+    let mut deferred = Deferred::default();
+    if let Some(outcome) = &self.swept {
+      return (Lookup::Refused(outcome.clone()), deferred);
+    }
+    // A placer's answer for a member that was passed over, and has taken no stream since, is no
+    // answer: the stream waits for whoever is free.
+    let placed = placed.filter(|&index| !self.is_passed_over(index));
+    let hash = self.hasher.hash_one(key);
+    let Some(line) = self.lines.find_mut(hash, |line| line.key == *key) else {
+      let lookup = self.opening(key, hash, scope, ends, placed, open);
+      return (lookup, deferred);
+    };
+    let newest = line.order.back().copied();
+    let lookup = match scope_order(scope, line.latest.as_ref()) {
+      Ordering::Greater => {
+        // The line first: it has seen this scope from now on, so it stays whatever leaves it.
+        let before = mem::replace(&mut line.latest, scope.cloned());
+        deferred.removed.scopes.extend(before);
+        line.released = false;
+        line.see(scope);
+        if let Some(newest) = newest {
+          self.end_entry(newest, &mut deferred);
+        }
+        self.opening(key, hash, scope, ends, placed, open)
+      }
+      Ordering::Less => {
+        line.see(scope);
+        Lookup::Refused(Unanswered::Displaced(Displacement::Superseded))
+      }
+      Ordering::Equal if line.released => {
+        Lookup::Refused(Unanswered::Displaced(Displacement::Released))
+      }
+      Ordering::Equal => match newest {
+        None => self.opening(key, hash, scope, ends, placed, open),
+        Some(id) => match self.entries.get_mut(&id).map(|record| &mut record.kind) {
+          Some(Kind::Stream { queue, seal }) if seal.is_none() => {
+            // The reserve is counted before its queue is handed out.
+            queue.admit(LOCKED);
+            if ends {
+              publish_seal(seal, queue, Some(Seal::Last));
+            }
+            Lookup::Existing {
+              id,
+              queue: queue.clone(),
+            }
+          }
+          Some(Kind::Tombstone { cause, .. }) => {
+            let refused = Lookup::Refused(Unanswered::Displaced(cause.clone()));
+            if ends {
+              self.end_tombstone(id, &mut deferred);
+            }
+            refused
+          }
+          Some(Kind::Stream { .. } | Kind::Ended { .. }) | None => {
+            self.opening(key, hash, scope, ends, placed, open)
+          }
+        },
+      },
+    };
+    (lookup, deferred)
+  }
+
+  /// A reserve of the stream was dropped; `ending`: it would have ended the stream. Its driver has
+  /// lowered the stream's count.
+  ///
+  /// Where it would have ended a stream that is sealed `Last`, that last item will not come. Where
+  /// the stream is its key's newest, its seal is withdrawn, and the item sent again joins it; where
+  /// a later stream of its key was opened, it is sealed `Closing`, and ends once nothing of it is
+  /// pending. Then the stream is checked.
+  pub(crate) fn dropped(&mut self, id: StreamId, ending: bool) -> Deferred<K, C, E> {
+    let mut deferred = Deferred::default();
+    if self.swept.is_some() {
+      return deferred;
+    }
+    if ending
+      && let Some(Record {
+        hash,
+        kind: Kind::Stream { queue, seal },
+        ..
+      }) = self.entries.get_mut(&id)
+      && *seal == Some(Seal::Last)
+    {
+      let then = if is_newest(&self.lines, *hash, id) {
+        None
+      } else {
+        Some(Seal::Closing)
+      };
+      publish_seal(seal, queue, then);
+    }
+    self.check(id, None, &mut deferred);
+    deferred
+  }
+
+  /// An item of the stream was settled; `last`: it was the stream's last. Its driver has lowered
+  /// the stream's count. `by`: the member in whose turn it runs.
+  ///
+  /// After its last item the stream ends, whatever is still pending: that was sent after its end.
+  /// After any other item it is checked.
+  pub(crate) fn settled(
+    &mut self,
+    id: StreamId,
+    last: bool,
+    by: Option<Member>,
+  ) -> Deferred<K, C, E> {
+    let mut deferred = Deferred::default();
+    if self.swept.is_some() {
+      return deferred;
+    }
+    if last {
+      self.conclude(
+        id,
+        Unanswered::Displaced(Displacement::Ended),
+        by,
+        &mut deferred,
+      );
+    } else {
+      self.check(id, by, &mut deferred);
+    }
+    deferred
+  }
+
+  /// Ends the newest stream of `key` under `scope`: no later item joins it. Whether it found one.
+  ///
+  /// It reads the key's newest entry, where that entry's own scope is `scope`, or `scope` is none.
+  /// A stream with no seal is sealed `Closing`, and checked, also where it waits in its line; a
+  /// tombstone leaves, since its stream's own end has come. Any other entry is left as it is.
+  pub(crate) fn end(&mut self, key: &K, scope: Option<&C>) -> (bool, Deferred<K, C, E>) {
+    let mut deferred = Deferred::default();
+    if self.swept.is_some() {
+      return (false, deferred);
+    }
+    let hash = self.hasher.hash_one(key);
+    let newest = self
+      .lines
+      .find(hash, |line| line.key == *key)
+      .and_then(|line| line.order.back().copied())
+      .filter(|id| {
+        scope.is_none_or(|scope| {
+          self
+            .entries
+            .get(id)
+            .is_some_and(|record| record.scope.as_ref() == Some(scope))
+        })
+      });
+    let found = newest.is_some_and(|id| self.end_entry(id, &mut deferred));
+    (found, deferred)
+  }
+
+  /// The stream is interrupted with `cause`: withdrawn, quarantined, or its state was never made.
+  /// `by`: the member in whose turn it runs.
+  ///
+  /// Its cells are closed, and its queue is collected with `cause`, and with who drops its state,
+  /// as at the stream's end. A sealed stream then ends. One that is not stays as a tombstone, which
+  /// refuses its later items for `cause` until its own end, and which waits for its state's drop
+  /// where anybody drops it.
+  pub(crate) fn interrupt(
+    &mut self,
+    id: StreamId,
+    cause: Displacement,
+    by: Option<Member>,
+  ) -> Deferred<K, C, E> {
+    let mut deferred = Deferred::default();
+    if self.swept.is_some() {
+      return deferred;
+    }
+    if let Some(Record {
+      kind: Kind::Stream { seal, .. },
+      ..
+    }) = self.entries.get(&id)
+    {
+      let tombstone = seal.is_none().then(|| cause.clone());
+      self.collect(
+        id,
+        Unanswered::Displaced(cause),
+        by,
+        tombstone,
+        &mut deferred,
+      );
+    }
+    deferred
+  }
+
+  /// Every scope the table knows, each once, in order: what a release asks its caller about. It
+  /// clones a scope once for each scope it answers.
+  pub(crate) fn scopes(&self) -> Scopes<C> {
+    let mut known: Vec<&C> = self.lines.iter().flat_map(|line| &line.seen).collect();
+    known.sort_unstable();
+    known.dedup();
+    Scopes(known.into_iter().cloned().collect())
+  }
+
+  /// Ends every stream under a scope that `covered` holds, and forgets each such scope. How many
+  /// streams it ended.
+  ///
+  /// Over the entries, in the order of their ids: a covered stream ends as any stream ends, its
+  /// items read as released, and it is counted; a covered tombstone leaves as at its stream's own
+  /// end, and is not counted; an ended entry is left as it is. A stream opened under no scope is
+  /// covered by no release. Then every line forgets each covered scope it had seen, and a line
+  /// whose latest is covered refuses that scope from then on. A line that then holds no entry,
+  /// and has seen no scope, leaves. What is forgotten, and what leaves, is handed back.
+  pub(crate) fn release(&mut self, covered: &Covered<C>) -> (usize, Deferred<K, C, E>) {
+    let mut deferred = Deferred::default();
+    if self.swept.is_some() {
+      return (0, deferred);
+    }
+    // `covered` is a part of what `scopes` answered, in its order, so it is searched by halves.
+    let covers = |scope: &C| covered.0.binary_search(scope).is_ok();
+    let hit: Vec<StreamId> = self
+      .entries
+      .iter()
+      .filter(|(_, record)| record.scope.as_ref().is_some_and(covers))
+      .map(|(&id, _)| id)
+      .collect();
+    let mut ended = 0;
+    for id in hit {
+      match self.entries.get(&id).map(|record| &record.kind) {
+        Some(Kind::Stream { .. }) => {
+          self.conclude(
+            id,
+            Unanswered::Displaced(Displacement::Released),
+            None,
+            &mut deferred,
+          );
+          ended += 1;
+        }
+        Some(Kind::Tombstone { .. }) => self.end_tombstone(id, &mut deferred),
+        Some(Kind::Ended { .. }) | None => {}
+      }
+    }
+    for line in self.lines.iter_mut() {
+      let (forgotten, kept): (Vec<C>, Vec<C>) =
+        mem::take(&mut line.seen).into_iter().partition(covers);
+      line.seen = kept;
+      deferred.removed.scopes.extend(forgotten);
+      if line.latest.as_ref().is_some_and(covers) {
+        line.released = true;
+      }
+    }
+    for line in self
+      .lines
+      .extract_if(|line| line.order.is_empty() && line.seen.is_empty())
+    {
+      deferred.removed.line(line);
+    }
+    (ended, deferred)
+  }
+
+  /// An assignment on pull: `member` takes the stream. Whether it did.
+  ///
+  /// It does where the entry is a stream, first in its line, with no member, and where `member`'s
+  /// generation stands. The stream has had a member from then on, and its cells are told.
+  pub(crate) fn assign(&mut self, id: StreamId, member: Member) -> bool {
+    if self.swept.is_some() || !self.stands(member) {
+      return false;
+    }
+    let Some(record) = self.entries.get_mut(&id) else {
+      return false;
+    };
+    let Kind::Stream { queue, .. } = &record.kind else {
+      return false;
+    };
+    if record.member.is_some() || !is_first(&self.lines, record.hash, id) {
+      return false;
+    }
+    record.had_member = true;
+    publish_member(&mut record.member, queue, Some(member));
+    // It has taken a stream: a placer's answer for it is taken again.
+    if let Some(place) = self.roster.get_mut(member.index().get() as usize) {
+      place.passed_over = false;
+    }
+    true
+  }
+
+  /// A stream's state was dropped at its end, by `by`.
+  ///
+  /// An ended entry that waits for anyone, or for `by`, leaves its line. A tombstone that waits so
+  /// waits no more, and the handle it kept is handed back. Anything else changes nothing.
+  pub(crate) fn ended(&mut self, id: StreamId, by: Member) -> Deferred<K, C, E> {
+    let mut deferred = Deferred::default();
+    if self.swept.is_none()
+      && self
+        .entries
+        .get(&id)
+        .and_then(Record::awaits)
+        .is_some_and(|awaits| awaits.is_for(by))
+    {
+      self.stop_waiting(id, &mut deferred);
+    }
+    deferred
+  }
+
+  /// A member left: it was lost, crashed, fenced or retired. `hold`: what it had of a stream in
+  /// its hands, as its driver read it. `outcome`: what its reclaim settled with.
+  ///
+  /// Over the entries, in the order of their ids. The stream whose state was out in its hands is
+  /// interrupted, and nobody drops that state; an entry of another kind that it held so waits for
+  /// that drop no more. The stream of which it held an item, and no state, is interrupted as any
+  /// stream is, but nobody drops a state that would have been its own. Of the member's other
+  /// streams, one whose state rests in its entry is handed off: its member is cleared and told,
+  /// and it is listed where it then reads ready. One whose state rests with the member is
+  /// interrupted, and nobody drops its state. An entry that waits for this member to drop a state
+  /// waits for that drop no more.
+  ///
+  /// An interruption's cause is the outcome's displacement: the loss of a blamed item, or the
+  /// displacement itself. Any other outcome is a stop's: a queue is closed with that outcome, and
+  /// no tombstone is left. The generation stands no more, and its place's floor is past it. Where
+  /// it does not stand, only that floor is raised.
+  pub(crate) fn left(
+    &mut self,
+    member: Member,
+    hold: Option<Hold>,
+    outcome: &Unanswered<Infallible>,
+  ) -> (Reassignment, Deferred<K, C, E>) {
+    let mut deferred = Deferred::default();
+    if self.swept.is_some() {
+      return (Reassignment::new(member, 0, 0), deferred);
+    }
+    let stood = self.stands(member);
+    if let Some(place) = self.roster.get_mut(member.index().get() as usize) {
+      if stood {
+        place.standing = None;
+        place.passed_over = false;
+      }
+      place.floor = place.floor.max(member.generation().get().saturating_add(1));
+    }
+    if !stood {
+      return (Reassignment::new(member, 0, 0), deferred);
+    }
+    let cause = match outcome {
+      Unanswered::Blamed(loss) => Some(Displacement::Lost(loss.clone())),
+      Unanswered::Displaced(displacement) => Some(displacement.clone()),
+      Unanswered::Quarantined(_)
+      | Unanswered::Faulted(_)
+      | Unanswered::Forgotten
+      | Unanswered::Withdrawn
+      | Unanswered::Stranded(_)
+      | Unanswered::Stopped(_)
+      | Unanswered::Dropped => None,
+    };
+    let closing = match &cause {
+      Some(cause) => Unanswered::Displaced(cause.clone()),
+      None => outcome.clone(),
+    };
+    let held = hold.map(Hold::stream);
+    let ids: Vec<StreamId> = self
+      .entries
+      .iter()
+      .filter(|&(&id, record)| held == Some(id) || record.member == Some(member))
+      .map(|(&id, _)| id)
+      .collect();
+    let (mut handed_off, mut displaced) = (0, 0);
+    for id in ids {
+      let Some(record) = self.entries.get(&id) else {
+        continue;
+      };
+      match &record.kind {
+        Kind::Stream { seal, .. } => {
+          let tombstone = if seal.is_none() { cause.clone() } else { None };
+          // The state is out in the member's hands, lent to its turn; or it is not in its hands,
+          // and rests with it, or in the stream's entry.
+          let by = if hold == Some(Hold::State(id)) {
+            Some(member)
+          } else if hold == Some(Hold::Item(id)) || self.mobility == MobilityKind::Pinned {
+            None
+          } else {
+            self.unassign(id, &mut deferred);
+            handed_off += 1;
+            continue;
+          };
+          self.collect(id, closing.clone(), by, tombstone, &mut deferred);
+          displaced += 1;
+        }
+        Kind::Ended { .. } | Kind::Tombstone { .. } => {
+          if hold == Some(Hold::State(id)) || record.member == Some(member) {
+            self.stop_waiting(id, &mut deferred);
+          }
+        }
+      }
+    }
+    (Reassignment::new(member, handed_off, displaced), deferred)
+  }
+
+  /// A member was passed over: it is woken, and not run. `hold`: what it has of a stream in its
+  /// hands, as its driver read it.
+  ///
+  /// The member is marked as passed over until it next takes a stream. Where the team's streams
+  /// rest in their entries, each stream that is the member's, but the one in its hands, is handed
+  /// off, in the order of their ids: under its state cell's lock its member is cleared, where its
+  /// state reads at rest, and its readiness is read only after that; where it reads ready, it is
+  /// listed as unassigned. A stream whose state is out stays the member's. Nothing else is
+  /// touched, and nothing leaves the table. Where the member does not stand, nothing changes.
+  pub(crate) fn passed_over(
+    &mut self,
+    member: Member,
+    hold: Option<Hold>,
+  ) -> (Reassignment, Deferred<K, C, E>) {
+    let mut deferred = Deferred::default();
+    if self.swept.is_some() || !self.stands(member) {
+      return (Reassignment::new(member, 0, 0), deferred);
+    }
+    if let Some(place) = self.roster.get_mut(member.index().get() as usize) {
+      place.passed_over = true;
+    }
+    let mut handed_off = 0;
+    if self.mobility == MobilityKind::Movable {
+      let held = hold.map(Hold::stream);
+      for (&id, record) in &mut self.entries {
+        if record.member != Some(member) || held == Some(id) {
+          continue;
+        }
+        let Kind::Stream { queue, .. } = &record.kind else {
+          continue;
+        };
+        // The member first, and the readiness after: in the other order, an item committed
+        // between the two would list the stream where no member looks for it.
+        if queue.hand_off(LOCKED, member) {
+          record.member = None;
+          handed_off += 1;
+          if queue.is_ready(LOCKED) {
+            deferred.actions.push(Action::List(queue.clone()));
+          }
+        }
+      }
+    }
+    (Reassignment::new(member, handed_off, 0), deferred)
+  }
+
+  /// The team is swept, at a stop or at its death: every stream is interrupted with `outcome`, and
+  /// nothing changes after.
+  ///
+  /// In the order of the ids: each stream's cells are closed, and its queue is collected with
+  /// `outcome`; a state that rests is taken out, and dropped with what the sweep lets go. Each entry
+  /// that waits for its state's drop is collected so too, with the handle it kept. Nothing is
+  /// promoted. Every entry and every line leaves the table, and is handed back. From then on a
+  /// lookup is refused with `outcome`, and no door changes anything.
+  pub(crate) fn swept(&mut self, outcome: Unanswered<Infallible>) -> Deferred<K, C, E> {
+    let mut deferred = Deferred::default();
+    if self.swept.is_some() {
+      return deferred;
+    }
+    for record in mem::take(&mut self.entries).into_values() {
+      deferred.removed.scopes.extend(record.scope);
+      let cells = match record.kind {
+        Kind::Stream { queue, .. } => {
+          self.open -= 1;
+          queue.close(LOCKED);
+          Some(queue)
+        }
+        Kind::Ended { cells, .. } => Some(cells),
+        Kind::Tombstone { awaits, .. } => {
+          self.tombstones -= 1;
+          awaits.map(|(_, cells)| cells)
+        }
+      };
+      if let Some(queue) = cells {
+        deferred.actions.push(Action::Close {
+          queue,
+          outcome: outcome.clone(),
+          state: Dropper::Sweep,
+        });
+      }
+    }
+    for line in self.lines.drain() {
+      deferred.removed.line(line);
+    }
+    self.swept = Some(outcome);
+    deferred
+  }
+
+  /// Takes a new number of streams that may hold a queue at once, for the next opening: `None`
+  /// sets no most. It closes nothing.
+  pub(crate) fn set_max_streams(&mut self, max_streams: Option<NonZeroUsize>) {
+    self.max_streams = max_streams;
+  }
+
+  /// How many streams hold a queue.
+  pub(crate) const fn open_streams(&self) -> usize {
+    self.open
+  }
+
+  /// How many entries are tombstones.
+  pub(crate) const fn tombstones(&self) -> usize {
+    self.tombstones
+  }
+
+  /// How many keys the table holds a line for.
+  pub(crate) fn tracked_keys(&self) -> usize {
+    self.lines.len()
+  }
+
+  /// The member that the table keeps for the entry `id`, where it keeps one.
+  pub(crate) fn member(&self, id: StreamId) -> Option<Member> {
+    self.entries.get(&id).and_then(|record| record.member)
+  }
+
+  /// An opening: a new entry, last in `key`'s line; where the key has no line, on a new one,
+  /// stored under `hash`, whose latest is `scope`, and which has seen it.
+  ///
+  /// It is refused where the count of ids is spent; where as many streams as `max_streams` hold a
+  /// queue, and `open` is not called; and where `open` cannot make the stream's queue. A refused
+  /// opening leaves a tombstone, which refuses the stream's later items for the same cause until
+  /// the stream's own end. An item that ends its stream leaves none: that end came with it.
+  fn opening(
+    &mut self,
+    key: &K,
+    hash: u64,
+    scope: Option<&C>,
+    ends: bool,
+    placed: Option<MemberIndex>,
+    open: impl FnOnce(Opening) -> Option<E>,
+  ) -> Lookup<E> {
+    let Some(count) = self.next else {
+      return Lookup::Refused(Unanswered::Displaced(Displacement::Unopened));
+    };
+    let id = StreamId(count);
+    let capped = self.max_streams.is_some_and(|most| self.open >= most.get());
+    let cause = if capped {
+      Displacement::Capped
+    } else {
+      self.next = count.checked_add(1);
+      let waits = self
+        .lines
+        .find(hash, |line| line.key == *key)
+        .is_some_and(|line| !line.order.is_empty());
+      let member = placed.and_then(|index| self.standing(index));
+      match open(Opening { id, waits, member }) {
+        Some(queue) => {
+          // The reserve is counted before its queue is handed out.
+          let mut seal = None;
+          queue.admit(LOCKED);
+          if ends {
+            publish_seal(&mut seal, &queue, Some(Seal::Last));
+          }
+          let lookup = Lookup::Opened {
+            id,
+            queue: queue.clone(),
+          };
+          let record = Record {
+            hash,
+            scope: scope.cloned(),
+            member,
+            had_member: member.is_some(),
+            kind: Kind::Stream { queue, seal },
+          };
+          self.enter(key, id, record);
+          self.open += 1;
+          return lookup;
+        }
+        None => Displacement::Unopened,
+      }
+    };
+    if ends {
+      // No entry is left. A new line is still kept where it has seen a scope.
+      if scope.is_some() {
+        self.line_of(key, hash, scope);
+      }
+    } else {
+      if capped {
+        // A tombstone takes an id, as a stream does.
+        self.next = count.checked_add(1);
+      }
+      let record = Record {
+        hash,
+        scope: scope.cloned(),
+        member: None,
+        had_member: false,
+        kind: Kind::Tombstone {
+          cause: cause.clone(),
+          awaits: None,
+        },
+      };
+      self.enter(key, id, record);
+      self.tombstones += 1;
+    }
+    Lookup::Refused(Unanswered::Displaced(cause))
+  }
+
+  /// Puts the entry `id` last in `key`'s line, which is made where the key has none.
+  fn enter(&mut self, key: &K, id: StreamId, record: Record<C, E>) {
+    self
+      .line_of(key, record.hash, record.scope.as_ref())
+      .order
+      .push_back(id);
+    self.entries.insert(id, record);
+  }
+
+  /// `key`'s line, found by its key; where the key has none, a new line, stored under `hash`,
+  /// whose latest is `scope`, and which has seen it.
+  fn line_of(&mut self, key: &K, hash: u64, scope: Option<&C>) -> &mut Line<K, C> {
+    match self.lines.find_entry(hash, |line| line.key == *key) {
+      Ok(found) => found.into_mut(),
+      Err(absent) => absent
+        .into_table()
+        .insert_unique(hash, Line::new(hash, key.clone(), scope), |line| line.hash)
+        .into_mut(),
+    }
+  }
+
+  /// The member that stands at `index`'s place, where one does.
+  fn standing(&self, index: MemberIndex) -> Option<Member> {
+    let place = self.roster.get(index.get() as usize)?;
+    place
+      .standing
+      .map(|generation| Member::new(index, generation))
+  }
+
+  /// Whether the generation that stands at `index`'s place was passed over since it last took a
+  /// stream.
+  fn is_passed_over(&self, index: MemberIndex) -> bool {
+    self
+      .roster
+      .get(index.get() as usize)
+      .is_some_and(|place| place.passed_over)
+  }
+
+  /// Whether `member`'s generation stands at its place.
+  fn stands(&self, member: Member) -> bool {
+    stands_in(&self.roster, member)
+  }
+
+  /// The key's newest entry, `id`, ends: where it is a stream with no seal, it is sealed `Closing`,
+  /// and checked; where it is a tombstone, the tombstone leaves. Whether it was either.
+  fn end_entry(&mut self, id: StreamId, deferred: &mut Deferred<K, C, E>) -> bool {
+    match self.entries.get_mut(&id).map(|record| &mut record.kind) {
+      Some(Kind::Stream { queue, seal }) if seal.is_none() => {
+        // The seal is published before the count is read.
+        publish_seal(seal, queue, Some(Seal::Closing));
+        self.check(id, None, deferred);
+        true
+      }
+      Some(Kind::Tombstone { .. }) => {
+        self.end_tombstone(id, deferred);
+        true
+      }
+      Some(Kind::Stream { .. } | Kind::Ended { .. }) | None => false,
+    }
+  }
+
+  /// The check, wherever a stream is sealed `Closing`, or its count may have fallen to nothing. A
+  /// stream sealed `Closing` whose cells read drained ends. A stream with no seal whose cells read
+  /// never started, and drained, is closed, and leaves, with nobody to drop its state. `by`: the
+  /// member in whose turn it runs.
+  fn check(&mut self, id: StreamId, by: Option<Member>, deferred: &mut Deferred<K, C, E>) {
+    let Some(Record {
+      kind: Kind::Stream { queue, seal },
+      ..
+    }) = self.entries.get(&id)
+    else {
+      return;
+    };
+    if *seal == Some(Seal::Closing) && queue.is_drained(LOCKED) {
+      self.conclude(id, Unanswered::Displaced(Displacement::Ended), by, deferred);
+    } else if seal.is_none() && !queue.has_started(LOCKED) && queue.is_drained(LOCKED) {
+      queue.close(LOCKED);
+      self.remove(
+        id,
+        Some(Unanswered::Displaced(Displacement::Ended)),
+        deferred,
+      );
+    }
+  }
+
+  /// The stream `id` ends: its cells are closed, and its queue is collected with `outcome`, and
+  /// with who drops its state. Where nobody does, it leaves its line at once; otherwise it stays,
+  /// as an ended entry that waits for that one. `by`: the member in whose turn it runs.
+  fn conclude(
+    &mut self,
+    id: StreamId,
+    outcome: Unanswered<Infallible>,
+    by: Option<Member>,
+    deferred: &mut Deferred<K, C, E>,
+  ) {
+    self.collect(id, outcome, by, None, deferred);
+  }
+
+  /// The stream `id`'s cells are closed, and its queue is collected into one `Close` with
+  /// `outcome`, and with who drops its state. Nobody does where the stream can hold no state: no
+  /// member has had it, its cells read never started, or it waits in its line and so was never
+  /// open. Nobody does where the member that holds the state has left: the member in whose turn it
+  /// is lent, or the member it rests with. Otherwise `by` does, where it is the stream's member;
+  /// then its member, where the team's streams rest with their members; and then whoever is free
+  /// first, and the stream's member is cleared.
+  ///
+  /// Where `tombstone` names no cause, the stream has ended: where nobody drops its state it leaves
+  /// its line at once, and otherwise it stays as an ended entry that waits for that one. Where
+  /// `tombstone` names a cause, it stays as a tombstone of that cause, which waits for its dropper,
+  /// or for nothing. An entry that waits keeps a handle on the stream's cells; and a member only
+  /// where it waits for that member.
+  fn collect(
+    &mut self,
+    id: StreamId,
+    outcome: Unanswered<Infallible>,
+    by: Option<Member>,
+    tombstone: Option<Displacement>,
+    deferred: &mut Deferred<K, C, E>,
+  ) {
+    let Some(record) = self.entries.get_mut(&id) else {
+      return;
+    };
+    // The kind is taken out for the step, and written again before it ends. What stands in for
+    // it meanwhile holds no handle. An entry that is no stream is put back as it was.
+    let placeholder = Kind::Tombstone {
+      cause: Displacement::Ended,
+      awaits: None,
+    };
+    let (queue, seal) = match mem::replace(&mut record.kind, placeholder) {
+      Kind::Stream { queue, seal } => (queue, seal),
+      other @ (Kind::Ended { .. } | Kind::Tombstone { .. }) => {
+        record.kind = other;
+        return;
+      }
+    };
+    queue.close(LOCKED);
+    let holder_left = record.member.is_some_and(|member| {
+      (by == Some(member) || self.mobility == MobilityKind::Pinned)
+        && !stands_in(&self.roster, member)
+    });
+    let state = if !record.had_member
+      || !queue.has_started(LOCKED)
+      || !is_first(&self.lines, record.hash, id)
+      || holder_left
+    {
+      Dropper::Nobody
+    } else if let Some(member) = record.member.filter(|&member| by == Some(member)) {
+      Dropper::Member(member)
+    } else {
+      match self.mobility {
+        MobilityKind::Pinned => record.member.map_or(Dropper::Nobody, Dropper::Member),
+        MobilityKind::Movable => Dropper::Anyone,
+      }
+    };
+    let awaits = match state {
+      Dropper::Nobody | Dropper::Sweep => None,
+      Dropper::Member(member) => Some(Awaits::Member(member)),
+      Dropper::Anyone => Some(Awaits::Anyone),
+    };
+    let kind = match (tombstone, awaits) {
+      (None, None) => {
+        // It leaves at once, and its queue is collected as it leaves.
+        record.kind = Kind::Stream { queue, seal };
+        self.remove(id, Some(outcome), deferred);
+        return;
+      }
+      (None, Some(awaits)) => Kind::Ended {
+        cells: queue.clone(),
+        awaits,
+      },
+      (Some(cause), awaits) => {
+        self.tombstones += 1;
+        Kind::Tombstone {
+          cause,
+          awaits: awaits.map(|awaits| (awaits, queue.clone())),
+        }
+      }
+    };
+    let keeps = match awaits {
+      Some(Awaits::Member(member)) => Some(member),
+      Some(Awaits::Anyone) | None => None,
+    };
+    if record.member != keeps {
+      publish_member(&mut record.member, &queue, keeps);
+    }
+    record.kind = kind;
+    self.open -= 1;
+    deferred.actions.push(Action::Close {
+      queue,
+      outcome,
+      state,
+    });
+  }
+
+  /// A tombstone's stream has come to its own end. Where the tombstone waits for nothing, it
+  /// leaves its line. Where its state is still to be dropped, it is a tombstone no more, and stays
+  /// as an ended entry that waits for the same.
+  fn end_tombstone(&mut self, id: StreamId, deferred: &mut Deferred<K, C, E>) {
+    let Some(record) = self.entries.get_mut(&id) else {
+      return;
+    };
+    let Kind::Tombstone { awaits, .. } = &mut record.kind else {
+      return;
+    };
+    match awaits.take() {
+      Some((awaits, cells)) => {
+        record.kind = Kind::Ended { cells, awaits };
+        self.tombstones -= 1;
+      }
+      None => self.remove(id, None, deferred),
+    }
+  }
+
+  /// The drop that the entry `id` waits for is made, or will never be: an ended entry leaves its
+  /// line, and a tombstone waits for nothing from then on, keeps no member, and hands back the
+  /// handle it kept.
+  fn stop_waiting(&mut self, id: StreamId, deferred: &mut Deferred<K, C, E>) {
+    let Some(record) = self.entries.get_mut(&id) else {
+      return;
+    };
+    match &mut record.kind {
+      Kind::Ended { .. } => self.remove(id, None, deferred),
+      Kind::Tombstone { awaits, .. } => {
+        if let Some((_, cells)) = awaits.take() {
+          if record.member.is_some() {
+            publish_member(&mut record.member, &cells, None);
+          }
+          deferred.removed.queues.push(cells);
+        }
+      }
+      Kind::Stream { .. } => {}
+    }
+  }
+
+  /// The stream `id`'s member has left, and its state rests in its entry: its member is cleared,
+  /// and its cells are told; where it then reads ready, it is listed as unassigned.
+  fn unassign(&mut self, id: StreamId, deferred: &mut Deferred<K, C, E>) {
+    if let Some(Record {
+      member,
+      kind: Kind::Stream { queue, .. },
+      ..
+    }) = self.entries.get_mut(&id)
+    {
+      // The member is published before the readiness is read.
+      publish_member(member, queue, None);
+      if queue.is_ready(LOCKED) {
+        deferred.actions.push(Action::List(queue.clone()));
+      }
+    }
+  }
+
+  /// The one way out of a line: the entry `id` leaves the table, and is handed back. A stream that
+  /// leaves so is collected into one `Close` with `outcome`, whose state nobody drops. Where it was
+  /// its line's first, and the entry that is first now is a stream, that stream is promoted. Where
+  /// the line then holds no entry, and has seen no scope that a release has not covered, the line
+  /// leaves too, and is handed back. No entry leaves a line by another step.
+  fn remove(
+    &mut self,
+    id: StreamId,
+    outcome: Option<Unanswered<Infallible>>,
+    deferred: &mut Deferred<K, C, E>,
+  ) {
+    let Some(record) = self.entries.remove(&id) else {
+      return;
+    };
+    deferred.removed.scopes.extend(record.scope);
+    match record.kind {
+      Kind::Stream { queue, .. } => {
+        self.open -= 1;
+        match outcome {
+          Some(outcome) => deferred.actions.push(Action::Close {
+            queue,
+            outcome,
+            state: Dropper::Nobody,
+          }),
+          None => deferred.removed.queues.push(queue),
+        }
+      }
+      Kind::Ended { cells, .. } => deferred.removed.queues.push(cells),
+      Kind::Tombstone { awaits, .. } => {
+        self.tombstones -= 1;
+        deferred
+          .removed
+          .queues
+          .extend(awaits.map(|(_, cells)| cells));
+      }
+    }
+    // The line is found by the id it still holds.
+    let Ok(mut found) = self
+      .lines
+      .find_entry(record.hash, |line| line.order.contains(&id))
+    else {
+      return;
+    };
+    let line = found.get_mut();
+    let first = line.order.front() == Some(&id);
+    if let Some(at) = line.order.iter().position(|held| *held == id) {
+      line.order.remove(at);
+    }
+    if first
+      && let Some(next) = line.order.front()
+      && let Some(Record {
+        kind: Kind::Stream { queue, .. },
+        ..
+      }) = self.entries.get(next)
+    {
+      deferred.actions.push(Action::Promote(queue.clone()));
+    }
+    if line.order.is_empty() && line.seen.is_empty() {
+      let (line, _) = found.remove();
+      deferred.removed.line(line);
+    }
+  }
+}
+
+/// How an address's scope stands to its line's latest: an address with no scope is the same as
+/// whatever is there; a scope is later than no scope; two scopes compare by their order.
+fn scope_order<C: Ord>(scope: Option<&C>, latest: Option<&C>) -> Ordering {
+  match (scope, latest) {
+    (None, _) => Ordering::Equal,
+    (Some(_), None) => Ordering::Greater,
+    (Some(scope), Some(latest)) => scope.cmp(latest),
+  }
+}
+
+/// Whether `id` is the first entry of its line, which is stored under `hash`: the entry that may
+/// run.
+fn is_first<K, C>(lines: &HashTable<Line<K, C>>, hash: u64, id: StreamId) -> bool {
+  lines
+    .find(hash, |line| line.order.contains(&id))
+    .is_some_and(|line| line.order.front() == Some(&id))
+}
+
+/// Whether `member`'s generation stands at its place in `roster`.
+fn stands_in(roster: &[Enlistment], member: Member) -> bool {
+  roster
+    .get(member.index().get() as usize)
+    .is_some_and(|place| place.standing == Some(member.generation()))
+}
+
+/// Whether `id` is the newest entry of its line, which is stored under `hash`.
+fn is_newest<K, C>(lines: &HashTable<Line<K, C>>, hash: u64, id: StreamId) -> bool {
+  lines
+    .find(hash, |line| line.order.contains(&id))
+    .is_some_and(|line| line.order.back() == Some(&id))
+}
+
+/// Writes `seal` into a stream's record, and publishes it to the stream's cells. No seal is
+/// written anywhere else, so the two never part.
+fn publish_seal<E: Cells>(slot: &mut Option<Seal>, cells: &E, seal: Option<Seal>) {
+  *slot = seal;
+  cells.seal(LOCKED, seal);
+}
+
+/// Writes `member` into an entry's record, and publishes it to the entry's cells. No member is
+/// written anywhere else once the entry is made, so the two never part.
+fn publish_member<E: Cells>(slot: &mut Option<Member>, cells: &E, member: Option<Member>) {
+  *slot = member;
+  cells.set_member(LOCKED, member);
+}
+
+#[cfg(test)]
+impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+  /// Asserts what holds of the table after every door:
+  /// - every id in a line's order is an entry of that line's hash, and every entry is in one line's
+  ///   order, once; and a line rests under its key's hash;
+  /// - the counts are the streams that hold a queue, and the tombstones;
+  /// - in a line, every entry before the newest is a sealed stream or an ended entry, and only the
+  ///   first waits for a state's drop;
+  /// - a stream's member, and a member that an entry waits for, stands; and an entry that is no
+  ///   stream keeps a member only where it waits for that member;
+  /// - a line with no entry has seen a scope that no release has covered;
+  /// - an entry's scope, where it has one, is not later than its line's latest.
+  fn audit(&self) {
+    let mut held = BTreeMap::<StreamId, usize>::new();
+    for line in &self.lines {
+      assert_eq!(
+        line.hash,
+        self.hasher.hash_one(&line.key),
+        "a line rests under its key's hash"
+      );
+      assert!(
+        !line.order.is_empty() || !line.seen.is_empty(),
+        "a line with no entry remembers no scope"
+      );
+      let newest = line.order.len().saturating_sub(1);
+      for (at, &id) in line.order.iter().enumerate() {
+        *held.entry(id).or_default() += 1;
+        let Some(record) = self.entries.get(&id) else {
+          panic!("{id:?} is in a line, and is no entry");
+        };
+        assert_eq!(record.hash, line.hash, "{id:?} is in another key's line");
+        if at < newest {
+          assert!(
+            matches!(
+              record.kind,
+              Kind::Stream { seal: Some(_), .. } | Kind::Ended { .. }
+            ),
+            "{id:?} stands before its line's newest, and is no sealed stream or ended entry"
+          );
+        }
+        if at > 0 {
+          assert!(
+            record.awaits().is_none(),
+            "{id:?} waits for its state's drop behind another entry"
+          );
+        }
+        if let Some(scope) = &record.scope {
+          assert!(
+            line.latest.as_ref().is_some_and(|latest| scope <= latest),
+            "{id:?}'s scope is later than its line's latest"
+          );
+        }
+      }
+    }
+    assert!(
+      held.len() == self.entries.len() && self.entries.keys().all(|id| held.get(id) == Some(&1)),
+      "an entry is in no line, or in more than one place: {held:?}"
+    );
+    let streams = self
+      .entries
+      .values()
+      .filter(|record| matches!(record.kind, Kind::Stream { .. }))
+      .count();
+    let tombstones = self
+      .entries
+      .values()
+      .filter(|record| matches!(record.kind, Kind::Tombstone { .. }))
+      .count();
+    assert_eq!(
+      self.open, streams,
+      "the count of the streams that hold a queue"
+    );
+    assert_eq!(self.tombstones, tombstones, "the count of the tombstones");
+    for (id, record) in &self.entries {
+      let waits_for = match record.awaits() {
+        Some(Awaits::Member(member)) => Some(member),
+        Some(Awaits::Anyone) | None => None,
+      };
+      if !matches!(record.kind, Kind::Stream { .. }) {
+        assert_eq!(
+          record.member, waits_for,
+          "{id:?} keeps a member that it does not wait for"
+        );
+      }
+      for member in record.member.into_iter().chain(waits_for) {
+        assert!(
+          self.stands(member),
+          "{id:?} names {member:?}, which does not stand"
+        );
+      }
+    }
+  }
+
+  /// The id of each line's first entry, where that is a stream, in order.
+  fn fronts(&self) -> Vec<StreamId> {
+    let mut fronts: Vec<StreamId> = self
+      .lines
+      .iter()
+      .filter_map(|line| line.order.front().copied())
+      .filter(|id| {
+        matches!(
+          self.entries.get(id),
+          Some(Record {
+            kind: Kind::Stream { .. },
+            ..
+          })
+        )
+      })
+      .collect();
+    fronts.sort_unstable();
+    fronts
+  }
+}
+
+#[cfg(test)]
+mod tests;
