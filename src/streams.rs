@@ -265,8 +265,11 @@ pub(crate) struct Streams<K, C, E> {
   tombstones: usize,
   /// How many streams may hold a queue at once; `None` sets no most.
   max_streams: Option<NonZeroUsize>,
-  /// What is enlisted at each member's place, by its index.
-  roster: Vec<Enlistment>,
+  /// How many members' places the team has: an index past it names no place.
+  width: NonZeroUsize,
+  /// What is enlisted at each place that has had a generation, by its index. Nothing is kept for a
+  /// place that never had one, so nothing is allocated in proportion to the width.
+  roster: BTreeMap<MemberIndex, Enlistment>,
   /// The sweep's outcome, once the table is swept: from then on no door changes anything.
   swept: Option<Unanswered<Infallible>>,
 }
@@ -366,6 +369,8 @@ struct Enlistment {
   standing: Option<Generation>,
   /// No generation below it is ever enlisted there.
   floor: u64,
+  /// Whether the place's last generation has stood there: no generation is enlisted there again.
+  spent: bool,
   /// Whether the generation that stands there was passed over since it last took a stream: a
   /// placer's answer for it is not taken.
   passed_over: bool,
@@ -423,22 +428,21 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       open: 0,
       tombstones: 0,
       max_streams,
-      roster: vec![Enlistment::default(); width.get()],
+      width,
+      roster: BTreeMap::new(),
       swept: None,
     }
   }
 
   /// A member's state stands, and it takes work. It is dropped where the member's index is past
-  /// the width, where another generation stands at its place, or where its generation is below
-  /// that place's floor.
+  /// the width, where another generation stands at its place, where its generation is below that
+  /// place's floor, or where the place's generations are spent.
   pub(crate) fn enlisted(&mut self, member: Member) {
-    if self.swept.is_some() {
+    if self.swept.is_some() || !self.has_place(member.index()) {
       return;
     }
-    if let Some(place) = self.roster.get_mut(member.index().get() as usize)
-      && place.standing.is_none()
-      && member.generation().get() >= place.floor
-    {
+    let place = self.roster.entry(member.index()).or_default();
+    if place.standing.is_none() && !place.spent && member.generation().get() >= place.floor {
       place.standing = Some(member.generation());
       place.passed_over = false;
     }
@@ -735,7 +739,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     record.had_member = true;
     publish_member(&mut record.member, queue, Some(member));
     // It has taken a stream: a placer's answer for it is taken again.
-    if let Some(place) = self.roster.get_mut(member.index().get() as usize) {
+    if let Some(place) = self.roster.get_mut(&member.index()) {
       place.passed_over = false;
     }
     true
@@ -774,7 +778,8 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// An interruption's cause is the outcome's displacement: the loss of a blamed item, or the
   /// displacement itself. Any other outcome is a stop's: a queue is closed with that outcome, and
   /// no tombstone is left. The generation stands no more, and its place's floor is past it. Where
-  /// it does not stand, only that floor is raised.
+  /// it does not stand, only that floor is raised. Past the last generation a place can number,
+  /// the place is spent, and no generation is enlisted there again.
   pub(crate) fn left(
     &mut self,
     member: Member,
@@ -786,12 +791,16 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       return (Reassignment::new(member, 0, 0), deferred);
     }
     let stood = self.stands(member);
-    if let Some(place) = self.roster.get_mut(member.index().get() as usize) {
+    if self.has_place(member.index()) {
+      let place = self.roster.entry(member.index()).or_default();
       if stood {
         place.standing = None;
         place.passed_over = false;
       }
-      place.floor = place.floor.max(member.generation().get().saturating_add(1));
+      match member.generation().get().checked_add(1) {
+        Some(next) => place.floor = place.floor.max(next),
+        None => place.spent = true,
+      }
     }
     if !stood {
       return (Reassignment::new(member, 0, 0), deferred);
@@ -868,7 +877,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     if self.swept.is_some() || !self.stands(member) {
       return (Reassignment::new(member, 0, 0), deferred);
     }
-    if let Some(place) = self.roster.get_mut(member.index().get() as usize) {
+    if let Some(place) = self.roster.get_mut(&member.index()) {
       place.passed_over = true;
     }
     let mut handed_off = 0;
@@ -1070,9 +1079,14 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     }
   }
 
+  /// Whether the team has a place at `index`.
+  fn has_place(&self, index: MemberIndex) -> bool {
+    usize::try_from(index.get()).is_ok_and(|index| index < self.width.get())
+  }
+
   /// The member that stands at `index`'s place, where one does.
   fn standing(&self, index: MemberIndex) -> Option<Member> {
-    let place = self.roster.get(index.get() as usize)?;
+    let place = self.roster.get(&index)?;
     place
       .standing
       .map(|generation| Member::new(index, generation))
@@ -1083,7 +1097,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   fn is_passed_over(&self, index: MemberIndex) -> bool {
     self
       .roster
-      .get(index.get() as usize)
+      .get(&index)
       .is_some_and(|place| place.passed_over)
   }
 
@@ -1389,9 +1403,9 @@ fn is_first<K, C>(lines: &HashTable<Line<K, C>>, hash: u64, id: StreamId) -> boo
 }
 
 /// Whether `member`'s generation stands at its place in `roster`.
-fn stands_in(roster: &[Enlistment], member: Member) -> bool {
+fn stands_in(roster: &BTreeMap<MemberIndex, Enlistment>, member: Member) -> bool {
   roster
-    .get(member.index().get() as usize)
+    .get(&member.index())
     .is_some_and(|place| place.standing == Some(member.generation()))
 }
 

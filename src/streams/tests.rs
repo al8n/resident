@@ -2592,3 +2592,48 @@ fn lookup_hands_an_unused_opener_back() {
   drop(open);
   assert_eq!(drops.get(), 1);
 }
+
+#[test]
+fn a_place_whose_generations_are_spent_enlists_none() {
+  let mut table = Table::new();
+  let last = member(0, u64::MAX);
+  let (moved, step) = table.left(M0, None, &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  quiet(step);
+  table.streams.enlisted(last);
+  table.streams.audit();
+  assert!(table.streams.stands(last));
+  let (moved, step) = table.left(last, None, &lost());
+  assert_eq!(moved, Reassignment::new(last, 0, 0));
+  quiet(step);
+  // No generation comes after the last: the place stays spent.
+  table.streams.enlisted(last);
+  table.streams.enlisted(M0);
+  table.streams.audit();
+  assert!(!table.streams.stands(last));
+  assert!(!table.streams.stands(M0));
+  assert_eq!(table.placed(K, 0), opened(S0));
+  assert_eq!(table.probe(S0).opening().member, None);
+}
+
+#[test]
+fn a_wide_team_allocates_no_roster_up_front() {
+  let mut streams: Streams<u64, u64, Probe> =
+    Streams::new(MobilityKind::Movable, width(u32::MAX as usize), None);
+  let last = member(u32::MAX - 1, 0);
+  streams.enlisted(last);
+  assert!(streams.stands(last));
+  // An index past the width names no place.
+  let past = member(u32::MAX, 0);
+  streams.enlisted(past);
+  assert!(!streams.stands(past));
+  let (moved, step) = streams.left(last, None, &lost());
+  assert_eq!(moved, Reassignment::new(last, 0, 0));
+  quiet(step);
+  streams.enlisted(last);
+  assert!(!streams.stands(last));
+  let next = member(u32::MAX - 1, 1);
+  streams.enlisted(next);
+  assert!(streams.stands(next));
+  streams.audit();
+}
