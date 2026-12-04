@@ -215,6 +215,13 @@ const LOCKED: &Locked = &Locked(());
 
 /// One stream's cells, as the table reaches them under its lock. Its doors are the table's alone,
 /// and `hand_off` is `passed_over`'s alone.
+///
+/// The table calls them in five orders, which the halves that take no lock rely on:
+/// - a reserve is counted, by `admit`, before its queue is handed out;
+/// - a seal is published, by `seal`, before the count is read, by `is_drained`;
+/// - a stream's member is published, by `set_member`, before `is_ready` is read to list it;
+/// - a pass clears a stream's member, by `hand_off`, before it reads `is_ready`;
+/// - the count is read, by `is_drained`, before whether the stream started, by `has_started`.
 pub(crate) trait Cells {
   /// One more is pending: a reserve joined the stream.
   fn admit(&self, locked: &Locked);
@@ -1080,8 +1087,12 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
 
   /// The check, wherever a stream is sealed `Closing`, or its count may have fallen to nothing. A
   /// stream sealed `Closing` whose cells read drained ends. A stream with no seal whose cells read
-  /// never started, and drained, is closed, and leaves, with nobody to drop its state. `by`: the
+  /// drained, and never started, is closed, and leaves, with nobody to drop its state. `by`: the
   /// member in whose turn it runs.
+  ///
+  /// The count is read before whether the stream started: an item committed, and one settled, take
+  /// no lock, and both could fall between the two readings in the other order. Once the count reads
+  /// drained, no reserve is out, and a new one needs the table's lock, so the second reading holds.
   fn check(&mut self, id: StreamId, by: Option<Member>, deferred: &mut Deferred<K, C, E>) {
     let Some(Record {
       kind: Kind::Stream { queue, seal },
@@ -1092,7 +1103,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     };
     if *seal == Some(Seal::Closing) && queue.is_drained(LOCKED) {
       self.conclude(id, Unanswered::Displaced(Displacement::Ended), by, deferred);
-    } else if seal.is_none() && !queue.has_started(LOCKED) && queue.is_drained(LOCKED) {
+    } else if seal.is_none() && queue.is_drained(LOCKED) && !queue.has_started(LOCKED) {
       queue.close(LOCKED);
       self.remove(
         id,

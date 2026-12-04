@@ -2525,3 +2525,15 @@ fn k9_a_dropped_ending_reserve_never_reopens_an_overtaken_scope() {
     );
   }
 }
+
+#[test]
+fn k13_reads_the_count_before_whether_the_stream_started() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.probe(S0).calls();
+  assert_eq!(table.dropped(S0, false).actions, [close(S0, Ended, Nobody)]);
+  assert_eq!(
+    table.probe(S0).calls(),
+    [Call::IsDrained, Call::HasStarted, Call::Close]
+  );
+}
