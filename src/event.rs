@@ -186,8 +186,6 @@ pub enum LossKind {
   /// The member was woken, and not run: in a wait, past its stall timeout; or in a call whose
   /// silence reached its stall timeout while its last sample period read it woken and not run.
   Starved,
-  /// A thread returned after it was taken out of service.
-  Late,
   /// A rebuild ran past the team's build timeout.
   BuildTimedOut,
 }
@@ -203,7 +201,6 @@ impl LossKind {
       Self::Unspawned => "the system gave no thread for its rebuild",
       Self::Stalled => "it was silent past its stall timeout",
       Self::Starved => "it was woken, and not run, when its stall timeout was reached",
-      Self::Late => "its thread returned after it was taken out of service",
       Self::BuildTimedOut => "its rebuild ran past the build timeout",
     }
   }
