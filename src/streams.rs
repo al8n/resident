@@ -502,9 +502,9 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// lowered the stream's count.
   ///
   /// Where it would have ended a stream that is sealed `Last`, that last item will not come. Where
-  /// the stream is its key's newest, its seal is withdrawn, and the item sent again joins it; where
-  /// a later stream of its key was opened, it is sealed `Closing`, and ends once nothing of it is
-  /// pending. Then the stream is checked.
+  /// the item sent again would join this very stream, its seal is withdrawn: the stream is its
+  /// key's newest, and no later scope has come to its key since it opened. Otherwise it is sealed
+  /// `Closing`, and ends once nothing of it is pending. Then the stream is checked.
   pub(crate) fn dropped(&mut self, id: StreamId, ending: bool) -> Deferred<K, C, E> {
     let mut deferred = Deferred::default();
     if self.swept.is_some() {
@@ -513,16 +513,20 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     if ending
       && let Some(Record {
         hash,
+        scope,
         kind: Kind::Stream { queue, seal },
         ..
       }) = self.entries.get_mut(&id)
       && *seal == Some(Seal::Last)
     {
-      let then = if is_newest(&self.lines, *hash, id) {
-        None
-      } else {
-        Some(Seal::Closing)
-      };
+      let reopens = self
+        .lines
+        .find(*hash, |line| line.order.contains(&id))
+        .is_some_and(|line| {
+          line.order.back() == Some(&id)
+            && scope_order(line.latest.as_ref(), scope.as_ref()) != Ordering::Greater
+        });
+      let then = if reopens { None } else { Some(Seal::Closing) };
       publish_seal(seal, queue, then);
     }
     self.check(id, None, &mut deferred);
@@ -1351,13 +1355,6 @@ fn stands_in(roster: &[Enlistment], member: Member) -> bool {
   roster
     .get(member.index().get() as usize)
     .is_some_and(|place| place.standing == Some(member.generation()))
-}
-
-/// Whether `id` is the newest entry of its line, which is stored under `hash`.
-fn is_newest<K, C>(lines: &HashTable<Line<K, C>>, hash: u64, id: StreamId) -> bool {
-  lines
-    .find(hash, |line| line.order.contains(&id))
-    .is_some_and(|line| line.order.back() == Some(&id))
 }
 
 /// Writes `seal` into a stream's record, and publishes it to the stream's cells. No seal is

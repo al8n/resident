@@ -2502,3 +2502,26 @@ proptest! {
     drive(MobilityKind::Pinned, &draws);
   }
 }
+
+#[test]
+fn k9_a_dropped_ending_reserve_never_reopens_an_overtaken_scope() {
+  // A scoped stream, and one with no scope, which any scope is later than.
+  for (first, later) in [(Some(B1), Some(B2)), (None, Some(B1))] {
+    let mut table = Table::new();
+    assert_eq!(table.look(K, first, false), opened(S0));
+    table.commit(S0);
+    assert!(table.assign(S0, M0));
+    assert_eq!(table.look(K, first, true), existing(S0));
+    assert_eq!(table.look(K, later, false), opened(S1));
+    assert_eq!(table.dropped(S1, false).actions, [close(S1, Ended, Nobody)]);
+    // S0 is its key's newest now; a later scope has come all the same.
+    quiet(table.dropped(S0, true));
+    assert_eq!(table.probe(S0).told_seal(), Some(Seal::Closing));
+    assert_eq!(table.look(K, later, false), opened(S2));
+    assert!(table.probe(S2).opening().waits);
+    assert_eq!(
+      table.settled(S0, false, Some(M0)).actions,
+      [close(S0, Ended, Dropper::Member(M0))]
+    );
+  }
+}
