@@ -87,6 +87,14 @@ impl<G: Claim> Guarded<G> {
     let claim = self.0.take().expect("a guarded claim is settled once");
     catch_unwind(AssertUnwindSafe(move || claim.settle(outcome)))
   }
+
+  /// The claim, out of its guard, unsettled: nobody settles it here, and its drop reads nothing.
+  pub(crate) fn into_claim(mut self) -> G {
+    self
+      .0
+      .take()
+      .expect("a guarded claim leaves its guard once")
+  }
 }
 
 impl<G: Claim> Drop for Guarded<G> {
