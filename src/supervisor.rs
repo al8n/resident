@@ -1,4 +1,4 @@
-#![allow(dead_code, reason = "driven from part 1e")]
+#![allow(dead_code, reason = "driven from step 2")]
 //! A team's supervisor: the pure machine that is told what happened to the team's members, and
 //! answers what its driver does.
 

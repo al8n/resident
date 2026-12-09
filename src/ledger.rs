@@ -1,4 +1,4 @@
-#![allow(dead_code, reason = "driven from part 1e")]
+#![allow(dead_code, reason = "driven from step 2")]
 //! A member's ledger: what each claim of a turn reads, and what the suspects of one lost turn
 //! share.
 

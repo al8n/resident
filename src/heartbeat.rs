@@ -1,4 +1,4 @@
-#![allow(dead_code, reason = "driven from part 1e")]
+#![allow(dead_code, reason = "driven from step 2")]
 //! What one sample reads of a member: its heartbeat, its run word, and where it stood. The cells
 //! that publish them are a later part's.
 

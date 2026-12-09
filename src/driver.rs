@@ -1,4 +1,4 @@
-#![allow(dead_code, reason = "driven from part 1e")]
+#![allow(dead_code, reason = "driven from step 2")]
 //! What a member, or the flusher, tells its supervisor.
 
 use smol_bytes::Utf8Bytes;

@@ -20,13 +20,13 @@ pub struct MemberIndex(u32);
 
 impl MemberIndex {
   /// The number.
-  #[allow(dead_code, reason = "driven from part 1e")]
+  #[allow(dead_code, reason = "driven from step 2")]
   pub(crate) const fn get(self) -> u32 {
     self.0
   }
 
   /// The place `index`.
-  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
+  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
   pub(crate) const fn new(index: u32) -> Self {
     Self(index)
   }
@@ -55,7 +55,7 @@ impl Generation {
   }
 
   /// The generation `generation`.
-  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
+  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
   pub(crate) const fn new(generation: u64) -> Self {
     Self(generation)
   }
@@ -80,7 +80,7 @@ impl Member {
   }
 
   /// The state `generation` of the place `index`.
-  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
+  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
   pub(crate) const fn new(index: MemberIndex, generation: Generation) -> Self {
     Self { index, generation }
   }
@@ -97,7 +97,7 @@ pub(crate) struct Caught {
 
 /// A member's side of a turn's doors: its ledger, its claims, and what a caller's `settle` or
 /// `is_withdrawn` panicked with at those doors.
-#[allow(dead_code, reason = "driven from part 1e")]
+#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct MemberDoors<'t, G: Claim> {
   ledger: &'t mut Ledger,
   claims: &'t Claims<G>,
@@ -106,7 +106,7 @@ pub(crate) struct MemberDoors<'t, G: Claim> {
   caught: RefCell<Vec<Caught>>,
 }
 
-#[allow(dead_code, reason = "driven from part 1e")]
+#[allow(dead_code, reason = "driven from step 2")]
 impl<'t, G: Claim> MemberDoors<'t, G> {
   /// The doors of one turn of `ledger`'s, over `claims`.
   pub(crate) fn new(ledger: &'t mut Ledger, claims: &'t Claims<G>) -> Self {

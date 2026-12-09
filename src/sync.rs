@@ -1,4 +1,4 @@
-#![allow(dead_code, reason = "driven from part 1e")]
+#![allow(dead_code, reason = "driven from step 2")]
 //! The locks and atomics that a member shares with its supervisor: std's, or loom's under
 //! `cfg(loom)`. Everything that loom must see goes through here.
 
