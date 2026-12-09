@@ -20,6 +20,34 @@ use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions};
 /// at a lane's index, is what `fairlane` refuses of the lanes that `from_index` answers, such as an
 /// index that does not round-trip. A lane whose index is not below the count, and that no index
 /// answers, is invisible to it: `resolve` succeeds, and a door that takes that lane panics.
+///
+/// # Its document
+///
+/// Behind the `serde` feature the options are a map. `team`, the team's own options, is required,
+/// and so is `depth`: `fairlane`'s map of each lane's depth under the lane's name, which names
+/// every lane. `max_streams` is a number above zero, or the word `unlimited`, its default.
+/// `pass_limit` and `max_wait` are lane tables, as a pooled team's are. A `null` is refused by
+/// name, and so is an unknown field: `window` among them, which is a pipelined team's. Every field
+/// is written, with every lane.
+///
+/// In TOML, `max_streams` stands above the first table header. Written below `[depth]`, it is that
+/// table's, and is refused there as an unknown lane.
+///
+/// Reading builds the options through [`new`](Self::new) and each `with_…`, so it panics where
+/// `new` does, for a hand-written vocabulary that breaks `Lane`'s contract.
+///
+/// ```toml
+/// max_streams = 256
+///
+/// [team]
+/// width = { cores = { per = 2, at_most = 4 } }
+/// stall_timeout = "5m"
+/// build_timeout = "2m"
+///
+/// [depth]
+/// interactive = 8
+/// batch = 64
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options<L: TeamLane> {
   team: TeamOptions,

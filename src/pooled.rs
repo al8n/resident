@@ -28,6 +28,38 @@ use crate::{
 /// at a lane's index, is what `fairlane` refuses of the lanes that `from_index` answers, such as an
 /// index that does not round-trip. A lane whose index is not below the count, and that no index
 /// answers, is invisible to it: `resolve` succeeds, and a door that takes that lane panics.
+///
+/// # Its document
+///
+/// Behind the `serde` feature the options are a map. `team`, the team's own options, is required,
+/// and so is `lanes`: `fairlane`'s map of each lane's options under the lane's name, which names
+/// every lane, each with its `capacity`. `batch`, `batch_ceiling`, `pass_limit` and `max_wait` are
+/// lane tables: maps keyed by lane name, each of which names any of the lanes, and a lane it leaves
+/// out keeps its default. A pass limit is a number above zero, and a longest wait a duration;
+/// either may be the word `unlimited`, which takes that rule off the lane. A `null` is refused by
+/// name, and so is an unknown field, an unknown lane, or a lane named twice. Every field is
+/// written, with every lane, but `batch_ceiling`, which holds the lanes that have a ceiling and is
+/// left out where none has. In TOML each field is a table of its own.
+///
+/// Reading builds the options through [`new`](Self::new) and each `with_…`, so it panics where
+/// `new` does, for a hand-written vocabulary that breaks `Lane`'s contract.
+///
+/// ```toml
+/// [team]
+/// width = { fixed = 4 }
+/// stall_timeout = "30s"
+/// build_timeout = "3m"
+///
+/// [lanes]
+/// interactive = { capacity = 64 }
+/// batch = { capacity = 1024 }
+///
+/// [batch]
+/// batch = 32
+///
+/// [pass_limit]
+/// interactive = "unlimited"
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options<L: TeamLane> {
   team: TeamOptions,
