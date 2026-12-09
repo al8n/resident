@@ -19,7 +19,7 @@ default = []
 # The runtime 0.1 is tested on: `resident::runtime::TokioRuntime`.
 tokio = ["dep:tokio", "agnostic-lite/tokio"]
 tracing = ["dep:tracing"]
-serde = ["dep:serde", "smol-bytes/serde", "fairlane/serde", "jiff/serde"]
+serde = ["dep:serde_core", "smol-bytes/serde", "fairlane/serde"]
 # The `Tape`.
 replay = ["dep:serde", "smol-bytes/serde"]
 # The test tools; a team's `ManualClock`.
@@ -40,7 +40,10 @@ hashbrown = { version = "0.16", default-features = false }
 # A duration's text: `fmt::friendly`.
 jiff = { version = "1", default-features = false, features = ["std"] }
 tracing = { version = "0.1", optional = true, default-features = false }
-# `std`, so that a refusal's message survives in `serde::de::value::Error`.
+# The options' `Serialize` and `Deserialize`, written by hand. `std`, so that a refusal's message
+# survives in `serde_core::de::value::Error`.
+serde_core = { version = "1", optional = true, default-features = false, features = ["std"] }
+# The `Tape`'s, behind `replay`.
 serde = { version = "1", optional = true, default-features = false, features = ["derive", "std"] }
 tokio = { version = "1", optional = true, default-features = false, features = ["rt"] }
 
@@ -51,6 +54,10 @@ loom = { version = "0.7", optional = true }
 agnostic-lite = { version = "0.7", features = ["tokio", "time"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util"] }
 proptest = "1"
+# The options' documents: the three formats a document is written in.
+serde_json = "1"
+serde-saphyr = "3"
+toml = "1"
 
 [lints.rust]
 rust_2018_idioms = "warn"

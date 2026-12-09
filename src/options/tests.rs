@@ -337,7 +337,7 @@ fn o2_words_are_matched_exactly() {
 #[cfg(feature = "serde")]
 #[test]
 fn o2_serde_refuses_a_unit_by_name() {
-  use serde::{
+  use serde_core::{
     Deserialize,
     de::{
       IntoDeserializer,
@@ -356,7 +356,7 @@ fn o2_serde_refuses_a_unit_by_name() {
 #[cfg(feature = "serde")]
 #[test]
 fn o2_serde_refuses_none_by_name() {
-  use serde::Deserialize;
+  use serde_core::Deserialize;
 
   assert_eq!(
     Limit::deserialize(NoneDeserializer).map_err(|refused| refused.to_string()),
@@ -368,7 +368,7 @@ fn o2_serde_refuses_none_by_name() {
 #[cfg(feature = "serde")]
 #[test]
 fn a_limit_is_read_from_its_one_string() {
-  use serde::{
+  use serde_core::{
     Deserialize,
     de::{
       IntoDeserializer,
@@ -393,17 +393,17 @@ fn a_limit_is_read_from_its_one_string() {
 struct NoneDeserializer;
 
 #[cfg(feature = "serde")]
-impl<'de> serde::Deserializer<'de> for NoneDeserializer {
-  type Error = serde::de::value::Error;
+impl<'de> serde_core::Deserializer<'de> for NoneDeserializer {
+  type Error = serde_core::de::value::Error;
 
-  fn deserialize_any<V: serde::de::Visitor<'de>>(
+  fn deserialize_any<V: serde_core::de::Visitor<'de>>(
     self,
     visitor: V,
   ) -> Result<V::Value, Self::Error> {
     visitor.visit_none()
   }
 
-  serde::forward_to_deserialize_any! {
+  serde_core::forward_to_deserialize_any! {
     bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option
     unit unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
   }
