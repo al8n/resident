@@ -16,7 +16,7 @@ use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions, keye
 /// contract, and so do [`new`](Self::new) and [`resolve`](Self::resolve): see [`keyed::Options`].
 /// A lane whose index is not below the count, and that no index answers, is invisible to `resolve`,
 /// which succeeds, and a door that takes that lane panics.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options<L: TeamLane> {
   keyed: keyed::Options<L>,
   window: Option<NonZeroUsize>,
@@ -151,3 +151,6 @@ impl<L: TeamLane> Resolved<L> {
     self.window
   }
 }
+
+#[cfg(feature = "serde")]
+mod serde_impls;

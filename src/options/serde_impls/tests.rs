@@ -4,7 +4,7 @@ use fairlane::LaneOptions;
 use serde_core::de::DeserializeOwned;
 
 use super::*;
-use crate::{Override, Priority, pooled};
+use crate::{Override, Priority, keyed, pipelined, pooled};
 
 const fn cap(n: usize) -> NonZeroUsize {
   match NonZeroUsize::new(n) {
@@ -28,17 +28,29 @@ fn each_lane(capacity: usize) -> fairlane::Options<Priority> {
   fairlane::Options::from_fn(|_| LaneOptions::new(cap(capacity)))
 }
 
+/// Each lane's streams of `depth` items.
+fn depths(depth: usize) -> PerLane<NonZeroUsize, Priority> {
+  PerLane::from_fn(|_| cap(depth))
+}
+
 /// `team()`, as `serde_json` writes it.
 const TEAM: &str = r#"{"label":"decode","width":{"fixed":2},"stall_timeout":"30s","build_timeout":"3m","restart_limit":5,"backoff":"1s","max_backoff":"1m","stall_notice":"30s","sample_period":"1s","quarantine":1024}"#;
 
 /// What `pooled::Options::new(team(), each_lane(64))` writes after its team.
 const POOLED: &str = r#""lanes":{"interactive":{"capacity":64},"batch":{"capacity":64}},"batch":{"interactive":1,"batch":1},"pass_limit":{"interactive":8,"batch":8},"max_wait":{"interactive":"2s","batch":"2s"}"#;
 
+/// What `keyed::Options::new(team(), depths(8))` writes after its team, and a pipelined team of
+/// no window too.
+const KEYED: &str = r#""depth":{"interactive":8,"batch":8},"max_streams":"unlimited","pass_limit":{"interactive":8,"batch":8},"max_wait":{"interactive":"2s","batch":"2s"}"#;
+
 /// A team's document with its three required fields alone.
 const SMALL_TEAM: &str = r#"{"width":{"fixed":2},"stall_timeout":"30s","build_timeout":"3m"}"#;
 
 /// The lanes of a pooled team's document: each of capacity 64.
 const LANES: &str = r#"{"interactive":{"capacity":64},"batch":{"capacity":64}}"#;
+
+/// The depths of a keyed team's document: each of 8 items.
+const DEPTH: &str = r#"{"interactive":8,"batch":8}"#;
 
 /// What a refusal of a timeout that a higher tier wrote ends with.
 const DEFAULT_ALONE: &str = "an options value is written with the team kind's default alone";
@@ -53,8 +65,8 @@ fn pooled_of(team: &str) -> String {
   format!("{{\"team\":{team},\"lanes\":{LANES}}}")
 }
 
-/// A pooled team's document of `SMALL_TEAM`, and `rest` after it.
-fn pooled_doc(rest: &str) -> String {
+/// A kind's document of `SMALL_TEAM`, and `rest` after it.
+fn kind_doc(rest: &str) -> String {
   format!("{{\"team\":{SMALL_TEAM}{rest}}}")
 }
 
@@ -63,9 +75,29 @@ fn pooled_with(more: &str) -> String {
   format!("{{\"team\":{SMALL_TEAM},\"lanes\":{LANES},{more}}}")
 }
 
+/// A keyed team's document of the team `team`, with `DEPTH`.
+fn keyed_of(team: &str) -> String {
+  format!("{{\"team\":{team},\"depth\":{DEPTH}}}")
+}
+
+/// A keyed team's document of `SMALL_TEAM` and `DEPTH`, and `more` after them.
+fn keyed_with(more: &str) -> String {
+  format!("{{\"team\":{SMALL_TEAM},\"depth\":{DEPTH},{more}}}")
+}
+
 /// What `serde_json` reads from `text`, which it must take.
 fn json<T: DeserializeOwned>(text: &str) -> T {
   serde_json::from_str(text).unwrap_or_else(|refused| panic!("{refused}: {text}"))
+}
+
+/// What `toml` reads from `text`, which it must take.
+fn from_toml<T: DeserializeOwned>(text: &str) -> T {
+  toml::from_str(text).unwrap_or_else(|refused| panic!("{refused}: {text}"))
+}
+
+/// What `serde_saphyr` reads from `text`, which it must take.
+fn from_yaml<T: DeserializeOwned>(text: &str) -> T {
+  serde_saphyr::from_str(text).unwrap_or_else(|refused| panic!("{refused}: {text}"))
 }
 
 /// The message `serde_json` refuses `text` with.
@@ -172,6 +204,35 @@ fn odd_pooled() -> pooled::Options<Priority> {
     .with_max_wait(Priority::Batch, None)
 }
 
+/// The depths of a keyed team with every number off its default.
+fn odd_depths() -> PerLane<NonZeroUsize, Priority> {
+  PerLane::from_fn(|lane| match lane {
+    Priority::Interactive => cap(4),
+    Priority::Batch => cap(16),
+  })
+}
+
+/// A keyed team with every number off its default.
+fn odd_keyed() -> keyed::Options<Priority> {
+  keyed::Options::new(odd_team("caption"), odd_depths())
+    .with_max_streams(Some(cap(100)))
+    .with_pass_limit(Priority::Interactive, None)
+    .with_pass_limit(Priority::Batch, NonZeroU32::new(3))
+    .with_max_wait(Priority::Interactive, Some(Duration::from_millis(500)))
+    .with_max_wait(Priority::Batch, None)
+}
+
+/// A pipelined team with every number off its default: the keyed team's, and a window of 3.
+fn odd_pipelined() -> pipelined::Options<Priority> {
+  pipelined::Options::new(odd_team("caption"), odd_depths())
+    .with_max_streams(Some(cap(100)))
+    .with_pass_limit(Priority::Interactive, None)
+    .with_pass_limit(Priority::Batch, NonZeroU32::new(3))
+    .with_max_wait(Priority::Interactive, Some(Duration::from_millis(500)))
+    .with_max_wait(Priority::Batch, None)
+    .with_window(Some(cap(3)))
+}
+
 /// Every value of the round trip, written in `format` and read back, is the value it was.
 fn survives(format: &impl Format) {
   for label in LABELS {
@@ -183,6 +244,14 @@ fn survives(format: &impl Format) {
   let odd = odd_pooled();
   assert_eq!(format.round_trip(&odd), odd);
   let plain = pooled::Options::new(team(), each_lane(64));
+  assert_eq!(format.round_trip(&plain), plain);
+  let odd = odd_keyed();
+  assert_eq!(format.round_trip(&odd), odd);
+  let plain = keyed::Options::new(team(), depths(8));
+  assert_eq!(format.round_trip(&plain), plain);
+  let odd = odd_pipelined();
+  assert_eq!(format.round_trip(&odd), odd);
+  let plain = pipelined::Options::new(team(), depths(8));
   assert_eq!(format.round_trip(&plain), plain);
 }
 
@@ -198,6 +267,10 @@ fn a_missing_width_is_refused_by_name() {
   );
   assert_holds(
     &json_refusal::<pooled::Options<Priority>>(&pooled_of(no_width)),
+    words,
+  );
+  assert_holds(
+    &json_refusal::<keyed::Options<Priority>>(&keyed_of(no_width)),
     words,
   );
 }
@@ -223,23 +296,38 @@ fn a_missing_timeout_is_refused_by_name() {
   );
 }
 
-/// A document without the lanes, or without a lane or its capacity, is refused by name.
+/// A document without the lanes or the depths, or without a lane, or a lane's capacity, is
+/// refused by name.
 #[test]
 fn a_missing_capacity_or_depth_is_refused_by_name() {
   type Pooled = pooled::Options<Priority>;
+  type Keyed = keyed::Options<Priority>;
+  type Pipelined = pipelined::Options<Priority>;
   assert_holds(
-    &json_refusal::<Pooled>(&pooled_doc("")),
+    &json_refusal::<Pooled>(&kind_doc("")),
     "missing field `lanes`",
   );
   assert_holds(
-    &json_refusal::<Pooled>(&pooled_doc(r#","lanes":{"interactive":{"capacity":64}}"#)),
+    &json_refusal::<Pooled>(&kind_doc(r#","lanes":{"interactive":{"capacity":64}}"#)),
     "missing field `batch`",
   );
   assert_holds(
-    &json_refusal::<Pooled>(&pooled_doc(
+    &json_refusal::<Pooled>(&kind_doc(
       r#","lanes":{"interactive":{"capacity":64},"batch":{}}"#,
     )),
     "missing field `capacity`",
+  );
+  let no_depth = kind_doc("");
+  assert_holds(&json_refusal::<Keyed>(&no_depth), "missing field `depth`");
+  assert_holds(
+    &json_refusal::<Pipelined>(&no_depth),
+    "missing field `depth`",
+  );
+  let no_batch = kind_doc(r#","depth":{"interactive":8}"#);
+  assert_holds(&json_refusal::<Keyed>(&no_batch), "missing field `batch`");
+  assert_holds(
+    &json_refusal::<Pipelined>(&no_batch),
+    "missing field `batch`",
   );
 }
 
@@ -267,6 +355,14 @@ fn an_unknown_field_is_refused_by_name() {
     "unknown field `most`",
   );
   assert_holds(
+    &json_refusal::<pipelined::Options<Priority>>(&keyed_with(r#""windows":3"#)),
+    "unknown field `windows`",
+  );
+  assert_holds(
+    &json_refusal::<keyed::Options<Priority>>(&keyed_with(r#""window":3"#)),
+    "unknown field `window`",
+  );
+  assert_holds(
     &json_refusal::<pooled::Options<Priority>>(&pooled_with(r#""batch":{"bulk":4}"#)),
     "unknown lane `bulk`, expected one of `interactive`, `batch`",
   );
@@ -288,6 +384,10 @@ fn a_null_is_refused_by_name() {
   assert_holds(
     &json_refusal::<TeamOptions>(&team_with(r#""label":null"#)),
     "`label` is `null`, which is no value: write one, or leave it out",
+  );
+  assert_holds(
+    &json_refusal::<keyed::Options<Priority>>(&keyed_with(r#""max_streams":null"#)),
+    "`max_streams` is `null`, which is no value: write one, or leave it out",
   );
   assert_holds(
     &json_refusal::<pooled::Options<Priority>>(&pooled_with(r#""pass_limit":{"batch":null}"#)),
@@ -359,6 +459,10 @@ fn unlimited_is_written_and_read_by_name() {
   let read: pooled::Options<Priority> = json(&text);
   assert_eq!(read.pass_limit(Priority::Batch), None);
   assert_eq!(read.max_wait(Priority::Interactive), None);
+
+  let text = serde_json::to_string(&keyed::Options::new(team(), depths(8))).expect("written");
+  assert_holds(&text, r#""max_streams":"unlimited""#);
+  assert_eq!(json::<keyed::Options<Priority>>(&text).max_streams(), None);
 
   let share = Width::Cores(Share::new(cap(2)));
   let text = serde_json::to_string(&TeamOptions::new("decode", share, after(30), after(180)))
@@ -494,6 +598,13 @@ fn a_written_document_reads_so() {
   let text = format!("{{\"team\":{TEAM},{POOLED}}}");
   assert_eq!(serde_json::to_string(&options).expect("written"), text);
   assert_eq!(json::<pooled::Options<Priority>>(&text), options);
+  let text = format!("{{\"team\":{TEAM},{KEYED}}}");
+  let options = keyed::Options::new(team(), depths(8));
+  assert_eq!(serde_json::to_string(&options).expect("written"), text);
+  assert_eq!(json::<keyed::Options<Priority>>(&text), options);
+  let options = pipelined::Options::new(team(), depths(8));
+  assert_eq!(serde_json::to_string(&options).expect("written"), text);
+  assert_eq!(json::<pipelined::Options<Priority>>(&text), options);
 }
 
 /// A document may leave the label out: it reads the empty label, and the rest as written.
@@ -504,5 +615,202 @@ fn a_document_without_a_label_reads_the_empty_label() {
   assert_eq!(
     read,
     TeamOptions::new("", Width::Fixed(cap(2)), after(30), after(180))
+  );
+}
+
+/// The TOML documents of the options' docs read into the values they name.
+#[test]
+fn a_toml_document_reads_as_written() {
+  let every = r#"
+label = "decode"
+width = { fixed = 4 }
+stall_timeout = "30s"
+build_timeout = "3m"
+restart_limit = 5
+backoff = "1s"
+max_backoff = "1m"
+stall_notice = "30s"
+sample_period = "1s"
+quarantine = 1024
+"#;
+  let decode = TeamOptions::new("decode", Width::Fixed(cap(4)), after(30), after(180));
+  assert_eq!(from_toml::<TeamOptions>(every), decode);
+
+  let least = r#"
+width = { cores = { per = 2, at_most = 4 } }
+stall_timeout = "5m"
+build_timeout = "unlimited"
+"#;
+  let share = Width::Cores(Share::new(cap(2)).at_most(cap(4)));
+  assert_eq!(
+    from_toml::<TeamOptions>(least),
+    TeamOptions::new("", share, after(300), Limit::Unlimited)
+  );
+
+  let pooled_text = r#"
+[team]
+label = "decode"
+width = { fixed = 4 }
+stall_timeout = "30s"
+build_timeout = "3m"
+
+[lanes]
+interactive = { capacity = 64 }
+batch = { capacity = 1024 }
+
+[batch]
+batch = 32
+
+[batch_ceiling]
+batch = 64
+
+[pass_limit]
+interactive = "unlimited"
+"#;
+  let lanes = fairlane::Options::<Priority>::from_fn(|lane| match lane {
+    Priority::Interactive => LaneOptions::new(cap(64)),
+    Priority::Batch => LaneOptions::new(cap(1024)),
+  });
+  let expected = pooled::Options::new(decode, lanes)
+    .with_batch(Priority::Batch, cap(32))
+    .with_batch_ceiling(Priority::Batch, cap(64))
+    .with_pass_limit(Priority::Interactive, None);
+  assert_eq!(
+    from_toml::<pooled::Options<Priority>>(pooled_text),
+    expected
+  );
+
+  let pipelined_text = r#"
+max_streams = 256
+window = 4
+
+[team]
+width = { cores = { per = 2, at_most = 4 } }
+stall_timeout = "5m"
+build_timeout = "2m"
+
+[depth]
+interactive = 8
+batch = 64
+
+[pass_limit]
+batch = 8
+"#;
+  let team = TeamOptions::new("", share, after(300), after(120));
+  let depth = PerLane::from_fn(|lane| match lane {
+    Priority::Interactive => cap(8),
+    Priority::Batch => cap(64),
+  });
+  let expected = pipelined::Options::new(team.clone(), depth.clone())
+    .with_max_streams(Some(cap(256)))
+    .with_pass_limit(Priority::Batch, NonZeroU32::new(8))
+    .with_window(Some(cap(4)));
+  assert_eq!(
+    from_toml::<pipelined::Options<Priority>>(pipelined_text),
+    expected
+  );
+  let expected = keyed::Options::new(team, depth)
+    .with_max_streams(Some(cap(256)))
+    .with_pass_limit(Priority::Batch, NonZeroU32::new(8));
+  assert_eq!(
+    from_toml::<keyed::Options<Priority>>(&pipelined_text.replace("window = 4\n", "")),
+    expected
+  );
+}
+
+/// A pooled team's document reads from YAML; its width is written as a map, with no tag, and a
+/// width written as a tag is refused.
+#[test]
+fn a_yaml_document_reads_as_written() {
+  let text = "\
+team:
+  label: decode
+  width:
+    fixed: 4
+  stall_timeout: 30s
+  build_timeout: 3m
+lanes:
+  interactive:
+    capacity: 64
+  batch:
+    capacity: 1024
+batch:
+  batch: 32
+pass_limit:
+  interactive: unlimited
+max_wait:
+  batch: 1h 30m
+";
+  let lanes = fairlane::Options::<Priority>::from_fn(|lane| match lane {
+    Priority::Interactive => LaneOptions::new(cap(64)),
+    Priority::Batch => LaneOptions::new(cap(1024)),
+  });
+  let team = TeamOptions::new("decode", Width::Fixed(cap(4)), after(30), after(180));
+  let expected = pooled::Options::new(team, lanes)
+    .with_batch(Priority::Batch, cap(32))
+    .with_pass_limit(Priority::Interactive, None)
+    .with_max_wait(Priority::Batch, Some(Duration::from_secs(5400)));
+  assert_eq!(from_yaml::<pooled::Options<Priority>>(text), expected);
+
+  let written = serde_saphyr::to_string(&expected).expect("written");
+  assert!(!written.contains('!'), "{written}");
+  assert!(
+    written.lines().any(|line| line.trim() == "width:"),
+    "{written}"
+  );
+  assert!(
+    written.lines().any(|line| line.trim() == "fixed: 4"),
+    "{written}"
+  );
+
+  let tagged = text.replace("width:\n    fixed: 4", "width: !fixed 4");
+  assert_ne!(tagged, text);
+  assert!(
+    serde_saphyr::from_str::<pooled::Options<Priority>>(&tagged).is_err(),
+    "{tagged}"
+  );
+}
+
+/// A field written twice is refused, in each format's own words.
+#[test]
+fn a_field_written_twice_is_refused_by_name() {
+  assert_holds(
+    &json_refusal::<TeamOptions>(
+      r#"{"width":{"fixed":2},"width":{"fixed":3},"stall_timeout":"30s","build_timeout":"3m"}"#,
+    ),
+    "duplicate field `width`",
+  );
+  assert_holds(
+    &toml_refusal::<TeamOptions>(
+      "width = { fixed = 2 }\nwidth = { fixed = 3 }\nstall_timeout = \"30s\"\nbuild_timeout = \"3m\"\n",
+    ),
+    "duplicate key",
+  );
+  assert_holds(
+    &yaml_refusal::<TeamOptions>(
+      "width:\n  fixed: 2\nwidth:\n  fixed: 3\nstall_timeout: 30s\nbuild_timeout: 3m\n",
+    ),
+    "duplicate mapping key",
+  );
+}
+
+/// In TOML, a key written below a table header is that table's: a keyed team's `max_streams`
+/// written below `[depth]` is refused there as an unknown lane, and never read as the team's.
+#[test]
+fn a_toml_key_below_a_table_belongs_to_that_table() {
+  let text = r#"
+[team]
+width = { fixed = 2 }
+stall_timeout = "30s"
+build_timeout = "3m"
+
+[depth]
+interactive = 8
+batch = 8
+max_streams = 256
+"#;
+  assert_holds(
+    &toml_refusal::<keyed::Options<Priority>>(text),
+    "unknown lane `max_streams`",
   );
 }
