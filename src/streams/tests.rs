@@ -2627,6 +2627,8 @@ fn lookup_calls_its_opener_only_to_open_and_drops_none_of_it() {
   let mut open = {
     let (calls, refuse) = (Rc::clone(&calls), Rc::clone(&refuse));
     move |opening: Opening| {
+      // Name the whole value, so the closure captures it and not only its `number` field.
+      let owned = &owned;
       assert_eq!(owned.number, 9);
       calls.set(calls.get() + 1);
       (!refuse.get()).then(|| Probe::new(opening))
