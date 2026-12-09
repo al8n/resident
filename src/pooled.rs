@@ -66,11 +66,12 @@ impl<L: TeamLane> Options<L> {
   ///
   /// # Errors
   ///
-  /// [`ResolveError`], by name: a width past the most members a team can number; the vocabulary
-  /// as `fairlane` refuses it, with no lane, an index that does not round-trip, or more than 254
-  /// lanes; a lane's batch cap above its ceiling; the lanes' express order and capacities as
-  /// `fairlane` refuses them, each in this vocabulary's own indices; and a suspects lane, the width
-  /// times the largest batch ceiling, too large for a ring.
+  /// [`ResolveError`], by name: a width past the most members a team can number; a sample period
+  /// of zero, or longer than a team's clock counts; the vocabulary as `fairlane` refuses it, with
+  /// no lane, an index that does not round-trip, or more than 254 lanes; a lane's batch cap above
+  /// its ceiling; the lanes' express order and capacities as `fairlane` refuses them, each in this
+  /// vocabulary's own indices; and a suspects lane, the width times the largest batch ceiling, too
+  /// large for a ring.
   ///
   /// # Panics
   ///
@@ -78,6 +79,7 @@ impl<L: TeamLane> Options<L> {
   /// breaks the trait's contract: the vocabulary is probed through [`PerLane::from_fn`].
   pub fn resolve(&self, machine: &Machine) -> Result<Resolved<L>, ResolveError> {
     let width = self.team.width().resolve(machine)?;
+    self.team.check_sample_period()?;
     // The vocabulary, as `fairlane` refuses it, before any table below is read at a lane's index:
     // the team's two bands would hide a vocabulary of no lane. Every lane is express here, so that
     // the express order is judged once, by the team's channel, with the caller's own words for it.

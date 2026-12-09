@@ -4,7 +4,7 @@ use fairlane::LaneOptions;
 use serde_core::de::DeserializeOwned;
 
 use super::*;
-use crate::{Override, Priority, keyed, pipelined, pooled};
+use crate::{Machine, Override, Priority, ResolveError, keyed, pipelined, pooled};
 
 const fn cap(n: usize) -> NonZeroUsize {
   match NonZeroUsize::new(n) {
@@ -812,5 +812,24 @@ max_streams = 256
   assert_holds(
     &toml_refusal::<keyed::Options<Priority>>(text),
     "unknown lane `max_streams`",
+  );
+}
+
+/// A document is read as written, and `resolve` refuses what no team can be made from, as it does
+/// for options built in code: a sample period of zero reads, and is refused there.
+#[test]
+fn a_document_reads_what_resolve_refuses() {
+  let read: TeamOptions = json(&team_with(r#""sample_period":"0s""#));
+  assert_eq!(read.sample_period(), Duration::ZERO);
+  let machine = Machine::with_cores(cap(8));
+  assert_eq!(
+    pooled::Options::new(read.clone(), each_lane(64))
+      .resolve(&machine)
+      .err(),
+    Some(ResolveError::SamplePeriodZero)
+  );
+  assert_eq!(
+    keyed::Options::new(read, depths(8)).resolve(&machine).err(),
+    Some(ResolveError::SamplePeriodZero)
   );
 }

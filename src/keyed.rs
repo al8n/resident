@@ -55,10 +55,11 @@ impl<L: TeamLane> Options<L> {
   ///
   /// # Errors
   ///
-  /// [`ResolveError`], by name: a width past the most members a team can number; the vocabulary
-  /// as `fairlane` refuses it, with no lane, an index that does not round-trip, an express lane
-  /// behind one that is not, or more than 256 lanes; and a depth that no ring can hold, under the
-  /// index of the lane whose depth it is.
+  /// [`ResolveError`], by name: a width past the most members a team can number; a sample period
+  /// of zero, or longer than a team's clock counts; the vocabulary as `fairlane` refuses it, with
+  /// no lane, an index that does not round-trip, an express lane behind one that is not, or more
+  /// than 256 lanes; and a depth that no ring can hold, under the index of the lane whose depth it
+  /// is.
   ///
   /// # Panics
   ///
@@ -66,6 +67,7 @@ impl<L: TeamLane> Options<L> {
   /// breaks the trait's contract: the vocabulary is probed through [`PerLane::from_fn`].
   pub fn resolve(&self, machine: &Machine) -> Result<Resolved<L>, ResolveError> {
     let width = self.team.width().resolve(machine)?;
+    self.team.check_sample_period()?;
     // A stream's queue has one lane, and never reads the vocabulary: a channel of its lanes does.
     let vocabulary = fairlane::Options::<L>::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN));
     fairlane::channel::<(), L>(vocabulary).map_err(ResolveError::Lanes)?;

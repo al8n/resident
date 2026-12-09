@@ -532,8 +532,10 @@ impl TeamOptions {
 
   /// The same options, with `period` between two samples of every heartbeat.
   ///
-  /// A period of zero is not refused: the supervisor then samples as often as its timer fires,
-  /// which no deployment wants.
+  /// It is not checked here. Each kind's `resolve` refuses a period of zero, with which the
+  /// supervisor would sample with no rest, as [`ResolveError::SamplePeriodZero`]; and one of more
+  /// nanoseconds than a `u64` counts, about 584 years, with which the team would never sample, as
+  /// [`ResolveError::SamplePeriodTooLong`].
   #[must_use]
   pub fn with_sample_period(mut self, period: Duration) -> Self {
     self.sample_period = period;
@@ -553,6 +555,18 @@ impl TeamOptions {
   pub fn with_stack_size(mut self, stack_size: Option<NonZeroUsize>) -> Self {
     self.stack_size = stack_size;
     self
+  }
+
+  /// Refuses a sample period that no team's clock can keep: zero, with which the supervisor would
+  /// sample with no rest, and more nanoseconds than the clock counts in a `u64`.
+  pub(crate) fn check_sample_period(&self) -> Result<(), ResolveError> {
+    if self.sample_period.is_zero() {
+      return Err(ResolveError::SamplePeriodZero);
+    }
+    if u64::try_from(self.sample_period.as_nanos()).is_err() {
+      return Err(ResolveError::SamplePeriodTooLong);
+    }
+    Ok(())
   }
 }
 
@@ -574,6 +588,11 @@ pub enum ResolveError {
   /// The width is more members than a team can number: each member's index is a `u32`, so a team
   /// has at most 2^32 members, on every machine.
   WidthTooLarge,
+  /// The sample period is zero: the supervisor would sample with no rest.
+  SamplePeriodZero,
+  /// The sample period is longer than a team's clock counts: it counts nanoseconds in a `u64`,
+  /// about 584 years.
+  SamplePeriodTooLong,
 }
 
 impl fmt::Display for ResolveError {
@@ -591,6 +610,13 @@ impl fmt::Display for ResolveError {
       Self::WidthTooLarge => {
         f.write_str("the width is more members than a team can number: at most 4294967296")
       }
+      Self::SamplePeriodZero => {
+        f.write_str("the sample period is zero: the supervisor would sample with no rest")
+      }
+      Self::SamplePeriodTooLong => f.write_str(
+        "the sample period is longer than a team's clock counts: at most 18446744073709551615 ns, \
+         about 584 years",
+      ),
     }
   }
 }
