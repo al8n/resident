@@ -16,6 +16,8 @@ use crate::{
   ledger::Stage,
 };
 
+use record::{Departed, Record};
+
 /// What a `Defect` says where the flusher ended with no stated end.
 pub(crate) const FLUSHER_ENDED: &str = "the flusher's guard was dropped, and no end was stated";
 
@@ -202,37 +204,6 @@ impl Numbers {
   }
 }
 
-/// What the supervisor keeps of one member.
-#[derive(Debug, Clone)]
-struct Record {
-  index: MemberIndex,
-  state: MemberState,
-  generation: Generation,
-  /// Whether the supervisor has done with this generation: it has taken its end.
-  done: bool,
-  losses: ConsecutiveLosses,
-  /// When this generation's build began.
-  spawned: Moment,
-  /// At the launch: when this generation reported that its state stands.
-  built: Option<Moment>,
-  /// The build timeout this generation's build was spawned with; `Duration::MAX` where it had
-  /// none. A fence at it waits as long again for a task that never yields.
-  build_limit: Duration,
-  /// What the last sample of this generation read in its claims; 0 where none was read.
-  in_hand: usize,
-  /// What the samples of the generation it is at have read.
-  watch: Watching,
-  /// What a fence that won decided, until this generation's end.
-  judged: Option<Judged>,
-}
-
-impl Record {
-  /// The member, at its generation.
-  const fn member(&self) -> Member {
-    Member::new(self.index, self.generation)
-  }
-}
-
 /// What the supervisor keeps of the flusher.
 #[derive(Debug, Clone, Default)]
 struct Flusher {
@@ -266,19 +237,7 @@ impl Supervisor {
       sample_period: team.sample_period(),
     };
     let records = (0..width.get())
-      .map(|index| Record {
-        index: MemberIndex::new(index as u32),
-        state: MemberState::Building,
-        generation: Generation::new(0),
-        done: false,
-        losses: ConsecutiveLosses::new(),
-        spawned: now,
-        built: None,
-        build_limit: Duration::MAX,
-        in_hand: 0,
-        watch: Watching::default(),
-        judged: None,
-      })
+      .map(|index| Record::new(MemberIndex::new(index as u32), now))
       .collect();
     let mut supervisor = Self {
       label: team.label().clone(),
@@ -344,7 +303,7 @@ impl Supervisor {
 
   /// `member`'s state.
   pub(crate) fn state(&self, member: MemberIndex) -> MemberState {
-    self.members[member.get() as usize].state
+    self.members[member.get() as usize].state()
   }
 
   /// `member`'s generation: the last one spawned.
@@ -364,14 +323,15 @@ impl Supervisor {
     if let Some((member, end)) = ending(&fact)
       && let Some(at) = self.current(member)
       && matches!(
-        self.members[at].state,
+        self.members[at].state(),
         MemberState::Cancelling | MemberState::OutOfService
       )
     {
       // `Late` is a thread's own return from out of service. A task's, or one from another state,
       // is dropped.
       if end == End::Late
-        && (self.kind != MemberKind::Thread || self.members[at].state != MemberState::OutOfService)
+        && (self.kind != MemberKind::Thread
+          || self.members[at].state() != MemberState::OutOfService)
       {
         return;
       }
@@ -418,20 +378,20 @@ impl Supervisor {
           return;
         };
         if !matches!(
-          self.members[at].state,
+          self.members[at].state(),
           MemberState::Serving | MemberState::Leaving
         ) {
           return;
         }
         let loss = Loss::new(self.label.clone(), member, kind, left, reason);
-        self.reclaim(at, Some(displaced(&loss)), actions);
-        self.lose(now, at, loss, Some(turn.stage()), explains, actions);
+        let departed = self.reclaim(at, Some(displaced(&loss)), actions);
+        self.lose(now, departed, loss, Some(turn.stage()), explains, actions);
       }
       Fact::Crashed(member) => self.crashed(now, member, actions),
       Fact::Recovered { member, stage } => {
         // That stage's count is 0, and is from this generation.
         if let Some(at) = self.current(member)
-          && self.members[at].state == MemberState::Serving
+          && self.members[at].state() == MemberState::Serving
         {
           self.members[at].losses.clear(stage, member.generation());
         }
@@ -467,7 +427,7 @@ impl Supervisor {
       }
       Phase::Running => {
         self.disarm(Timer::BuildTimeout(member), actions);
-        self.members[at].state = MemberState::Serving;
+        self.members[at].stay(MemberState::Serving);
         actions.push(Action::Enlist(member));
         let took = now.saturating_since(self.members[at].spawned);
         actions.push(Action::Tell(Event::Built(Built::new(member, took))));
@@ -494,17 +454,24 @@ impl Supervisor {
       }
       return;
     }
-    self.reclaim(at, None, actions);
+    let departed = self.reclaim(at, None, actions);
     self.disarm(Timer::BuildTimeout(member), actions);
     match unbuilt {
       Ok(Unbuilt::Later(reason)) => {
         let loss = Loss::new(self.label.clone(), member, LossKind::Unbuilt, 0, reason);
-        self.lose(now, at, loss, None, None, actions);
+        self.lose(now, departed, loss, None, None, actions);
       }
-      Ok(Unbuilt::Never(reason)) => self.retire(at, RetirementCause::Never(reason), actions),
+      Ok(Unbuilt::Never(reason)) => {
+        self.retire(at, Some(departed), RetirementCause::Never(reason), actions);
+      }
       Err(message) => {
         self.builds = false;
-        self.retire(at, RetirementCause::Panicked(message), actions);
+        self.retire(
+          at,
+          Some(departed),
+          RetirementCause::Panicked(message),
+          actions,
+        );
         self.poison(actions);
       }
     }
@@ -531,10 +498,10 @@ impl Supervisor {
       }
       return;
     }
-    self.reclaim(at, None, actions);
+    let departed = self.reclaim(at, None, actions);
     self.disarm(Timer::BuildTimeout(member), actions);
     let loss = Loss::new(self.label.clone(), member, LossKind::Unspawned, 0, reason);
-    self.lose(now, at, loss, None, None, actions);
+    self.lose(now, departed, loss, None, None, actions);
   }
 
   /// A member is gone, and stated no end, or a report of it at the launch.
@@ -542,11 +509,11 @@ impl Supervisor {
     let Some(at) = self.current(member) else {
       return;
     };
-    let state = self.members[at].state;
+    let state = self.members[at].state();
     match state {
       MemberState::Building if self.phase == Phase::Launching => self.report_failed(at, actions),
       MemberState::Building => {
-        self.reclaim(at, None, actions);
+        let departed = self.reclaim(at, None, actions);
         self.disarm(Timer::BuildTimeout(member), actions);
         let loss = Loss::new(
           self.label.clone(),
@@ -555,7 +522,7 @@ impl Supervisor {
           0,
           Utf8Bytes::new(),
         );
-        self.lose(now, at, loss, None, None, actions);
+        self.lose(now, departed, loss, None, None, actions);
       }
       MemberState::Serving | MemberState::Leaving => {
         let in_hand = self.members[at].in_hand;
@@ -566,8 +533,8 @@ impl Supervisor {
           in_hand,
           Utf8Bytes::new(),
         );
-        self.reclaim(at, Some(displaced(&loss)), actions);
-        self.lose(now, at, loss, None, None, actions);
+        let departed = self.reclaim(at, Some(displaced(&loss)), actions);
+        self.lose(now, departed, loss, None, None, actions);
       }
       MemberState::Backoff
       | MemberState::Cancelling
@@ -578,17 +545,18 @@ impl Supervisor {
     }
   }
 
-  /// A loss of the generation at `at`, told and counted, and the member judged by it. Its reclaim
-  /// was answered first.
+  /// A loss of the generation whose reclaim was answered first, `departed`, told and counted, and
+  /// the member judged by it.
   fn lose(
     &mut self,
     now: Moment,
-    at: usize,
+    departed: Departed,
     loss: Loss,
     stage: Option<Stage>,
     explains: Option<Member>,
     actions: &mut Vec<Action>,
   ) {
+    let at = departed.at();
     let generation = self.members[at].generation;
     let forgiven = self.members[at].losses.is_forgiven(generation);
     let counted = self.phase == Phase::Running && explains.is_none() && !forgiven;
@@ -601,7 +569,7 @@ impl Supervisor {
     let count = self.members[at].losses.total();
     actions.push(Action::Tell(Event::Lost(LossReport::new(loss, count, now))));
     let limit = counted.then_some(self.numbers.restart_limit);
-    self.after_loss(now, at, limit, actions);
+    self.after_loss(now, at, Some(departed), limit, actions);
   }
 
   /// A suspect blamed alone explains the loss of `lost`. Outside `Running` it moves no count, as no
@@ -618,7 +586,7 @@ impl Supervisor {
     let Some(record) = self.members.get_mut(lost.index().get() as usize) else {
       return;
     };
-    if record.state == MemberState::Retired {
+    if record.state() == MemberState::Retired {
       return;
     }
     let generation = lost.generation();
@@ -641,31 +609,39 @@ impl Supervisor {
   /// `rebuild` keeps the same check, as a guard.
   fn poison(&mut self, actions: &mut Vec<Action>) {
     let waiting: Vec<usize> = (0..self.members.len())
-      .filter(|&at| self.members[at].state == MemberState::Backoff)
+      .filter(|&at| self.members[at].state() == MemberState::Backoff)
       .collect();
     for at in waiting {
       self.disarm(Timer::Rebuild(self.members[at].index), actions);
-      self.retire(at, RetirementCause::Poisoned, actions);
+      self.retire(at, None, RetirementCause::Poisoned, actions);
     }
   }
 
-  /// After a loss, the member leaves, retires, or waits for its rebuild. `limit` is the restart
-  /// limit in force where the loss was counted, and `None` where it is not counted: the member
-  /// retires where its consecutive losses, as they then stand, reach that limit, and a limit
-  /// changed since the count moves nothing. Outside `Running`, in a stop or in a team that is dead,
-  /// it leaves, and nothing is armed.
-  fn after_loss(&mut self, now: Moment, at: usize, limit: Option<u32>, actions: &mut Vec<Action>) {
+  /// After a loss, the member leaves, retires, or waits for its rebuild. `departed` is the proof of
+  /// the reclaim that the loss came with; a fenced generation's end comes with none, since its
+  /// fence answered it. `limit` is the restart limit in force where the loss was counted, and
+  /// `None` where it is not counted: the member retires where its consecutive losses, as they then
+  /// stand, reach that limit, and a limit changed since the count moves nothing. Outside
+  /// `Running`, in a stop or in a team that is dead, it leaves, and nothing is armed.
+  fn after_loss(
+    &mut self,
+    now: Moment,
+    at: usize,
+    departed: Option<Departed>,
+    limit: Option<u32>,
+    actions: &mut Vec<Action>,
+  ) {
     if self.phase != Phase::Running {
-      self.members[at].state = MemberState::Exited;
+      self.land_or_stay(at, departed, MemberState::Exited);
       return;
     }
     let total = self.members[at].losses.total();
     if !self.builds {
-      self.retire(at, RetirementCause::Poisoned, actions);
+      self.retire(at, departed, RetirementCause::Poisoned, actions);
     } else if limit.is_some_and(|limit| total >= limit) {
-      self.retire(at, RetirementCause::RestartLimit, actions);
+      self.retire(at, departed, RetirementCause::RestartLimit, actions);
     } else {
-      self.members[at].state = MemberState::Backoff;
+      self.land_or_stay(at, departed, MemberState::Backoff);
       let wait = delay(total, self.numbers.backoff, self.numbers.max_backoff);
       let index = self.members[at].index;
       // A rebuild whose moment the clock cannot read is not armed: on this clock the backoff does
@@ -677,8 +653,15 @@ impl Supervisor {
   }
 
   /// The member at `at` will not be built again: `Tell(Retired)`, then the team is judged.
-  fn retire(&mut self, at: usize, cause: RetirementCause, actions: &mut Vec<Action>) {
-    self.members[at].state = MemberState::Retired;
+  /// `departed` is the proof of the reclaim that its retirement came with, where it came with one.
+  fn retire(
+    &mut self,
+    at: usize,
+    departed: Option<Departed>,
+    cause: RetirementCause,
+    actions: &mut Vec<Action>,
+  ) {
+    self.land_or_stay(at, departed, MemberState::Retired);
     let member = self.members[at].member();
     let retirement = Retirement::new(member, cause);
     actions.push(Action::Tell(Event::Retired(retirement.clone())));
@@ -692,7 +675,7 @@ impl Supervisor {
     }
     let serves = |record: &Record| {
       matches!(
-        record.state,
+        record.state(),
         MemberState::Serving
           | MemberState::Building
           | MemberState::Backoff
@@ -763,28 +746,21 @@ impl Supervisor {
       || self
         .members
         .get(at)
-        .is_none_or(|record| record.state != MemberState::Backoff)
+        .is_none_or(|record| record.state() != MemberState::Backoff)
     {
       return;
     }
     if !self.builds {
-      self.retire(at, RetirementCause::Poisoned, actions);
+      self.retire(at, None, RetirementCause::Poisoned, actions);
       return;
     }
     // A generation is never named twice: a member whose generations are spent is not built again.
     let Some(next) = self.members[at].generation.get().checked_add(1) else {
-      self.retire(at, RetirementCause::RestartLimit, actions);
+      self.retire(at, None, RetirementCause::RestartLimit, actions);
       return;
     };
-    let record = &mut self.members[at];
-    record.generation = Generation::new(next);
-    record.done = false;
-    record.state = MemberState::Building;
-    record.spawned = now;
-    record.built = None;
-    record.in_hand = 0;
-    record.judged = None;
-    let member = record.member();
+    self.members[at].rebuild(Generation::new(next), now);
+    let member = self.members[at].member();
     actions.push(Action::Spawn(member));
     self.arm_build_timeout(now, member, actions);
   }
@@ -796,7 +772,7 @@ impl Supervisor {
     for at in 0..self.members.len() {
       // The check for a task that never yields reads the clock, and no word of the member's: it is
       // looked at whether or not this sample names the member.
-      if self.members[at].state == MemberState::Cancelling {
+      if self.members[at].state() == MemberState::Cancelling {
         self.never_yields(now, at, actions);
         continue;
       }
@@ -807,7 +783,7 @@ impl Supervisor {
       if self.current(sample.member) != Some(at) {
         continue;
       }
-      match self.members[at].state {
+      match self.members[at].state() {
         MemberState::Serving | MemberState::Leaving => self.watch(now, at, sample, actions),
         MemberState::Building
         | MemberState::Backoff
@@ -1048,7 +1024,7 @@ impl Supervisor {
     }
     let stall = judged.stall.clone();
     let member = self.members[at].member();
-    self.members[at].state = MemberState::OutOfService;
+    self.members[at].stay(MemberState::OutOfService);
     actions.push(Action::Tell(Event::OutOfService(stall.clone())));
     self.died(member, DeathCause::OutOfService(stall), actions);
   }
@@ -1071,7 +1047,7 @@ impl Supervisor {
     let Some(at) = self.current(member) else {
       return;
     };
-    match self.members[at].state {
+    match self.members[at].state() {
       MemberState::Building if proof.build => self.build_fenced(now, at, &proof, actions),
       MemberState::Serving | MemberState::Leaving if !proof.build => {
         self.stall_fenced(now, at, &proof, actions);
@@ -1095,7 +1071,7 @@ impl Supervisor {
     let member = proof.member;
     let stall = proof.stall();
     let launching = self.phase == Phase::Launching;
-    self.reclaim(at, None, actions);
+    let departed = self.reclaim(at, None, actions);
     // Its end is still to come: `fenced_end` takes it.
     self.members[at].done = false;
     if self.kind == MemberKind::Task {
@@ -1127,9 +1103,9 @@ impl Supervisor {
       build: proof.build,
     });
     match self.kind {
-      MemberKind::Task => self.members[at].state = MemberState::Cancelling,
+      MemberKind::Task => self.members[at].land(departed, MemberState::Cancelling),
       MemberKind::Thread => {
-        self.members[at].state = MemberState::OutOfService;
+        self.members[at].land(departed, MemberState::OutOfService);
         if !launching {
           actions.push(Action::Tell(Event::OutOfService(stall.clone())));
           self.died(member, DeathCause::OutOfService(stall), actions);
@@ -1161,7 +1137,7 @@ impl Supervisor {
       displaced(&loss)
     };
     let stall = proof.stall();
-    self.reclaim(at, Some(outcome), actions);
+    let departed = self.reclaim(at, Some(outcome), actions);
     // Its end is still to come: `fenced_end` takes it.
     self.members[at].done = false;
     match self.kind {
@@ -1170,7 +1146,7 @@ impl Supervisor {
         let counted = self.count_fenced(at, stage);
         let count = self.members[at].losses.total();
         actions.push(Action::Tell(Event::Lost(LossReport::new(loss, count, now))));
-        self.members[at].state = MemberState::Cancelling;
+        self.members[at].land(departed, MemberState::Cancelling);
         self.members[at].judged = Some(Judged {
           stage,
           untold: None,
@@ -1183,7 +1159,7 @@ impl Supervisor {
       }
       MemberKind::Thread => {
         actions.push(Action::Tell(Event::OutOfService(stall.clone())));
-        self.members[at].state = MemberState::OutOfService;
+        self.members[at].land(departed, MemberState::OutOfService);
         self.members[at].judged = Some(Judged {
           stage,
           untold: Some(loss),
@@ -1279,14 +1255,14 @@ impl Supervisor {
     };
     let build = build && self.phase != Phase::Launching;
     match end {
-      End::Never if build => self.retire(at, RetirementCause::Never(reason), actions),
+      End::Never if build => self.retire(at, None, RetirementCause::Never(reason), actions),
       End::Panicked if build => {
         self.builds = false;
-        self.retire(at, RetirementCause::Panicked(reason), actions);
+        self.retire(at, None, RetirementCause::Panicked(reason), actions);
         self.poison(actions);
       }
       End::Late | End::Never | End::Panicked | End::Other => {
-        self.after_loss(now, at, limit, actions);
+        self.after_loss(now, at, None, limit, actions);
       }
     }
   }
@@ -1301,7 +1277,7 @@ impl Supervisor {
       Phase::Aborting => Stopping::Aborting,
       Phase::Launching | Phase::Running | Phase::Dead | Phase::Stopped => return,
     };
-    let outcome = match self.members[at].state {
+    let outcome = match self.members[at].state() {
       MemberState::Serving | MemberState::Leaving => Some(Unanswered::Stopped(stopping)),
       MemberState::Building => None,
       MemberState::Backoff
@@ -1311,8 +1287,8 @@ impl Supervisor {
       | MemberState::Exited
       | MemberState::Detached => return,
     };
-    self.reclaim(at, outcome, actions);
-    self.members[at].state = MemberState::Exited;
+    let departed = self.reclaim(at, outcome, actions);
+    self.members[at].land(departed, MemberState::Exited);
   }
 
   /// The stop's flag, as one sample read it.
@@ -1382,10 +1358,10 @@ impl Supervisor {
   fn leave(&mut self, aborting: bool, actions: &mut Vec<Action>) {
     for at in 0..self.members.len() {
       let member = self.members[at].member();
-      let state = self.members[at].state;
+      let state = self.members[at].state();
       match state {
         MemberState::Serving | MemberState::Leaving => {
-          self.members[at].state = MemberState::Leaving;
+          self.members[at].stay(MemberState::Leaving);
           if aborting {
             actions.push(Action::Signal(member));
           }
@@ -1396,7 +1372,7 @@ impl Supervisor {
         }
         MemberState::Backoff => {
           self.disarm(Timer::Rebuild(member.index()), actions);
-          self.members[at].state = MemberState::Exited;
+          self.members[at].stay(MemberState::Exited);
         }
         MemberState::Cancelling | MemberState::OutOfService => {
           if aborting {
@@ -1433,7 +1409,7 @@ impl Supervisor {
   /// behind.
   fn grace_over(&mut self, actions: &mut Vec<Action>) {
     for at in 0..self.members.len() {
-      let outcome = match self.members[at].state {
+      let outcome = match self.members[at].state() {
         MemberState::Serving | MemberState::Leaving => {
           Some(Unanswered::Stopped(Stopping::Aborting))
         }
@@ -1445,25 +1421,26 @@ impl Supervisor {
         | MemberState::Exited
         | MemberState::Detached => continue,
       };
-      self.reclaim(at, outcome, actions);
-      self.cancel_or_detach(at, actions);
+      let departed = self.reclaim(at, outcome, actions);
+      self.cancel_or_detach(departed, actions);
     }
     self.finish(actions);
   }
 
-  /// A member whose stop is over while it still runs: a task is cancelled, and a thread is left
-  /// behind, and counted.
-  fn cancel_or_detach(&mut self, at: usize, actions: &mut Vec<Action>) {
+  /// A member whose stop is over while it still runs, and whose reclaim was answered: a task is
+  /// cancelled, and a thread is left behind, and counted.
+  fn cancel_or_detach(&mut self, departed: Departed, actions: &mut Vec<Action>) {
+    let at = departed.at();
     let member = self.members[at].member();
     match self.kind {
       MemberKind::Task => {
         actions.push(Action::Cancel(member));
-        self.members[at].state = MemberState::Exited;
+        self.members[at].land(departed, MemberState::Exited);
       }
       MemberKind::Thread => {
         actions.push(Action::Tell(Event::Detached(member)));
         self.detached = self.detached.saturating_add(1);
-        self.members[at].state = MemberState::Detached;
+        self.members[at].land(departed, MemberState::Detached);
       }
     }
   }
@@ -1478,11 +1455,11 @@ impl Supervisor {
     let leaving = self
       .members
       .iter()
-      .any(|record| record.state == MemberState::Leaving);
+      .any(|record| record.state() == MemberState::Leaving);
     let building = self
       .members
       .iter()
-      .any(|record| record.state == MemberState::Building);
+      .any(|record| record.state() == MemberState::Building);
     match self.phase {
       Phase::Graceful if !self.last_flush && !leaving => {
         self.last_flush = true;
@@ -1594,9 +1571,9 @@ impl Supervisor {
   /// Nothing is told, and nothing is counted: the launch is refused instead.
   fn report_failed(&mut self, at: usize, actions: &mut Vec<Action>) {
     let member = self.members[at].member();
-    self.reclaim(at, None, actions);
+    let departed = self.reclaim(at, None, actions);
     self.disarm(Timer::BuildTimeout(member), actions);
-    self.members[at].state = MemberState::Exited;
+    self.members[at].land(departed, MemberState::Exited);
     self.members[at].built = None;
     self.launched(actions);
   }
@@ -1604,7 +1581,7 @@ impl Supervisor {
   /// Once every member has reported, the launch stands, or is refused.
   fn launched(&mut self, actions: &mut Vec<Action>) {
     let reported =
-      |record: &Record| record.built.is_some() || record.state != MemberState::Building;
+      |record: &Record| record.built.is_some() || record.state() != MemberState::Building;
     if !self.members.iter().all(reported) {
       return;
     }
@@ -1625,7 +1602,7 @@ impl Supervisor {
     );
     self.spawn_flusher(actions);
     for record in &mut self.members {
-      record.state = MemberState::Serving;
+      record.stay(MemberState::Serving);
       let took = record.built.map_or(Duration::ZERO, |built| {
         built.saturating_since(record.spawned)
       });
@@ -1649,9 +1626,9 @@ impl Supervisor {
       .filter(|&at| self.members[at].built.is_some())
       .collect();
     for at in built {
-      self.reclaim(at, None, actions);
+      let departed = self.reclaim(at, None, actions);
       actions.push(Action::Signal(self.members[at].member()));
-      self.members[at].state = MemberState::Exited;
+      self.members[at].land(departed, MemberState::Exited);
     }
     for at in 0..self.members.len() {
       self.fenced_at_the_launch(at, actions);
@@ -1668,15 +1645,15 @@ impl Supervisor {
   fn launch_stopped(&mut self, actions: &mut Vec<Action>) {
     for at in 0..self.members.len() {
       let member = self.members[at].member();
-      match self.members[at].state {
+      match self.members[at].state() {
         MemberState::Building => {
           let unreported = self.members[at].built.is_none();
-          self.reclaim(at, None, actions);
+          let departed = self.reclaim(at, None, actions);
           actions.push(Action::Signal(member));
           if unreported {
-            self.cancel_or_detach(at, actions);
+            self.cancel_or_detach(departed, actions);
           } else {
-            self.members[at].state = MemberState::Exited;
+            self.members[at].land(departed, MemberState::Exited);
           }
         }
         MemberState::Cancelling | MemberState::OutOfService => {
@@ -1697,13 +1674,13 @@ impl Supervisor {
   /// The member at `at`, fenced in its build at the launch. A thread is left behind, and told
   /// `Detached`, which nothing told it before; a task was cancelled at its fence, and is `Exited`.
   fn fenced_at_the_launch(&mut self, at: usize, actions: &mut Vec<Action>) {
-    match self.members[at].state {
+    match self.members[at].state() {
       MemberState::OutOfService => {
         actions.push(Action::Tell(Event::Detached(self.members[at].member())));
         self.detached = self.detached.saturating_add(1);
-        self.members[at].state = MemberState::Detached;
+        self.members[at].stay(MemberState::Detached);
       }
-      MemberState::Cancelling => self.members[at].state = MemberState::Exited,
+      MemberState::Cancelling => self.members[at].stay(MemberState::Exited),
       MemberState::Building
       | MemberState::Serving
       | MemberState::Backoff
@@ -1719,11 +1696,11 @@ impl Supervisor {
   /// armed is disarmed, and nothing is answered after it.
   fn finish(&mut self, actions: &mut Vec<Action>) {
     let building: Vec<usize> = (0..self.members.len())
-      .filter(|&at| self.members[at].state == MemberState::Building)
+      .filter(|&at| self.members[at].state() == MemberState::Building)
       .collect();
     for at in building {
-      self.reclaim(at, None, actions);
-      self.cancel_or_detach(at, actions);
+      let departed = self.reclaim(at, None, actions);
+      self.cancel_or_detach(departed, actions);
     }
     let mut armed: Vec<Timer> = self.armed.drain(..).map(|(timer, _)| timer).collect();
     armed.sort_by_key(|timer| timer.order());
@@ -1753,19 +1730,24 @@ impl Supervisor {
   }
 
   /// Closes every cell of the generation at `at`, which leaves `Building`, `Serving` or
-  /// `Leaving`: the reclaim every departure has. The supervisor has done with that generation.
+  /// `Leaving`: the reclaim every departure has. The supervisor has done with that generation, and
+  /// the proof it answers is what the state it leaves for is written with.
   fn reclaim(
     &mut self,
     at: usize,
     outcome: Option<Unanswered<Infallible>>,
     actions: &mut Vec<Action>,
-  ) {
-    let record = &mut self.members[at];
-    record.done = true;
-    actions.push(Action::Reclaim {
-      member: record.member(),
-      outcome,
-    });
+  ) -> Departed {
+    self.members[at].depart(outcome, actions)
+  }
+
+  /// Writes `state` for the member at `at`: with the proof of its reclaim where one is handed in,
+  /// and as a state of the kind it has otherwise.
+  fn land_or_stay(&mut self, at: usize, departed: Option<Departed>, state: MemberState) {
+    match departed {
+      Some(departed) => self.members[at].land(departed, state),
+      None => self.members[at].stay(state),
+    }
   }
 
   /// Arms the build's limit for `member`, where the build timeout is a time and the clock can read
@@ -1822,7 +1804,7 @@ impl Supervisor {
   fn building(&self, member: Member) -> Option<usize> {
     self
       .current(member)
-      .filter(|&at| self.members[at].state == MemberState::Building)
+      .filter(|&at| self.members[at].state() == MemberState::Building)
   }
 }
 
@@ -2170,6 +2152,8 @@ pub(crate) fn delay(consecutive_losses: u32, backoff: Duration, max_backoff: Dur
   }
   wait.min(max_backoff)
 }
+
+mod record;
 
 #[cfg(test)]
 mod tests;
