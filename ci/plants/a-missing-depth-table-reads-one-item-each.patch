@@ -1,0 +1,13 @@
+diff --git a/src/keyed/serde_impls.rs b/src/keyed/serde_impls.rs
+index 0ced961..145398b 100644
+--- a/src/keyed/serde_impls.rs
++++ b/src/keyed/serde_impls.rs
+@@ -144,7 +144,7 @@ impl<'de, L: TeamLane> Visitor<'de> for KeyedReader<L> {
+       }
+     }
+     let team = team.ok_or_else(|| de::Error::missing_field("team"))?;
+-    let depth = depth.ok_or_else(|| de::Error::missing_field("depth"))?;
++    let depth = depth.unwrap_or_else(|| PerLane::from_fn(|_| NonZeroUsize::MIN));
+     let mut options = Options::new(team, depth);
+     if let Some(max_streams) = max_streams {
+       options = options.with_max_streams(max_streams.0);

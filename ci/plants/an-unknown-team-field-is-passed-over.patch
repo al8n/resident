@@ -1,0 +1,31 @@
+diff --git a/src/options/serde_impls.rs b/src/options/serde_impls.rs
+index 13807d7..d270a27 100644
+--- a/src/options/serde_impls.rs
++++ b/src/options/serde_impls.rs
+@@ -708,6 +708,9 @@ impl<'de> Visitor<'de> for TeamVisitor {
+         TeamField::SamplePeriod => read_optional(&mut map, &mut sample_period, "sample_period")?,
+         TeamField::Quarantine => read_optional(&mut map, &mut quarantine, "quarantine")?,
+         TeamField::StackSize => read_optional(&mut map, &mut stack_size, "stack_size")?,
++        TeamField::Unknown => {
++          map.next_value::<de::IgnoredAny>()?;
++        }
+       }
+     }
+     let width = width.ok_or_else(|| de::Error::missing_field("width"))?;
+@@ -753,6 +756,7 @@ enum TeamField {
+   SamplePeriod,
+   Quarantine,
+   StackSize,
++  Unknown,
+ }
+ 
+ impl<'de> Deserialize<'de> for TeamField {
+@@ -783,7 +787,7 @@ impl Visitor<'_> for TeamFieldVisitor {
+       "sample_period" => Ok(TeamField::SamplePeriod),
+       "quarantine" => Ok(TeamField::Quarantine),
+       "stack_size" => Ok(TeamField::StackSize),
+-      _ => Err(E::unknown_field(name, TEAM_FIELDS)),
++      _ => Ok(TeamField::Unknown),
+     }
+   }
+ }

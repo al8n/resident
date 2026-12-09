@@ -1,11 +1,11 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index dd563c1..58f7b96 100644
+index 8f388ab..58aba93 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -78,12 +78,6 @@ impl<L: TeamLane> Options<L> {
-   /// breaks the trait's contract: the vocabulary is probed through [`PerLane::from_fn`].
+@@ -112,12 +112,6 @@ impl<L: TeamLane> Options<L> {
    pub fn resolve(&self, machine: &Machine) -> Result<Resolved<L>, ResolveError> {
      let width = self.team.width().resolve(machine)?;
+     self.team.check_sample_period()?;
 -    // The vocabulary, as `fairlane` refuses it, before any table below is read at a lane's index:
 -    // the team's two bands would hide a vocabulary of no lane. Every lane is express here, so that
 -    // the express order is judged once, by the team's channel, with the caller's own words for it.

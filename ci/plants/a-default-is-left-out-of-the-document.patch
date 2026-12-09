@@ -1,0 +1,15 @@
+diff --git a/src/options/serde_impls.rs b/src/options/serde_impls.rs
+index 13807d7..982002f 100644
+--- a/src/options/serde_impls.rs
++++ b/src/options/serde_impls.rs
+@@ -622,7 +622,9 @@ impl Serialize for TeamOptions {
+     state.serialize_field("width", &self.width)?;
+     state.serialize_field("stall_timeout", &stall_timeout)?;
+     state.serialize_field("build_timeout", &build_timeout)?;
+-    state.serialize_field("restart_limit", &self.restart_limit)?;
++    if self.restart_limit != super::DEFAULT_RESTART_LIMIT {
++      state.serialize_field("restart_limit", &self.restart_limit)?;
++    }
+     state.serialize_field("backoff", &Friendly(self.backoff))?;
+     state.serialize_field("max_backoff", &Friendly(self.max_backoff))?;
+     state.serialize_field("stall_notice", &limit_of(self.stall_notice))?;

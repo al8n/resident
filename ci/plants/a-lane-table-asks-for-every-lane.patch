@@ -1,0 +1,14 @@
+diff --git a/src/options/serde_impls.rs b/src/options/serde_impls.rs
+index 13807d7..ffedbbb 100644
+--- a/src/options/serde_impls.rs
++++ b/src/options/serde_impls.rs
+@@ -260,6 +260,9 @@ impl<'de, V: Deserialize<'de>, L: Lane> Visitor<'de> for TableReader<V, L> {
+         of,
+       })?);
+     }
++    if let Some((lane, _)) = values.iter().find(|(_, value)| value.is_none()) {
++      return Err(de::Error::missing_field(lane.as_str()));
++    }
+     Ok(values)
+   }
+ }

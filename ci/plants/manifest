@@ -150,6 +150,28 @@ k13-collect-reads-whether-the-stream-started-alone.patch streams::tests::k13_an_
 k16-a-release-reads-first-in-line-live.patch streams::tests::k16_a_release_judges_a_waiting_stream_as_it_stood_at_the_door
 k17-a-departure-reads-first-in-line-live.patch streams::tests::k17_a_departure_judges_a_waiting_stream_as_it_stood_at_the_door
 k17-a-departure-lets-a-state-at-rest-go.patch streams::tests::k17_a_departure_leaves_a_state_at_rest_for_anyone_to_drop
+a-missing-width-reads-as-one-member.patch options::serde_impls::tests::a_missing_width_is_refused_by_name
+a-missing-stall-timeout-reads-unlimited.patch options::serde_impls::tests::a_missing_timeout_is_refused_by_name
+a-missing-lanes-table-reads-one-item-each.patch options::serde_impls::tests::a_missing_capacity_or_depth_is_refused_by_name
+a-missing-depth-table-reads-one-item-each.patch options::serde_impls::tests::a_missing_capacity_or_depth_is_refused_by_name
+an-unknown-team-field-is-passed-over.patch options::serde_impls::tests::an_unknown_field_is_refused_by_name
+an-unknown-lane-is-passed-over.patch options::serde_impls::tests::an_unknown_field_is_refused_by_name
+a-null-timeout-reads-unlimited.patch options::serde_impls::tests::a_null_is_refused_by_name
+a-null-timeout-reads-unlimited.patch options::serde_impls::tests::a_null_in_yaml_is_refused_by_name
+a-null-notice-reads-as-no-notice.patch options::serde_impls::tests::a_null_is_refused_by_name
+a-duration-is-written-in-whole-seconds.patch options::serde_impls::tests::the_options_survive_a_round_trip_through_json
+a-duration-is-written-in-whole-seconds.patch options::serde_impls::tests::the_options_survive_a_round_trip_through_toml
+a-duration-is-written-in-whole-seconds.patch options::serde_impls::tests::the_options_survive_a_round_trip_through_yaml
+no-notice-is-left-out-of-the-document.patch options::serde_impls::tests::unlimited_is_written_and_read_by_name
+no-notice-is-left-out-of-the-document.patch options::serde_impls::tests::the_options_survive_a_round_trip_through_toml
+a-higher-tier-is-written-as-the-default.patch options::serde_impls::tests::a_written_options_value_holds_the_team_kinds_default_alone
+a-duration-is-read-with-iso-8601-too.patch options::serde_impls::tests::every_duration_is_read_in_the_friendly_format_alone
+a-lane-table-asks-for-every-lane.patch options::serde_impls::tests::a_lane_table_names_any_of_its_lanes
+a-bare-number-is-a-fixed-width.patch options::serde_impls::tests::a_width_is_a_map_of_one_entry
+a-default-is-left-out-of-the-document.patch options::serde_impls::tests::a_written_document_reads_so
+a-missing-label-is-refused.patch options::serde_impls::tests::a_document_without_a_label_reads_the_empty_label
+a-zero-sample-period-resolves.patch options::tests::resolve_refuses_a_sample_period_no_clock_can_keep
+the-clock-bound-is-read-in-seconds.patch options::tests::resolve_refuses_a_sample_period_no_clock_can_keep
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom
