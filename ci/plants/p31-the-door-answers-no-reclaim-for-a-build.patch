@@ -1,0 +1,21 @@
+diff --git a/src/supervisor/record.rs b/src/supervisor/record.rs
+index 8cb3c5a..7af21f5 100644
+--- a/src/supervisor/record.rs
++++ b/src/supervisor/record.rs
+@@ -108,10 +108,12 @@ impl Record {
+     actions: &mut Vec<Action>,
+   ) -> Departed {
+     self.done = true;
+-    actions.push(Action::Reclaim {
+-      member: self.member(),
+-      outcome,
+-    });
++    if outcome.is_some() {
++      actions.push(Action::Reclaim {
++        member: self.member(),
++        outcome,
++      });
++    }
+     Departed(self.index.get() as usize)
+   }
+ 

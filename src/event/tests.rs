@@ -142,3 +142,49 @@ fn a_stall_has_one_of_four_causes() {
   assert_eq!(in_poll.busy_duration(), busy);
   assert_eq!(in_poll.in_hand(), 2);
 }
+
+#[test]
+fn a_caught_panic_reads_its_message_and_its_call() {
+  let caught = CallbackPanic::caught(CallbackKind::Settle, Box::new("a static message"));
+  assert_eq!(caught.call(), CallbackKind::Settle);
+  assert_eq!(caught.reason().as_str(), "a static message");
+
+  let owned = String::from("an owned message");
+  let caught = CallbackPanic::caught(CallbackKind::Drop, Box::new(owned));
+  assert_eq!(caught.call(), CallbackKind::Drop);
+  assert_eq!(caught.reason().as_str(), "an owned message");
+
+  let caught = CallbackPanic::caught(CallbackKind::Waker, Box::new(7_u32));
+  assert_eq!(caught.call(), CallbackKind::Waker);
+  assert_eq!(caught.reason().as_str(), "");
+}
+
+/// An observer that keeps each event it hears, and then panics.
+#[derive(Default)]
+struct Panics(std::sync::Mutex<Vec<Event>>);
+
+impl Observer for Panics {
+  fn observe(&self, event: &Event) {
+    self.0.lock().unwrap().push(event.clone());
+    panic!("an observer that panics");
+  }
+}
+
+#[test]
+fn an_observer_that_panics_is_told_once() {
+  let observer = Panics::default();
+  let event = Event::Detached(member(1));
+  let told = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| tell(&observer, &event)));
+  assert!(told.is_ok());
+  let heard = observer.0.lock().unwrap().clone();
+  assert_eq!(
+    heard,
+    [
+      event,
+      Event::CallbackPanicked(CallbackPanic::new(
+        CallbackKind::Observe,
+        Utf8Bytes::from("an observer that panics")
+      )),
+    ]
+  );
+}

@@ -1,13 +1,13 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 924933b..03aa565 100644
+index a67b8b4..419eb53 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -804,7 +804,11 @@ impl Supervisor {
+@@ -786,7 +786,11 @@ impl Supervisor {
      for at in 0..self.members.len() {
        // The check for a task that never yields reads the clock, and no word of the member's: it is
        // looked at whether or not this sample names the member.
--      if self.members[at].state == MemberState::Cancelling {
-+      if self.members[at].state == MemberState::Cancelling
+-      if self.members[at].state() == MemberState::Cancelling {
++      if self.members[at].state() == MemberState::Cancelling
 +        && members
 +          .iter()
 +          .any(|sample| sample.member.index() == self.members[at].index)

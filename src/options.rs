@@ -359,7 +359,7 @@ impl<T: Copy> Tiered<T> {
   }
 
   /// The same words, with the live tier's taken away: the highest tier below it decides again.
-  #[allow(dead_code, reason = "driven from part 1e")]
+  #[allow(dead_code, reason = "driven from step 2")]
   pub(crate) const fn without_live(mut self) -> Self {
     self.live = None;
     self

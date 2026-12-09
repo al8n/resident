@@ -3,6 +3,8 @@
 use core::{any::Any, convert::Infallible, fmt, mem, panic::AssertUnwindSafe};
 use std::panic::{catch_unwind, resume_unwind};
 
+use smol_bytes::Utf8Bytes;
+
 use crate::{
   Outcome, Unanswered,
   sync::{Mutex, lock},
@@ -35,7 +37,7 @@ pub trait Claim: Send + 'static {
 ///
 /// A payload whose drop panics hands over a payload of its own, which may own something that only
 /// its drop gives back: so none is forgotten, however long the chain.
-#[allow(dead_code, reason = "driven from part 1e")]
+#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) fn dispose(payload: Box<dyn Any + Send>) {
   let mut payload = payload;
   while let Err(again) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
@@ -43,12 +45,25 @@ pub(crate) fn dispose(payload: Box<dyn Any + Send>) {
   }
 }
 
+/// A caught panic's message, as text: a payload that is a `&'static str` or a `String`. Any other
+/// payload reads the empty text.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) fn message(payload: &(dyn Any + Send)) -> Utf8Bytes {
+  if let Some(message) = payload.downcast_ref::<&'static str>() {
+    Utf8Bytes::from_static(message)
+  } else if let Some(message) = payload.downcast_ref::<String>() {
+    Utf8Bytes::from(message.as_str())
+  } else {
+    Utf8Bytes::new()
+  }
+}
+
 /// A claim that reads `Dropped` if it is let go: the backstop. Every claim the crate holds rests in
 /// one.
-#[allow(dead_code, reason = "driven from part 1e")]
+#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Guarded<G: Claim>(Option<G>);
 
-#[allow(dead_code, reason = "driven from part 1e")]
+#[allow(dead_code, reason = "driven from step 2")]
 impl<G: Claim> Guarded<G> {
   /// Guards `claim`.
   pub(crate) fn new(claim: G) -> Self {
@@ -71,6 +86,14 @@ impl<G: Claim> Guarded<G> {
   ) -> Result<(), Box<dyn Any + Send>> {
     let claim = self.0.take().expect("a guarded claim is settled once");
     catch_unwind(AssertUnwindSafe(move || claim.settle(outcome)))
+  }
+
+  /// The claim, out of its guard, unsettled: nobody settles it here, and its drop reads nothing.
+  pub(crate) fn into_claim(mut self) -> G {
+    self
+      .0
+      .take()
+      .expect("a guarded claim leaves its guard once")
   }
 }
 
@@ -96,21 +119,21 @@ impl<G: Claim> Drop for Guarded<G> {
 /// The global allocator is not a caller's code. A door may allocate under the lock, as std's own
 /// collections do: an allocation that fails aborts, and never unwinds.
 /// Cloning the outcome that closed the cell allocates there, for one.
-#[allow(dead_code, reason = "driven from part 1e")]
+#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Claims<G: Claim> {
   book: Mutex<Book<G>>,
 }
 
 /// The claims' two states: open, with a place for each item of the turn; or closed by a
 /// settlement, with the outcome that closed them.
-#[allow(dead_code, reason = "driven from part 1e")]
+#[allow(dead_code, reason = "driven from step 2")]
 enum Book<G: Claim> {
   Open(Vec<Spot<G>>),
   Closed(Unanswered<Infallible>),
 }
 
 /// One item's place.
-#[allow(dead_code, reason = "driven from part 1e")]
+#[allow(dead_code, reason = "driven from step 2")]
 enum Spot<G: Claim> {
   /// The claim rests here.
   Resting(Guarded<G>),
@@ -120,7 +143,7 @@ enum Spot<G: Claim> {
   Taken,
 }
 
-#[allow(dead_code, reason = "driven from part 1e")]
+#[allow(dead_code, reason = "driven from step 2")]
 impl<G: Claim> Claims<G> {
   /// Claims that are open, and empty.
   pub(crate) fn new() -> Self {

@@ -1,13 +1,13 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 3cf4bf9..9f35a84 100644
+index a67b8b4..24e287f 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -1253,7 +1253,7 @@ impl Supervisor {
+@@ -1266,7 +1266,7 @@ impl Supervisor {
          fenced.filter(|_| !excepted)
        }
      };
 -    let build = build && self.phase != Phase::Launching;
 +    let build = self.phase != Phase::Launching;
      match end {
-       End::Never if build => self.retire(at, RetirementCause::Never(reason), actions),
+       End::Never if build => self.retire(at, None, RetirementCause::Never(reason), actions),
        End::Panicked if build => {

@@ -1,8 +1,8 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 924933b..2047a8a 100644
+index a67b8b4..6d6c549 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -300,7 +300,6 @@ impl Supervisor {
+@@ -260,7 +260,6 @@ impl Supervisor {
      for at in 0..width.get() {
        let member = supervisor.members[at].member();
        actions.push(Action::Spawn(member));
@@ -10,9 +10,9 @@ index 924933b..2047a8a 100644
      }
      if let Some(sample) = later(now, supervisor.numbers.sample_period) {
        supervisor.arm(Timer::Sample, sample, &mut actions);
-@@ -794,7 +793,6 @@ impl Supervisor {
-     record.judged = None;
-     let member = record.member();
+@@ -766,7 +765,6 @@ impl Supervisor {
+     self.members[at].rebuild(Generation::new(next), now);
+     let member = self.members[at].member();
      actions.push(Action::Spawn(member));
 -    self.arm_build_timeout(now, member, actions);
    }

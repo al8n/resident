@@ -1,4 +1,4 @@
-#![allow(dead_code, reason = "driven from part 1e")]
+#![allow(dead_code, reason = "driven from step 2")]
 //! What a member, or the flusher, tells its supervisor.
 
 use smol_bytes::Utf8Bytes;
@@ -51,8 +51,6 @@ pub(crate) enum Fact {
     member: Member,
     /// Whether it stopped gracefully, or at an abort.
     stopping: Stopping,
-    /// How many streams' `finish` ran.
-    finished: usize,
   },
   /// The flusher's last flush has returned, or has panicked: the flusher's generation.
   Flushed(u64),

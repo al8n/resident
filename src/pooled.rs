@@ -253,49 +253,49 @@ impl<L: TeamLane> Resolved<L> {
   }
 
   /// The numbers every team has, as they will be used.
-  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
+  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
   pub(crate) const fn team(&self) -> &TeamOptions {
     &self.options.team
   }
 
   /// How many members the team has, on this machine.
-  #[allow(dead_code, reason = "used from part 1e")]
+  #[allow(dead_code, reason = "used from step 2")]
   pub(crate) const fn width(&self) -> NonZeroUsize {
     self.width
   }
 
   /// `lane`'s batch cap.
-  #[allow(dead_code, reason = "used from part 1e")]
+  #[allow(dead_code, reason = "used from step 2")]
   pub(crate) fn batch(&self, lane: L) -> NonZeroUsize {
     self.options.batch(lane)
   }
 
   /// `lane`'s batch ceiling: the one written, or its cap.
-  #[allow(dead_code, reason = "used from part 1e")]
+  #[allow(dead_code, reason = "used from step 2")]
   pub(crate) fn batch_ceiling(&self, lane: L) -> NonZeroUsize {
     self.options.batch_ceiling(lane)
   }
 
   /// How many blamed fingerprints the team remembers.
-  #[allow(dead_code, reason = "used from part 1e")]
+  #[allow(dead_code, reason = "used from step 2")]
   pub(crate) const fn quarantine(&self) -> usize {
     self.options.team.quarantine()
   }
 
   /// `lane`'s pass limit.
-  #[allow(dead_code, reason = "used from part 1e")]
+  #[allow(dead_code, reason = "used from step 2")]
   pub(crate) fn pass_limit(&self, lane: L) -> Option<NonZeroU32> {
     self.options.pass_limit(lane)
   }
 
   /// `lane`'s longest wait.
-  #[allow(dead_code, reason = "used from part 1e")]
+  #[allow(dead_code, reason = "used from step 2")]
   pub(crate) fn max_wait(&self, lane: L) -> Option<Duration> {
     self.options.max_wait(lane)
   }
 
   /// The lanes of the team's channel, as `resolve` made it: the two bands, and the caller's lanes.
-  #[allow(dead_code, reason = "used from part 1e")]
+  #[allow(dead_code, reason = "used from step 2")]
   pub(crate) const fn bands(&self) -> &fairlane::Options<Band<L>> {
     &self.bands
   }
@@ -362,7 +362,7 @@ impl<L: TeamLane> Lane for Band<L> {
 /// second panic in one teardown aborts the process. So the payload is dropped first, under a
 /// catch, and what it panicked with is disposed of; then the claim's guard reads `Dropped`, under
 /// a catch of its own.
-#[allow(dead_code, reason = "driven from part 1e")]
+#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Envelope<I, G: Claim> {
   item: Option<I>,
   claim: Option<Guarded<G>>,
@@ -372,7 +372,7 @@ pub(crate) struct Envelope<I, G: Claim> {
   batch: Option<Arc<LostBatch>>,
 }
 
-#[allow(dead_code, reason = "driven from part 1e")]
+#[allow(dead_code, reason = "driven from step 2")]
 impl<I, G: Claim> Envelope<I, G> {
   /// A fresh item's envelope, which guards its claim.
   pub(crate) fn new(item: I, claim: G) -> Self {

@@ -1,15 +1,16 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 924933b..e823fdf 100644
+index a67b8b4..2181c66 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -371,13 +371,6 @@ impl Supervisor {
+@@ -331,14 +331,6 @@ impl Supervisor {
          MemberState::Cancelling | MemberState::OutOfService
        )
      {
 -      // `Late` is a thread's own return from out of service. A task's, or one from another state,
 -      // is dropped.
 -      if end == End::Late
--        && (self.kind != MemberKind::Thread || self.members[at].state != MemberState::OutOfService)
+-        && (self.kind != MemberKind::Thread
+-          || self.members[at].state() != MemberState::OutOfService)
 -      {
 -        return;
 -      }

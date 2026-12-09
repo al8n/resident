@@ -188,7 +188,7 @@ impl<L: TeamLane> Resolved<L> {
   }
 
   /// The numbers every team has, as they will be used.
-  #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
+  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
   pub(crate) const fn team(&self) -> &TeamOptions {
     &self.options.team
   }
