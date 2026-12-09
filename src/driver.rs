@@ -51,8 +51,6 @@ pub(crate) enum Fact {
     member: Member,
     /// Whether it stopped gracefully, or at an abort.
     stopping: Stopping,
-    /// How many streams' `finish` ran.
-    finished: usize,
   },
   /// The flusher's last flush has returned, or has panicked: the flusher's generation.
   Flushed(u64),

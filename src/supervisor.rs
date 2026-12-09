@@ -154,8 +154,8 @@ pub(crate) enum Action {
   Staff,
   /// The launch is refused: the constructor answers `Unstaffed`, naming this member.
   Unstaff(MemberIndex),
-  /// The stop is over: the streams whose hook ran, and the threads left behind.
-  Finish { finished: usize, detached: usize },
+  /// The stop is over: the threads left behind.
+  Finish { detached: usize },
 }
 
 /// A team's supervisor: told what happened, it answers what its driver does, in order. It holds
@@ -174,8 +174,6 @@ pub(crate) struct Supervisor {
   flusher: Flusher,
   /// Whether the last flush was asked for.
   last_flush: bool,
-  /// The streams finished by every `Exited` taken.
-  finished: usize,
   /// The threads told `Detached`.
   detached: usize,
   /// What each `Fence` of the last answer proved: the next input is its `Fenced`, or drops it.
@@ -292,7 +290,6 @@ impl Supervisor {
       armed: Vec::new(),
       flusher: Flusher::default(),
       last_flush: false,
-      finished: 0,
       detached: 0,
       proofs: Vec::new(),
     };
@@ -363,7 +360,7 @@ impl Supervisor {
   /// A fact of a member's, or of the flusher's.
   fn fact(&mut self, now: Moment, fact: Fact, actions: &mut Vec<Action>) {
     // A fenced generation's end, whatever its kind. Any other fact of it is dropped. A `Lost` read
-    // so still explains the loss it names, and an `Exited` still counts the streams whose hook ran.
+    // so still explains the loss it names.
     if let Some((member, end)) = ending(&fact)
       && let Some(at) = self.current(member)
       && matches!(
@@ -393,14 +390,11 @@ impl Supervisor {
             reason,
           }
         }
-        Fact::Exited { finished, .. } => {
-          self.finished = self.finished.saturating_add(finished);
-          EndFact::bare(end)
-        }
         Fact::Built(_)
         | Fact::Crashed(_)
         | Fact::Recovered { .. }
         | Fact::Late(_)
+        | Fact::Exited { .. }
         | Fact::Flushed(_)
         | Fact::FlusherEnded(_) => EndFact::bare(end),
       };
@@ -442,9 +436,7 @@ impl Supervisor {
           self.members[at].losses.clear(stage, member.generation());
         }
       }
-      Fact::Exited {
-        member, finished, ..
-      } => self.exited(member, finished, actions),
+      Fact::Exited { member, .. } => self.exited(member, actions),
       // The last flush of the flusher that runs has returned, and the stop is over. One of a
       // flusher that was replaced is dropped.
       Fact::Flushed(generation) => {
@@ -1300,7 +1292,7 @@ impl Supervisor {
   }
 
   /// A member ended as it was told, in a stop: its generation is reclaimed, and it leaves.
-  fn exited(&mut self, member: Member, finished: usize, actions: &mut Vec<Action>) {
+  fn exited(&mut self, member: Member, actions: &mut Vec<Action>) {
     let Some(at) = self.current(member) else {
       return;
     };
@@ -1321,7 +1313,6 @@ impl Supervisor {
     };
     self.reclaim(at, outcome, actions);
     self.members[at].state = MemberState::Exited;
-    self.finished = self.finished.saturating_add(finished);
   }
 
   /// The stop's flag, as one sample read it.
@@ -1738,7 +1729,6 @@ impl Supervisor {
     armed.sort_by_key(|timer| timer.order());
     actions.extend(armed.into_iter().map(Action::Disarm));
     actions.push(Action::Finish {
-      finished: self.finished,
       detached: self.detached,
     });
     self.phase = Phase::Stopped;

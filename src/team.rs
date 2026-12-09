@@ -1,10 +1,14 @@
-//! What a team's members and its phase read, and why a team's launch was refused.
+//! What a team's members and its phase read, why a team's launch was refused, and the team's own
+//! count of finished streams.
 
 use core::{fmt, time::Duration};
 
 use smol_bytes::Utf8Bytes;
 
-use crate::{Limit, MemberIndex};
+use crate::{
+  Limit, MemberIndex,
+  sync::{AtomicUsize, Ordering},
+};
 
 /// A team's launch, refused: its cause keeps the build's error typed.
 #[derive(Debug)]
@@ -181,3 +185,37 @@ pub enum Activity {
   /// It waits on another team, for a request's reply.
   Requesting,
 }
+
+/// How many streams' `finish` hooks have returned, for the whole team: a member adds to it after
+/// each hook, and the team's driver reads it once, where it makes the stop's report.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) struct Finished(AtomicUsize);
+
+#[allow(dead_code, reason = "driven from step 2")]
+impl Finished {
+  /// No hook has returned yet. It is no `const fn`: loom's atomics have no `const` constructor.
+  pub(crate) fn new() -> Self {
+    Self(AtomicUsize::new(0))
+  }
+
+  /// One more hook returned. The count saturates: at its largest, it stays there.
+  pub(crate) fn add(&self) {
+    self.0.update(Ordering::AcqRel, Ordering::Acquire, |count| {
+      count.saturating_add(1)
+    });
+  }
+
+  /// How many hooks have returned.
+  pub(crate) fn read(&self) -> usize {
+    self.0.load(Ordering::Acquire)
+  }
+}
+
+impl Default for Finished {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+#[cfg(test)]
+mod tests;
