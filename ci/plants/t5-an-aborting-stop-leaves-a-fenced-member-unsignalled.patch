@@ -1,10 +1,10 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index a59c48a..d2f4d30 100644
+index a67b8b4..b914a29 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -1244,12 +1244,11 @@ impl Supervisor {
+@@ -1387,12 +1387,11 @@ impl Supervisor {
            self.disarm(Timer::Rebuild(member.index()), actions);
-           self.members[at].state = MemberState::Exited;
+           self.members[at].stay(MemberState::Exited);
          }
 -        MemberState::Cancelling | MemberState::OutOfService => {
 -          if aborting {

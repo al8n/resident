@@ -1,14 +1,14 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 6fe5c6d..9e67fb1 100644
+index a67b8b4..f18123b 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -1045,9 +1045,6 @@ impl Supervisor {
-       self.reclaim(at, None, actions);
-       self.cancel_or_detach(at, actions);
+@@ -1715,9 +1715,6 @@ impl Supervisor {
+       let departed = self.reclaim(at, None, actions);
+       self.cancel_or_detach(departed, actions);
      }
 -    let mut armed: Vec<Timer> = self.armed.drain(..).map(|(timer, _)| timer).collect();
 -    armed.sort_by_key(|timer| timer.order());
 -    actions.extend(armed.into_iter().map(Action::Disarm));
      actions.push(Action::Finish {
-       finished: self.finished,
        detached: self.detached,
+     });

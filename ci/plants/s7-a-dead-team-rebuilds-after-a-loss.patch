@@ -1,13 +1,13 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 924933b..42abe75 100644
+index a67b8b4..82ad42d 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -663,7 +663,7 @@ impl Supervisor {
-   /// changed since the count moves nothing. Outside `Running`, in a stop or in a team that is dead,
-   /// it leaves, and nothing is armed.
-   fn after_loss(&mut self, now: Moment, at: usize, limit: Option<u32>, actions: &mut Vec<Action>) {
+@@ -635,7 +635,7 @@ impl Supervisor {
+     limit: Option<u32>,
+     actions: &mut Vec<Action>,
+   ) {
 -    if self.phase != Phase::Running {
 +    if matches!(self.phase, Phase::Graceful | Phase::Aborting) {
-       self.members[at].state = MemberState::Exited;
+       self.land_or_stay(at, departed, MemberState::Exited);
        return;
      }
