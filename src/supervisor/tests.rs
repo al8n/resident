@@ -2189,6 +2189,34 @@ fn s9d_a_member_woken_and_not_run_for_a_period_is_passed_on_once() {
   assert!(supervisor.handle(secs(12), woken()).is_empty());
 }
 
+/// A team of one, sampled twice, a period apart, with three readings: member 1's, which names no
+/// member of the team; member 0's, woken and not run; and a second of member 0's, on another
+/// heartbeat, which would pass nothing on. It answers what the first two alone answer.
+#[test]
+fn a_sample_reads_each_member_once_whatever_its_order() {
+  let readings = [
+    read(member(1, 0), CALL, IN_CALL, 1),
+    read(member(0, 0), EMITTING, run(true, false, 4), 1),
+    read(member(0, 0), CALL, IN_CALL, 2),
+  ];
+  let mut every_reading = running(&quiet(), 1, MemberKind::Task);
+  let mut the_first_two = running(&quiet(), 1, MemberKind::Task);
+  let passed = Action::PassOn {
+    member: member(0, 0),
+    standing: Standing::Woken,
+  };
+  for (now, answer) in [(secs(10), Vec::new()), (secs(11), vec![passed])] {
+    assert_eq!(
+      the_first_two.handle(now, sampled(readings[..2].to_vec())),
+      answer
+    );
+    assert_eq!(
+      every_reading.handle(now, sampled(readings.to_vec())),
+      answer
+    );
+  }
+}
+
 #[test]
 fn s9d_a_door_left_parked_under_working_for_a_period_is_passed_on() {
   let mut supervisor = running(&quiet(), 1, MemberKind::Task);

@@ -180,6 +180,9 @@ pub(crate) struct Supervisor {
   detached: usize,
   /// What each `Fence` of the last answer proved: the next input is its `Fenced`, or drops it.
   proofs: Vec<Proof>,
+  /// One place for each member, where a sample puts the first reading that names it: kept from
+  /// one sample to the next, so that a sample allocates nothing once the first has.
+  samples: Vec<Option<Sample>>,
 }
 
 /// The team's live numbers, each limit as its tiers wrote it.
@@ -251,6 +254,7 @@ impl Supervisor {
       last_flush: false,
       detached: 0,
       proofs: Vec::new(),
+      samples: Vec::new(),
     };
     let mut actions = vec![Action::Tell(Event::Watched(supervisor.numbers.watch()))];
     for at in 0..width.get() {
@@ -766,9 +770,19 @@ impl Supervisor {
   }
 
   /// What one sample read of each member, walked by index: the check for a task that never yields,
-  /// of each one cancelled, and the stall watch of each one in service. A sample of a member in any
-  /// other state is dropped.
+  /// of each one cancelled, and the stall watch of each one in service. The first reading that
+  /// names a member is the one read. A reading that names no member of the team is dropped, and so
+  /// is a sample of a member in any other state.
   fn sampled(&mut self, now: Moment, members: &[Sample], actions: &mut Vec<Action>) {
+    self.samples.clear();
+    self.samples.resize(self.members.len(), None);
+    for sample in members {
+      if let Some(place) = self.samples.get_mut(sample.member.index().get() as usize)
+        && place.is_none()
+      {
+        *place = Some(*sample);
+      }
+    }
     for at in 0..self.members.len() {
       // The check for a task that never yields reads the clock, and no word of the member's: it is
       // looked at whether or not this sample names the member.
@@ -776,15 +790,14 @@ impl Supervisor {
         self.never_yields(now, at, actions);
         continue;
       }
-      let index = self.members[at].index;
-      let Some(sample) = members.iter().find(|sample| sample.member.index() == index) else {
+      let Some(sample) = self.samples[at] else {
         continue;
       };
       if self.current(sample.member) != Some(at) {
         continue;
       }
       match self.members[at].state() {
-        MemberState::Serving | MemberState::Leaving => self.watch(now, at, sample, actions),
+        MemberState::Serving | MemberState::Leaving => self.watch(now, at, &sample, actions),
         MemberState::Building
         | MemberState::Backoff
         | MemberState::Cancelling
