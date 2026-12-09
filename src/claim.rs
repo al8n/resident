@@ -50,7 +50,7 @@ pub(crate) fn dispose(payload: Box<dyn Any + Send>) {
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) fn message(payload: &(dyn Any + Send)) -> Utf8Bytes {
   if let Some(message) = payload.downcast_ref::<&'static str>() {
-    Utf8Bytes::from_static(*message)
+    Utf8Bytes::from_static(message)
   } else if let Some(message) = payload.downcast_ref::<String>() {
     Utf8Bytes::from(message.as_str())
   } else {
