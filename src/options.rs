@@ -383,7 +383,7 @@ impl<T: fmt::Display> fmt::Display for Effective<T> {
 /// [`new`](Self::new)'s arguments. Every other number has a default, a getter, and a `with_…`. An
 /// options value is built, and never edited in place: a running team's numbers change in its
 /// live tier.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeamOptions {
   label: Utf8Bytes,
   width: Width,
