@@ -12,7 +12,7 @@ use super::model;
 use crate::{
   Claim, Generation, Member, MemberIndex, Outcome, Stopping, Unanswered,
   claim::{Claims, Guarded},
-  ledger::{Input, Ledger, TurnKind},
+  ledger::{Action, Input, Ledger, TurnKind},
   member::MemberDoors,
   work::Doors,
 };
@@ -61,6 +61,13 @@ fn settle_in_hand(claims: &Claims<Counted>) -> usize {
   count
 }
 
+/// What `input` calls for, appended to a list of its own.
+fn handle(ledger: &mut Ledger, input: Input) -> Vec<Action> {
+  let mut actions = Vec::new();
+  ledger.handle(input, &mut actions);
+  actions
+}
+
 #[test]
 fn r1_of_an_answer_and_a_settlement_one_settles() {
   model(|| {
@@ -73,11 +80,14 @@ fn r1_of_an_answer_and_a_settlement_one_settles() {
       let claims = Arc::clone(&claims);
       thread::spawn(move || {
         let mut ledger = Ledger::new(Member::new(MemberIndex::new(0), Generation::new(0)));
-        let _ = ledger.handle(Input::Began {
-          kind: TurnKind::Fresh,
-          second: false,
-          entries: vec![None],
-        });
+        let _ = handle(
+          &mut ledger,
+          Input::Began {
+            kind: TurnKind::Fresh,
+            second: false,
+            entries: vec![None],
+          },
+        );
         let mut doors = MemberDoors::new(&mut ledger, &claims);
         <MemberDoors<'_, _> as Doors<(), _>>::answer(&mut doors, 0, ()).is_ok()
       })

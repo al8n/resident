@@ -168,7 +168,9 @@ impl<O, G: Claim> Doors<O, G::Answer> for MemberDoors<'_, G> {
         payload: panic,
       });
     }
-    let recorded = self.ledger.handle(Input::Answered(at));
+    // Empty, and so with nothing allocated: an answer calls for nothing.
+    let mut recorded = Vec::new();
+    self.ledger.handle(Input::Answered(at), &mut recorded);
     debug_assert!(
       recorded.is_empty(),
       "an answer is recorded, and calls for nothing"

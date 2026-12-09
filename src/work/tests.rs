@@ -96,15 +96,25 @@ fn names(log: &Log) -> Vec<OutcomeKind> {
   log.lock().unwrap().clone()
 }
 
+/// What `input` calls for, appended to a list of its own.
+fn handle(ledger: &mut Ledger, input: Input) -> Vec<Action> {
+  let mut actions = Vec::new();
+  ledger.handle(input, &mut actions);
+  actions
+}
+
 /// The claims of a fresh turn of one entry for each, lent as a member lends them, and the ledger
 /// that was told so.
 fn lent(mut claims: Vec<Guarded<Kept>>) -> (Ledger, Claims<Kept>) {
   let mut ledger = Ledger::new(Member::new(MemberIndex::new(0), Generation::new(0)));
-  let began = ledger.handle(Input::Began {
-    kind: TurnKind::Fresh,
-    second: false,
-    entries: vec![None; claims.len()],
-  });
+  let began = handle(
+    &mut ledger,
+    Input::Began {
+      kind: TurnKind::Fresh,
+      second: false,
+      entries: vec![None; claims.len()],
+    },
+  );
   assert_eq!(began, [Action::Lend]);
   let cell = Claims::new();
   assert!(cell.lend(&mut claims).is_none());
@@ -141,7 +151,7 @@ fn an_answer_settles_at_once_and_the_end_forgets_the_rest() {
     assert_eq!(names(&first_log), [OutcomeKind::Answered]);
     assert!(names(&second_log).is_empty());
   }
-  drive(&claims, ledger.handle(Input::CallReturned(Ok(()))));
+  drive(&claims, handle(&mut ledger, Input::CallReturned(Ok(()))));
   drop(claims);
   assert_eq!(names(&first_log), [OutcomeKind::Answered]);
   assert_eq!(names(&second_log), [OutcomeKind::Forgotten]);
@@ -240,11 +250,14 @@ fn a_withdrawal_after_a_settlement_during_the_reading_reads_false() {
     ..Kept::default()
   });
   let mut ledger = Ledger::new(Member::new(MemberIndex::new(0), Generation::new(0)));
-  let began = ledger.handle(Input::Began {
-    kind: TurnKind::Fresh,
-    second: false,
-    entries: vec![None],
-  });
+  let began = handle(
+    &mut ledger,
+    Input::Began {
+      kind: TurnKind::Fresh,
+      second: false,
+      entries: vec![None],
+    },
+  );
   assert_eq!(began, [Action::Lend]);
   assert!(claims.lend(&mut vec![claim]).is_none());
   claims.compact();
@@ -310,11 +323,14 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
     ..Kept::default()
   });
   let mut ledger = Ledger::new(Member::new(MemberIndex::new(0), Generation::new(0)));
-  let began = ledger.handle(Input::Began {
-    kind: TurnKind::Fresh,
-    second: false,
-    entries: vec![None],
-  });
+  let began = handle(
+    &mut ledger,
+    Input::Began {
+      kind: TurnKind::Fresh,
+      second: false,
+      entries: vec![None],
+    },
+  );
   assert_eq!(began, [Action::Lend]);
   assert!(claims.lend(&mut vec![closing]).is_none());
   claims.compact();

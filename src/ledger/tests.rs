@@ -18,6 +18,13 @@ fn member(generation: u64) -> Member {
   Member::new(MemberIndex::new(0), Generation::new(generation))
 }
 
+/// What `input` calls for, appended to a list of its own.
+fn handle(ledger: &mut Ledger, input: Input) -> Vec<Action> {
+  let mut actions = Vec::new();
+  ledger.handle(input, &mut actions);
+  actions
+}
+
 /// A ledger of a member of generation 1, whose turn of `kind` lent `count` entries and was told
 /// `doors`.
 fn turn(
@@ -27,14 +34,17 @@ fn turn(
   doors: impl IntoIterator<Item = Input>,
 ) -> Ledger {
   let mut ledger = Ledger::new(member(1));
-  let began = ledger.handle(Input::Began {
-    kind,
-    second,
-    entries: vec![None; count],
-  });
+  let began = handle(
+    &mut ledger,
+    Input::Began {
+      kind,
+      second,
+      entries: vec![None; count],
+    },
+  );
   assert_eq!(began, [Lend]);
   for input in doors {
-    assert!(ledger.handle(input).is_empty());
+    assert!(handle(&mut ledger, input).is_empty());
   }
   ledger
 }
@@ -63,39 +73,51 @@ fn recovered(stage: Stage) -> Action {
 #[test]
 fn a_withdrawn_entry_and_a_quarantined_one_are_refused_and_the_rest_is_lent() {
   let mut ledger = Ledger::new(member(1));
-  let began = ledger.handle(Input::Began {
-    kind: TurnKind::Fresh,
-    second: false,
-    entries: vec![None, Some(Withdrawn), None, Some(Quarantined)],
-  });
+  let began = handle(
+    &mut ledger,
+    Input::Began {
+      kind: TurnKind::Fresh,
+      second: false,
+      entries: vec![None, Some(Withdrawn), None, Some(Quarantined)],
+    },
+  );
   assert_eq!(began, [Refuse(1, Withdrawn), Refuse(3, Quarantined), Lend]);
 }
 
 #[test]
 fn a_batch_whose_every_entry_is_refused_lends_nothing_and_ends_the_turn() {
   let mut ledger = Ledger::new(member(1));
-  let began = ledger.handle(Input::Began {
-    kind: TurnKind::Fresh,
-    second: false,
-    entries: vec![Some(Quarantined), Some(Withdrawn)],
-  });
+  let began = handle(
+    &mut ledger,
+    Input::Began {
+      kind: TurnKind::Fresh,
+      second: false,
+      entries: vec![Some(Quarantined), Some(Withdrawn)],
+    },
+  );
   assert_eq!(began, [Refuse(0, Quarantined), Refuse(1, Withdrawn)]);
-  let next = ledger.handle(Input::Began {
-    kind: TurnKind::Fresh,
-    second: false,
-    entries: vec![None],
-  });
+  let next = handle(
+    &mut ledger,
+    Input::Began {
+      kind: TurnKind::Fresh,
+      second: false,
+      entries: vec![None],
+    },
+  );
   assert_eq!(next, [Lend]);
 }
 
 #[test]
 fn a_refused_item_of_a_stream_interrupts_it() {
   let mut ledger = Ledger::new(member(1));
-  let began = ledger.handle(Input::Began {
-    kind: TurnKind::Stream,
-    second: false,
-    entries: vec![Some(Withdrawn)],
-  });
+  let began = handle(
+    &mut ledger,
+    Input::Began {
+      kind: TurnKind::Stream,
+      second: false,
+      entries: vec![Some(Withdrawn)],
+    },
+  );
   assert_eq!(began, [Refuse(0, Withdrawn), Interrupt(Withdrawn)]);
 }
 
@@ -103,7 +125,7 @@ fn a_refused_item_of_a_stream_interrupts_it() {
 fn a_fresh_turn_that_returns_ok_forgets_what_is_left() {
   let mut ledger = turn(TurnKind::Fresh, false, 3, [Input::Answered(1)]);
   assert_eq!(
-    ledger.handle(OK),
+    handle(&mut ledger, OK),
     [
       Settle(0, Forgotten),
       Settle(2, Forgotten),
@@ -113,16 +135,43 @@ fn a_fresh_turn_that_returns_ok_forgets_what_is_left() {
 }
 
 #[test]
+fn the_ledger_appends_to_what_its_driver_hands_in() {
+  let mut ledger = Ledger::new(member(1));
+  let mut actions = vec![Exit];
+  ledger.handle(
+    Input::Began {
+      kind: TurnKind::Fresh,
+      second: false,
+      entries: vec![Some(Withdrawn), None, None],
+    },
+    &mut actions,
+  );
+  assert_eq!(actions, [Exit, Refuse(0, Withdrawn), Lend]);
+  ledger.handle(Input::Answered(0), &mut actions);
+  ledger.handle(OK, &mut actions);
+  assert_eq!(
+    actions,
+    [
+      Exit,
+      Refuse(0, Withdrawn),
+      Lend,
+      Settle(1, Forgotten),
+      recovered(Stage::Work)
+    ]
+  );
+}
+
+#[test]
 fn a_suspects_turn_that_returns_ok_forgets_its_item() {
   let mut ledger = turn(TurnKind::Suspect, false, 1, []);
-  assert_eq!(ledger.handle(OK), [Settle(0, Forgotten)]);
+  assert_eq!(handle(&mut ledger, OK), [Settle(0, Forgotten)]);
 }
 
 #[test]
 fn a_streams_turn_that_returns_ok_forgets_its_item() {
   let mut ledger = turn(TurnKind::Stream, false, 1, []);
   assert_eq!(
-    ledger.handle(OK),
+    handle(&mut ledger, OK),
     [Settle(0, Forgotten), recovered(Stage::Work)]
   );
 }
@@ -130,14 +179,14 @@ fn a_streams_turn_that_returns_ok_forgets_its_item() {
 #[test]
 fn a_prepare_that_returns_ok_rests() {
   let mut ledger = turn(TurnKind::Prepare, false, 1, []);
-  assert_eq!(ledger.handle(OK), [Rest, recovered(Stage::Prepare)]);
+  assert_eq!(handle(&mut ledger, OK), [Rest, recovered(Stage::Prepare)]);
 }
 
 #[test]
 fn an_advance_that_returns_ok_forgets_its_item() {
   let mut ledger = turn(TurnKind::Advance, false, 1, []);
   assert_eq!(
-    ledger.handle(OK),
+    handle(&mut ledger, OK),
     [Settle(0, Forgotten), recovered(Stage::Advance)]
   );
 }
@@ -146,7 +195,7 @@ fn an_advance_that_returns_ok_forgets_its_item() {
 fn a_fresh_turn_that_fails_recoverably_reads_faulted() {
   let mut ledger = turn(TurnKind::Fresh, false, 3, [Input::Answered(0)]);
   assert_eq!(
-    ledger.handle(RECOVERABLE),
+    handle(&mut ledger, RECOVERABLE),
     [Settle(1, Faulted), Settle(2, Faulted)]
   );
 }
@@ -154,25 +203,25 @@ fn a_fresh_turn_that_fails_recoverably_reads_faulted() {
 #[test]
 fn a_suspects_turn_that_fails_recoverably_reads_faulted() {
   let mut ledger = turn(TurnKind::Suspect, false, 1, []);
-  assert_eq!(ledger.handle(RECOVERABLE), [Settle(0, Faulted)]);
+  assert_eq!(handle(&mut ledger, RECOVERABLE), [Settle(0, Faulted)]);
 }
 
 #[test]
 fn a_streams_turn_that_fails_recoverably_reads_faulted() {
   let mut ledger = turn(TurnKind::Stream, false, 1, []);
-  assert_eq!(ledger.handle(RECOVERABLE), [Settle(0, Faulted)]);
+  assert_eq!(handle(&mut ledger, RECOVERABLE), [Settle(0, Faulted)]);
 }
 
 #[test]
 fn a_prepare_that_fails_recoverably_rests() {
   let mut ledger = turn(TurnKind::Prepare, false, 1, []);
-  assert_eq!(ledger.handle(RECOVERABLE), [Rest]);
+  assert_eq!(handle(&mut ledger, RECOVERABLE), [Rest]);
 }
 
 #[test]
 fn an_advance_that_fails_recoverably_reads_faulted() {
   let mut ledger = turn(TurnKind::Advance, false, 1, []);
-  assert_eq!(ledger.handle(RECOVERABLE), [Settle(0, Faulted)]);
+  assert_eq!(handle(&mut ledger, RECOVERABLE), [Settle(0, Faulted)]);
 }
 
 #[test]
@@ -184,7 +233,7 @@ fn a_fresh_turn_lost_by_its_word_isolates_what_emitted_nothing() {
     [Input::Emitted(0), Input::Answered(1)],
   );
   assert_eq!(
-    ledger.handle(FATAL),
+    handle(&mut ledger, FATAL),
     [
       Settle(0, Displaced),
       Isolate(2),
@@ -196,7 +245,7 @@ fn a_fresh_turn_lost_by_its_word_isolates_what_emitted_nothing() {
 
   let mut alone = turn(TurnKind::Fresh, false, 1, []);
   assert_eq!(
-    alone.handle(FATAL),
+    handle(&mut alone, FATAL),
     [
       Isolate(0),
       DropState,
@@ -210,7 +259,7 @@ fn a_fresh_turn_lost_by_its_word_isolates_what_emitted_nothing() {
 fn a_suspects_turn_lost_by_its_word_displaces_its_item() {
   let mut ledger = turn(TurnKind::Suspect, false, 1, []);
   assert_eq!(
-    ledger.handle(FATAL),
+    handle(&mut ledger, FATAL),
     [
       Settle(0, Displaced),
       DropState,
@@ -224,7 +273,7 @@ fn a_suspects_turn_lost_by_its_word_displaces_its_item() {
 fn a_streams_turn_lost_by_its_word_displaces_its_item() {
   let mut ledger = turn(TurnKind::Stream, false, 1, []);
   assert_eq!(
-    ledger.handle(FATAL),
+    handle(&mut ledger, FATAL),
     [
       Settle(0, Displaced),
       DropState,
@@ -238,7 +287,7 @@ fn a_streams_turn_lost_by_its_word_displaces_its_item() {
 fn a_first_prepare_lost_by_its_word_is_prepared_again() {
   let mut ledger = turn(TurnKind::Prepare, false, 1, []);
   assert_eq!(
-    ledger.handle(FATAL),
+    handle(&mut ledger, FATAL),
     [
       Isolate(0),
       DropState,
@@ -252,7 +301,7 @@ fn a_first_prepare_lost_by_its_word_is_prepared_again() {
 fn an_advance_lost_by_its_word_displaces_its_item() {
   let mut ledger = turn(TurnKind::Advance, false, 1, []);
   assert_eq!(
-    ledger.handle(FATAL),
+    handle(&mut ledger, FATAL),
     [
       Settle(0, Displaced),
       DropState,
@@ -271,7 +320,7 @@ fn a_fresh_panic_with_none_left_blames_nobody() {
     [Input::Answered(0), Input::Answered(1)],
   );
   assert_eq!(
-    ledger.handle(Input::Panicked),
+    handle(&mut ledger, Input::Panicked),
     [
       DropState,
       lost(LossKind::Panicked, TurnKind::Fresh, 0, false),
@@ -289,7 +338,7 @@ fn a_fresh_panic_with_one_left_blames_it_whether_it_emitted_or_not() {
     [Input::Answered(0), Input::Emitted(1)],
   );
   assert_eq!(
-    ledger.handle(Input::Panicked),
+    handle(&mut ledger, Input::Panicked),
     [
       Quarantine(1),
       Settle(1, Blamed),
@@ -304,7 +353,7 @@ fn a_fresh_panic_with_one_left_blames_it_whether_it_emitted_or_not() {
 fn a_fresh_panic_with_several_left_isolates_what_emitted_nothing() {
   let mut ledger = turn(TurnKind::Fresh, false, 3, [Input::Emitted(0)]);
   assert_eq!(
-    ledger.handle(Input::Panicked),
+    handle(&mut ledger, Input::Panicked),
     [
       Settle(0, Displaced),
       Isolate(1),
@@ -320,7 +369,7 @@ fn a_fresh_panic_with_several_left_isolates_what_emitted_nothing() {
 fn a_suspects_panic_blames_it_and_explains_its_batch() {
   let mut ledger = turn(TurnKind::Suspect, false, 1, []);
   assert_eq!(
-    ledger.handle(Input::Panicked),
+    handle(&mut ledger, Input::Panicked),
     [
       Quarantine(0),
       Settle(0, Blamed),
@@ -336,7 +385,7 @@ fn a_suspects_panic_blames_it_and_explains_its_batch() {
 fn a_streams_panic_blames_its_item() {
   let mut ledger = turn(TurnKind::Stream, false, 1, []);
   assert_eq!(
-    ledger.handle(Input::Panicked),
+    handle(&mut ledger, Input::Panicked),
     [
       Quarantine(0),
       Settle(0, Blamed),
@@ -351,7 +400,7 @@ fn a_streams_panic_blames_its_item() {
 fn a_prepares_panic_blames_its_item() {
   let mut ledger = turn(TurnKind::Prepare, true, 1, []);
   assert_eq!(
-    ledger.handle(Input::Panicked),
+    handle(&mut ledger, Input::Panicked),
     [
       Quarantine(0),
       Settle(0, Blamed),
@@ -366,7 +415,7 @@ fn a_prepares_panic_blames_its_item() {
 fn an_advances_panic_blames_its_item() {
   let mut ledger = turn(TurnKind::Advance, false, 1, []);
   assert_eq!(
-    ledger.handle(Input::Panicked),
+    handle(&mut ledger, Input::Panicked),
     [
       Quarantine(0),
       Settle(0, Blamed),
@@ -381,48 +430,57 @@ fn an_advances_panic_blames_its_item() {
 fn a_stages_first_ok_after_a_loss_is_reported_once() {
   let mut ledger = turn(TurnKind::Fresh, false, 1, []);
   assert_eq!(
-    ledger.handle(OK),
+    handle(&mut ledger, OK),
     [Settle(0, Forgotten), recovered(Stage::Work)]
   );
   assert_eq!(
-    ledger.handle(Input::Began {
-      kind: TurnKind::Fresh,
-      second: false,
-      entries: vec![None],
-    }),
+    handle(
+      &mut ledger,
+      Input::Began {
+        kind: TurnKind::Fresh,
+        second: false,
+        entries: vec![None],
+      }
+    ),
     [Lend]
   );
-  assert_eq!(ledger.handle(OK), [Settle(0, Forgotten)]);
+  assert_eq!(handle(&mut ledger, OK), [Settle(0, Forgotten)]);
 }
 
 #[test]
 fn no_recovery_is_reported_in_the_first_generation() {
   let mut ledger = Ledger::new(member(0));
   assert_eq!(
-    ledger.handle(Input::Began {
-      kind: TurnKind::Advance,
-      second: false,
-      entries: vec![None],
-    }),
+    handle(
+      &mut ledger,
+      Input::Began {
+        kind: TurnKind::Advance,
+        second: false,
+        entries: vec![None],
+      }
+    ),
     [Lend]
   );
-  assert_eq!(ledger.handle(OK), [Settle(0, Forgotten)]);
+  assert_eq!(handle(&mut ledger, OK), [Settle(0, Forgotten)]);
 }
 
 #[test]
 fn a_suspects_ok_recovers_nothing_and_leaves_the_stage_to_a_fresh_turn() {
   let mut ledger = turn(TurnKind::Suspect, false, 1, []);
-  assert_eq!(ledger.handle(OK), [Settle(0, Forgotten)]);
+  assert_eq!(handle(&mut ledger, OK), [Settle(0, Forgotten)]);
   assert_eq!(
-    ledger.handle(Input::Began {
-      kind: TurnKind::Fresh,
-      second: false,
-      entries: vec![None],
-    }),
+    handle(
+      &mut ledger,
+      Input::Began {
+        kind: TurnKind::Fresh,
+        second: false,
+        entries: vec![None],
+      }
+    ),
     [Lend]
   );
   assert_eq!(
-    ledger.handle(OK),
+    handle(&mut ledger, OK),
     [Settle(0, Forgotten), recovered(Stage::Work)]
   );
 }
@@ -430,30 +488,36 @@ fn a_suspects_ok_recovers_nothing_and_leaves_the_stage_to_a_fresh_turn() {
 #[test]
 fn a_recoverable_fault_recovers_nothing() {
   let mut ledger = turn(TurnKind::Prepare, false, 1, []);
-  assert_eq!(ledger.handle(RECOVERABLE), [Rest]);
+  assert_eq!(handle(&mut ledger, RECOVERABLE), [Rest]);
   assert_eq!(
-    ledger.handle(Input::Began {
-      kind: TurnKind::Prepare,
-      second: false,
-      entries: vec![None],
-    }),
+    handle(
+      &mut ledger,
+      Input::Began {
+        kind: TurnKind::Prepare,
+        second: false,
+        entries: vec![None],
+      }
+    ),
     [Lend]
   );
-  assert_eq!(ledger.handle(OK), [Rest, recovered(Stage::Prepare)]);
+  assert_eq!(handle(&mut ledger, OK), [Rest, recovered(Stage::Prepare)]);
 }
 
 #[test]
 fn after_a_refusal_a_position_is_a_place_among_the_entries_lent() {
   let mut ledger = Ledger::new(member(1));
-  let began = ledger.handle(Input::Began {
-    kind: TurnKind::Fresh,
-    second: false,
-    entries: vec![Some(Withdrawn), None, None],
-  });
+  let began = handle(
+    &mut ledger,
+    Input::Began {
+      kind: TurnKind::Fresh,
+      second: false,
+      entries: vec![Some(Withdrawn), None, None],
+    },
+  );
   assert_eq!(began, [Refuse(0, Withdrawn), Lend]);
-  assert!(ledger.handle(Input::Answered(0)).is_empty());
+  assert!(handle(&mut ledger, Input::Answered(0)).is_empty());
   assert_eq!(
-    ledger.handle(OK),
+    handle(&mut ledger, OK),
     [Settle(1, Forgotten), recovered(Stage::Work)]
   );
 }
@@ -461,7 +525,7 @@ fn after_a_refusal_a_position_is_a_place_among_the_entries_lent() {
 #[test]
 fn an_emit_after_its_answer_is_a_defect_and_answers_nothing() {
   let mut ledger = turn(TurnKind::Fresh, false, 1, [Input::Answered(0)]);
-  let emitted = catch_unwind(AssertUnwindSafe(|| ledger.handle(Input::Emitted(0)))).ok();
+  let emitted = catch_unwind(AssertUnwindSafe(|| handle(&mut ledger, Input::Emitted(0)))).ok();
   // A build with `debug_assert!` refuses it by a panic; one without answers nothing.
   let refused = if cfg!(debug_assertions) {
     None
@@ -475,7 +539,7 @@ fn an_emit_after_its_answer_is_a_defect_and_answers_nothing() {
 fn p12_an_item_is_prepared_again_at_most_once() {
   let mut ledger = turn(TurnKind::Prepare, true, 1, []);
   assert_eq!(
-    ledger.handle(FATAL),
+    handle(&mut ledger, FATAL),
     [
       Settle(0, Displaced),
       DropState,
@@ -656,7 +720,7 @@ fn run(ledger: &mut Ledger, case: &Case) -> Vec<Action> {
   case
     .inputs()
     .into_iter()
-    .flat_map(|input| ledger.handle(input))
+    .flat_map(|input| handle(ledger, input))
     .collect()
 }
 

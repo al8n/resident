@@ -160,25 +160,25 @@ impl Ledger {
     }
   }
 
-  /// Takes `input` in, and answers what it calls for, in order. An input out of order is a defect
-  /// of whoever feeds it: it answers nothing.
-  pub(crate) fn handle(&mut self, input: Input) -> Vec<Action> {
+  /// Takes `input` in, and appends what it calls for to `actions`, in order. It clears nothing. An
+  /// input out of order is a defect of whoever feeds it: it appends nothing.
+  pub(crate) fn handle(&mut self, input: Input, actions: &mut Vec<Action>) {
     debug_assert!(!self.exited, "a ledger is told nothing after `Exit`");
     if self.exited {
-      return Vec::new();
+      return;
     }
     match input {
       Input::Began {
         kind,
         second,
         entries,
-      } => self.began(kind, second, entries),
+      } => self.began(kind, second, entries, actions),
       Input::Emitted(at) => self.record(at, |lent| lent.emitted = true),
       Input::Answered(at) => self.record(at, |lent| lent.answered = true),
-      Input::CallReturned(Ok(())) => self.returned(true),
-      Input::CallReturned(Err(Fault::Recoverable(()))) => self.returned(false),
-      Input::CallReturned(Err(Fault::Fatal(()))) => self.lost(LossKind::Declared),
-      Input::Panicked => self.lost(LossKind::Panicked),
+      Input::CallReturned(Ok(())) => self.returned(true, actions),
+      Input::CallReturned(Err(Fault::Recoverable(()))) => self.returned(false, actions),
+      Input::CallReturned(Err(Fault::Fatal(()))) => self.lost(LossKind::Declared, actions),
+      Input::Panicked => self.lost(LossKind::Panicked, actions),
     }
   }
 
@@ -188,19 +188,19 @@ impl Ledger {
     kind: TurnKind,
     second: bool,
     entries: Vec<Option<OutcomeKind>>,
-  ) -> Vec<Action> {
+    actions: &mut Vec<Action>,
+  ) {
     debug_assert!(
       self.turn.is_none(),
       "a turn begins once the one before it has ended"
     );
     if self.turn.is_some() {
-      return Vec::new();
+      return;
     }
     debug_assert!(
       !entries.is_empty() && (kind == TurnKind::Fresh || entries.len() == 1),
       "a turn works one item, or a fresh batch of them"
     );
-    let mut actions = Vec::new();
     let mut lent = Vec::new();
     for (at, against) in entries.into_iter().enumerate() {
       match against {
@@ -221,13 +221,12 @@ impl Ledger {
       actions.push(Action::Lend);
       self.turn = Some(InFlight { kind, second, lent });
     }
-    actions
   }
 
-  /// The body emitted for the entry at `at`, or answered it: the ledger marks it, and answers
+  /// The body emitted for the entry at `at`, or answered it: the ledger marks it, and calls for
   /// nothing. A `prepare` is handed no door, and is told of no entry; an entry that was answered
   /// is told of nothing more.
-  fn record(&mut self, at: usize, mark: impl FnOnce(&mut Lent)) -> Vec<Action> {
+  fn record(&mut self, at: usize, mark: impl FnOnce(&mut Lent)) {
     let entry = self
       .turn
       .as_mut()
@@ -241,17 +240,15 @@ impl Ledger {
     if let Some(entry) = entry {
       mark(entry);
     }
-    Vec::new()
   }
 
   /// The call returned `Ok`, or `Recoverable`, and the state stands. What a `prepare` made rests;
   /// what any other turn left reads `Forgotten`, or `Faulted`. A stage's first `Ok` since the build
   /// is reported, where the build followed a loss.
-  fn returned(&mut self, ok: bool) -> Vec<Action> {
+  fn returned(&mut self, ok: bool, actions: &mut Vec<Action>) {
     let Some(turn) = self.end() else {
-      return Vec::new();
+      return;
     };
-    let mut actions = Vec::new();
     if turn.kind == TurnKind::Prepare {
       actions.push(Action::Rest);
     } else {
@@ -270,18 +267,16 @@ impl Ledger {
     if ok && let Some(fact) = self.recovered(turn.kind) {
       actions.push(Action::Report(fact));
     }
-    actions
   }
 
   /// The state is lost, by a panic or by the body's own word. The claims left are dealt with
   /// first; then the state is dropped; then a suspect that was blamed explains its batch's loss;
   /// then the fact is told, and the member ends.
-  fn lost(&mut self, kind: LossKind) -> Vec<Action> {
+  fn lost(&mut self, kind: LossKind, actions: &mut Vec<Action>) {
     let Some(turn) = self.end() else {
-      return Vec::new();
+      return;
     };
     let left = turn.left();
-    let mut actions = Vec::new();
     let blamed = match (kind, left.as_slice()) {
       (LossKind::Panicked, &[]) => false,
       (LossKind::Panicked, &[(at, _)]) => {
@@ -290,7 +285,7 @@ impl Ledger {
         true
       }
       _ => {
-        turn.ask_again_or_displace(&left, &mut actions);
+        turn.ask_again_or_displace(&left, actions);
         false
       }
     };
@@ -309,7 +304,6 @@ impl Ledger {
     }));
     actions.push(Action::Exit);
     self.exited = true;
-    actions
   }
 
   /// The turn in flight, taken out, since its call ended. A call that ends with no turn in flight
