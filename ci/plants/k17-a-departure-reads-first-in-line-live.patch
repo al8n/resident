@@ -1,0 +1,17 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index e5a111c..f05fb68 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -879,11 +879,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+           let turn = if hold == Some(Hold::State(id)) {
+             Turn::Departed
+           } else if hold == Some(Hold::Item(id)) || self.mobility == MobilityKind::Pinned {
+-            if first {
+-              Turn::Outside
+-            } else {
+-              Turn::NeverOpen
+-            }
++            Turn::Outside
+           } else {
+             self.unassign(id, &mut deferred);
+             handed_off += 1;

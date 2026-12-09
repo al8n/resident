@@ -1,0 +1,17 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index e5a111c..d62af0c 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -717,11 +717,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+     for (id, first) in hit {
+       match self.entries.get(&id).map(|record| &record.kind) {
+         Some(Kind::Stream { .. }) => {
+-          let turn = if first {
+-            Turn::Outside
+-          } else {
+-            Turn::NeverOpen
+-          };
++          let turn = Turn::Outside;
+           self.collect(
+             id,
+             Unanswered::Displaced(Displacement::Released),
