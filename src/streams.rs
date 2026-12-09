@@ -11,7 +11,7 @@ use core::{
   num::NonZeroUsize,
 };
 use std::{
-  collections::{BTreeMap, VecDeque},
+  collections::{BTreeMap, BTreeSet, VecDeque},
   hash::RandomState,
 };
 
@@ -221,7 +221,9 @@ const LOCKED: &Locked = &Locked(());
 /// - a seal is published, by `seal`, before the count is read, by `is_drained`;
 /// - a stream's member is published, by `set_member`, before `is_ready` is read to list it;
 /// - a pass clears a stream's member, by `hand_off`, before it reads `is_ready`;
-/// - the count is read, by `is_drained`, before whether the stream started, by `has_started`.
+/// - the count is read, by `is_drained`, before whether the stream started, by `has_started`:
+///   wherever the table decides that a stream holds no state because it never started, a reading
+///   that it never started counts only after its count has read drained.
 pub(crate) trait Cells {
   /// One more is pending: a reserve joined the stream.
   fn admit(&self, locked: &Locked);
@@ -249,7 +251,9 @@ pub(crate) trait Cells {
 ///
 /// A key's and a scope's `Hash`, `Eq`, `Ord` and `Clone` are pure, and do not panic: they run in
 /// the table's doors, under its lock. Two scopes that compare equal are the same scope: nothing
-/// that tells them apart may decide a release.
+/// that tells them apart may decide a release. The opener that `lookup` is given does not unwind
+/// either. An unwind out of any door is a defect of the crate, after which the table promises
+/// nothing.
 #[derive(Debug)]
 pub(crate) struct Streams<K, C, E> {
   /// Where the team's streams keep their state between two items.
@@ -363,6 +367,9 @@ enum Turn {
   /// At the departure of a member that had the stream's state out in its hands: the state went
   /// with it, whoever the table records as the stream's member.
   Departed,
+  /// In a door's walk, for a stream that waited in its line when the door began: it was never
+  /// open, and holds no state, though an earlier step of the walk brought it to the front.
+  NeverOpen,
 }
 
 impl Turn {
@@ -460,10 +467,12 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   }
 
   /// Finds the stream that takes an item of `key` under `scope`, or opens one. `ends`: the item is
-  /// its stream's last. `placed`: a placer's answer. `open` holds the opener, which makes a new
-  /// stream's cells, and answers `None` where its queue cannot be made. An opening takes it out of
-  /// `open` to call it; an opener that this lookup does not call is left there, and its caller
-  /// drops it once the table's lock is let go: no value of a caller's is dropped inside a door.
+  /// its stream's last. `placed`: a placer's answer. `open`: the opener, which makes a new
+  /// stream's cells, and answers `None` where its queue cannot be made. It stays its caller's: the
+  /// table calls it through the reference, once at most, and only where a stream opens, and never
+  /// moves it or drops it. What it holds is dropped by its caller, once the table's lock is let
+  /// go: no value of a caller's is dropped inside a door. It does not unwind: an unwind out of any
+  /// door is a defect of the crate, after which the table promises nothing.
   ///
   /// An address with no scope is the same as whatever the key's line has seen, and a scope is
   /// later than no scope. A later scope ends the key's newest entry, and opens the next stream
@@ -471,13 +480,13 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// is refused where a release has covered it; otherwise it joins the newest stream where that
   /// stream has no seal, it is refused for a tombstone's cause, and it opens the next stream behind
   /// any other entry.
-  pub(crate) fn lookup<F: FnOnce(Opening) -> Option<E>>(
+  pub(crate) fn lookup<F: FnMut(Opening) -> Option<E>>(
     &mut self,
     key: &K,
     scope: Option<&C>,
     ends: bool,
     placed: Option<MemberIndex>,
-    open: &mut Option<F>,
+    open: &mut F,
   ) -> (Lookup<E>, Deferred<K, C, E>) {
     let mut deferred = Deferred::default();
     if let Some(outcome) = &self.swept {
@@ -671,11 +680,10 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   }
 
   /// Every scope the table knows, each once, in order: what a release asks its caller about. It
-  /// clones a scope once for each scope it answers.
+  /// clones a scope once for each scope it answers. What it gathers on the way grows with the
+  /// scopes it answers, not with how many lines have seen each.
   pub(crate) fn scopes(&self) -> Scopes<C> {
-    let mut known: Vec<&C> = self.lines.iter().flat_map(|line| &line.seen).collect();
-    known.sort_unstable();
-    known.dedup();
+    let known: BTreeSet<&C> = self.lines.iter().flat_map(|line| &line.seen).collect();
     Scopes(known.into_iter().cloned().collect())
   }
 
@@ -683,11 +691,12 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// streams it ended.
   ///
   /// Over the entries, in the order of their ids: a covered stream ends as any stream ends, its
-  /// items read as released, and it is counted; a covered tombstone leaves as at its stream's own
-  /// end, and is not counted; an ended entry is left as it is. A stream opened under no scope is
-  /// covered by no release. Then every line forgets each covered scope it had seen, and a line
-  /// whose latest is covered refuses that scope from then on. A line that then holds no entry,
-  /// and has seen no scope, leaves. What is forgotten, and what leaves, is handed back.
+  /// items read as released, and it is counted, and one that waited in its line when the door
+  /// began holds no state; a covered tombstone leaves as at its stream's own end, and is not
+  /// counted; an ended entry is left as it is. A stream opened under no scope is covered by no
+  /// release. Then every line forgets each covered scope it had seen, and a line whose latest is
+  /// covered refuses that scope from then on. A line that then holds no entry, and has seen no
+  /// scope, leaves. What is forgotten, and what leaves, is handed back.
   pub(crate) fn release(&mut self, covered: &Covered<C>) -> (usize, Deferred<K, C, E>) {
     let mut deferred = Deferred::default();
     if self.swept.is_some() {
@@ -695,19 +704,27 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     }
     // `covered` is a part of what `scopes` answered, in its order, so it is searched by halves.
     let covers = |scope: &C| covered.0.binary_search(scope).is_ok();
-    let hit: Vec<StreamId> = self
+    // Each covered entry, and whether it was first in its line when the door began: the walk's own
+    // removals bring the entries behind them to the front.
+    let hit: Vec<(StreamId, bool)> = self
       .entries
       .iter()
       .filter(|(_, record)| record.scope.as_ref().is_some_and(covers))
-      .map(|(&id, _)| id)
+      .map(|(&id, record)| (id, is_first(&self.lines, record.hash, id)))
       .collect();
     let mut ended = 0;
-    for id in hit {
+    for (id, first) in hit {
       match self.entries.get(&id).map(|record| &record.kind) {
         Some(Kind::Stream { .. }) => {
-          self.conclude(
+          let turn = if first {
+            Turn::Outside
+          } else {
+            Turn::NeverOpen
+          };
+          self.collect(
             id,
             Unanswered::Displaced(Displacement::Released),
+            turn,
             None,
             &mut deferred,
           );
@@ -737,10 +754,11 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
 
   /// An assignment on pull: `member` takes the stream. Whether it did.
   ///
-  /// It does where the entry is a stream, first in its line, with no member, and where `member`'s
-  /// generation stands. The stream has had a member from then on, and its cells are told.
+  /// It does where the entry is a stream, first in its line, with no member, and where `member`
+  /// may be given work: its generation stands, at or above its place's floor, and its place is
+  /// not spent. The stream has had a member from then on, and its cells are told.
   pub(crate) fn assign(&mut self, id: StreamId, member: Member) -> bool {
-    if self.swept.is_some() || !self.stands(member) {
+    if self.swept.is_some() || self.worker(member.index()) != Some(member) {
       return false;
     }
     let Some(record) = self.entries.get_mut(&id) else {
@@ -789,7 +807,13 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// streams, one whose state rests in its entry is handed off: its member is cleared and told,
   /// and it is listed where it then reads ready. One whose state rests with the member is
   /// interrupted, and nobody drops its state. An entry that waits for this member to drop a state
-  /// waits for that drop no more.
+  /// waits for that drop no more where the state went with the member: where the team's streams
+  /// rest with their members. Where they rest in their entries, and its hands did not hold that
+  /// state, the state still rests in its stream's cells: the entry stays, waits for whoever is
+  /// free to drop it, and keeps no member, and its cells are told; nothing behind it is promoted
+  /// before that drop. Each stream is judged as it stood when the door began: one that waited in
+  /// its line was never open, and nobody drops a state of it, though the walk brings it to the
+  /// front.
   ///
   /// An interruption's cause is the outcome's displacement: the loss of a blamed item, or the
   /// displacement itself. Any other outcome is a stop's: a queue is closed with that outcome, and
@@ -837,14 +861,16 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       None => outcome.clone(),
     };
     let held = hold.map(Hold::stream);
-    let ids: Vec<StreamId> = self
+    // Each entry the departure reaches, and whether it was first in its line when the door began:
+    // the walk's own removals bring the entries behind them to the front.
+    let ids: Vec<(StreamId, bool)> = self
       .entries
       .iter()
       .filter(|&(&id, record)| held == Some(id) || record.member == Some(member))
-      .map(|(&id, _)| id)
+      .map(|(&id, record)| (id, is_first(&self.lines, record.hash, id)))
       .collect();
     let (mut handed_off, mut displaced) = (0, 0);
-    for id in ids {
+    for (id, first) in ids {
       let Some(record) = self.entries.get(&id) else {
         continue;
       };
@@ -856,7 +882,11 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
           let turn = if hold == Some(Hold::State(id)) {
             Turn::Departed
           } else if hold == Some(Hold::Item(id)) || self.mobility == MobilityKind::Pinned {
-            Turn::Outside
+            if first {
+              Turn::Outside
+            } else {
+              Turn::NeverOpen
+            }
           } else {
             self.unassign(id, &mut deferred);
             handed_off += 1;
@@ -866,8 +896,16 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
           displaced += 1;
         }
         Kind::Ended { .. } | Kind::Tombstone { .. } => {
-          if hold == Some(Hold::State(id)) || record.member == Some(member) {
+          if hold == Some(Hold::State(id)) {
+            // The state was out in the member's hands, and went with it.
             self.stop_waiting(id, &mut deferred);
+          } else if record.member == Some(member) {
+            match self.mobility {
+              // The state rests with the member, and went with it.
+              MobilityKind::Pinned => self.stop_waiting(id, &mut deferred),
+              // The state still rests in the stream's cells.
+              MobilityKind::Movable => self.wait_for_anyone(id),
+            }
           }
         }
       }
@@ -994,18 +1032,17 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// stored under `hash`, whose latest is `scope`, and which has seen it.
   ///
   /// It is refused where the count of ids is spent; where as many streams as `max_streams` hold a
-  /// queue, and the opener is not called; and where the opener cannot make the stream's queue, or
-  /// there is none. A refused opening leaves a tombstone, which refuses the stream's later items
-  /// for the same cause until the stream's own end. An item that ends its stream leaves none: that
-  /// end came with it.
-  fn opening<F: FnOnce(Opening) -> Option<E>>(
+  /// queue, and the opener is not called; and where the opener cannot make the stream's queue. A
+  /// refused opening leaves a tombstone, which refuses the stream's later items for the same cause
+  /// until the stream's own end. An item that ends its stream leaves none: that end came with it.
+  fn opening<F: FnMut(Opening) -> Option<E>>(
     &mut self,
     key: &K,
     hash: u64,
     scope: Option<&C>,
     ends: bool,
     placed: Option<MemberIndex>,
-    open: &mut Option<F>,
+    open: &mut F,
   ) -> Lookup<E> {
     let Some(count) = self.next else {
       return Lookup::Refused(Unanswered::Displaced(Displacement::Unopened));
@@ -1020,11 +1057,8 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         .lines
         .find(hash, |line| line.key == *key)
         .is_some_and(|line| !line.order.is_empty());
-      let member = placed.and_then(|index| self.standing(index));
-      match open
-        .take()
-        .and_then(|make| make(Opening { id, waits, member }))
-      {
+      let member = placed.and_then(|index| self.worker(index));
+      match open(Opening { id, waits, member }) {
         Some(queue) => {
           // The reserve is counted before its queue is handed out.
           let mut seal = None;
@@ -1104,12 +1138,13 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     usize::try_from(index.get()).is_ok_and(|index| index < self.width.get())
   }
 
-  /// The member that stands at `index`'s place, where one does.
-  fn standing(&self, index: MemberIndex) -> Option<Member> {
+  /// The member at `index`'s place that may be given work: its generation stands there, at or
+  /// above the place's floor, and the place is not spent. A generation that stands below the floor
+  /// stays recorded, so that its own departure still finds what it holds; it takes no work.
+  fn worker(&self, index: MemberIndex) -> Option<Member> {
     let place = self.roster.get(&index)?;
-    place
-      .standing
-      .map(|generation| Member::new(index, generation))
+    let generation = place.standing?;
+    (generation.get() >= place.floor && !place.spent).then(|| Member::new(index, generation))
   }
 
   /// Whether the generation that stands at `index`'s place was passed over since it last took a
@@ -1187,12 +1222,12 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
 
   /// The stream `id`'s cells are closed, and its queue is collected into one `Close` with
   /// `outcome`, and with who drops its state. Nobody does where the stream can hold no state: no
-  /// member has had it, its cells read never started, or it waits in its line and so was never
-  /// open. Nobody does where the member that holds the state has left: the member whose hands it
-  /// was out in, the member in whose turn it is lent, or the member it rests with. Otherwise the
-  /// member of `turn` does, where it is the stream's member; then its member, where the team's
-  /// streams rest with their members; and then whoever is free first, and the stream's member is
-  /// cleared.
+  /// member has had it, its cells read drained and never started, or it waits in its line, or
+  /// waited there when the door began, and so was never open. Nobody does where the member that
+  /// holds the state has left: the member whose hands it was out in, the member in whose turn it
+  /// is lent, or the member it rests with. Otherwise the member of `turn` does, where it is the
+  /// stream's member; then its member, where the team's streams rest with their members; and then
+  /// whoever is free first, and the stream's member is cleared.
   ///
   /// Where `tombstone` names no cause, the stream has ended: where nobody drops its state it leaves
   /// its line at once, and otherwise it stays as an ended entry that waits for that one. Where
@@ -1229,8 +1264,12 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         (turn == Turn::Of(member) || self.mobility == MobilityKind::Pinned)
           && !stands_in(&self.roster, member)
       });
+    // Whether the stream never started is known only once its count reads drained: an item
+    // committed, and one settled, take no lock. Where a reserve is still out, the other rules
+    // decide.
     let state = if !record.had_member
-      || !queue.has_started(LOCKED)
+      || (queue.is_drained(LOCKED) && !queue.has_started(LOCKED))
+      || turn == Turn::NeverOpen
       || !is_first(&self.lines, record.hash, id)
       || holder_left
     {
@@ -1321,6 +1360,27 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       }
       Kind::Stream { .. } => {}
     }
+  }
+
+  /// The member that the entry `id` waits for has left, and the state it was to drop still rests in
+  /// its stream's cells: the entry waits for whoever is free to drop it, keeps no member, and its
+  /// cells are told.
+  fn wait_for_anyone(&mut self, id: StreamId) {
+    let Some(record) = self.entries.get_mut(&id) else {
+      return;
+    };
+    let cells = match &mut record.kind {
+      Kind::Ended { cells, awaits }
+      | Kind::Tombstone {
+        awaits: Some((awaits, cells)),
+        ..
+      } => {
+        *awaits = Awaits::Anyone;
+        cells
+      }
+      Kind::Tombstone { awaits: None, .. } | Kind::Stream { .. } => return,
+    };
+    publish_member(&mut record.member, cells, None);
   }
 
   /// The stream `id`'s member has left, and its state rests in its entry: its member is cleared,

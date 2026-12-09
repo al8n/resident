@@ -1,0 +1,16 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 878303d..38e3d3a 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -1016,6 +1016,11 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+     let id = StreamId(count);
+     let capped = self.max_streams.is_some_and(|most| self.open >= most.get());
+     let cause = if capped {
++      drop(open(Opening {
++        id,
++        waits: false,
++        member: None,
++      }));
+       Displacement::Capped
+     } else {
+       self.next = count.checked_add(1);
