@@ -5,6 +5,7 @@ use core::{
   time::Duration,
 };
 
+use fairlane::{Lane, PerLane};
 use jiff::fmt::{
   StdFmtWrite,
   friendly::{SpanParser, SpanPrinter},
@@ -15,6 +16,7 @@ use serde_core::{
   ser::{self, SerializeMap, SerializeStruct},
 };
 use smol_bytes::Utf8Bytes;
+use typenum::Unsigned;
 
 use super::{Limit, ParseLimitError, Share, TeamOptions, Tier, Tiered, UNLIMITED, Width};
 
@@ -75,13 +77,18 @@ enum Of {
   Required(&'static str),
   /// An option's that may be left out.
   Optional(&'static str),
+  /// A lane's, in a lane table: the lane's name, and the table's.
+  Lane {
+    lane: &'static str,
+    option: &'static str,
+  },
 }
 
 impl Of {
   /// The option's name.
   const fn option(self) -> &'static str {
     match self {
-      Self::Required(option) | Self::Optional(option) => option,
+      Self::Required(option) | Self::Optional(option) | Self::Lane { option, .. } => option,
     }
   }
 }
@@ -96,6 +103,10 @@ impl fmt::Display for Of {
           "`{option}` is `null`, which is no value: write one, or leave it out"
         )
       }
+      Self::Lane { lane, option } => write!(
+        f,
+        "lane `{lane}` of `{option}` is `null`, which is no value: write one, or leave it out"
+      ),
     }
   }
 }
@@ -168,6 +179,143 @@ fn read<'de, A: MapAccess<'de>, S: DeserializeSeed<'de>>(
   }
   *slot = Some(map.next_value_seed(seed)?);
   Ok(())
+}
+
+/// Reads the lane table `option` into `slot`, with the same two refusals as `read_optional`. The
+/// table answers `None` for each lane it leaves out.
+pub(crate) fn read_table<'de, A: MapAccess<'de>, V: Deserialize<'de>, L: Lane>(
+  map: &mut A,
+  slot: &mut Option<PerLane<Option<V>, L>>,
+  option: &'static str,
+) -> Result<(), A::Error> {
+  let seed = NotNull {
+    seed: TableReader::<V, L> {
+      option,
+      values: PhantomData,
+    },
+    of: Of::Optional(option),
+  };
+  read(map, slot, seed)
+}
+
+/// Each lane that a lane table named, with the value it named; nothing where the table was left
+/// out.
+pub(crate) fn named<V: Copy, L: Lane>(
+  table: Option<&PerLane<Option<V>, L>>,
+) -> impl Iterator<Item = (L, V)> + '_ {
+  table
+    .into_iter()
+    .flat_map(|table| table.iter())
+    .filter_map(|(lane, value)| value.map(|value| (lane, value)))
+}
+
+/// Reads a lane table: a map keyed by lane name, that names any of the lanes. Each value is read
+/// through the `null` reader, with its lane's name in the refusal. A name that is no lane's, and a
+/// lane named twice, are refused in `fairlane`'s own words.
+struct TableReader<V, L> {
+  option: &'static str,
+  values: PhantomData<fn() -> (V, L)>,
+}
+
+impl<'de, V: Deserialize<'de>, L: Lane> DeserializeSeed<'de> for TableReader<V, L> {
+  type Value = PerLane<Option<V>, L>;
+
+  fn deserialize<D: Deserializer<'de>>(
+    self,
+    deserializer: D,
+  ) -> Result<PerLane<Option<V>, L>, D::Error> {
+    deserializer.deserialize_map(self)
+  }
+}
+
+impl<'de, V: Deserialize<'de>, L: Lane> Visitor<'de> for TableReader<V, L> {
+  type Value = PerLane<Option<V>, L>;
+
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "a table of `{}`: a map keyed by lane name", self.option)
+  }
+
+  fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PerLane<Option<V>, L>, A::Error> {
+    let mut values = PerLane::<Option<V>, L>::from_fn(|_| None);
+    while let Some(name) = map.next_key::<Utf8Bytes>()? {
+      let Some(lane) = lanes::<L>().find(|lane| lane.as_str() == name.as_str()) else {
+        return Err(de::Error::custom(UnknownLane::<L> {
+          name: name.as_str(),
+          lane: PhantomData,
+        }));
+      };
+      let value = values.get_mut(lane);
+      if value.is_some() {
+        return Err(de::Error::custom(format_args!(
+          "duplicate lane `{}`",
+          lane.as_str()
+        )));
+      }
+      let of = Of::Lane {
+        lane: lane.as_str(),
+        option: self.option,
+      };
+      *value = Some(map.next_value_seed(NotNull {
+        seed: PhantomData::<V>,
+        of,
+      })?);
+    }
+    Ok(values)
+  }
+}
+
+/// Every lane of `L`, in its order.
+fn lanes<L: Lane>() -> impl Iterator<Item = L> {
+  (0..<L::N as Unsigned>::USIZE).filter_map(L::from_index)
+}
+
+/// A name that is no lane's, refused in `fairlane`'s own words, which name every lane.
+struct UnknownLane<'a, L> {
+  name: &'a str,
+  lane: PhantomData<fn() -> L>,
+}
+
+impl<L: Lane> fmt::Display for UnknownLane<'_, L> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "unknown lane `{}`, expected one of", self.name)?;
+    for (position, lane) in lanes::<L>().enumerate() {
+      let separator = if position == 0 { " " } else { ", " };
+      write!(f, "{separator}`{}`", lane.as_str())?;
+    }
+    Ok(())
+  }
+}
+
+/// A lane table as it is written: a map keyed by lane name, in the lanes' order. Each lane's value
+/// is what `write` makes of it, and a lane for which `write` answers `None` is left out.
+pub(crate) struct LaneTable<'a, T, V, L: Lane> {
+  table: &'a PerLane<T, L>,
+  write: fn(&T) -> Option<V>,
+}
+
+impl<'a, T, V, L: Lane> LaneTable<'a, T, V, L> {
+  /// `table`, each lane's value written as `write` makes it.
+  pub(crate) fn new(table: &'a PerLane<T, L>, write: fn(&T) -> Option<V>) -> Self {
+    Self { table, write }
+  }
+}
+
+/// Each lane under its name, in the lanes' order; a lane left out is not written.
+impl<T, V: Serialize, L: Lane> Serialize for LaneTable<'_, T, V, L> {
+  fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    let written = self
+      .table
+      .iter()
+      .filter(|&(_, value)| (self.write)(value).is_some())
+      .count();
+    let mut map = serializer.serialize_map(Some(written))?;
+    for (lane, value) in self.table.iter() {
+      if let Some(value) = (self.write)(value) {
+        map.serialize_entry(lane.as_str(), &value)?;
+      }
+    }
+    map.end()
+  }
 }
 
 /// A duration, as its text in `jiff`'s friendly format, the text a `Limit` writes for a time:

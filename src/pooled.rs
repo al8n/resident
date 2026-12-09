@@ -28,7 +28,7 @@ use crate::{
 /// at a lane's index, is what `fairlane` refuses of the lanes that `from_index` answers, such as an
 /// index that does not round-trip. A lane whose index is not below the count, and that no index
 /// answers, is invisible to it: `resolve` succeeds, and a door that takes that lane panics.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options<L: TeamLane> {
   team: TeamOptions,
   lanes: fairlane::Options<L>,
@@ -400,6 +400,9 @@ impl<I, G: Claim> Drop for Envelope<I, G> {
     }
   }
 }
+
+#[cfg(feature = "serde")]
+mod serde_impls;
 
 #[cfg(test)]
 mod tests;
