@@ -14,7 +14,8 @@ yanked = "deny"
 # `license` field, read as an SPDX expression. Every other package in the tree is MIT, Apache-2.0,
 # or an OR that includes one of the two: `jiff` is "Unlicense OR MIT". A crate adds the licenses
 # its own dependencies need.
-allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
+# `encoding_rs`, which the YAML dev-dependency brings, is "(Apache-2.0 OR MIT) AND BSD-3-Clause".
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "BSD-3-Clause"]
 # The dev-dependencies, which the tool skips by default because no consumer receives them.
 # Contributors and CI build them, so their tree is checked as well.
 include-dev = true

@@ -1,0 +1,15 @@
+diff --git a/src/options/serde_impls.rs b/src/options/serde_impls.rs
+index 13807d7..86c2030 100644
+--- a/src/options/serde_impls.rs
++++ b/src/options/serde_impls.rs
+@@ -704,7 +704,9 @@ impl<'de> Visitor<'de> for TeamVisitor {
+         TeamField::RestartLimit => read_optional(&mut map, &mut restart_limit, "restart_limit")?,
+         TeamField::Backoff => read_optional(&mut map, &mut backoff, "backoff")?,
+         TeamField::MaxBackoff => read_optional(&mut map, &mut max_backoff, "max_backoff")?,
+-        TeamField::StallNotice => read_optional(&mut map, &mut stall_notice, "stall_notice")?,
++        TeamField::StallNotice => {
++          stall_notice = Some(map.next_value::<Option<Limit>>()?.unwrap_or(Limit::Unlimited));
++        }
+         TeamField::SamplePeriod => read_optional(&mut map, &mut sample_period, "sample_period")?,
+         TeamField::Quarantine => read_optional(&mut map, &mut quarantine, "quarantine")?,
+         TeamField::StackSize => read_optional(&mut map, &mut stack_size, "stack_size")?,

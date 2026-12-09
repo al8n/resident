@@ -1,0 +1,15 @@
+diff --git a/src/options/serde_impls.rs b/src/options/serde_impls.rs
+index 13807d7..11ffa9d 100644
+--- a/src/options/serde_impls.rs
++++ b/src/options/serde_impls.rs
+@@ -699,7 +699,9 @@ impl<'de> Visitor<'de> for TeamVisitor {
+       match field {
+         TeamField::Label => read_optional(&mut map, &mut label, "label")?,
+         TeamField::Width => read_required(&mut map, &mut width, "width")?,
+-        TeamField::StallTimeout => read_required(&mut map, &mut stall_timeout, "stall_timeout")?,
++        TeamField::StallTimeout => {
++          stall_timeout = Some(map.next_value::<Option<Limit>>()?.unwrap_or(Limit::Unlimited));
++        }
+         TeamField::BuildTimeout => read_required(&mut map, &mut build_timeout, "build_timeout")?,
+         TeamField::RestartLimit => read_optional(&mut map, &mut restart_limit, "restart_limit")?,
+         TeamField::Backoff => read_optional(&mut map, &mut backoff, "backoff")?,

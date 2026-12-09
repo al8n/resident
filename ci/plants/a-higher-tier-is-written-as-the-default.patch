@@ -1,0 +1,18 @@
+diff --git a/src/options/serde_impls.rs b/src/options/serde_impls.rs
+index 13807d7..e64495d 100644
+--- a/src/options/serde_impls.rs
++++ b/src/options/serde_impls.rs
+@@ -640,12 +640,7 @@ impl Serialize for TeamOptions {
+ /// refused by name: an options value has no form for the tiers.
+ fn first_tier<E: ser::Error>(option: &'static str, timeout: &Tiered<Limit>) -> Result<Limit, E> {
+   let effective = timeout.effective();
+-  match effective.tier() {
+-    Tier::Default => Ok(effective.value()),
+-    tier @ (Tier::Declaration | Tier::Document | Tier::Live) => {
+-      Err(E::custom(HigherTier { option, tier }))
+-    }
+-  }
++  Ok(effective.value())
+ }
+ 
+ /// A timeout whose word in force was written by a tier above the team kind's default.

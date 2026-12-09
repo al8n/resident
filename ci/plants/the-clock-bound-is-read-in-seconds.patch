@@ -1,0 +1,13 @@
+diff --git a/src/options.rs b/src/options.rs
+index 9bb62ac..2766d7d 100644
+--- a/src/options.rs
++++ b/src/options.rs
+@@ -610,7 +610,7 @@ impl TeamOptions {
+     if self.sample_period.is_zero() {
+       return Err(ResolveError::SamplePeriodZero);
+     }
+-    if u64::try_from(self.sample_period.as_nanos()).is_err() {
++    if u64::try_from(self.sample_period.as_secs()).is_err() {
+       return Err(ResolveError::SamplePeriodTooLong);
+     }
+     Ok(())

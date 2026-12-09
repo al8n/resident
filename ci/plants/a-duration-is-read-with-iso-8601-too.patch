@@ -1,0 +1,19 @@
+diff --git a/src/options/serde_impls.rs b/src/options/serde_impls.rs
+index 13807d7..727401b 100644
+--- a/src/options/serde_impls.rs
++++ b/src/options/serde_impls.rs
+@@ -355,10 +355,10 @@ impl Visitor<'_> for FriendlyVisitor {
+   }
+ 
+   fn visit_str<E: de::Error>(self, text: &str) -> Result<Friendly, E> {
+-    SpanParser::new()
+-      .parse_unsigned_duration(text)
+-      .map(Friendly)
+-      .map_err(|reason| E::custom(format_args!("not a duration: {reason}")))
++    let duration = text
++      .parse::<jiff::SignedDuration>()
++      .map_err(|reason| E::custom(format_args!("not a duration: {reason}")))?;
++    Duration::try_from(duration).map(Friendly).map_err(E::custom)
+   }
+ }
+ 

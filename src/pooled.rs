@@ -28,7 +28,39 @@ use crate::{
 /// at a lane's index, is what `fairlane` refuses of the lanes that `from_index` answers, such as an
 /// index that does not round-trip. A lane whose index is not below the count, and that no index
 /// answers, is invisible to it: `resolve` succeeds, and a door that takes that lane panics.
-#[derive(Debug, Clone)]
+///
+/// # Its document
+///
+/// Behind the `serde` feature the options are a map. `team`, the team's own options, is required,
+/// and so is `lanes`: `fairlane`'s map of each lane's options under the lane's name, which names
+/// every lane, each with its `capacity`. `batch`, `batch_ceiling`, `pass_limit` and `max_wait` are
+/// lane tables: maps keyed by lane name, each of which names any of the lanes, and a lane it leaves
+/// out keeps its default. A pass limit is a number above zero, and a longest wait a duration;
+/// either may be the word `unlimited`, which takes that rule off the lane. A `null` is refused by
+/// name, and so is an unknown field, an unknown lane, or a lane named twice. Every field is
+/// written, with every lane, but `batch_ceiling`, which holds the lanes that have a ceiling and is
+/// left out where none has. In TOML each field is a table of its own.
+///
+/// Reading builds the options through [`new`](Self::new) and each `with_…`, so it panics where
+/// `new` does, for a hand-written vocabulary that breaks `Lane`'s contract.
+///
+/// ```toml
+/// [team]
+/// width = { fixed = 4 }
+/// stall_timeout = "30s"
+/// build_timeout = "3m"
+///
+/// [lanes]
+/// interactive = { capacity = 64 }
+/// batch = { capacity = 1024 }
+///
+/// [batch]
+/// batch = 32
+///
+/// [pass_limit]
+/// interactive = "unlimited"
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options<L: TeamLane> {
   team: TeamOptions,
   lanes: fairlane::Options<L>,
@@ -66,11 +98,12 @@ impl<L: TeamLane> Options<L> {
   ///
   /// # Errors
   ///
-  /// [`ResolveError`], by name: a width past the most members a team can number; the vocabulary
-  /// as `fairlane` refuses it, with no lane, an index that does not round-trip, or more than 254
-  /// lanes; a lane's batch cap above its ceiling; the lanes' express order and capacities as
-  /// `fairlane` refuses them, each in this vocabulary's own indices; and a suspects lane, the width
-  /// times the largest batch ceiling, too large for a ring.
+  /// [`ResolveError`], by name: a width past the most members a team can number; a sample period
+  /// of zero, or longer than a team's clock counts; the vocabulary as `fairlane` refuses it, with
+  /// no lane, an index that does not round-trip, or more than 254 lanes; a lane's batch cap above
+  /// its ceiling; the lanes' express order and capacities as `fairlane` refuses them, each in this
+  /// vocabulary's own indices; and a suspects lane, the width times the largest batch ceiling, too
+  /// large for a ring.
   ///
   /// # Panics
   ///
@@ -78,6 +111,7 @@ impl<L: TeamLane> Options<L> {
   /// breaks the trait's contract: the vocabulary is probed through [`PerLane::from_fn`].
   pub fn resolve(&self, machine: &Machine) -> Result<Resolved<L>, ResolveError> {
     let width = self.team.width().resolve(machine)?;
+    self.team.check_sample_period()?;
     // The vocabulary, as `fairlane` refuses it, before any table below is read at a lane's index:
     // the team's two bands would hide a vocabulary of no lane. Every lane is express here, so that
     // the express order is judged once, by the team's channel, with the caller's own words for it.
@@ -400,6 +434,9 @@ impl<I, G: Claim> Drop for Envelope<I, G> {
     }
   }
 }
+
+#[cfg(feature = "serde")]
+mod serde_impls;
 
 #[cfg(test)]
 mod tests;

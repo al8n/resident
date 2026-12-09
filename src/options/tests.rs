@@ -337,7 +337,7 @@ fn o2_words_are_matched_exactly() {
 #[cfg(feature = "serde")]
 #[test]
 fn o2_serde_refuses_a_unit_by_name() {
-  use serde::{
+  use serde_core::{
     Deserialize,
     de::{
       IntoDeserializer,
@@ -356,7 +356,7 @@ fn o2_serde_refuses_a_unit_by_name() {
 #[cfg(feature = "serde")]
 #[test]
 fn o2_serde_refuses_none_by_name() {
-  use serde::Deserialize;
+  use serde_core::Deserialize;
 
   assert_eq!(
     Limit::deserialize(NoneDeserializer).map_err(|refused| refused.to_string()),
@@ -368,7 +368,7 @@ fn o2_serde_refuses_none_by_name() {
 #[cfg(feature = "serde")]
 #[test]
 fn a_limit_is_read_from_its_one_string() {
-  use serde::{
+  use serde_core::{
     Deserialize,
     de::{
       IntoDeserializer,
@@ -393,17 +393,17 @@ fn a_limit_is_read_from_its_one_string() {
 struct NoneDeserializer;
 
 #[cfg(feature = "serde")]
-impl<'de> serde::Deserializer<'de> for NoneDeserializer {
-  type Error = serde::de::value::Error;
+impl<'de> serde_core::Deserializer<'de> for NoneDeserializer {
+  type Error = serde_core::de::value::Error;
 
-  fn deserialize_any<V: serde::de::Visitor<'de>>(
+  fn deserialize_any<V: serde_core::de::Visitor<'de>>(
     self,
     visitor: V,
   ) -> Result<V::Value, Self::Error> {
     visitor.visit_none()
   }
 
-  serde::forward_to_deserialize_any! {
+  serde_core::forward_to_deserialize_any! {
     bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option
     unit unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
   }
@@ -880,6 +880,78 @@ fn every_kind_refuses_a_width_past_the_last_member_index() {
       Some(ResolveError::WidthTooLarge)
     );
   }
+}
+
+/// `resolve` refuses, in every kind of team, a sample period that no team's clock can keep: zero,
+/// and one of more nanoseconds than a `u64` counts. One nanosecond, and exactly `u64::MAX` of them,
+/// resolve.
+#[test]
+fn resolve_refuses_a_sample_period_no_clock_can_keep() {
+  let resolve = |period: Duration| {
+    let team = team().with_sample_period(period);
+    [
+      pooled::Options::new(team.clone(), lanes::<Priority>(64))
+        .resolve(&machine())
+        .err(),
+      keyed::Options::new(team.clone(), depths::<Priority>(8))
+        .resolve(&machine())
+        .err(),
+      pipelined::Options::new(team, depths::<Priority>(8))
+        .resolve(&machine())
+        .err(),
+    ]
+  };
+  let longest = Duration::from_nanos(u64::MAX);
+  for refused in resolve(Duration::ZERO) {
+    assert_eq!(refused, Some(ResolveError::SamplePeriodZero));
+  }
+  for refused in resolve(longest + Duration::from_nanos(1)) {
+    assert_eq!(refused, Some(ResolveError::SamplePeriodTooLong));
+  }
+  for period in [longest, Duration::from_nanos(1)] {
+    assert_eq!(resolve(period), [None, None, None], "{period:?}");
+  }
+  assert_eq!(
+    ResolveError::SamplePeriodZero.to_string(),
+    "the sample period is zero: the supervisor would sample with no rest"
+  );
+  assert_eq!(
+    ResolveError::SamplePeriodTooLong.to_string(),
+    "the sample period is longer than a team's clock counts: at most 18446744073709551615 ns, \
+     about 584 years"
+  );
+}
+
+/// `resolve`: every kind of team refuses a width past the last member's index before it reads the
+/// sample period.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn resolve_refuses_the_width_before_the_sample_period() {
+  let team = TeamOptions::new(
+    "decode",
+    Width::Fixed(cap(MOST_MEMBERS + 1)),
+    after(30),
+    after(180),
+  )
+  .with_sample_period(Duration::ZERO);
+  assert_eq!(
+    pooled::Options::new(team.clone(), lanes::<Priority>(64))
+      .resolve(&machine())
+      .err(),
+    Some(ResolveError::WidthTooLarge)
+  );
+  assert_eq!(
+    keyed::Options::new(team.clone(), depths::<Priority>(8))
+      .resolve(&machine())
+      .err(),
+    Some(ResolveError::WidthTooLarge)
+  );
+  assert_eq!(
+    pipelined::Options::new(team, depths::<Priority>(8))
+      .resolve(&machine())
+      .err(),
+    Some(ResolveError::WidthTooLarge)
+  );
 }
 
 /// An `AboveCeiling` exists only for a cap above its ceiling: its constructor checks it.

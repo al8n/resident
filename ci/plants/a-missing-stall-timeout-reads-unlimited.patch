@@ -1,0 +1,13 @@
+diff --git a/src/options/serde_impls.rs b/src/options/serde_impls.rs
+index 13807d7..91df3a3 100644
+--- a/src/options/serde_impls.rs
++++ b/src/options/serde_impls.rs
+@@ -711,7 +711,7 @@ impl<'de> Visitor<'de> for TeamVisitor {
+       }
+     }
+     let width = width.ok_or_else(|| de::Error::missing_field("width"))?;
+-    let stall_timeout = stall_timeout.ok_or_else(|| de::Error::missing_field("stall_timeout"))?;
++    let stall_timeout = stall_timeout.unwrap_or(Limit::Unlimited);
+     let build_timeout = build_timeout.ok_or_else(|| de::Error::missing_field("build_timeout"))?;
+     let label = label.unwrap_or_default();
+     let mut options = TeamOptions::new(label, width, stall_timeout, build_timeout);

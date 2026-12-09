@@ -1,0 +1,211 @@
+use core::{
+  fmt,
+  marker::PhantomData,
+  num::{NonZeroU32, NonZeroUsize},
+};
+
+use fairlane::PerLane;
+use serde_core::{
+  Deserialize, Deserializer, Serialize, Serializer,
+  de::{self, DeserializeSeed, MapAccess, Visitor},
+  ser::SerializeStruct,
+};
+
+use super::Options;
+use crate::{
+  Limit, TeamLane, TeamOptions,
+  options::serde_impls::{
+    LaneTable, NumberOrUnlimited, duration_of, limit_of, named, read_optional, read_required,
+    read_table,
+  },
+};
+
+/// A keyed team's fields, in the order they are written.
+pub(crate) const FIELDS: &[&str] = &["team", "depth", "max_streams", "pass_limit", "max_wait"];
+
+/// A pipelined team's fields: a keyed team's, and the window.
+const PIPELINED_FIELDS: &[&str] = &[
+  "team",
+  "depth",
+  "max_streams",
+  "pass_limit",
+  "max_wait",
+  "window",
+];
+
+/// Every field is written, every lane of each table with it; no most streams as `unlimited`.
+impl<L: TeamLane> Serialize for Options<L> {
+  fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    let mut state = serializer.serialize_struct("Options", FIELDS.len())?;
+    write_fields(self, &mut state)?;
+    state.end()
+  }
+}
+
+/// Writes a keyed team's fields into `state`, in their order: a pipelined team's writer writes
+/// them too, and its window after them.
+pub(crate) fn write_fields<L: TeamLane, S: SerializeStruct>(
+  options: &Options<L>,
+  state: &mut S,
+) -> Result<(), S::Error> {
+  state.serialize_field("team", &options.team)?;
+  state.serialize_field("depth", &options.depth)?;
+  state.serialize_field("max_streams", &NumberOrUnlimited(options.max_streams))?;
+  let table = LaneTable::new(&options.pass_limit, |&limit| Some(NumberOrUnlimited(limit)));
+  state.serialize_field("pass_limit", &table)?;
+  let table = LaneTable::new(&options.max_wait, |&wait| Some(limit_of(wait)));
+  state.serialize_field("max_wait", &table)
+}
+
+/// `team` and `depth` are required, and every other field may be left out; `window` is a
+/// pipelined team's, and an unknown field here. The options are built through `Options::new` and
+/// each `with_…`.
+impl<'de, L: TeamLane> Deserialize<'de> for Options<L> {
+  fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    KeyedReader::<L>::keyed()
+      .deserialize(deserializer)
+      .map(|(options, _)| options)
+  }
+}
+
+/// Reads a keyed team's document, or a pipelined team's: a keyed team's, flat, with the window
+/// beside its fields. It answers the keyed options, and the window where one was read.
+pub(crate) struct KeyedReader<L> {
+  window: bool,
+  lane: PhantomData<fn() -> L>,
+}
+
+impl<L> KeyedReader<L> {
+  /// A keyed team's reader, to which a window is an unknown field.
+  const fn keyed() -> Self {
+    Self {
+      window: false,
+      lane: PhantomData,
+    }
+  }
+
+  /// A pipelined team's reader, which reads the window too.
+  pub(crate) const fn pipelined() -> Self {
+    Self {
+      window: true,
+      lane: PhantomData,
+    }
+  }
+}
+
+impl<'de, L: TeamLane> DeserializeSeed<'de> for KeyedReader<L> {
+  type Value = (Options<L>, Option<NonZeroUsize>);
+
+  fn deserialize<D: Deserializer<'de>>(
+    self,
+    deserializer: D,
+  ) -> Result<(Options<L>, Option<NonZeroUsize>), D::Error> {
+    let fields = if self.window {
+      PIPELINED_FIELDS
+    } else {
+      FIELDS
+    };
+    deserializer.deserialize_struct("Options", fields, self)
+  }
+}
+
+impl<'de, L: TeamLane> Visitor<'de> for KeyedReader<L> {
+  type Value = (Options<L>, Option<NonZeroUsize>);
+
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    if self.window {
+      f.write_str("a pipelined team's options: `team` and `depth`, and any of the others")
+    } else {
+      f.write_str("a keyed team's options: `team` and `depth`, and any of the others")
+    }
+  }
+
+  fn visit_map<A: MapAccess<'de>>(
+    self,
+    mut map: A,
+  ) -> Result<(Options<L>, Option<NonZeroUsize>), A::Error> {
+    let mut team: Option<TeamOptions> = None;
+    let mut depth: Option<PerLane<NonZeroUsize, L>> = None;
+    let mut max_streams: Option<NumberOrUnlimited<NonZeroUsize>> = None;
+    let mut pass_limit: Option<PerLane<Option<NumberOrUnlimited<NonZeroU32>>, L>> = None;
+    let mut max_wait: Option<PerLane<Option<Limit>, L>> = None;
+    let mut window: Option<NonZeroUsize> = None;
+    let key = FieldKey {
+      window: self.window,
+    };
+    while let Some(field) = map.next_key_seed(key)? {
+      match field {
+        Field::Team => read_required(&mut map, &mut team, "team")?,
+        Field::Depth => read_required(&mut map, &mut depth, "depth")?,
+        Field::MaxStreams => read_optional(&mut map, &mut max_streams, "max_streams")?,
+        Field::PassLimit => read_table(&mut map, &mut pass_limit, "pass_limit")?,
+        Field::MaxWait => read_table(&mut map, &mut max_wait, "max_wait")?,
+        Field::Window => read_optional(&mut map, &mut window, "window")?,
+      }
+    }
+    let team = team.ok_or_else(|| de::Error::missing_field("team"))?;
+    let depth = depth.ok_or_else(|| de::Error::missing_field("depth"))?;
+    let mut options = Options::new(team, depth);
+    if let Some(max_streams) = max_streams {
+      options = options.with_max_streams(max_streams.0);
+    }
+    for (lane, limit) in named(pass_limit.as_ref()) {
+      options = options.with_pass_limit(lane, limit.0);
+    }
+    for (lane, wait) in named(max_wait.as_ref()) {
+      options = options.with_max_wait(lane, duration_of(wait));
+    }
+    Ok((options, window))
+  }
+}
+
+/// A field of a keyed or a pipelined team's map.
+enum Field {
+  Team,
+  Depth,
+  MaxStreams,
+  PassLimit,
+  MaxWait,
+  Window,
+}
+
+/// Reads a key as the field it names. `window` is a field of a pipelined team's document alone.
+#[derive(Clone, Copy)]
+struct FieldKey {
+  window: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for FieldKey {
+  type Value = Field;
+
+  fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Field, D::Error> {
+    deserializer.deserialize_identifier(self)
+  }
+}
+
+impl Visitor<'_> for FieldKey {
+  type Value = Field;
+
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("a field of a keyed or a pipelined team's options")
+  }
+
+  fn visit_str<E: de::Error>(self, name: &str) -> Result<Field, E> {
+    match name {
+      "team" => Ok(Field::Team),
+      "depth" => Ok(Field::Depth),
+      "max_streams" => Ok(Field::MaxStreams),
+      "pass_limit" => Ok(Field::PassLimit),
+      "max_wait" => Ok(Field::MaxWait),
+      "window" if self.window => Ok(Field::Window),
+      _ => {
+        let fields = if self.window {
+          PIPELINED_FIELDS
+        } else {
+          FIELDS
+        };
+        Err(E::unknown_field(name, fields))
+      }
+    }
+  }
+}

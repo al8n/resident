@@ -1,0 +1,28 @@
+diff --git a/src/options/serde_impls.rs b/src/options/serde_impls.rs
+index 13807d7..e1a2682 100644
+--- a/src/options/serde_impls.rs
++++ b/src/options/serde_impls.rs
+@@ -452,7 +452,7 @@ impl Serialize for Width {
+ /// entry and a map of two are each refused.
+ impl<'de> Deserialize<'de> for Width {
+   fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+-    deserializer.deserialize_map(WidthVisitor)
++    deserializer.deserialize_any(WidthVisitor)
+   }
+ }
+ 
+@@ -466,6 +466,14 @@ impl<'de> Visitor<'de> for WidthVisitor {
+     f.write_str("a width: a map of one entry, `fixed` or `cores`")
+   }
+ 
++  fn visit_u64<E: de::Error>(self, width: u64) -> Result<Width, E> {
++    usize::try_from(width)
++      .ok()
++      .and_then(NonZeroUsize::new)
++      .map(Width::Fixed)
++      .ok_or_else(|| E::invalid_value(de::Unexpected::Unsigned(width), &self))
++  }
++
+   fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Width, A::Error> {
+     let width = match map.next_key::<WidthKey>()? {
+       Some(WidthKey::Fixed) => Width::Fixed(map.next_value_seed(NotNull {

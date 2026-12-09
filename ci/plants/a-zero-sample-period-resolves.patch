@@ -1,0 +1,14 @@
+diff --git a/src/options.rs b/src/options.rs
+index 9bb62ac..5923f56 100644
+--- a/src/options.rs
++++ b/src/options.rs
+@@ -607,9 +607,6 @@ impl TeamOptions {
+   /// Refuses a sample period that no team's clock can keep: zero, with which the supervisor would
+   /// sample with no rest, and more nanoseconds than the clock counts in a `u64`.
+   pub(crate) fn check_sample_period(&self) -> Result<(), ResolveError> {
+-    if self.sample_period.is_zero() {
+-      return Err(ResolveError::SamplePeriodZero);
+-    }
+     if u64::try_from(self.sample_period.as_nanos()).is_err() {
+       return Err(ResolveError::SamplePeriodTooLong);
+     }

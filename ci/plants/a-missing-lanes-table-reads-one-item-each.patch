@@ -1,0 +1,15 @@
+diff --git a/src/pooled/serde_impls.rs b/src/pooled/serde_impls.rs
+index bb83590..ba4b436 100644
+--- a/src/pooled/serde_impls.rs
++++ b/src/pooled/serde_impls.rs
+@@ -89,7 +89,9 @@ impl<'de, L: TeamLane> Visitor<'de> for OptionsVisitor<L> {
+       }
+     }
+     let team = team.ok_or_else(|| de::Error::missing_field("team"))?;
+-    let lanes = lanes.ok_or_else(|| de::Error::missing_field("lanes"))?;
++    let lanes = lanes.unwrap_or_else(|| {
++      fairlane::Options::from_fn(|_| fairlane::LaneOptions::new(NonZeroUsize::MIN))
++    });
+     let mut options = Options::new(team, lanes);
+     for (lane, cap) in named(batch.as_ref()) {
+       options = options.with_batch(lane, cap);
