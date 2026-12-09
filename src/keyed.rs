@@ -20,7 +20,35 @@ use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions};
 /// at a lane's index, is what `fairlane` refuses of the lanes that `from_index` answers, such as an
 /// index that does not round-trip. A lane whose index is not below the count, and that no index
 /// answers, is invisible to it: `resolve` succeeds, and a door that takes that lane panics.
-#[derive(Debug, Clone)]
+///
+/// # Its document
+///
+/// Behind the `serde` feature the options are a map. `team`, the team's own options, is required,
+/// and so is `depth`: `fairlane`'s map of each lane's depth under the lane's name, which names
+/// every lane. `max_streams` is a number above zero, or the word `unlimited`, its default.
+/// `pass_limit` and `max_wait` are lane tables, as a pooled team's are. A `null` is refused by
+/// name, and so is an unknown field: `window` among them, which is a pipelined team's. Every field
+/// is written, with every lane.
+///
+/// In TOML, `max_streams` stands above the first table header. Written below `[depth]`, it is that
+/// table's, and is refused there as an unknown lane.
+///
+/// Reading builds the options through [`new`](Self::new) and each `with_…`, so it panics where
+/// `new` does, for a hand-written vocabulary that breaks `Lane`'s contract.
+///
+/// ```toml
+/// max_streams = 256
+///
+/// [team]
+/// width = { cores = { per = 2, at_most = 4 } }
+/// stall_timeout = "5m"
+/// build_timeout = "2m"
+///
+/// [depth]
+/// interactive = 8
+/// batch = 64
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options<L: TeamLane> {
   team: TeamOptions,
   depth: PerLane<NonZeroUsize, L>,
@@ -55,10 +83,11 @@ impl<L: TeamLane> Options<L> {
   ///
   /// # Errors
   ///
-  /// [`ResolveError`], by name: a width past the most members a team can number; the vocabulary
-  /// as `fairlane` refuses it, with no lane, an index that does not round-trip, an express lane
-  /// behind one that is not, or more than 256 lanes; and a depth that no ring can hold, under the
-  /// index of the lane whose depth it is.
+  /// [`ResolveError`], by name: a width past the most members a team can number; a sample period
+  /// of zero, or longer than a team's clock counts; the vocabulary as `fairlane` refuses it, with
+  /// no lane, an index that does not round-trip, an express lane behind one that is not, or more
+  /// than 256 lanes; and a depth that no ring can hold, under the index of the lane whose depth it
+  /// is.
   ///
   /// # Panics
   ///
@@ -66,6 +95,7 @@ impl<L: TeamLane> Options<L> {
   /// breaks the trait's contract: the vocabulary is probed through [`PerLane::from_fn`].
   pub fn resolve(&self, machine: &Machine) -> Result<Resolved<L>, ResolveError> {
     let width = self.team.width().resolve(machine)?;
+    self.team.check_sample_period()?;
     // A stream's queue has one lane, and never reads the vocabulary: a channel of its lanes does.
     let vocabulary = fairlane::Options::<L>::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN));
     fairlane::channel::<(), L>(vocabulary).map_err(ResolveError::Lanes)?;
@@ -192,3 +222,6 @@ impl<L: TeamLane> Resolved<L> {
     self.options.max_wait(lane)
   }
 }
+
+#[cfg(feature = "serde")]
+pub(crate) mod serde_impls;

@@ -26,7 +26,7 @@ One node's workers: a team of resident threads, or of tasks, under one supervisi
 | --- | --- | --- |
 | `tokio` | no | The runtime 0.1 is tested on: `resident::runtime::TokioRuntime` |
 | `tracing` | no | A team's events and spans through `tracing` |
-| `serde` | no | `Serialize` and `Deserialize`: a `Limit` is its one string, `unlimited` or a duration in `jiff`'s friendly format |
+| `serde` | no | `Serialize` and `Deserialize` for the options, `TeamOptions` and each kind's `Options`, in JSON, YAML or TOML. A `Limit` is its one string: `unlimited`, or a duration in `jiff`'s friendly format |
 | `replay` | no | The `Tape`: a recorded run of one team's supervisor, played again |
 | `test-util` | no | The test tools; a team's `ManualClock`. It turns on `tokio` |
 | `loom` | no | Builds `fairlane` on loom, for the models. It takes effect only under `--cfg loom` |

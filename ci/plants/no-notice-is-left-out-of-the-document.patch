@@ -1,0 +1,16 @@
+diff --git a/src/options/serde_impls.rs b/src/options/serde_impls.rs
+index 13807d7..3af2a17 100644
+--- a/src/options/serde_impls.rs
++++ b/src/options/serde_impls.rs
+@@ -625,7 +625,10 @@ impl Serialize for TeamOptions {
+     state.serialize_field("restart_limit", &self.restart_limit)?;
+     state.serialize_field("backoff", &Friendly(self.backoff))?;
+     state.serialize_field("max_backoff", &Friendly(self.max_backoff))?;
+-    state.serialize_field("stall_notice", &limit_of(self.stall_notice))?;
++    match self.stall_notice {
++      Some(_) => state.serialize_field("stall_notice", &limit_of(self.stall_notice))?,
++      None => state.skip_field("stall_notice")?,
++    }
+     state.serialize_field("sample_period", &Friendly(self.sample_period))?;
+     state.serialize_field("quarantine", &self.quarantine)?;
+     match self.stack_size {

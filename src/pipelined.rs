@@ -16,7 +16,29 @@ use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions, keye
 /// contract, and so do [`new`](Self::new) and [`resolve`](Self::resolve): see [`keyed::Options`].
 /// A lane whose index is not below the count, and that no index answers, is invisible to `resolve`,
 /// which succeeds, and a door that takes that lane panics.
-#[derive(Debug, Clone)]
+///
+/// # Its document
+///
+/// Behind the `serde` feature a pipelined team's document is a keyed team's, flat, with `window`
+/// beside its fields: a number above zero, which may be left out, and is then the width, read at
+/// `resolve`. It is written where it is set. In TOML, `max_streams` and `window` stand above the
+/// first table header. Reading builds the options as a keyed team's reading builds them, so it
+/// panics where [`new`](Self::new) does.
+///
+/// ```toml
+/// max_streams = 256
+/// window = 4
+///
+/// [team]
+/// width = { fixed = 4 }
+/// stall_timeout = "30s"
+/// build_timeout = "3m"
+///
+/// [depth]
+/// interactive = 8
+/// batch = 64
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options<L: TeamLane> {
   keyed: keyed::Options<L>,
   window: Option<NonZeroUsize>,
@@ -151,3 +173,6 @@ impl<L: TeamLane> Resolved<L> {
     self.window
   }
 }
+
+#[cfg(feature = "serde")]
+mod serde_impls;

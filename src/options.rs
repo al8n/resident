@@ -36,6 +36,16 @@ pub const DEFAULT_QUARANTINE: usize = 1024;
 /// becomes is read at `resolve`, so one options value means one thing on every machine. Each
 /// member's index is a `u32`, so a team has at most 2^32 members: `resolve` refuses a width past
 /// that, of either form, as [`ResolveError::WidthTooLarge`].
+///
+/// # Its document
+///
+/// Behind the `serde` feature a width is a map of one entry, in JSON, YAML and TOML alike: `fixed`,
+/// a number above zero, or `cores`, a [`Share`]'s map. A bare number is refused, and so is a map of
+/// no entry or of two.
+///
+/// ```toml
+/// width = { cores = { per = 2, at_most = 4 } }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Width {
   /// So many members.
@@ -64,6 +74,16 @@ impl Width {
 }
 
 /// One member per so many cores, at most so many.
+///
+/// # Its document
+///
+/// Behind the `serde` feature a share is a map of `per`, a number above zero, which is required,
+/// and `at_most`, a number above zero or the word `unlimited`, which may be left out and then sets
+/// no most. A `null` is refused, and so is an unknown field. Both fields are written.
+///
+/// ```toml
+/// cores = { per = 2, at_most = "unlimited" }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Share {
   per: NonZeroUsize,
@@ -383,7 +403,34 @@ impl<T: fmt::Display> fmt::Display for Effective<T> {
 /// [`new`](Self::new)'s arguments. Every other number has a default, a getter, and a `with_…`. An
 /// options value is built, and never edited in place: a running team's numbers change in its
 /// live tier.
-#[derive(Debug, Clone)]
+///
+/// # Its document
+///
+/// Behind the `serde` feature the options are read from a document, and written to one, alike in
+/// JSON, YAML and TOML, each field under its getter's name. `width`, `stall_timeout` and
+/// `build_timeout` are required, and a document that leaves one out is refused by name. Every other
+/// field may be left out, and then takes its default; a `label` left out is the empty label. A
+/// `null` is refused by its field's name, never read as a default or as no limit, and so is an
+/// unknown field, or one written twice. A duration is a text in `jiff`'s friendly format alone,
+/// such as `30s` or `1h 30m`; the stall notice is one, or the word `unlimited` for none. Every
+/// field is written, its default included, but `stack_size` where it is the platform's.
+///
+/// A document's two timeouts are their first tier, the team kind's default: options read from one
+/// hold no word at a higher tier. Options in which a declaration or a document wrote a timeout are
+/// not written: `Serialize` refuses them by name, since an options value has no form for the tiers.
+/// A caller with tiers writes them in code, through
+/// [`with_stall_timeout`](Self::with_stall_timeout) and
+/// [`with_build_timeout`](Self::with_build_timeout).
+///
+/// ```toml
+/// label = "decode"
+/// width = { fixed = 4 }
+/// stall_timeout = "30s"
+/// build_timeout = "3m"
+/// restart_limit = 5
+/// stall_notice = "unlimited"
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeamOptions {
   label: Utf8Bytes,
   width: Width,
@@ -532,8 +579,10 @@ impl TeamOptions {
 
   /// The same options, with `period` between two samples of every heartbeat.
   ///
-  /// A period of zero is not refused: the supervisor then samples as often as its timer fires,
-  /// which no deployment wants.
+  /// It is not checked here. Each kind's `resolve` refuses a period of zero, with which the
+  /// supervisor would sample with no rest, as [`ResolveError::SamplePeriodZero`]; and one of more
+  /// nanoseconds than a `u64` counts, about 584 years, with which the team would never sample, as
+  /// [`ResolveError::SamplePeriodTooLong`].
   #[must_use]
   pub fn with_sample_period(mut self, period: Duration) -> Self {
     self.sample_period = period;
@@ -553,6 +602,18 @@ impl TeamOptions {
   pub fn with_stack_size(mut self, stack_size: Option<NonZeroUsize>) -> Self {
     self.stack_size = stack_size;
     self
+  }
+
+  /// Refuses a sample period that no team's clock can keep: zero, with which the supervisor would
+  /// sample with no rest, and more nanoseconds than the clock counts in a `u64`.
+  pub(crate) fn check_sample_period(&self) -> Result<(), ResolveError> {
+    if self.sample_period.is_zero() {
+      return Err(ResolveError::SamplePeriodZero);
+    }
+    if u64::try_from(self.sample_period.as_nanos()).is_err() {
+      return Err(ResolveError::SamplePeriodTooLong);
+    }
+    Ok(())
   }
 }
 
@@ -574,6 +635,11 @@ pub enum ResolveError {
   /// The width is more members than a team can number: each member's index is a `u32`, so a team
   /// has at most 2^32 members, on every machine.
   WidthTooLarge,
+  /// The sample period is zero: the supervisor would sample with no rest.
+  SamplePeriodZero,
+  /// The sample period is longer than a team's clock counts: it counts nanoseconds in a `u64`,
+  /// about 584 years.
+  SamplePeriodTooLong,
 }
 
 impl fmt::Display for ResolveError {
@@ -591,6 +657,13 @@ impl fmt::Display for ResolveError {
       Self::WidthTooLarge => {
         f.write_str("the width is more members than a team can number: at most 4294967296")
       }
+      Self::SamplePeriodZero => {
+        f.write_str("the sample period is zero: the supervisor would sample with no rest")
+      }
+      Self::SamplePeriodTooLong => f.write_str(
+        "the sample period is longer than a team's clock counts: at most 18446744073709551615 ns, \
+         about 584 years",
+      ),
     }
   }
 }
@@ -660,7 +733,7 @@ pub enum Priority {
 }
 
 #[cfg(feature = "serde")]
-mod serde_impls;
+pub(crate) mod serde_impls;
 
 #[cfg(test)]
 mod tests;
