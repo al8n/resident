@@ -1,10 +1,14 @@
 //! Who hears a team's own facts, and what each fact carries.
 
-use core::{fmt, time::Duration};
+use core::{any::Any, fmt, panic::AssertUnwindSafe, time::Duration};
+use std::panic::catch_unwind;
 
 use smol_bytes::Utf8Bytes;
 
-use crate::{Effective, Limit, Member};
+use crate::{
+  Effective, Limit, Member,
+  claim::{dispose, message},
+};
 
 /// Who hears a team's own facts, as they happen.
 pub trait Observer: Send + Sync + 'static {
@@ -16,6 +20,20 @@ pub trait Observer: Send + Sync + 'static {
 
 /// An observer that hears nothing.
 impl Observer for () {}
+
+/// Hands `event` to `observer`, under a catch. An `observe` that panics is told once, as
+/// `CallbackPanicked`, to that same observer; what that second call panics with is let go.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) fn tell<V: Observer + ?Sized>(observer: &V, event: &Event) {
+  // Each catch wraps the observer's own call alone: the crate keeps nothing that an unwind out of
+  // it could leave half written.
+  if let Err(payload) = catch_unwind(AssertUnwindSafe(|| observer.observe(event))) {
+    let panicked = Event::CallbackPanicked(CallbackPanic::caught(CallbackKind::Observe, payload));
+    if let Err(again) = catch_unwind(AssertUnwindSafe(|| observer.observe(&panicked))) {
+      dispose(again);
+    }
+  }
+}
 
 /// One fact of a team.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -565,6 +583,14 @@ impl CallbackPanic {
   /// A caught panic of `call`, which said `reason`.
   #[allow(dead_code, reason = "called from the supervisor, which part 1e drives")]
   pub(crate) const fn new(call: CallbackKind, reason: Utf8Bytes) -> Self {
+    Self { call, reason }
+  }
+
+  /// A caught panic of `call`: its message as text, and its payload let go here, under a catch.
+  #[allow(dead_code, reason = "driven from step 2")]
+  pub(crate) fn caught(call: CallbackKind, payload: Box<dyn Any + Send>) -> Self {
+    let reason = message(&*payload);
+    dispose(payload);
     Self { call, reason }
   }
 }

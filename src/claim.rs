@@ -3,6 +3,8 @@
 use core::{any::Any, convert::Infallible, fmt, mem, panic::AssertUnwindSafe};
 use std::panic::{catch_unwind, resume_unwind};
 
+use smol_bytes::Utf8Bytes;
+
 use crate::{
   Outcome, Unanswered,
   sync::{Mutex, lock},
@@ -40,6 +42,19 @@ pub(crate) fn dispose(payload: Box<dyn Any + Send>) {
   let mut payload = payload;
   while let Err(again) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
     payload = again;
+  }
+}
+
+/// A caught panic's message, as text: a payload that is a `&'static str` or a `String`. Any other
+/// payload reads the empty text.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) fn message(payload: &(dyn Any + Send)) -> Utf8Bytes {
+  if let Some(message) = payload.downcast_ref::<&'static str>() {
+    Utf8Bytes::from_static(*message)
+  } else if let Some(message) = payload.downcast_ref::<String>() {
+    Utf8Bytes::from(message.as_str())
+  } else {
+    Utf8Bytes::new()
   }
 }
 

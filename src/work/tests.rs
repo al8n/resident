@@ -7,10 +7,10 @@ use std::{
 
 use super::*;
 use crate::{
-  Claim, Generation, Member, MemberIndex, Outcome, OutcomeKind, Stopping, Unanswered,
-  claim::{Claims, Guarded},
+  CallbackKind, Claim, Generation, Member, MemberIndex, Outcome, OutcomeKind, Stopping, Unanswered,
+  claim::{Claims, Guarded, message},
   ledger::{Action, Input, Ledger, TurnKind},
-  member::MemberDoors,
+  member::{Caught, MemberDoors},
 };
 
 /// A body whose items are numbers, answered with numbers.
@@ -33,7 +33,7 @@ type Log = std::sync::Arc<std::sync::Mutex<Vec<OutcomeKind>>>;
 
 /// A claim that keeps the name of each outcome it is settled with. Its `settle`, and its
 /// `is_withdrawn`, panic where they are asked to. Given its cell, its `is_withdrawn` closes that
-/// cell before its caller lets go.
+/// cell before its caller lets go: from another thread, or from its own.
 #[derive(Default)]
 struct Kept {
   log: Log,
@@ -41,6 +41,7 @@ struct Kept {
   settle_panics: bool,
   reading_panics: bool,
   closes_in_reading: Option<Weak<Claims<Kept>>>,
+  closes_on_its_thread: Option<Weak<Claims<Kept>>>,
 }
 
 impl Claim for Kept {
@@ -67,6 +68,13 @@ impl Claim for Kept {
       });
       let _ = answered.recv_timeout(Duration::from_secs(10));
       return true;
+    }
+    if let Some(cell) = self.closes_on_its_thread.as_ref().and_then(Weak::upgrade) {
+      // The cell is closed while this claim is out for its reading: the close answers no claim,
+      // and the reading settles this one once it is back.
+      for claim in cell.close(Unanswered::Stopped(Stopping::Aborting)) {
+        let _ = claim.settle(Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)));
+      }
     }
     self.withdrawn
   }
@@ -248,5 +256,74 @@ fn a_withdrawal_after_a_settlement_during_the_reading_reads_false() {
     assert!(turn.is_answered(0));
   }
   assert!(doors.caught().is_empty());
+  assert_eq!(names(&log), [OutcomeKind::Stopped]);
+}
+
+/// The names of the calls that `caught` holds, in order.
+fn calls(caught: &[Caught]) -> Vec<CallbackKind> {
+  caught.iter().map(|caught| caught.call).collect()
+}
+
+#[test]
+fn a_caught_panic_keeps_the_name_of_its_call() {
+  let items = [1_u32];
+
+  let (reading, _) = kept(Kept {
+    reading_panics: true,
+    ..Kept::default()
+  });
+  let (mut ledger, claims) = lent(vec![reading]);
+  let mut doors = MemberDoors::new(&mut ledger, &claims);
+  assert!(!Turn::<Body>::new(&items, false, &mut doors).is_withdrawn(0));
+  let caught = doors.caught();
+  assert_eq!(calls(&caught), [CallbackKind::IsWithdrawn]);
+  assert_eq!(
+    message(&*caught[0].payload).as_str(),
+    "an `is_withdrawn` that panics"
+  );
+
+  let (settling, log) = kept(Kept {
+    settle_panics: true,
+    ..Kept::default()
+  });
+  let (mut ledger, claims) = lent(vec![settling]);
+  let mut doors = MemberDoors::new(&mut ledger, &claims);
+  assert!(
+    Turn::<Body>::new(&items, false, &mut doors)
+      .answer(0, 10)
+      .is_ok()
+  );
+  let caught = doors.caught();
+  assert_eq!(calls(&caught), [CallbackKind::Settle]);
+  assert_eq!(
+    message(&*caught[0].payload).as_str(),
+    "a `settle` that panics"
+  );
+  assert_eq!(names(&log), [OutcomeKind::Answered]);
+
+  // The supervisor's close lands while the claim is out for its reading: the reading settles the
+  // claim once it is back, and what that `settle` panicked with is handed back to the doors.
+  let claims = Arc::new(Claims::new());
+  let (closing, log) = kept(Kept {
+    settle_panics: true,
+    closes_on_its_thread: Some(Arc::downgrade(&claims)),
+    ..Kept::default()
+  });
+  let mut ledger = Ledger::new(Member::new(MemberIndex::new(0), Generation::new(0)));
+  let began = ledger.handle(Input::Began {
+    kind: TurnKind::Fresh,
+    second: false,
+    entries: vec![None],
+  });
+  assert_eq!(began, [Action::Lend]);
+  assert!(claims.lend(&mut vec![closing]).is_none());
+  claims.compact();
+  let mut doors = MemberDoors::new(&mut ledger, &claims);
+  {
+    let turn = Turn::<Body>::new(&items, false, &mut doors);
+    assert!(!turn.is_withdrawn(0));
+    assert!(turn.is_answered(0));
+  }
+  assert_eq!(calls(&doors.caught()), [CallbackKind::Settle]);
   assert_eq!(names(&log), [OutcomeKind::Stopped]);
 }
