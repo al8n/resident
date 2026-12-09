@@ -173,7 +173,7 @@ impl<A> AlreadySettled<A> {
   }
 
   /// `answer`, handed back.
-  #[allow(dead_code, reason = "called from `MemberDoors`, which part 1e drives")]
+  #[allow(dead_code, reason = "called from `MemberDoors`, which step 2 drives")]
   pub(crate) const fn new(answer: A) -> Self {
     Self(answer)
   }
@@ -210,7 +210,7 @@ impl Fingerprint {
 }
 
 /// A turn's doors, with the claim's and the downstream's types erased: what a [`Turn`] calls into.
-#[allow(dead_code, reason = "driven from part 1e")]
+#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) trait Doors<O, A> {
   /// Whether the item at `at` is settled.
   fn is_answered(&self, at: usize) -> bool;
@@ -237,7 +237,7 @@ pub struct Turn<'t, W: Work + ?Sized> {
 
 impl<'t, W: Work + ?Sized> Turn<'t, W> {
   /// The turn that lends `items` through `doors`. `last`: its one item ends its stream.
-  #[allow(dead_code, reason = "driven from part 1e")]
+  #[allow(dead_code, reason = "driven from step 2")]
   pub(crate) fn new(
     items: &'t [W::Item],
     last: bool,

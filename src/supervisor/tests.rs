@@ -178,11 +178,10 @@ const fn stop(stopping: Stopping, limit: Option<u64>) -> Input {
   }
 }
 
-const fn exited(member: Member, finished: usize) -> Input {
+const fn exited(member: Member) -> Input {
   Input::Fact(Fact::Exited {
     member,
     stopping: Stopping::Graceful,
-    finished,
   })
 }
 
@@ -193,8 +192,8 @@ const fn stopped(member: Member, stopping: Stopping) -> Action {
   }
 }
 
-const fn finish(finished: usize, detached: usize) -> Action {
-  Action::Finish { finished, detached }
+const fn finish(detached: usize) -> Action {
+  Action::Finish { detached }
 }
 
 fn defect() -> Action {
@@ -550,10 +549,7 @@ fn l3_a_launch_with_a_member_not_built_is_refused_naming_the_lowest() {
       Action::Signal(member(0, 0)),
       Action::Unstaff(MemberIndex::new(1)),
       Action::Disarm(Timer::Sample),
-      Action::Finish {
-        finished: 0,
-        detached: 0
-      },
+      Action::Finish { detached: 0 },
     ]
   );
   assert_eq!(supervisor.phase(), Phase::Stopped);
@@ -577,10 +573,7 @@ fn l4_a_stop_in_launching_signals_every_member_and_finishes() {
       Action::Signal(member(1, 0)),
       Action::Cancel(member(1, 0)),
       Action::Disarm(Timer::Sample),
-      Action::Finish {
-        finished: 0,
-        detached: 0
-      },
+      Action::Finish { detached: 0 },
     ]
   );
   assert_eq!(supervisor.phase(), Phase::Stopped);
@@ -599,7 +592,7 @@ fn l4_a_thread_still_building_at_a_stop_in_launching_is_left_behind() {
       Action::Signal(member(1, 0)),
       Action::Tell(Event::Detached(member(1, 0))),
       Action::Disarm(Timer::Sample),
-      finish(0, 1),
+      finish(1),
     ]
   );
   assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Exited);
@@ -625,7 +618,7 @@ fn l4_a_thread_fenced_in_its_build_at_a_stop_in_launching_is_left_behind() {
       Action::Tell(Event::Detached(member(1, 0))),
       Action::Disarm(Timer::Sample),
       Action::Disarm(Timer::BuildTimeout(member(1, 0))),
-      finish(0, 2),
+      finish(2),
     ]
   );
   assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Detached);
@@ -1267,11 +1260,11 @@ fn t3_the_last_member_to_leave_sweeps_and_flushes_last() {
   let mut supervisor = running(&team(), 2, MemberKind::Task);
   supervisor.handle(secs(5), stop(Stopping::Graceful, None));
   assert_eq!(
-    supervisor.handle(secs(6), exited(member(0, 0), 1)),
+    supervisor.handle(secs(6), exited(member(0, 0))),
     [stopped(member(0, 0), Stopping::Graceful)]
   );
   assert_eq!(
-    supervisor.handle(secs(7), exited(member(1, 0), 2)),
+    supervisor.handle(secs(7), exited(member(1, 0))),
     [
       stopped(member(1, 0), Stopping::Graceful),
       Action::Sweep(Unanswered::Stopped(Stopping::Graceful)),
@@ -1294,7 +1287,7 @@ fn t4_a_deadline_that_fires_aborts_the_stop_with_no_grace_left() {
       stopped(member(0, 0), Stopping::Aborting),
       Action::Cancel(member(0, 0)),
       Action::Disarm(Timer::Sample),
-      finish(0, 0),
+      finish(0),
     ]
   );
   assert_eq!(supervisor.phase(), Phase::Stopped);
@@ -1323,7 +1316,7 @@ fn t6_at_the_graces_end_a_thread_still_there_is_left_behind() {
   let mut supervisor = running(&team(), 2, MemberKind::Thread);
   supervisor.handle(secs(10), stop(Stopping::Aborting, Some(5)));
   assert_eq!(
-    supervisor.handle(secs(11), exited(member(0, 0), 1)),
+    supervisor.handle(secs(11), exited(member(0, 0))),
     [stopped(member(0, 0), Stopping::Aborting)]
   );
   assert_eq!(
@@ -1332,7 +1325,7 @@ fn t6_at_the_graces_end_a_thread_still_there_is_left_behind() {
       stopped(member(1, 0), Stopping::Aborting),
       Action::Tell(Event::Detached(member(1, 0))),
       Action::Disarm(Timer::Sample),
-      finish(1, 1),
+      finish(1),
     ]
   );
   assert_eq!(supervisor.state(MemberIndex::new(1)), MemberState::Detached);
@@ -1343,12 +1336,12 @@ fn t6_the_last_member_to_exit_in_an_aborting_stop_ends_it() {
   let mut supervisor = running(&team(), 1, MemberKind::Task);
   supervisor.handle(secs(10), stop(Stopping::Aborting, Some(5)));
   assert_eq!(
-    supervisor.handle(secs(11), exited(member(0, 0), 0)),
+    supervisor.handle(secs(11), exited(member(0, 0))),
     [
       stopped(member(0, 0), Stopping::Aborting),
       Action::Disarm(Timer::Sample),
       Action::Disarm(Timer::Grace),
-      finish(0, 0),
+      finish(0),
     ]
   );
 }
@@ -1374,7 +1367,7 @@ fn t6_no_member_is_fenced_in_an_aborting_stop() {
       stopped(member(0, 0), Stopping::Aborting),
       Action::Tell(Event::Detached(member(0, 0))),
       Action::Disarm(Timer::Sample),
-      finish(0, 1),
+      finish(1),
     ]
   );
 }
@@ -1397,7 +1390,7 @@ fn t6_an_abort_waits_for_no_fenced_member() {
       Action::Arm(Timer::Grace, secs(41)),
       Action::Disarm(Timer::Sample),
       Action::Disarm(Timer::Grace),
-      finish(0, 0),
+      finish(0),
     ]
   );
   assert_eq!(supervisor.phase(), Phase::Stopped);
@@ -1424,12 +1417,12 @@ fn t6_the_grace_ends_at_the_last_leaving_members_end_beside_a_fenced_peer() {
   );
   // No sample comes between: one at 12 s would take member 0 out of service.
   assert_eq!(
-    supervisor.handle(secs(12), exited(member(1, 0), 0)),
+    supervisor.handle(secs(12), exited(member(1, 0))),
     [
       stopped(member(1, 0), Stopping::Aborting),
       Action::Disarm(Timer::Sample),
       Action::Disarm(Timer::Grace),
-      finish(0, 0),
+      finish(0),
     ]
   );
   assert_eq!(
@@ -1454,17 +1447,17 @@ fn t6_the_grace_waits_for_a_member_that_still_builds() {
     ]
   );
   assert_eq!(
-    supervisor.handle(secs(7), exited(member(1, 0), 0)),
+    supervisor.handle(secs(7), exited(member(1, 0))),
     [stopped(member(1, 0), Stopping::Aborting)]
   );
   assert_eq!(supervisor.phase(), Phase::Aborting);
   assert_eq!(
-    supervisor.handle(secs(8), exited(member(0, 1), 0)),
+    supervisor.handle(secs(8), exited(member(0, 1))),
     [
       never_enlisted(member(0, 1)),
       Action::Disarm(Timer::Sample),
       Action::Disarm(Timer::Grace),
-      finish(0, 0),
+      finish(0),
     ]
   );
 }
@@ -1482,16 +1475,16 @@ fn t6_a_stale_end_fact_leaves_the_grace() {
   );
   assert_eq!(supervisor.phase(), Phase::Aborting);
   assert_eq!(
-    supervisor.handle(secs(14), exited(next, 0)),
+    supervisor.handle(secs(14), exited(next)),
     [stopped(next, Stopping::Aborting)]
   );
   assert_eq!(
-    supervisor.handle(secs(15), exited(member(1, 0), 0)),
+    supervisor.handle(secs(15), exited(member(1, 0))),
     [
       stopped(member(1, 0), Stopping::Aborting),
       Action::Disarm(Timer::Sample),
       Action::Disarm(Timer::Grace),
-      finish(0, 0),
+      finish(0),
     ]
   );
 }
@@ -1527,7 +1520,7 @@ fn t8_an_aborting_stop_of_a_dead_team_finishes() {
   let mut supervisor = dead();
   assert_eq!(
     supervisor.handle(secs(20), stop(Stopping::Aborting, None)),
-    [Action::Disarm(Timer::Sample), finish(0, 0)]
+    [Action::Disarm(Timer::Sample), finish(0)]
   );
 }
 
@@ -1577,10 +1570,10 @@ fn t10_a_stop_of_an_aborting_team_answers_nothing() {
 fn t11_the_last_flush_returned_finishes_the_stop() {
   let mut supervisor = running(&team(), 1, MemberKind::Task);
   supervisor.handle(secs(5), stop(Stopping::Graceful, None));
-  supervisor.handle(secs(6), exited(member(0, 0), 3));
+  supervisor.handle(secs(6), exited(member(0, 0)));
   assert_eq!(
     supervisor.handle(secs(7), Input::Fact(Fact::Flushed(0))),
-    [Action::Disarm(Timer::Sample), finish(3, 0)]
+    [Action::Disarm(Timer::Sample), finish(0)]
   );
 }
 
@@ -1588,7 +1581,7 @@ fn t11_the_last_flush_returned_finishes_the_stop() {
 fn t11_the_last_flush_of_a_replaced_flusher_is_dropped() {
   let mut supervisor = running(&team(), 1, MemberKind::Task);
   supervisor.handle(secs(5), stop(Stopping::Graceful, None));
-  supervisor.handle(secs(6), exited(member(0, 0), 0));
+  supervisor.handle(secs(6), exited(member(0, 0)));
   supervisor.handle(secs(7), flusher(0, true, 4));
   assert_eq!(
     supervisor.handle(secs(8), flusher(0, true, 4)),
@@ -1601,7 +1594,7 @@ fn t11_the_last_flush_of_a_replaced_flusher_is_dropped() {
   );
   assert_eq!(
     supervisor.handle(secs(10), Input::Fact(Fact::Flushed(1))),
-    [Action::Disarm(Timer::Sample), finish(0, 0)]
+    [Action::Disarm(Timer::Sample), finish(0)]
   );
 }
 
@@ -1627,10 +1620,10 @@ fn f1_a_flusher_that_ends_unasked_is_replaced() {
 fn f2_a_flusher_that_ends_after_the_last_flush_was_asked_ends_the_stop() {
   let mut supervisor = running(&team(), 1, MemberKind::Task);
   supervisor.handle(secs(5), stop(Stopping::Graceful, None));
-  supervisor.handle(secs(6), exited(member(0, 0), 0));
+  supervisor.handle(secs(6), exited(member(0, 0)));
   assert_eq!(
     supervisor.handle(secs(7), Input::Fact(Fact::FlusherEnded(0))),
-    [defect(), Action::Disarm(Timer::Sample), finish(0, 0)]
+    [defect(), Action::Disarm(Timer::Sample), finish(0)]
   );
 }
 
@@ -1662,7 +1655,7 @@ fn f1_a_flusher_that_ends_with_no_generation_left_stops_the_team() {
       stopped(member(1, 0), Stopping::Aborting),
       Action::Cancel(member(1, 0)),
       Action::Disarm(Timer::Sample),
-      finish(0, 0),
+      finish(0),
     ]
   );
   assert_eq!(supervisor.phase(), Phase::Stopped);
@@ -1690,7 +1683,7 @@ fn f3_a_flusher_that_stands_with_no_generation_left_stops_the_team() {
       stopped(member(0, 0), Stopping::Aborting),
       Action::Cancel(member(0, 0)),
       Action::Disarm(Timer::Sample),
-      finish(0, 0),
+      finish(0),
     ]
   );
 }
@@ -1819,8 +1812,8 @@ fn no_timer_is_armed_for_a_moment_the_clock_cannot_read() {
   );
   assert_eq!(supervisor.phase(), Phase::Aborting);
   assert_eq!(
-    supervisor.handle(last, exited(member(1, 0), 0)),
-    [stopped(member(1, 0), Stopping::Aborting), finish(0, 0)]
+    supervisor.handle(last, exited(member(1, 0))),
+    [stopped(member(1, 0), Stopping::Aborting), finish(0)]
   );
 }
 
@@ -1891,7 +1884,7 @@ fn no_member_reads_building_once_finish_is_answered() {
     supervisor.handle(secs(5), lost(member(0, 0), TurnKind::Fresh, 1, None));
     supervisor.handle(secs(5), fired(Timer::Rebuild(MemberIndex::new(0))));
     supervisor.handle(secs(6), stop(Stopping::Graceful, None));
-    supervisor.handle(secs(7), exited(member(1, 0), 0));
+    supervisor.handle(secs(7), exited(member(1, 0)));
     let (closed, detached) = match kind {
       MemberKind::Task => (Action::Cancel(member(0, 1)), 0),
       MemberKind::Thread => (Action::Tell(Event::Detached(member(0, 1))), 1),
@@ -1902,7 +1895,7 @@ fn no_member_reads_building_once_finish_is_answered() {
         never_enlisted(member(0, 1)),
         closed,
         Action::Disarm(Timer::Sample),
-        finish(0, detached),
+        finish(detached),
       ]
     );
     assert!((0..2).all(|index| supervisor.state(MemberIndex::new(index)) != MemberState::Building));
@@ -2194,6 +2187,34 @@ fn s9d_a_member_woken_and_not_run_for_a_period_is_passed_on_once() {
     }]
   );
   assert!(supervisor.handle(secs(12), woken()).is_empty());
+}
+
+/// A team of one, sampled twice, a period apart, with three readings: member 1's, which names no
+/// member of the team; member 0's, woken and not run; and a second of member 0's, on another
+/// heartbeat, which would pass nothing on. It answers what the first two alone answer.
+#[test]
+fn a_sample_reads_each_member_once_whatever_its_order() {
+  let readings = [
+    read(member(1, 0), CALL, IN_CALL, 1),
+    read(member(0, 0), EMITTING, run(true, false, 4), 1),
+    read(member(0, 0), CALL, IN_CALL, 2),
+  ];
+  let mut every_reading = running(&quiet(), 1, MemberKind::Task);
+  let mut the_first_two = running(&quiet(), 1, MemberKind::Task);
+  let passed = Action::PassOn {
+    member: member(0, 0),
+    standing: Standing::Woken,
+  };
+  for (now, answer) in [(secs(10), Vec::new()), (secs(11), vec![passed])] {
+    assert_eq!(
+      the_first_two.handle(now, sampled(readings[..2].to_vec())),
+      answer
+    );
+    assert_eq!(
+      every_reading.handle(now, sampled(readings.to_vec())),
+      answer
+    );
+  }
 }
 
 #[test]
@@ -2905,7 +2926,7 @@ fn b2_a_task_fenced_in_its_first_build_is_a_report_not_built() {
       Action::Cancel(member(0, 0)),
       Action::Unstaff(MemberIndex::new(0)),
       Action::Disarm(Timer::Sample),
-      finish(0, 0),
+      finish(0),
     ]
   );
   assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Exited);
@@ -2990,7 +3011,7 @@ fn l3_a_thread_fenced_in_its_first_build_is_left_behind() {
       Action::Tell(Event::Detached(member(0, 0))),
       Action::Unstaff(MemberIndex::new(0)),
       Action::Disarm(Timer::Sample),
-      finish(0, 1),
+      finish(1),
     ]
   );
   assert_eq!(supervisor.state(MemberIndex::new(0)), MemberState::Detached);
@@ -3131,7 +3152,7 @@ fn t3_the_last_leaving_member_to_exit_flushes_last_beside_a_cancelling_peer() {
   );
   supervisor.handle(secs(75), stop(Stopping::Graceful, None));
   assert_eq!(
-    supervisor.handle(secs(80), exited(member(1, 0), 2)),
+    supervisor.handle(secs(80), exited(member(1, 0))),
     [
       stopped(member(1, 0), Stopping::Graceful),
       Action::Sweep(Unanswered::Stopped(Stopping::Graceful)),
@@ -3864,7 +3885,6 @@ fn drawn(draw: Draw) -> Input {
     17 => Input::Fact(Fact::Exited {
       member: named,
       stopping,
-      finished: (number % 3) as usize,
     }),
     18 => Input::Fact(Fact::Flushed(number % 3)),
     19 => Input::Fact(Fact::FlusherEnded(number % 3)),

@@ -1,17 +1,17 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 924933b..75e9f6e 100644
+index a67b8b4..7286a64 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -296,7 +296,7 @@ impl Supervisor {
-       detached: 0,
+@@ -256,7 +256,7 @@ impl Supervisor {
        proofs: Vec::new(),
+       samples: Vec::new(),
      };
 -    let mut actions = vec![Action::Tell(Event::Watched(supervisor.numbers.watch()))];
 +    let mut actions = Vec::new();
      for at in 0..width.get() {
        let member = supervisor.members[at].member();
        actions.push(Action::Spawn(member));
-@@ -1626,6 +1626,7 @@ impl Supervisor {
+@@ -1607,6 +1607,7 @@ impl Supervisor {
  
    /// Every member is built.
    fn staffed(&mut self, actions: &mut Vec<Action>) {

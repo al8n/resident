@@ -1,9 +1,9 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index a59c48a..3e9cca5 100644
+index a67b8b4..160a468 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -1504,10 +1504,7 @@ impl Supervisor {
-             self.members[at].state = MemberState::Exited;
+@@ -1669,10 +1669,7 @@ impl Supervisor {
+             self.members[at].land(departed, MemberState::Exited);
            }
          }
 -        MemberState::Cancelling | MemberState::OutOfService => {
@@ -14,13 +14,13 @@ index a59c48a..3e9cca5 100644
          MemberState::Serving
          | MemberState::Backoff
          | MemberState::Retired
-@@ -1516,6 +1513,15 @@ impl Supervisor {
+@@ -1681,6 +1678,15 @@ impl Supervisor {
          | MemberState::Detached => {}
        }
      }
 +    for at in 0..self.members.len() {
 +      if matches!(
-+        self.members[at].state,
++        self.members[at].state(),
 +        MemberState::Cancelling | MemberState::OutOfService
 +      ) {
 +        actions.push(Action::Signal(self.members[at].member()));

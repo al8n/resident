@@ -119,7 +119,7 @@ impl<'a, Origin> Parent<'a, Origin> {
 
   /// The parent `ordinal` of `lane`, filed under `origin`. It keeps the lane's index: a lane
   /// names no place past its vocabulary's end.
-  #[allow(dead_code, reason = "used from part 1e")]
+  #[allow(dead_code, reason = "used from step 2")]
   pub(crate) fn new<L: fairlane::Lane>(
     origin: &'a Origin,
     lane: L,

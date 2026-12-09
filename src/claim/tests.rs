@@ -111,6 +111,16 @@ fn a_settle_that_panics_is_handed_back_and_never_settled_again() {
   assert_eq!(names(&log), [OutcomeKind::Answered]);
 }
 
+#[test]
+fn a_claim_taken_back_out_of_its_guard_is_settled_by_nobody() {
+  let (claim, log) = kept(false);
+  let claim = claim.into_claim();
+  assert!(names(&log).is_empty());
+  // The claim came back whole: its one settlement is still its holder's to make.
+  claim.settle(Outcome::Answered(()));
+  assert_eq!(names(&log), [OutcomeKind::Answered]);
+}
+
 /// A payload whose drop panics with the next link, down to the last, whose drop does not. It never
 /// panics in a drop that an unwind runs.
 struct Link {

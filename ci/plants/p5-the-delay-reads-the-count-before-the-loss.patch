@@ -1,11 +1,11 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index 924933b..44c05a7 100644
+index a67b8b4..08d576d 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -674,7 +674,11 @@ impl Supervisor {
-       self.retire(at, RetirementCause::RestartLimit, actions);
+@@ -646,7 +646,11 @@ impl Supervisor {
+       self.retire(at, departed, RetirementCause::RestartLimit, actions);
      } else {
-       self.members[at].state = MemberState::Backoff;
+       self.land_or_stay(at, departed, MemberState::Backoff);
 -      let wait = delay(total, self.numbers.backoff, self.numbers.max_backoff);
 +      let wait = delay(
 +        total.saturating_sub(1),

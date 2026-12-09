@@ -19,8 +19,68 @@
 #
 # No warning is denied here: a plant may leave a name unused, and that must not keep its law from
 # running.
+#
+# Each hunk of a patch must name one place. `git apply` puts a hunk where its old text, its context
+# and the lines it removes, stands nearest its line numbers; where that text stands twice in the
+# file, a change above it can move the hunk to the other place, and the plant then lands in code its
+# law never reads. So before a patch is applied, every hunk's old text must stand exactly once in
+# its file at the head, or its line fails: "ambiguous hunk" or "hunk not found".
 
 set -uo pipefail
+
+# Prints each hunk of the patch `$1` whose old text does not stand exactly once in its file at the
+# head, and fails where there is one.
+hunks_name_one_place() {
+  awk '
+    function load(path,    line, count) {
+      count = 0
+      while ((getline line < path) > 0) {
+        count++
+        text[path, count] = line
+      }
+      close(path)
+      size[path] = count
+      loaded[path] = 1
+    }
+    function check(    i, k, places, same) {
+      if (taken == 0 || target == "") {
+        taken = 0
+        return
+      }
+      if (!(target in loaded)) {
+        load(target)
+      }
+      places = 0
+      for (i = 1; i + taken - 1 <= size[target]; i++) {
+        same = 1
+        for (k = 1; k <= taken; k++) {
+          if (text[target, i + k - 1] != old[k]) {
+            same = 0
+            break
+          }
+        }
+        if (same) {
+          places++
+        }
+      }
+      if (places == 0) {
+        print "hunk not found: " target ", " hunk
+        bad = 1
+      } else if (places > 1) {
+        print "ambiguous hunk: " target ", " hunk ", whose old text stands at " places " places"
+        bad = 1
+      }
+      taken = 0
+    }
+    /^diff --git / { check(); target = ""; inhunk = 0; next }
+    /^@@/ { check(); hunk = $0; inhunk = 1; next }
+    !inhunk && /^\+\+\+ / { target = substr($0, 5); sub(/^b\//, "", target); next }
+    !inhunk { next }
+    /^[ -]/ { old[++taken] = substr($0, 2); next }
+    /^$/ { old[++taken] = ""; next }
+    END { check(); exit bad }
+  ' "$1"
+}
 
 manifest=${1:-ci/plants/manifest}
 if [ ! -s "$manifest" ]; then
@@ -54,6 +114,14 @@ while read -r patch test runner rest || [ -n "${patch:-}" ]; do
   esac
   file="ci/plants/$patch"
   echo "::group::$patch: $test"
+  if ! places=$(hunks_name_one_place "$file"); then
+    while IFS= read -r place; do
+      echo "::error::$patch: $place"
+    done <<<"$places"
+    failed=1
+    echo "::endgroup::"
+    continue
+  fi
   if ! git apply --check "$file"; then
     echo "::error::$patch no longer applies"
     failed=1
