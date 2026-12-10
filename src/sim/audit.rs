@@ -1,11 +1,38 @@
 //! What the `Sim` reads of its team: after every step, and at the end of a run.
 
+use core::fmt;
+use std::collections::BTreeMap;
+
+use fairlane::Moment;
+
+use super::{Out, Sim, plan::Act};
 use crate::{
-  Event, MemberState, Priority, RetirementCause, Unanswered, cell::Taken, member::Mark,
-  pooled::Band,
+  Event, Member, MemberState, Priority, RetirementCause, Unanswered, cell::Taken, fixtures::Below,
+  member::Mark, pooled::Band,
 };
 
-use super::{Sim, plan::Act};
+/// Where a reading was made: after which step, of whom, at which moment, and in which run.
+struct Here<'a> {
+  step: u64,
+  actor: &'a str,
+  now: Moment,
+  label: &'a str,
+}
+
+impl fmt::Display for Here<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(
+      f,
+      "after step {} of {}, at {:?}",
+      self.step, self.actor, self.now
+    )?;
+    if self.label.is_empty() {
+      Ok(())
+    } else {
+      write!(f, ", in {}", self.label)
+    }
+  }
+}
 
 /// What the marks told so far say of one item.
 #[derive(Debug, Clone, Copy, Default)]
@@ -25,14 +52,18 @@ const TICKETS: [Band<Priority>; 3] = [
 impl Sim {
   /// The readings after every step. `actor` names who made it.
   pub(super) fn audit(&mut self, actor: &str) {
-    let step = self.steps;
-    let at = self.now;
-    let here = format!("after step {step} of {actor}, at {at:?}");
+    self.after_step();
+    let here = Here {
+      step: self.steps,
+      actor,
+      now: self.now,
+      label: &self.label,
+    };
     self.cells_follow_the_state(&here);
     self.every_item_is_in_one_place(&here);
     self.every_clone_is_counted(&here);
     self.no_gauge_passes_its_bound(&here);
-    self.the_marks_agree(&here);
+    Self::the_marks_agree(&self.below, &mut self.marked, &mut self.marks_read, &here);
     if let Some(told) = self.told_at_finish {
       assert_eq!(
         self.events.len(),
@@ -46,7 +77,7 @@ impl Sim {
   /// Every generation that the supervisor reads in another generation, or in a state that is not
   /// `Building`, `Serving` or `Leaving`, has its cells closed; and a downstream cell is full only
   /// for a generation that was enlisted. Read once the driver has no action left.
-  fn cells_follow_the_state(&self, here: &str) {
+  fn cells_follow_the_state(&self, here: &Here<'_>) {
     let Some(supervisor) = self.supervisor.as_ref() else {
       return;
     };
@@ -85,7 +116,7 @@ impl Sim {
   /// Every ticket that was committed and is not settled is in exactly one place: the channel, a
   /// member's hands between its take and its lend, or a generation's claims. No ticket is settled
   /// twice.
-  fn every_item_is_in_one_place(&self, here: &str) {
+  fn every_item_is_in_one_place(&self, here: &Here<'_>) {
     let mut unsettled = 0;
     for (id, stub) in &self.stubs {
       let outcomes = stub.outcomes();
@@ -118,7 +149,7 @@ impl Sim {
   /// `below.clones()` is the driver's, the flusher's, one for each downstream cell that reads
   /// full, and the clones that wait in the guard; less the driver's and the flusher's once the
   /// finish ran.
-  fn every_clone_is_counted(&self, here: &str) {
+  fn every_clone_is_counted(&self, here: &Here<'_>) {
     let mut counted =
       usize::from(self.driver.is_some()) + usize::from(self.flusher.clone.is_some());
     for generation in &self.gens {
@@ -144,7 +175,7 @@ impl Sim {
   /// Each lane's queue is within its capacity; the suspects', within the width times the largest
   /// batch ceiling; what a member holds, within the largest batch cap; the quarantine, within its
   /// capacity.
-  fn no_gauge_passes_its_bound(&self, here: &str) {
+  fn no_gauge_passes_its_bound(&self, here: &Here<'_>) {
     let lanes = [Priority::Interactive, Priority::Batch];
     let cap = lanes
       .iter()
@@ -184,10 +215,15 @@ impl Sim {
 
   /// No item is told `settled` twice; an item is told `begun` only while no member has it begun
   /// and unsettled; `requeued`, only after its `begun`.
-  fn the_marks_agree(&mut self, here: &str) {
-    let marks = self.below.marks();
-    for &(mark, filing) in &marks[self.marks_read..] {
-      let marked = self.marked.entry(filing.origin).or_default();
+  fn the_marks_agree(
+    below: &Below<Out>,
+    marked: &mut BTreeMap<u64, Marked>,
+    read: &mut usize,
+    here: &Here<'_>,
+  ) {
+    let marks = below.marks();
+    for &(mark, filing) in &marks[*read..] {
+      let marked = marked.entry(filing.origin).or_default();
       match mark {
         Mark::Begun => {
           assert!(
@@ -216,7 +252,7 @@ impl Sim {
         }
       }
     }
-    self.marks_read = marks.len();
+    *read = marks.len();
   }
 
   /// The run's last readings, once the team has finished and the guard has run.
@@ -271,7 +307,19 @@ impl Sim {
       .copied()
       .filter(|&id| matches!(outcome(id), Some(Err(Unanswered::Blamed(_)))))
       .collect();
+    let frozen: Vec<Member> = self
+      .gens
+      .iter()
+      .filter(|generation| generation.frozen)
+      .map(|generation| generation.member)
+      .collect();
     for &id in &blamed {
+      // An item that rested in a frozen member's claims may read `Blamed` by that member's loss.
+      if let Some(Err(Unanswered::Blamed(lost))) = outcome(id)
+        && frozen.contains(&lost.member())
+      {
+        continue;
+      }
       let culprit = self
         .plan
         .acts_of(id)
@@ -299,7 +347,7 @@ impl Sim {
       .iter()
       .any(|(_, event)| matches!(event, Event::Died(_)));
     let stopped_early = self.stop_at.is_some_and(|stop| stop < self.last_settled_at);
-    if self.fenced || died || stopped_early {
+    if self.fenced || died || stopped_early || !frozen.is_empty() {
       return;
     }
     for &id in self.stubs.keys() {

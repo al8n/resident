@@ -95,6 +95,8 @@ pub(super) struct RunWord {
   woken: AtomicBool,
   in_poll: AtomicBool,
   polls: AtomicU64,
+  /// How often it was woken: where a frozen member's silence begins.
+  wakes: AtomicU64,
 }
 
 impl RunWord {
@@ -113,6 +115,12 @@ impl RunWord {
   /// The member is woken.
   pub(super) fn wake(&self) {
     self.woken.store(true, Ordering::SeqCst);
+    self.wakes.fetch_add(1, Ordering::SeqCst);
+  }
+
+  /// How often the member was woken.
+  pub(super) fn wakes(&self) -> u64 {
+    self.wakes.load(Ordering::SeqCst)
   }
 
   /// What the word reads.

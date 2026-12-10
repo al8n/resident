@@ -12,7 +12,7 @@ use std::{
   task::Waker,
 };
 
-use fairlane::Quota;
+use fairlane::{Moment, Quota};
 use smol_bytes::Utf8Bytes;
 
 use super::{
@@ -212,6 +212,14 @@ pub(super) struct Gen {
   pub(super) held: bool,
   pub(super) cancelled: bool,
   pub(super) ended: bool,
+  /// When its freeze took effect.
+  pub(super) frozen_at: Option<Moment>,
+  /// Where its silence begins: its freeze, or the first wake that reached it since.
+  pub(super) silence_from: Option<Moment>,
+  /// Its count of wakes when it was frozen.
+  wakes_at_freeze: u64,
+  /// Whether its claims were read settled, once its silence had lasted long enough.
+  pub(super) cleared: bool,
 }
 
 impl Gen {
@@ -256,7 +264,36 @@ impl Gen {
       held: false,
       cancelled: false,
       ended: false,
+      frozen_at: None,
+      silence_from: None,
+      wakes_at_freeze: 0,
+      cleared: false,
     }
+  }
+
+  /// Its freeze takes effect at `now`. Its silence begins then where it stands under `Working`,
+  /// inside a poll, or woken; otherwise at the first wake that reaches it.
+  pub(super) fn freeze_now(&mut self, now: Moment) {
+    self.frozen = true;
+    self.frozen_at = Some(now);
+    let run = self.run.read();
+    if matches!(self.heartbeat.read().activity, Activity::Working) || run.in_poll || run.woken {
+      self.silence_from = Some(now);
+    } else {
+      self.wakes_at_freeze = self.run.wakes();
+    }
+  }
+
+  /// A wake that reached it since its freeze begins its silence, at `now`.
+  pub(super) fn note_wake(&mut self, now: Moment) {
+    if self.frozen && self.silence_from.is_none() && self.run.wakes() > self.wakes_at_freeze {
+      self.silence_from = Some(now);
+    }
+  }
+
+  /// Whether it is parked in its wait for work.
+  pub(super) const fn waits_for_work(&self) -> bool {
+    self.parked && matches!(self.wait, Wait::Work)
   }
 
   /// Whether it can make a step: it is inside a poll, or it is parked and woken; and it is
@@ -280,6 +317,12 @@ impl Gen {
 
   /// Whether it stands where it can be frozen: parked, or before a step that calls into code that
   /// is not the crate's.
+  ///
+  /// Every action of its hands counts, those that run only the crate's own lines among them, since
+  /// the next action cannot be read from here. That adds no state to the places the law draws: at
+  /// each action it stands inside a poll, with every claim it holds at rest in its claims, its
+  /// clone at rest in its cell, no door open and no notice of the channel held, and with the word
+  /// its last write left: as it stands before the actions beside it that call a caller's code.
   pub(super) const fn at_a_stop(&self) -> bool {
     self.parked
       || matches!(

@@ -6,6 +6,7 @@ use smol_bytes::Utf8Bytes;
 
 use super::{
   Sim,
+  freeze::landings,
   member::At,
   plan::{Act, DropAct, FAIL, Gate, PANIC, Plan},
 };
@@ -814,4 +815,183 @@ fn p32_a_clone_out_in_its_own_poll_is_the_one_end_left_out() {
   assert!(!sim.below().ended());
   sim.finished();
   drop(clone);
+}
+
+/// The reference run's stall timeout, in seconds.
+const STALL: u64 = 5;
+
+/// The last tick a reference run may reach: well past every bound its readings ask for.
+const LAST_TICK: u64 = 60;
+
+/// The reference run's team: three members of `kind`; a batch cap of two, and each lane's
+/// capacity four; a stall timeout of 5 s; the node below has one unit of room. Items 1, 2 and 8
+/// emit; item 3 emits and then panics; item 4 has no act; item 5's caller lets go before it is
+/// sent; item 6 is forgotten; item 7 panics.
+fn reference(kind: MemberKind) -> Plan {
+  let mut plan = Plan::standing(kind, 3)
+    .batch(2)
+    .capacity(4)
+    .room(1)
+    .acts(1, &[Act::Emit])
+    .acts(2, &[Act::Emit])
+    .acts(3, &[Act::Emit, Act::Panic])
+    .let_go_before_send(5)
+    .acts(6, &[Act::Forget])
+    .acts(7, &[Act::Panic])
+    .acts(8, &[Act::Emit]);
+  plan.stall_timeout = secs(STALL);
+  plan
+}
+
+/// The reference run's sends at tick `tick`, all on the batch lane.
+const fn reference_sends(tick: u64) -> &'static [u64] {
+  match tick {
+    1 => &[1, 2],
+    2 => &[3, 4],
+    3 => &[5, 6],
+    5 => &[7],
+    7 => &[8],
+    _ => &[],
+  }
+}
+
+/// Who a reference run freezes.
+#[derive(Debug, Clone, Copy)]
+enum Freeze {
+  Nobody,
+  /// The generation of member `index` that makes its place's `count`-th step after the launch's
+  /// `Staff`, once it has made it.
+  After(MemberIndex, u64),
+  /// Every member but `free`, at tick `tick`, after its sends and before its settle.
+  AllBut(MemberIndex, u64),
+}
+
+/// The tick after which the input ends: tick 8; or, where a member was frozen before tick 8, the
+/// first tick at or after the latest freeze's moment, the stall timeout, and two sample periods
+/// for each frozen member, where that is later.
+fn end_tick(sim: &Sim) -> u64 {
+  let frozen = sim.frozen_moments();
+  let count = u64::try_from(frozen.len()).expect("a count of members");
+  match frozen.into_iter().max() {
+    Some(latest) if latest < at(8) => {
+      let due = latest.as_nanos() + (STALL + 2 * count) * NANOS;
+      due.div_ceil(NANOS).max(8)
+    }
+    _ => 8,
+  }
+}
+
+/// One reference run of `kind` that freezes as `freeze` says. Each tick is, in this order: the
+/// time is advanced to it; the node below takes one output; that tick's sends; and the team
+/// settles. The ticks go on until the team has finished, or until the stall timeout and two
+/// sample periods for each frozen member have passed since the sample that read the input's end.
+/// The run reads the audit after every step, the freeze law's clauses at every rest, and its last
+/// readings at its end.
+fn reference_run(kind: MemberKind, freeze: Freeze) -> Sim {
+  let mut sim = Sim::new(reference(kind));
+  sim.watch_clauses(format!("{kind:?}, {freeze:?}"));
+  match freeze {
+    Freeze::Nobody => sim.trace_places(),
+    Freeze::After(index, count) => sim.freeze_after(index, count),
+    Freeze::AllBut(..) => {}
+  }
+  sim.launch();
+  let mut ended = false;
+  for tick in 1..=LAST_TICK {
+    sim.advance(secs(tick));
+    sim.below().drain(1);
+    for &id in reference_sends(tick) {
+      sim.send(Priority::Batch, id);
+    }
+    if let Freeze::AllBut(free, frozen_at) = freeze
+      && tick == frozen_at
+    {
+      for index in (0..3).map(MemberIndex::new).filter(|&index| index != free) {
+        sim.freeze(index);
+      }
+    }
+    sim.settle();
+    if !ended && tick >= end_tick(&sim) {
+      sim.end_input();
+      ended = true;
+    }
+    if sim.is_done() {
+      break;
+    }
+    let frozen = u64::try_from(sim.frozen_moments().len()).expect("a count of members");
+    if let Some(end) = sim.stop_read_at()
+      && sim.now() >= at(end.as_nanos() / NANOS + STALL + 2 * frozen)
+    {
+      break;
+    }
+  }
+  sim.finish_clause();
+  sim.finished();
+  sim
+}
+
+/// What the reference run reads, unfrozen.
+fn reference_reads(sim: &Sim, kind: MemberKind) {
+  for id in [1, 2, 4, 8] {
+    assert_eq!(sim.outcome(id), Some(Ok(id)), "{kind:?}: item {id}");
+  }
+  let Some(Err(Unanswered::Displaced(Displacement::Lost(third)))) = sim.outcome(3) else {
+    panic!("{kind:?}: item 3 is displaced: {:?}", sim.outcome(3));
+  };
+  assert!(
+    matches!(third.kind(), LossKind::Panicked) && third.in_hand() == 2,
+    "{kind:?}: {third:?}"
+  );
+  assert_eq!(sim.outcome(5), Some(Err(Unanswered::Withdrawn)), "{kind:?}");
+  assert_eq!(sim.outcome(6), Some(Err(Unanswered::Forgotten)), "{kind:?}");
+  let Some(Err(Unanswered::Blamed(seventh))) = sim.outcome(7) else {
+    panic!("{kind:?}: item 7 is blamed: {:?}", sim.outcome(7));
+  };
+  assert!(
+    matches!(seventh.kind(), LossKind::Panicked) && seventh.in_hand() == 1,
+    "{kind:?}: {seventh:?}"
+  );
+  let sent: Vec<u64> = sim.below().sent().iter().map(|&(_, (id, _))| id).collect();
+  assert_eq!(sent, [1, 2, 3, 8], "{kind:?}");
+  let told = losses(sim);
+  assert_eq!(told.len(), 2, "{kind:?}");
+  assert_eq!(told[0].1.consecutive_losses(), 1, "{kind:?}");
+  let (moment, report) = stopped(sim).expect("the team stops");
+  assert_eq!(moment, at(9), "{kind:?}");
+  assert_eq!(report.detached(), 0, "{kind:?}");
+}
+
+#[test]
+fn p32_one_member_frozen_at_each_instant_of_a_run() {
+  both(|kind| {
+    let unfrozen = reference_run(kind, Freeze::Nobody);
+    reference_reads(&unfrozen, kind);
+    // Each place to stop on that a member's steps reach, once. Under Miri, a slice of the same
+    // enumeration: the first member, at the middle of its places.
+    let members = if cfg!(miri) { 1 } else { 3 };
+    for index in (0..members).map(MemberIndex::new) {
+      let counts = landings(unfrozen.places(index));
+      let counts = if cfg!(miri) {
+        counts.get(counts.len() / 2).copied().into_iter().collect()
+      } else {
+        counts
+      };
+      for count in counts {
+        reference_run(kind, Freeze::After(index, count));
+      }
+    }
+  });
+}
+
+#[test]
+fn p32_c_every_member_but_one_frozen() {
+  both(|kind| {
+    // Under Miri, a slice of the same enumeration: the first member left free, at tick 5.
+    let (members, ticks) = if cfg!(miri) { (1, 5..=5) } else { (3, 1..=8) };
+    for free in (0..members).map(MemberIndex::new) {
+      for tick in ticks.clone() {
+        reference_run(kind, Freeze::AllBut(free, tick));
+      }
+    }
+  });
 }

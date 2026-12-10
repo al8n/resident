@@ -12,6 +12,7 @@
 //! every step.
 
 mod audit;
+mod freeze;
 mod member;
 mod plan;
 mod stand;
@@ -34,6 +35,7 @@ use fairlane::{Elapsed, FirstOf, Moment, PassLimit, Quota, Receiver, Sender};
 use smol_bytes::Utf8Bytes;
 
 use self::{
+  freeze::{Clauses, Note},
   member::{At, Ctx, Gen},
   plan::{BuildAct, DropAct, Gate, HookAct, Plan},
   stand::{FlusherFlag, FlusherWaker, Heard, SimClock},
@@ -166,6 +168,22 @@ struct Sim {
   told_at_finish: Option<usize>,
   /// Whether each `Lost` fact the driver took explains another loss, in order.
   explained: Vec<bool>,
+  // The freeze law.
+  /// The clauses read at every rest, where a law reads them.
+  clauses: Option<Clauses>,
+  /// What names the run in what a failing reading says.
+  label: String,
+  /// The member, and the count of its steps after the launch's `Staff`, after which its
+  /// generation is frozen.
+  freeze_after: Option<(MemberIndex, u64)>,
+  /// Each member's count of steps after the launch's `Staff`.
+  place_steps: BTreeMap<MemberIndex, u64>,
+  /// Each step of each member's place, where a law traces them.
+  places: Option<BTreeMap<MemberIndex, Vec<Note>>>,
+  /// The moment of the sample that read the stop.
+  stop_read_at: Option<Moment>,
+  /// The moment the finish was answered.
+  finished_at: Option<Moment>,
 }
 
 impl Sim {
@@ -244,6 +262,13 @@ impl Sim {
       last_settled_at: 0,
       told_at_finish: None,
       explained: Vec::new(),
+      clauses: None,
+      label: String::new(),
+      freeze_after: None,
+      place_steps: BTreeMap::new(),
+      places: None,
+      stop_read_at: None,
+      finished_at: None,
     }
   }
 
@@ -289,6 +314,7 @@ impl Sim {
       "a permit of a caller's lane sends"
     );
     self.unsettled.insert(id);
+    self.note_commits();
     id
   }
 
@@ -328,6 +354,7 @@ impl Sim {
         self.audit("the guard");
       }
       if !moved {
+        self.read_clauses();
         return;
       }
       budget -= 1;
@@ -365,10 +392,11 @@ impl Sim {
   /// Member `index`'s generation is never moved again, from its next place to stop on.
   fn freeze(&mut self, index: MemberIndex) {
     let g = self.current(index);
+    let now = self.now;
     let generation = &mut self.gens[g];
     generation.freeze_asked = true;
-    if generation.at_a_stop() {
-      generation.frozen = true;
+    if !generation.frozen && generation.at_a_stop() {
+      generation.freeze_now(now);
     }
   }
 
@@ -516,6 +544,46 @@ impl Sim {
     self.facts.len()
   }
 
+  /// The generation of member `index` that makes its place's `count`-th step after the launch's
+  /// `Staff` is frozen once it has made it, at its next place to stop on.
+  fn freeze_after(&mut self, index: MemberIndex, count: u64) {
+    self.freeze_after = Some((index, count));
+  }
+
+  /// Each step of each member's place is traced.
+  fn trace_places(&mut self) {
+    self.places = Some(BTreeMap::new());
+  }
+
+  /// The steps of member `index`'s place, as they were traced.
+  fn places(&self, index: MemberIndex) -> &[Note] {
+    self
+      .places
+      .as_ref()
+      .and_then(|places| places.get(&index))
+      .map(Vec::as_slice)
+      .unwrap_or_default()
+  }
+
+  /// Whether the team has finished.
+  const fn is_done(&self) -> bool {
+    self.done
+  }
+
+  /// The moment each frozen member's freeze took effect.
+  fn frozen_moments(&self) -> Vec<Moment> {
+    self
+      .gens
+      .iter()
+      .filter_map(|generation| generation.frozen_at)
+      .collect()
+  }
+
+  /// The moment of the sample that read the stop, where one did.
+  const fn stop_read_at(&self) -> Option<Moment> {
+    self.stop_read_at
+  }
+
   /// The moment now.
   const fn now(&self) -> Moment {
     self.now
@@ -558,6 +626,7 @@ impl Sim {
       match link {
         Link::Stop => {
           if let Some((stopping, limit)) = self.stop.take() {
+            self.stop_read_at.get_or_insert(self.now);
             return Some(Input::Stop { stopping, limit });
           }
         }
@@ -869,6 +938,7 @@ impl Sim {
     let report = ShutdownReport::new(self.finished.read(), detached);
     self.tell(Event::Stopped(report));
     self.done = true;
+    self.finished_at = Some(self.now);
     self.told_at_finish = Some(self.events.len());
   }
 
@@ -904,15 +974,17 @@ impl Sim {
   /// Whether generation `g` can make a step; a freeze that was asked for takes effect at its next
   /// place to stop on.
   fn can_move(&mut self, g: usize) -> bool {
+    let now = self.now;
     let generation = &mut self.gens[g];
-    if generation.freeze_asked && generation.at_a_stop() {
-      generation.frozen = true;
+    if generation.freeze_asked && !generation.frozen && generation.at_a_stop() {
+      generation.freeze_now(now);
     }
     generation.can_move(&self.gates)
   }
 
   /// One step of generation `g`.
   fn member_step(&mut self, g: usize) {
+    let ended = self.gens[g].ended;
     let mut told = Vec::new();
     {
       let mut ctx = Ctx {
@@ -932,6 +1004,34 @@ impl Sim {
     }
     self.steps += 1;
     self.settled_by(Some(self.gens[g].member));
+    if self.staffed {
+      self.count_place_step(g, ended);
+    }
+  }
+
+  /// Counts a step of generation `g`'s place, which `ended` read before it; traces it, where a
+  /// law traces places; and asks for the generation's freeze, where the law's rule names that
+  /// count.
+  fn count_place_step(&mut self, g: usize, ended: bool) {
+    let now = self.now;
+    let generation = &mut self.gens[g];
+    let index = generation.member.index();
+    let count = self.place_steps.entry(index).or_insert(0);
+    *count += 1;
+    let count = *count;
+    if let Some(places) = self.places.as_mut() {
+      places.entry(index).or_default().push(Note {
+        generation: generation.member.generation(),
+        ends: !ended && generation.ended,
+        stop_after: generation.at_a_stop(),
+      });
+    }
+    if self.freeze_after == Some((index, count)) && !generation.ended {
+      generation.freeze_asked = true;
+      if generation.at_a_stop() {
+        generation.freeze_now(now);
+      }
+    }
   }
 
   /// One step of the flusher: its flag is cleared, and its clone is polled once, under a catch.
@@ -1041,6 +1141,7 @@ impl Sim {
   }
 
   fn set_now(&mut self, now: Moment) {
+    self.note_commits();
     self.now = now;
     self.clock.set(now);
   }
