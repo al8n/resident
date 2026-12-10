@@ -7,7 +7,10 @@ use core::{
 };
 use std::panic::catch_unwind;
 
-use fairlane::{Lane, LaneOptions, Malformed, PerLane};
+use fairlane::{
+  Lane, LaneOptions, Malformed, OwnedPermit, PerLane, Permit, Policy, Quota, SendError, Sender,
+  TrySendError,
+};
 
 use crate::{
   AboveCeiling, Claim, DEFAULT_BATCH, Effective, Limit, Machine, ResolveError, TeamLane,
@@ -299,6 +302,30 @@ impl<L: TeamLane> Resolved<L> {
   pub(crate) const fn bands(&self) -> &fairlane::Options<Band<L>> {
     &self.bands
   }
+
+  /// What one take of a member's may bring: up to the largest of the caller's lanes' batch caps;
+  /// a lane's batch cap at most, where the batch holds an item of that lane; and a suspect, or a
+  /// wake token, alone. It reads the caps as they were resolved.
+  #[allow(dead_code, reason = "driven from step 2")]
+  pub(crate) fn quota(&self) -> Quota<Band<L>> {
+    let largest = self
+      .options
+      .batch
+      .iter()
+      .map(|(_, &cap)| cap)
+      .max()
+      .unwrap_or(NonZeroUsize::MIN);
+    let bands = Quota::up_to(largest.get())
+      .limit_with(Band::Wake, 1)
+      .limit_with(Band::Suspect, 1);
+    self
+      .options
+      .batch
+      .iter()
+      .fold(bands, |quota, (lane, &cap)| {
+        quota.limit_with(Band::Work(lane), cap.get())
+      })
+  }
 }
 
 /// The lanes of a pooled team's channel: the team's own two bands, both express, in front of the
@@ -440,6 +467,118 @@ impl<I, G: Claim> Drop for Envelope<I, G> {
       discard(origin);
     }
   }
+}
+
+/// One message of a pooled team's channel, which names its own band.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) enum Banded<I, G: Claim, L> {
+  /// One item of a lost batch, asked again alone.
+  Suspect(Envelope<I, G>),
+  /// One item, in the caller's lane it was reserved in.
+  Work(L, Envelope<I, G>),
+  /// A wake token: it carries nothing, and a member that takes one lets it go.
+  Wake,
+}
+
+#[allow(dead_code, reason = "driven from step 2")]
+impl<I, G: Claim, L> Banded<I, G, L> {
+  /// The envelope the message carries; `None` for a wake token.
+  fn into_envelope(self) -> Option<Envelope<I, G>> {
+    match self {
+      Self::Suspect(envelope) | Self::Work(_, envelope) => Some(envelope),
+      Self::Wake => None,
+    }
+  }
+}
+
+/// What one take of a member's brings: the messages of a pooled team's channel, as they left it.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) type Batch<I, G, L> = Vec<fairlane::Received<Banded<I, G, L>, Band<L>>>;
+
+/// A suspect that did not go back into its lane, handed back.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) struct Unsent<I, G: Claim> {
+  /// The suspect's envelope.
+  pub(crate) envelope: Envelope<I, G>,
+  /// Whether its lane was full; where not, the channel was closed.
+  pub(crate) full: bool,
+}
+
+/// Where a member sends a suspect again: the team's channel, with the channel's own types erased.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) trait Suspects<I, G: Claim> {
+  /// Sends `envelope`, a suspect, into the suspects band without waiting; or hands it back.
+  fn resend(&self, envelope: Envelope<I, G>) -> Result<(), Unsent<I, G>>;
+}
+
+impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Suspects<I, G>
+  for Sender<Banded<I, G, L>, Band<L>, Y>
+{
+  fn resend(&self, envelope: Envelope<I, G>) -> Result<(), Unsent<I, G>> {
+    resend(self, envelope)
+  }
+}
+
+/// A suspect, into the suspects band, without waiting: or its envelope handed back, with whether
+/// the band was full.
+///
+/// This door, [`send`] and [`send_owned`] are the one way a team's own message enters its channel:
+/// each makes its message from its own band.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) fn resend<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
+  tx: &Sender<Banded<I, G, L>, Band<L>, Y>,
+  envelope: Envelope<I, G>,
+) -> Result<(), Unsent<I, G>> {
+  tx.try_send(Band::Suspect, Banded::Suspect(envelope))
+    .map_err(|refused| {
+      let (message, full) = match refused {
+        TrySendError::Full(message) => (message, true),
+        TrySendError::Closed(message) => (message, false),
+      };
+      Unsent {
+        envelope: handed_back(message),
+        full,
+      }
+    })
+}
+
+/// An item, through the permit it was reserved with: its band is the permit's own lane, one of the
+/// caller's. A permit of another band is a defect of the crate's own, and hands the envelope back;
+/// so does a lane that closed after its permit was granted.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) fn send<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
+  permit: Permit<'_, Banded<I, G, L>, Band<L>, Y>,
+  envelope: Envelope<I, G>,
+) -> Result<(), Envelope<I, G>> {
+  let Band::Work(lane) = permit.lane() else {
+    return Err(envelope);
+  };
+  permit
+    .send(Banded::Work(lane, envelope))
+    .map_err(|SendError(message)| handed_back(message))
+}
+
+/// [`send`], through a permit that owns its channel.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) fn send_owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
+  permit: OwnedPermit<Banded<I, G, L>, Band<L>, Y>,
+  envelope: Envelope<I, G>,
+) -> Result<(), Envelope<I, G>> {
+  let Band::Work(lane) = permit.lane() else {
+    return Err(envelope);
+  };
+  permit
+    .send(Banded::Work(lane, envelope))
+    .map_err(|SendError(message)| handed_back(message))
+}
+
+/// The envelope of a message that the channel handed back: the message these doors made, which
+/// carries one.
+#[allow(dead_code, reason = "driven from step 2")]
+fn handed_back<I, G: Claim, L>(message: Banded<I, G, L>) -> Envelope<I, G> {
+  message
+    .into_envelope()
+    .expect("a message handed back carries the envelope it was made with")
 }
 
 #[cfg(feature = "serde")]
