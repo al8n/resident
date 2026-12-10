@@ -1,0 +1,22 @@
+diff --git a/src/member.rs b/src/member.rs
+index ecdbd1e..79b41cb 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1010,11 +1010,14 @@ where
+   /// The blamed item's fingerprint, read under a catch with its claim at rest, and kept for the
+   /// settle that blames it.
+   fn quarantine(&mut self, at: usize) {
+-    let Some(Some(place)) = self.places.get(at) else {
++    let (Some(Some(place)), Some(loss)) = (self.places.get(at), &self.loss) else {
+       return;
+     };
+-    self.blame = read_fingerprint(self.shares.fingerprint, &place.item, &mut self.caught)
+-      .map(|fingerprint| (at, fingerprint));
++    if let Some(fingerprint) =
++      read_fingerprint(self.shares.fingerprint, &place.item, &mut self.caught)
++    {
++      self.shares.quarantine.add(fingerprint, loss.clone());
++    }
+   }
+ 
+   /// The item at `at` is asked again, alone. Its `requeued` mark is told first, with the claim at

@@ -479,6 +479,9 @@ pub(crate) struct Hands<I, G: Claim, D, O> {
   filed: Vec<Filed<G::Origin>>,
   /// The loss that the quarantine held against each entry it refuses, by its place in the batch.
   quarantined: Vec<(usize, Loss)>,
+  /// The blamed item's place, and its fingerprint, read with its claim at rest: the settle that
+  /// blames it quarantines the fingerprint, once it has taken the claim and before it answers.
+  blame: Option<(usize, Fingerprint)>,
   /// Whether a refusal told a mark, so that the flush is polled once before the call, or before
   /// the turn's end where no call comes.
   marked: bool,
@@ -635,6 +638,7 @@ where
       items: Vec::new(),
       filed: Vec::new(),
       quarantined: Vec::new(),
+      blame: None,
       marked: false,
       fault: None,
       panic: None,
@@ -975,13 +979,23 @@ where
 
   /// The claim at `at`, where it is still there, is settled so, and then its `settled` mark is
   /// told. One that the claims no longer hold was settled by the supervisor: nothing is told.
+  ///
+  /// A blamed item's fingerprint is quarantined between the take and the answer. So a caller that
+  /// reads `Blamed` finds the content quarantined already; and where the supervisor settled the
+  /// claim first, its outcome stands and nothing is quarantined, since no item reads `Blamed`.
   fn settle(&mut self, at: usize, kind: OutcomeKind) {
+    let blame = self.blame.take_if(|(blamed, _)| *blamed == at);
     let Some(outcome) = self.outcome(kind) else {
       return;
     };
     let Some(claim) = self.shares.claims.take(at) else {
       return;
     };
+    if let Some((_, fingerprint)) = blame
+      && let Some(loss) = &self.loss
+    {
+      self.shares.quarantine.add(fingerprint, loss.clone());
+    }
     claim.settle(Outcome::Unanswered(outcome), &mut self.caught);
     if let Some(Some(place)) = self.places.get(at) {
       mark::<G::Origin, O, D>(
@@ -993,17 +1007,14 @@ where
     }
   }
 
-  /// The blamed item's fingerprint, under a catch; where it has one, it is blamed for the member's
-  /// own loss.
+  /// The blamed item's fingerprint, read under a catch with its claim at rest, and kept for the
+  /// settle that blames it.
   fn quarantine(&mut self, at: usize) {
-    let (Some(Some(place)), Some(loss)) = (self.places.get(at), &self.loss) else {
+    let Some(Some(place)) = self.places.get(at) else {
       return;
     };
-    if let Some(fingerprint) =
-      read_fingerprint(self.shares.fingerprint, &place.item, &mut self.caught)
-    {
-      self.shares.quarantine.add(fingerprint, loss.clone());
-    }
+    self.blame = read_fingerprint(self.shares.fingerprint, &place.item, &mut self.caught)
+      .map(|fingerprint| (at, fingerprint));
   }
 
   /// The item at `at` is asked again, alone. Its `requeued` mark is told first, with the claim at
@@ -1101,6 +1112,7 @@ where
       let_go(fault, CallbackKind::Drop, &mut self.caught);
     }
     self.quarantined.clear();
+    self.blame = None;
     self.loss = None;
     self.reason = Utf8Bytes::new();
     self.explain = false;

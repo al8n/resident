@@ -865,6 +865,25 @@ fn a_blamed_item_is_quarantined_by_its_fingerprint() {
 }
 
 #[test]
+fn a_blame_whose_claim_was_settled_first_quarantines_nothing() {
+  let bench = Bench::new(None);
+  let (mut hands, stubs) = bench.turn(&[Item::new(1).with_fingerprint(9)]);
+  hands.conclude(silent());
+  // The first action reads the blamed item's fingerprint, with its claim at rest.
+  assert!(matches!(hands.run(), Ran::More));
+  // A fence's reclaim settles that claim before the member's own settle comes.
+  let stalled = loss(LossKind::Stalled, 1, "");
+  let outcome: Unanswered<Infallible> = Unanswered::Displaced(Displacement::Lost(stalled.clone()));
+  for claim in bench.claims.close(outcome.clone()) {
+    claim.settle(Outcome::Unanswered(outcome.cast()), &mut Vec::new());
+  }
+  let (ran, _) = finish(&mut hands);
+  assert_eq!(ran, ["More", "DropState", "Report", "Exit"]);
+  assert_eq!(stubs[0].outcome(), displaced(&stalled));
+  assert!(bench.quarantine.is_empty());
+}
+
+#[test]
 fn a_fingerprint_that_panics_reads_as_none() {
   let bench = Bench::new(None);
   bench

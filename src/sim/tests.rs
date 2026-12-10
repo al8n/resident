@@ -1147,8 +1147,8 @@ fn drawn(stall: bool, abort: bool) -> impl Strategy<Value = Drawn> {
 
 /// A seeded run of `drawn`'s plan: each lane's capacity 4; a stall timeout of 5 s, a sample period
 /// of 1 s, a restart limit of 3 and a backoff of 1 s; one output taken below at each period. It
-/// freezes as `freeze` says.
-fn drawn_run(drawn: &Drawn, freeze: Option<(MemberIndex, u64)>) {
+/// freezes as `freeze` says, and answers the run.
+fn drawn_run(drawn: &Drawn, freeze: Option<(MemberIndex, u64)>) -> Sim {
   let mut plan = Plan::standing(drawn.kind, drawn.width)
     .batch(drawn.batch)
     .capacity(4)
@@ -1185,7 +1185,7 @@ fn drawn_run(drawn: &Drawn, freeze: Option<(MemberIndex, u64)>) {
     steps: 20_000,
     freeze,
   };
-  Sim::run(plan, script, drawn.seed, &label);
+  Sim::run(plan, script, drawn.seed, &label)
 }
 
 /// The properties' configuration: 64 cases, each a whole team's run. Under Miri, two cases from
@@ -1220,4 +1220,36 @@ proptest! {
     let width = u32::try_from(drawn.width).expect("a width of three at most");
     drawn_run(&drawn, Some((MemberIndex::new(member % width), count)));
   }
+}
+
+/// A drawn run whose member is frozen between the read of its blamed item's fingerprint and the
+/// settle that blames it. Two threads; two items of one fingerprint, sent at period 1 in the
+/// interactive lane: the first emits and panics, and the second has no act. Member 0 takes the
+/// first, and is frozen at the seventeenth step of its place, before that settle. The fence then
+/// settles the item, so nothing is quarantined, and the second item is answered.
+#[test]
+fn p32_a_member_frozen_before_its_blame_quarantines_nothing() {
+  let item = |acts| DrawnItem {
+    period: 1,
+    lane: Priority::Interactive,
+    acts,
+    let_go: false,
+    fingerprint: 1,
+  };
+  let drawn = Drawn {
+    kind: MemberKind::Thread,
+    width: 2,
+    batch: 1,
+    room: 1,
+    items: vec![item(2), item(0)],
+    end: DrawnEnd::Input,
+    seed: 10_228_123_781_138_779_441,
+  };
+  let sim = drawn_run(&drawn, Some((MemberIndex::new(0), 17)));
+  assert!(sim.quarantine.is_empty());
+  assert!(matches!(
+    sim.outcome(1),
+    Some(Err(Unanswered::Displaced(Displacement::Lost(_))))
+  ));
+  assert_eq!(sim.outcome(2), Some(Ok(2)));
 }
