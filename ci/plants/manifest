@@ -56,6 +56,8 @@ r19-a-lend-does-not-read-closed.patch sim::tests::e29_a_grace_between_a_take_and
 p30-a-pending-emit-keeps-its-clone.patch sim::tests::p32_one_member_frozen_at_each_instant_of_a_run
 pass-on-leaves-a-clone-with-a-wait-parked.patch sim::tests::p32_one_member_frozen_at_each_instant_of_a_run
 pass-on-leaves-a-parked-wait-for-work.patch sim::tests::p32_c_every_member_but_one_frozen
+a-blame-quarantines-before-its-claim-is-taken.patch member::tests::a_blame_whose_claim_was_settled_first_quarantines_nothing
+a-blame-quarantines-before-its-claim-is-taken.patch sim::tests::p32_a_member_frozen_before_its_blame_quarantines_nothing
 an-emit-after-its-answer-is-recorded.patch ledger::tests::an_emit_after_its_answer_is_a_defect_and_answers_nothing
 p2-a-member-is-rebuilt-after-a-build-panicked.patch supervisor::tests::p2_nothing_is_built_once_a_build_has_panicked
 p3-every-suspect-death-is-excepted.patch supervisor::tests::p3_a_state_that_fails_on_every_call_retires_its_member
