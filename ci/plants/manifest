@@ -44,6 +44,15 @@ an-isolate-tells-no-requeued.patch member::tests::a_lost_batch_is_asked_again_al
 an-isolate-that-cannot-send-lets-its-claim-go.patch member::tests::an_isolate_into_a_closed_channel_reads_displaced
 a-members-loss-counts-the-whole-turn.patch member::tests::a_members_own_loss_is_the_one_its_supervisor_tells
 the-lend-takes-a-wake-token-for-a-defect.patch member::tests::a_wake_token_is_let_go_at_the_lend
+p3-every-suspect-death-is-excepted.patch sim::tests::p3_a_state_that_fails_on_every_call_retires_at_its_seventh_suspect
+pass-on-leaves-a-parked-wait-for-work.patch sim::tests::p32_a_woken_waiter_that_never_runs_is_passed_over
+pass-on-leaves-a-parked-wait-for-work.patch sim::tests::p32_c_a_wake_passes_through_every_frozen_waiter
+p30-a-pending-emit-keeps-its-clone.patch sim::tests::p24_a_member_frozen_in_a_door_leaves_nothing_behind
+pass-on-leaves-a-clone-with-a-wait-parked.patch sim::tests::p32_c_a_unit_granted_to_a_door_left_unpolled_is_back
+s9-the-stall-rows-read-serving-members-alone.patch sim::tests::p22_a_member_that_hangs_in_a_graceful_stop_is_settled
+a-mark-keeps-its-clone-out.patch sim::tests::p22_a_member_that_hangs_in_a_graceful_stop_is_settled
+the-lend-keeps-the-claims-in-the-members-hands.patch sim::tests::e41_a_hang_before_the_call_finds_every_claim_lent
+r19-a-lend-does-not-read-closed.patch sim::tests::e29_a_grace_between_a_take_and_its_lend_reads_stopped
 an-emit-after-its-answer-is-recorded.patch ledger::tests::an_emit_after_its_answer_is_a_defect_and_answers_nothing
 p2-a-member-is-rebuilt-after-a-build-panicked.patch supervisor::tests::p2_nothing_is_built_once_a_build_has_panicked
 p3-every-suspect-death-is-excepted.patch supervisor::tests::p3_a_state_that_fails_on_every_call_retires_its_member
