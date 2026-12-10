@@ -430,6 +430,10 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) const SUSPECTS_FULL: &str = "the suspects lane was full";
 
+/// What was said of a loss whose `Fatal` fault's `Display` panicked.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) const FAULT_UNWRITTEN: &str = "the fault's `Display` panicked";
+
 /// What a member's hands are made over: its shares of what the member and its team hold together.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Shares<I, G: Claim, D> {
@@ -803,6 +807,10 @@ where
   /// loss, the member's own `Loss` is made now, before any action runs, from the five values its
   /// supervisor makes its own from: the label, the member, the kind, what the turn left, and what
   /// was said.
+  ///
+  /// What a `Fatal` fault said is its `Display`, read under a catch. One that panics says
+  /// [`FAULT_UNWRITTEN`], and its panic is kept as a `Drop`'s: the text is read only on the way to
+  /// the fault's drop. The loss goes on as declared.
   pub(crate) fn conclude(&mut self, ended: Ended<G::Fault>) {
     let filed = self.filed.drain(..);
     self.places.extend(
@@ -819,7 +827,18 @@ where
         Input::CallReturned(Err(Fault::Recoverable(())))
       }
       Ended::Returned(Err(Fault::Fatal(fault))) => {
-        self.reason = Utf8Bytes::from(fault.to_string());
+        // The closure reads the fault, which stays the hands' to let go, and writes nothing of the
+        // crate's: a `Display` that panics costs the loss its text, and nothing else.
+        self.reason = match catch_unwind(AssertUnwindSafe(|| fault.to_string())) {
+          Ok(text) => Utf8Bytes::from(text),
+          Err(payload) => {
+            self.caught.push(Caught {
+              call: CallbackKind::Drop,
+              payload,
+            });
+            Utf8Bytes::from_static(FAULT_UNWRITTEN)
+          }
+        };
         let_go(fault, CallbackKind::Drop, &mut self.caught);
         Input::CallReturned(Err(Fault::Fatal(())))
       }

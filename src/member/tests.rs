@@ -474,7 +474,12 @@ impl Bench {
 
 /// Runs `hands` until its turn is done, or its member exits. Answers each run, by name, and the
 /// fact it sealed, where it sealed one.
-fn finish(hands: &mut BenchHands) -> (Vec<&'static str>, Option<Fact>) {
+fn finish<I, G: Claim, D: Downstream<G::Origin, O>, O>(
+  hands: &mut Hands<I, G, D, O>,
+) -> (Vec<&'static str>, Option<Fact>)
+where
+  G::Fault: fmt::Display,
+{
   let mut ran = Vec::new();
   let mut fact = None;
   loop {
@@ -713,6 +718,114 @@ fn a_members_own_loss_is_the_one_its_supervisor_tells() {
     }
   }
   assert_eq!(told, [lost]);
+}
+
+/// A fault whose `Display` panics.
+struct Unwritable;
+
+impl fmt::Display for Unwritable {
+  fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+    panic!("a fault whose `Display` panics")
+  }
+}
+
+/// Each outcome a `Declares` was settled with: its name, and the loss that displaced it.
+type Settled = Arc<std::sync::Mutex<Vec<(OutcomeKind, Option<Loss>)>>>;
+
+/// A claim whose fault is `Unwritable`, and which keeps each outcome it is settled with.
+struct Declares(Settled);
+
+impl Claim for Declares {
+  type Answer = u64;
+  type Fault = Unwritable;
+  type Origin = u64;
+
+  fn origin(&self) -> u64 {
+    1
+  }
+
+  fn settle(self, outcome: Outcome<u64, Unwritable>) {
+    let displaced = match &outcome {
+      Outcome::Unanswered(Unanswered::Displaced(Displacement::Lost(loss))) => Some(loss.clone()),
+      Outcome::Answered(_) | Outcome::Unanswered(_) => None,
+    };
+    self
+      .0
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .push((outcome.kind(), displaced));
+  }
+}
+
+#[test]
+fn a_fatal_fault_whose_display_panics_is_lost_as_declared() {
+  let log = Log::default();
+  let below = Below::<u64>::new(8, &log);
+  let resolved = fixtures::resolved(1, 4);
+  let (tx, rx): (
+    fairlane::Sender<Banded<Item, Declares, Priority>, Band<Priority>>,
+    fairlane::Receiver<Banded<Item, Declares, Priority>, Band<Priority>>,
+  ) = fairlane::channel(resolved.bands().clone()).expect("a resolved team's channel is made");
+  let settled = Settled::default();
+  let permit = tx
+    .try_reserve(Band::Work(Priority::Batch))
+    .expect("the batch lane has room");
+  let envelope = Envelope::new(Item::new(1), Declares(Arc::clone(&settled)));
+  assert!(pooled::send(permit, envelope).is_ok());
+  let mut batch = Vec::new();
+  assert_eq!(rx.try_recv_many(&mut batch, resolved.quota()), Ok(1));
+  // Closed once the item is taken: the item that the loss asks again is handed back.
+  assert!(tx.close());
+  let cell = Arc::new(DownstreamCell::new());
+  assert!(cell.fill(below.edge()).is_ok());
+  let shares = Shares {
+    claims: Arc::new(Claims::new()),
+    downstream: cell,
+    quarantine: Arc::new(Quarantine::new(8)),
+    suspects: Box::new(tx.clone()),
+    flusher: Waker::noop().clone(),
+    fingerprint,
+  };
+  let mut hands: Hands<Item, Declares, Edge<u64>, u64> =
+    Hands::new(member(), Utf8Bytes::from(LABEL), shares);
+  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  hands.begin();
+  assert!(matches!(hands.run(), Ran::Call));
+
+  let concluded = catch_unwind(AssertUnwindSafe(|| {
+    hands.conclude(Ended::Returned(Err(Fault::Fatal(Unwritable))));
+  }));
+  assert!(
+    concluded.is_ok(),
+    "a fault's `Display` that panics does not unwind the conclusion"
+  );
+  let caught = hands.caught();
+  assert_eq!(calls(&caught), [CallbackKind::Drop]);
+  assert_eq!(
+    message(&*caught[0].payload).as_str(),
+    "a fault whose `Display` panics"
+  );
+
+  // The declared loss goes on: the item is asked again, comes back, and is displaced by its
+  // member's own loss, which says what was said of the fault.
+  let (ran, fact) = finish(&mut hands);
+  assert_eq!(ran, ["More", "DropState", "Report", "Exit"]);
+  let lost = loss(LossKind::Declared, 1, FAULT_UNWRITTEN);
+  assert_eq!(
+    *settled
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner),
+    [(OutcomeKind::Displaced, Some(lost))]
+  );
+  match fact {
+    Some(Fact::Lost {
+      kind: LossKind::Declared,
+      left: 1,
+      reason,
+      ..
+    }) => assert_eq!(reason.as_str(), FAULT_UNWRITTEN),
+    fact => panic!("a declared loss is reported: {fact:?}"),
+  }
 }
 
 #[test]
