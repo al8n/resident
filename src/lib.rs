@@ -41,6 +41,7 @@ pub mod pooled;
 pub mod runtime;
 
 mod build;
+mod cell;
 mod claim;
 mod downstream;
 mod driver;
