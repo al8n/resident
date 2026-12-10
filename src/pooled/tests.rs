@@ -1,7 +1,12 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use typenum::Unsigned;
 
 use super::*;
-use crate::{Fault, Outcome, OutcomeKind, Priority, Turn, Work, claim::Claims};
+use crate::{
+  Fault, Outcome, OutcomeKind, Priority, Turn, Work,
+  claim::{Claims, message},
+};
 
 type Bands = Band<Priority>;
 
@@ -160,6 +165,69 @@ fn p35_one_envelope_whose_payload_panics_leaves_the_teardown_whole() {
   let (only, log) = envelope(true, false);
   assert!(teardown([only]));
   assert_eq!(names(&log), [OutcomeKind::Dropped]);
+}
+
+/// What a send whose claim's `origin` panicked let go: its item's drops, its claim's, and the
+/// claim's settlements.
+#[derive(Default)]
+struct LetGo {
+  items: AtomicUsize,
+  claims: AtomicUsize,
+  settled: AtomicUsize,
+}
+
+/// An item whose drop panics, but never in a drop that an unwind runs.
+struct Heavy(std::sync::Arc<LetGo>);
+
+impl Drop for Heavy {
+  fn drop(&mut self) {
+    self.0.items.fetch_add(1, Ordering::SeqCst);
+    if !std::thread::panicking() {
+      panic!("an item whose drop panics");
+    }
+  }
+}
+
+/// A claim whose `origin` panics, and whose drop panics, but never in a drop that an unwind runs.
+struct Unfiled(std::sync::Arc<LetGo>);
+
+impl Claim for Unfiled {
+  type Answer = ();
+  type Fault = ();
+  type Origin = ();
+
+  fn origin(&self) {
+    panic!("an origin that panics");
+  }
+
+  fn settle(self, _: Outcome<(), ()>) {
+    self.0.settled.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
+impl Drop for Unfiled {
+  fn drop(&mut self) {
+    self.0.claims.fetch_add(1, Ordering::SeqCst);
+    if !std::thread::panicking() {
+      panic!("a claim whose drop panics");
+    }
+  }
+}
+
+#[test]
+fn an_envelope_whose_origin_panics_goes_on_once_its_item_is_let_go() {
+  let counts = std::sync::Arc::new(LetGo::default());
+  let item = Heavy(std::sync::Arc::clone(&counts));
+  let claim = Unfiled(std::sync::Arc::clone(&counts));
+  let unwound = catch_unwind(AssertUnwindSafe(move || drop(Envelope::new(item, claim))));
+  let payload = unwound.expect_err("an origin that panics unwinds its sender's call");
+  // The panic is the origin's own: the drops of the item and the claim, which panic too, were
+  // each caught.
+  assert_eq!(message(&*payload).as_str(), "an origin that panics");
+  dispose(payload);
+  assert_eq!(counts.items.load(Ordering::SeqCst), 1);
+  assert_eq!(counts.claims.load(Ordering::SeqCst), 1);
+  assert_eq!(counts.settled.load(Ordering::SeqCst), 0);
 }
 
 /// Compiles where `C` can be shared between threads, and `E` sent to one.
