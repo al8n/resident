@@ -646,7 +646,7 @@ pub struct ShutdownReport {
 }
 
 impl ShutdownReport {
-  /// How many streams' [`finish`](crate::Work::finish) hooks ran.
+  /// How many streams finished: each stream whose [`finish`](crate::Work::finish) hook returned.
   pub const fn finished(&self) -> usize {
     self.finished
   }
