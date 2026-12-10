@@ -12,7 +12,7 @@ use fairlane::{Lane, LaneOptions, Malformed, PerLane};
 use crate::{
   AboveCeiling, Claim, DEFAULT_BATCH, Effective, Limit, Machine, ResolveError, TeamLane,
   TeamOptions,
-  claim::{Guarded, dispose},
+  claim::{Guarded, discard, dispose},
   ledger::LostBatch,
   sync::Arc,
 };
@@ -355,54 +355,52 @@ impl<L: TeamLane> Lane for Band<L> {
   }
 }
 
-/// What travels in a pooled team's queue: an item, and its claim. A suspect's envelope also
-/// carries its first place, and the lost batch it was let go with.
+/// What travels in a pooled team's queue: an item, its claim's guard, and the member's own copy of
+/// what the item's outputs are filed under. A suspect's envelope also carries the lost batch it was
+/// let go with; its first place is its guard's.
 ///
 /// Its drop never unwinds: a channel drops what it still holds with no catch of its own, and a
 /// second panic in one teardown aborts the process. So the payload is dropped first, under a
-/// catch, and what it panicked with is disposed of; then the claim's guard reads `Dropped`, under
-/// a catch of its own.
+/// catch, and what it panicked with is disposed of; then the claim's guard reads `Dropped`, and the
+/// copy of the origin is let go, each under a catch of its own.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Envelope<I, G: Claim> {
   item: Option<I>,
   claim: Option<Guarded<G>>,
-  /// A suspect's first place: its lane's index, and its ordinal there.
-  first: Option<(usize, u64)>,
+  /// The member's own copy of the claim's origin, cloned once at the send.
+  origin: Option<G::Origin>,
   /// A suspect's lost batch.
   batch: Option<Arc<LostBatch>>,
 }
 
 #[allow(dead_code, reason = "driven from step 2")]
 impl<I, G: Claim> Envelope<I, G> {
-  /// A fresh item's envelope, which guards its claim.
+  /// A fresh item's envelope, which guards its claim. The claim's `origin` is read once, here, on
+  /// the sender's thread, and cloned once for the member that will take the item.
   pub(crate) fn new(item: I, claim: G) -> Self {
+    let (claim, origin) = Guarded::with_copy(claim);
     Self {
       item: Some(item),
-      claim: Some(Guarded::new(claim)),
-      first: None,
+      claim: Some(claim),
+      origin: Some(origin),
       batch: None,
     }
   }
 
-  /// A suspect's envelope: `first` is its first place, a lane's index and its ordinal there, and
-  /// `batch` the lost batch it was let go with.
+  /// A suspect's envelope: its claim's guard, which keeps its first place; `origin`, the member's
+  /// copy, taken back from the turn it was lent to; and `batch`, the lost batch it was let go with.
   pub(crate) fn suspect(
     item: I,
     claim: Guarded<G>,
-    first: (usize, u64),
+    origin: G::Origin,
     batch: Arc<LostBatch>,
   ) -> Self {
     Self {
       item: Some(item),
       claim: Some(claim),
-      first: Some(first),
+      origin: Some(origin),
       batch: Some(batch),
     }
-  }
-
-  /// A suspect's first place: its lane's index, and its ordinal there. `None` for a fresh item.
-  pub(crate) const fn first(&self) -> Option<(usize, u64)> {
-    self.first
   }
 
   /// A suspect's lost batch. `None` for a fresh item.
@@ -410,9 +408,9 @@ impl<I, G: Claim> Envelope<I, G> {
     self.batch.as_ref()
   }
 
-  /// Takes the envelope apart, once: the payload, and its claim. Whoever opens it reads
-  /// [`first`](Self::first) and [`batch`](Self::batch) before.
-  pub(crate) fn open(mut self) -> (I, Guarded<G>) {
+  /// Takes the envelope apart, once: the payload, its claim's guard, and the member's copy of the
+  /// origin. Whoever opens it reads [`batch`](Self::batch) before.
+  pub(crate) fn open(mut self) -> (I, Guarded<G>, G::Origin) {
     let item = self
       .item
       .take()
@@ -421,7 +419,11 @@ impl<I, G: Claim> Envelope<I, G> {
       .claim
       .take()
       .expect("an envelope holds its claim until it is opened");
-    (item, claim)
+    let origin = self
+      .origin
+      .take()
+      .expect("an envelope holds its origin until it is opened");
+    (item, claim, origin)
   }
 }
 
@@ -431,6 +433,11 @@ impl<I, G: Claim> Drop for Envelope<I, G> {
       && let Err(caught) = catch_unwind(AssertUnwindSafe(move || drop(item)))
     {
       dispose(caught);
+    }
+    // Its guard settles `Dropped`, and lets its own origin go, each under a catch of its own.
+    drop(self.claim.take());
+    if let Some(origin) = self.origin.take() {
+      discard(origin);
     }
   }
 }

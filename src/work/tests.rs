@@ -62,7 +62,10 @@ impl Claim for Kept {
       let (closed, answered) = mpsc::channel();
       thread::spawn(move || {
         for claim in cell.close(Unanswered::Stopped(Stopping::Aborting)) {
-          let _ = claim.settle(Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)));
+          claim.settle(
+            Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+            &mut Vec::new(),
+          );
         }
         let _ = closed.send(());
       });
@@ -73,7 +76,10 @@ impl Claim for Kept {
       // The cell is closed while this claim is out for its reading: the close answers no claim,
       // and the reading settles this one once it is back.
       for claim in cell.close(Unanswered::Stopped(Stopping::Aborting)) {
-        let _ = claim.settle(Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)));
+        claim.settle(
+          Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+          &mut Vec::new(),
+        );
       }
     }
     self.withdrawn
@@ -129,7 +135,7 @@ fn drive(claims: &Claims<Kept>, actions: Vec<Action>) {
     match action {
       Action::Settle(at, OutcomeKind::Forgotten) => {
         if let Some(claim) = claims.take(at) {
-          let _ = claim.settle(Outcome::Unanswered(Unanswered::Forgotten));
+          claim.settle(Outcome::Unanswered(Unanswered::Forgotten), &mut Vec::new());
         }
       }
       Action::Report(_) => {}
@@ -176,7 +182,10 @@ fn an_answer_after_a_settlement_by_the_supervisor_is_handed_back() {
   let (only, log) = kept(Kept::default());
   let (mut ledger, claims) = lent(vec![only]);
   for claim in claims.close(Unanswered::Stopped(Stopping::Aborting)) {
-    let _ = claim.settle(Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)));
+    claim.settle(
+      Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+      &mut Vec::new(),
+    );
   }
   let items = [1_u32];
   let mut doors = MemberDoors::new(&mut ledger, &claims);

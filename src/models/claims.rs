@@ -56,7 +56,10 @@ fn settle_in_hand(claims: &Claims<Counted>) -> usize {
   let taken = claims.close(Unanswered::Stopped(Stopping::Aborting));
   let count = taken.len();
   for claim in taken {
-    let _ = claim.settle(Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)));
+    claim.settle(
+      Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+      &mut Vec::new(),
+    );
   }
   count
 }
@@ -122,7 +125,7 @@ fn r19_a_lend_against_a_settlement_settles_each_claim_once() {
         ];
         if let Some(outcome) = claims.lend(&mut lent) {
           for claim in lent {
-            let _ = claim.settle(Outcome::Unanswered(outcome.cast()));
+            claim.settle(Outcome::Unanswered(outcome.cast()), &mut Vec::new());
           }
         }
       })

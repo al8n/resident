@@ -135,6 +135,21 @@ impl<'a, Origin> Parent<'a, Origin> {
       tail,
     }
   }
+
+  /// The parent an item's claim files its outputs under: `first` is where the item was first
+  /// received, its lane's index in the caller's vocabulary and its ordinal there. It is no item's
+  /// last, and no tail.
+  #[allow(dead_code, reason = "driven from step 2")]
+  pub(crate) const fn filed(origin: &'a Origin, first: (usize, u64)) -> Self {
+    let (lane, ordinal) = first;
+    Self {
+      origin,
+      lane,
+      ordinal,
+      last: false,
+      tail: false,
+    }
+  }
 }
 
 // By hand: a parent holds its origin by reference, so it is `Copy` whatever the origin is.

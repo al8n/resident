@@ -140,10 +140,7 @@ impl<O, G: Claim> Doors<O, G::Answer> for MemberDoors<'_, G> {
       self.claims.read(at, &mut settled, G::is_withdrawn)
     }));
     let mut caught = self.caught.borrow_mut();
-    caught.extend(settled.into_iter().map(|payload| Caught {
-      call: CallbackKind::Settle,
-      payload,
-    }));
+    caught.append(&mut settled);
     match read {
       Ok(withdrawn) => withdrawn == Some(true) && self.claims.holds(at),
       Err(panic) => {
@@ -162,12 +159,7 @@ impl<O, G: Claim> Doors<O, G::Answer> for MemberDoors<'_, G> {
     let Some(claim) = self.claims.take(at) else {
       return Err(AlreadySettled::new(answer));
     };
-    if let Err(panic) = claim.settle(Outcome::Answered(answer)) {
-      self.caught.get_mut().push(Caught {
-        call: CallbackKind::Settle,
-        payload: panic,
-      });
-    }
+    claim.settle(Outcome::Answered(answer), self.caught.get_mut());
     // Empty, and so with nothing allocated: an answer calls for nothing.
     let mut recorded = Vec::new();
     self.ledger.handle(Input::Answered(at), &mut recorded);
