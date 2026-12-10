@@ -1,0 +1,19 @@
+diff --git a/src/member.rs b/src/member.rs
+index 6cc0c29..c2d1a63 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1014,14 +1014,6 @@ where
+     if !self.shares.claims.holds(at) {
+       return;
+     }
+-    if let Some(Some(place)) = self.places.get(at) {
+-      mark::<G::Origin, O, D>(
+-        &self.shares.downstream,
+-        Mark::Requeued,
+-        || place.filed.parent(),
+-        &mut self.caught,
+-      );
+-    }
+     let Some(claim) = self.shares.claims.take(at) else {
+       return;
+     };

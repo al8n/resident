@@ -2,6 +2,7 @@
 //! preemption bound. Run them with
 //! `RUSTFLAGS="--cfg loom" cargo test --features loom --release --lib models`.
 
+mod cell;
 mod claims;
 mod lost_batch;
 

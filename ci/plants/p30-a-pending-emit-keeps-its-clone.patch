@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index 6cc0c29..c7e9736 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -398,7 +398,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+         match out.downstream().poll_ready(cx, parent) {
+           Poll::Pending => {
+             emit.output = Some(output);
+-            out.put(true, caught);
++            mem::forget(out);
+             return Poll::Pending;
+           }
+           Poll::Ready(Err(fairlane::Closed)) => {

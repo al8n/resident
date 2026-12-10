@@ -1,0 +1,418 @@
+use core::{cell::Cell, task::Waker};
+use std::{panic::resume_unwind, sync::Arc, task::Wake};
+
+use fairlane::{DefaultPolicy, LaneOptions, Sender};
+
+use super::*;
+use crate::{Priority, fixtures::Counter};
+
+/// What a `take` found: the thing it holds, or the word for the state it met.
+fn took<T>(taken: Taken<T>) -> Result<T, &'static str> {
+  match taken {
+    Taken::Held(thing) => Ok(thing),
+    Taken::Nothing => Err("nothing"),
+    Taken::Closed => Err("closed"),
+  }
+}
+
+fn empty() -> Slot<u32> {
+  Slot::new()
+}
+
+fn resting(thing: u32) -> Slot<u32> {
+  let slot = Slot::new();
+  assert_eq!(slot.fill(thing), Ok(()));
+  slot
+}
+
+fn out(thing: u32) -> Slot<u32> {
+  let slot = resting(thing);
+  assert_eq!(took(slot.take()), Ok(thing));
+  slot
+}
+
+fn closed() -> Slot<u32> {
+  let slot = Slot::new();
+  assert_eq!(slot.close(), None);
+  slot
+}
+
+/// Puts `thing` into `slot` where its thing is not out, and answers what the defect read as: the
+/// thing handed back, or, in a build with `debug_assert!`, the panic that refused it.
+fn put_back_unasked(slot: &Slot<u32>, thing: u32) {
+  match catch_unwind(AssertUnwindSafe(|| slot.put(thing))) {
+    Ok(answer) => assert_eq!(answer, Err(thing)),
+    Err(payload) => {
+      if !cfg!(debug_assertions) {
+        resume_unwind(payload);
+      }
+    }
+  }
+}
+
+#[test]
+fn r22_a_thing_brought_back_to_a_closed_cell_is_handed_back() {
+  let slot = Slot::new();
+  assert_eq!(slot.fill(7_u32), Ok(()));
+  assert_eq!(took(slot.take()), Ok(7));
+  assert_eq!(slot.close(), None);
+  assert_eq!(slot.put(7), Err(7));
+  assert_eq!(took(slot.take()), Err("closed"));
+  assert_eq!(slot.fill(8), Err(8));
+  assert_eq!(slot.close(), None);
+}
+
+#[test]
+fn a_slot_moves_between_its_four_states() {
+  // Empty.
+  assert_eq!(took(empty().take()), Err("nothing"));
+  let slot = empty();
+  put_back_unasked(&slot, 1);
+  assert_eq!(slot.fill(2), Ok(()));
+  assert_eq!(slot.peek(|&thing| thing), Some(2));
+  assert_eq!(empty().swap_where(3, |_| true), Err(3));
+  assert_eq!(empty().peek(|&thing| thing), None);
+  let slot = empty();
+  assert_eq!(slot.close(), None);
+  assert_eq!(took(slot.take()), Err("closed"));
+
+  // Resting.
+  assert_eq!(resting(1).fill(2), Err(2));
+  let slot = resting(1);
+  put_back_unasked(&slot, 2);
+  assert_eq!(slot.peek(|&thing| thing), Some(1));
+  assert_eq!(resting(1).close(), Some(1));
+  let slot = resting(1);
+  assert_eq!(took(slot.take()), Ok(1));
+  assert_eq!(took(slot.take()), Err("nothing"));
+
+  // Out.
+  assert_eq!(out(1).fill(2), Err(2));
+  assert_eq!(out(1).peek(|&thing| thing), None);
+  assert_eq!(out(1).swap_where(2, |_| true), Err(2));
+  assert_eq!(out(1).close(), None);
+  let slot = out(1);
+  assert_eq!(slot.put(1), Ok(()));
+  assert_eq!(took(slot.take()), Ok(1));
+
+  // Closed.
+  assert_eq!(closed().fill(1), Err(1));
+  assert_eq!(closed().put(1), Err(1));
+  assert_eq!(closed().swap_where(1, |_| true), Err(1));
+  assert_eq!(closed().peek(|&thing| thing), None);
+  let slot = closed();
+  assert_eq!(slot.close(), None);
+  assert_eq!(took(slot.take()), Err("closed"));
+}
+
+#[test]
+fn a_swap_changes_what_rests_only_where_its_test_holds() {
+  let slot = resting(1);
+  assert_eq!(slot.swap_where(2, |&thing| thing == 9), Err(2));
+  assert_eq!(slot.peek(|&thing| thing), Some(1));
+  assert_eq!(slot.swap_where(3, |&thing| thing == 1), Ok(1));
+  assert_eq!(slot.peek(|&thing| thing), Some(3));
+}
+
+#[test]
+fn a_downstream_cell_reads_the_word_of_the_clone_that_rests() {
+  let cell = DownstreamCell::new();
+  assert!(!cell.is_parked());
+  assert_eq!(cell.fill(1_u32), Ok(()));
+  assert!(!cell.is_parked());
+
+  assert_eq!(took(cell.take()), Ok((1, false)));
+  assert!(!cell.is_parked());
+  assert_eq!(cell.put(1, true), Ok(()));
+  assert!(cell.is_parked());
+
+  // The word comes out with its clone, and goes back with it.
+  assert_eq!(took(cell.take()), Ok((1, true)));
+  assert!(!cell.is_parked());
+  assert_eq!(cell.put(1, true), Ok(()));
+  assert_eq!(cell.close(), Some(1));
+  assert!(!cell.is_parked());
+}
+
+/// A downstream cell whose clone `1` rests with a wait parked in it.
+fn parked() -> DownstreamCell<u32> {
+  let cell = DownstreamCell::new();
+  assert_eq!(cell.fill(1), Ok(()));
+  assert_eq!(took(cell.take()), Ok((1, false)));
+  assert_eq!(cell.put(1, true), Ok(()));
+  cell
+}
+
+#[test]
+fn pass_on_changes_a_parked_clone_and_no_other() {
+  // Parked: the fresh clone rests in its place, with no wait, and the old one is answered.
+  let cell = parked();
+  assert_eq!(cell.pass_on(2), Ok(1));
+  assert!(!cell.is_parked());
+  assert_eq!(took(cell.take()), Ok((2, false)));
+
+  // At rest, with no wait parked in it.
+  let cell = DownstreamCell::new();
+  assert_eq!(cell.fill(1), Ok(()));
+  assert_eq!(cell.pass_on(2), Err(2));
+  assert_eq!(took(cell.take()), Ok((1, false)));
+
+  // Out.
+  let cell = parked();
+  assert_eq!(took(cell.take()), Ok((1, true)));
+  assert_eq!(cell.pass_on(2), Err(2));
+  assert_eq!(cell.put(1, true), Ok(()));
+  assert!(cell.is_parked());
+
+  // Closed.
+  let cell = parked();
+  assert_eq!(cell.close(), Some(1));
+  assert_eq!(cell.pass_on(2), Err(2));
+}
+
+/// Compiles where `T` can be shared between threads.
+fn shared<T: Send + Sync>() {}
+
+#[test]
+fn a_cell_is_shared_wherever_what_it_holds_is_sent() {
+  // `Cell` is sent, and is never shared: a cell of one is shared all the same.
+  shared::<Slot<Cell<u32>>>();
+  shared::<DownstreamCell<Cell<u32>>>();
+  shared::<ReceiverCell<Cell<u32>, Priority, DefaultPolicy<Priority>>>();
+}
+
+type Cells = ReceiverCell<u32, Priority, DefaultPolicy<Priority>>;
+
+/// A channel of the crate's two lanes, each of which holds `capacity` items.
+fn channel(capacity: usize) -> (Sender<u32, Priority>, fairlane::Receiver<u32, Priority>) {
+  let capacity = NonZeroUsize::new(capacity).expect("a lane holds an item");
+  fairlane::channel(fairlane::Options::from_fn(|_| LaneOptions::new(capacity)))
+    .expect("a channel of two lanes is made")
+}
+
+/// A receiver cell, filled with `receiver`.
+fn filled(receiver: fairlane::Receiver<u32, Priority>) -> Cells {
+  let cell = ReceiverCell::new();
+  assert!(cell.fill(receiver).is_ok());
+  cell
+}
+
+/// The items of `batch`, in order.
+fn items(batch: &[Received<u32, Priority>]) -> Vec<u32> {
+  batch.iter().map(|received| *received.item()).collect()
+}
+
+/// One poll of `cell`'s wait for work, with `waker`.
+fn poll(
+  cell: &Cells,
+  waker: &Waker,
+  batch: &mut Vec<Received<u32, Priority>>,
+  caught: &mut Vec<Caught>,
+) -> Poll<Took> {
+  cell.poll_take(
+    &mut Context::from_waker(waker),
+    batch,
+    &Quota::up_to(4),
+    caught,
+  )
+}
+
+#[test]
+fn p30_a_parked_wait_that_is_passed_on_gives_its_notice_to_the_next_receive() {
+  let (tx, rx) = channel(4);
+  let first = filled(rx.clone());
+  let second = filled(rx.clone());
+  let (first_wakes, first_waker) = Counter::waker();
+  let (second_wakes, second_waker) = Counter::waker();
+  let mut batch = Vec::new();
+  let mut caught = Vec::new();
+
+  assert_eq!(
+    poll(&first, &first_waker, &mut batch, &mut caught),
+    Poll::Pending
+  );
+  assert_eq!(
+    poll(&second, &second_waker, &mut batch, &mut caught),
+    Poll::Pending
+  );
+  assert!(first.is_parked());
+  assert!(second.is_parked());
+
+  // One commit gives one notice: `p` holds it, and `q` waits behind it.
+  assert!(tx.try_send(Priority::Batch, 1).is_ok());
+  let (p, q, q_wakes, q_waker) = match (first_wakes.wakes(), second_wakes.wakes()) {
+    (1, 0) => (&first, &second, &second_wakes, &second_waker),
+    (0, 1) => (&second, &first, &first_wakes, &first_waker),
+    woken => panic!("one commit gives one notice, and the two wakers read {woken:?}"),
+  };
+
+  assert!(p.pass_on(rx.clone(), &mut caught));
+  assert!(!p.is_parked());
+  assert!(caught.is_empty());
+  assert_eq!(q_wakes.wakes(), 1);
+
+  assert_eq!(
+    poll(q, q_waker, &mut batch, &mut caught),
+    Poll::Ready(Took::Work)
+  );
+  assert_eq!(items(&batch), [1]);
+}
+
+/// A waker that panics where it is woken.
+struct Panics;
+
+impl Wake for Panics {
+  fn wake(self: Arc<Self>) {
+    panic!("a waker that panics");
+  }
+}
+
+#[test]
+fn a_waker_that_panics_inside_a_take_leaves_the_batch_whole() {
+  let (tx, rx) = channel(1);
+  let cell = filled(rx);
+  let mut batch = Vec::new();
+  let mut caught = Vec::new();
+  assert_eq!(
+    poll(&cell, Waker::noop(), &mut batch, &mut caught),
+    Poll::Pending
+  );
+
+  // Item 1 fills its lane, and a second producer waits for room with a waker that panics.
+  assert!(tx.try_send(Priority::Batch, 1).is_ok());
+  let mut reserve = tx.reserve(Priority::Batch);
+  let panics = Waker::from(Arc::new(Panics));
+  assert!(
+    Pin::new(&mut reserve)
+      .poll(&mut Context::from_waker(&panics))
+      .is_pending()
+  );
+
+  // The take makes room for that producer, and runs its waker.
+  let polled = catch_unwind(AssertUnwindSafe(|| {
+    poll(&cell, Waker::noop(), &mut batch, &mut caught)
+  }));
+  assert_eq!(polled.ok(), Some(Poll::Ready(Took::Work)));
+  assert_eq!(items(&batch), [1]);
+  assert_eq!(caught.len(), 1);
+  assert_eq!(caught[0].call, CallbackKind::Waker);
+
+  // The cell is whole, and so is the producer's grant.
+  batch.clear();
+  assert_eq!(
+    poll(&cell, Waker::noop(), &mut batch, &mut caught),
+    Poll::Pending
+  );
+  assert!(matches!(
+    Pin::new(&mut reserve).poll(&mut Context::from_waker(Waker::noop())),
+    Poll::Ready(Ok(_))
+  ));
+}
+
+#[test]
+fn a_take_that_finds_work_never_parks() {
+  let (tx, rx) = channel(4);
+  assert!(tx.try_send(Priority::Batch, 1).is_ok());
+  let cell = filled(rx);
+  let (wakes, waker) = Counter::waker();
+  let mut batch = Vec::new();
+  let mut caught = Vec::new();
+  assert_eq!(
+    poll(&cell, &waker, &mut batch, &mut caught),
+    Poll::Ready(Took::Work)
+  );
+  assert_eq!(items(&batch), [1]);
+  assert!(!cell.is_parked());
+  // The take joined no line: a later commit wakes nobody.
+  assert!(tx.try_send(Priority::Batch, 2).is_ok());
+  assert_eq!(wakes.wakes(), 0);
+}
+
+#[test]
+fn a_take_reads_the_end_of_a_closed_channel() {
+  let (tx, rx) = channel(4);
+  assert!(tx.try_send(Priority::Batch, 1).is_ok());
+  assert!(tx.close());
+  let cell = filled(rx);
+  let mut batch = Vec::new();
+  let mut caught = Vec::new();
+  assert_eq!(
+    poll(&cell, Waker::noop(), &mut batch, &mut caught),
+    Poll::Ready(Took::Work)
+  );
+  assert_eq!(items(&batch), [1]);
+  batch.clear();
+  assert_eq!(
+    poll(&cell, Waker::noop(), &mut batch, &mut caught),
+    Poll::Ready(Took::Ended)
+  );
+
+  // A wait that parked reads the end once the channel closes.
+  let (tx, rx) = channel(4);
+  let cell = filled(rx);
+  let (wakes, waker) = Counter::waker();
+  assert_eq!(poll(&cell, &waker, &mut batch, &mut caught), Poll::Pending);
+  assert!(tx.close());
+  assert!(wakes.wakes() > 0);
+  assert_eq!(
+    poll(&cell, &waker, &mut batch, &mut caught),
+    Poll::Ready(Took::Ended)
+  );
+  assert!(!cell.is_parked());
+  assert!(caught.is_empty());
+}
+
+/// A waker that closes its receiver cell where it is woken: inside a take, while the cell's
+/// receiver is out.
+struct Closes(Arc<Cells>);
+
+impl Wake for Closes {
+  fn wake(self: Arc<Self>) {
+    self.0.close(&mut Vec::new());
+  }
+}
+
+#[test]
+fn a_closed_receiver_cell_lets_go_of_what_comes_back() {
+  let mut batch = Vec::new();
+  let mut caught = Vec::new();
+
+  // What rests is let go at the close: here, the channel's last receiver.
+  let (tx, rx) = channel(4);
+  let cell = filled(rx);
+  cell.close(&mut caught);
+  assert!(tx.is_closed());
+  assert_eq!(
+    poll(&cell, Waker::noop(), &mut batch, &mut caught),
+    Poll::Ready(Took::Closed)
+  );
+  let (_sender, rx) = channel(4);
+  let rx = cell.fill(rx).expect_err("a closed cell takes no receiver");
+  assert!(!cell.pass_on(rx, &mut caught));
+  assert!(caught.is_empty());
+
+  // A cell closed while its receiver is out, inside a take: the receiver that comes back is let
+  // go at once, and the batch the take brought is the caller's still.
+  let (tx, rx) = channel(1);
+  let cell = Arc::new(filled(rx));
+  assert!(tx.try_send(Priority::Batch, 1).is_ok());
+  let mut reserve = tx.reserve(Priority::Batch);
+  let closes = Waker::from(Arc::new(Closes(Arc::clone(&cell))));
+  assert!(
+    Pin::new(&mut reserve)
+      .poll(&mut Context::from_waker(&closes))
+      .is_pending()
+  );
+  assert_eq!(
+    poll(&cell, Waker::noop(), &mut batch, &mut caught),
+    Poll::Ready(Took::Work)
+  );
+  assert_eq!(items(&batch), [1]);
+  assert!(tx.is_closed());
+  batch.clear();
+  assert_eq!(
+    poll(&cell, Waker::noop(), &mut batch, &mut caught),
+    Poll::Ready(Took::Closed)
+  );
+  assert!(caught.is_empty());
+}

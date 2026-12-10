@@ -192,3 +192,154 @@ fn sent<T: Send>() {}
 fn a_turn_of_items_that_are_sync_is_sent() {
   sent::<Turn<'_, Unworked>>();
 }
+
+/// A message of a channel of the tests' own: a numbered item, and its claim.
+type Message = Banded<u32, Counted, Priority>;
+
+/// A pooled team of `width` members over the crate's two lanes, each of which holds four items;
+/// the batch lane's batch cap is `batch`.
+fn resolved(width: usize, batch: usize) -> Resolved<Priority> {
+  let at_least_one = |n: usize| NonZeroUsize::new(n).expect("a count of at least one");
+  let team = TeamOptions::new(
+    "decode",
+    crate::Width::Fixed(at_least_one(width)),
+    Limit::Unlimited,
+    Limit::Unlimited,
+  );
+  Options::new(
+    team,
+    fairlane::Options::from_fn(|_| LaneOptions::new(CAPACITY)),
+  )
+  .with_batch(Priority::Batch, at_least_one(batch))
+  .resolve(&Machine::with_cores(NonZeroUsize::MIN))
+  .expect("the team resolves")
+}
+
+/// The team's channel, as `resolved` made its lanes.
+fn channel(
+  resolved: &Resolved<Priority>,
+) -> (Sender<Message, Bands>, fairlane::Receiver<Message, Bands>) {
+  fairlane::channel(resolved.bands().clone()).expect("a resolved team's channel is made")
+}
+
+/// A claim of the tests' own, whose `settle` does not panic.
+fn counted() -> Counted {
+  Counted {
+    log: Log::default(),
+    panics: false,
+  }
+}
+
+/// A suspect's envelope of the item `item`, of one lost batch of its own.
+fn suspect(item: u32) -> Envelope<u32, Counted> {
+  let member = crate::Member::new(crate::MemberIndex::new(0), crate::Generation::new(0));
+  Envelope::suspect(
+    item,
+    Guarded::new(counted()),
+    (),
+    Arc::new(LostBatch::new(member)),
+  )
+}
+
+/// An owned permit of `lane`, where it has room now.
+fn owned(
+  tx: &Sender<Message, Bands>,
+  lane: Bands,
+) -> OwnedPermit<Message, Bands, fairlane::DefaultPolicy<Bands>> {
+  let mut reserve = tx.reserve_owned(lane);
+  let polled = core::pin::Pin::new(&mut reserve).poll(&mut core::task::Context::from_waker(
+    core::task::Waker::noop(),
+  ));
+  match polled {
+    core::task::Poll::Ready(Ok(permit)) => permit,
+    core::task::Poll::Ready(Err(_)) | core::task::Poll::Pending => {
+      panic!("the lane has room for an owned permit")
+    }
+  }
+}
+
+/// The band each message left the channel from, and the lane it names, in order.
+fn bands(batch: &[fairlane::Received<Message, Bands>]) -> Vec<(Bands, Option<Priority>)> {
+  batch
+    .iter()
+    .map(|received| {
+      let named = match received.item() {
+        Banded::Work(lane, _) => Some(*lane),
+        Banded::Suspect(_) | Banded::Wake => None,
+      };
+      (received.lane(), named)
+    })
+    .collect()
+}
+
+#[test]
+fn a_members_quota_takes_a_suspect_alone() {
+  let resolved = resolved(1, 2);
+  let (tx, rx) = channel(&resolved);
+  for item in [1, 2] {
+    let permit = tx
+      .try_reserve(Band::Work(Priority::Batch))
+      .expect("the lane has room");
+    assert!(send(permit, Envelope::new(item, counted())).is_ok());
+  }
+  assert!(resend(&tx, suspect(3)).is_ok());
+
+  let quota = resolved.quota();
+  let mut batch = Vec::new();
+  assert_eq!(rx.try_recv_many(&mut batch, &quota), Ok(1));
+  assert_eq!(bands(&batch), [(Band::Suspect, None)]);
+  batch.clear();
+  assert_eq!(rx.try_recv_many(&mut batch, &quota), Ok(2));
+  let batch_lane = (Band::Work(Priority::Batch), Some(Priority::Batch));
+  assert_eq!(bands(&batch), [batch_lane, batch_lane]);
+}
+
+#[test]
+fn a_send_names_its_permits_lane() {
+  let resolved = resolved(1, 4);
+  let (tx, rx) = channel(&resolved);
+  let permit = tx
+    .try_reserve(Band::Work(Priority::Interactive))
+    .expect("the lane has room");
+  assert!(send(permit, Envelope::new(1, counted())).is_ok());
+  let permit = owned(&tx, Band::Work(Priority::Batch));
+  assert!(send_owned(permit, Envelope::new(2, counted())).is_ok());
+
+  // A permit of one of the team's own bands is no door for an item: its envelope comes back.
+  let permit = tx.try_reserve(Band::Suspect).expect("the band has room");
+  assert!(send(permit, Envelope::new(3, counted())).is_err());
+  let permit = owned(&tx, Band::Wake);
+  assert!(send_owned(permit, Envelope::new(4, counted())).is_err());
+
+  let mut batch = Vec::new();
+  assert_eq!(rx.try_recv_many(&mut batch, Quota::up_to(8)), Ok(2));
+  assert_eq!(
+    bands(&batch),
+    [
+      (
+        Band::Work(Priority::Interactive),
+        Some(Priority::Interactive)
+      ),
+      (Band::Work(Priority::Batch), Some(Priority::Batch)),
+    ]
+  );
+}
+
+#[test]
+fn a_resend_says_whether_its_lane_was_full() {
+  // A team of one member whose ceilings are one: its suspects band holds one suspect.
+  let resolved = resolved(1, 1);
+  let (tx, rx) = channel(&resolved);
+  let suspects: Box<dyn Suspects<u32, Counted> + Send> = Box::new(tx.clone());
+  assert!(suspects.resend(suspect(1)).is_ok());
+  let full = suspects
+    .resend(suspect(2))
+    .expect_err("the suspects band holds one");
+  assert!(full.full);
+
+  let (tx, _rx) = channel(&resolved);
+  assert!(tx.close());
+  let closed = resend(&tx, suspect(3)).expect_err("the channel is closed");
+  assert!(!closed.full);
+  drop(rx);
+}

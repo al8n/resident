@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::*;
-use crate::{OutcomeKind, Stopping};
+use crate::{OutcomeKind, Priority, Stopping};
 
 /// The name of each outcome a claim was settled with, in order.
 type Log = Arc<std::sync::Mutex<Vec<OutcomeKind>>>;
@@ -69,12 +69,22 @@ fn names(log: &Log) -> Vec<OutcomeKind> {
   log.lock().unwrap().clone()
 }
 
+/// Settles `claim` with `outcome`, and answers the names of the calls that panicked there.
+fn settled(claim: Guarded<Kept>, outcome: Outcome<(), ()>) -> Vec<CallbackKind> {
+  let mut caught = Vec::new();
+  claim.settle(outcome, &mut caught);
+  caught.iter().map(|caught| caught.call).collect()
+}
+
 /// Closes `claims` as an aborting stop does, settles what it took, and answers how many it took.
 fn close(claims: &Claims<Kept>) -> usize {
   let taken = claims.close(Unanswered::Stopped(Stopping::Aborting));
   let count = taken.len();
   for claim in taken {
-    let _ = claim.settle(Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)));
+    claim.settle(
+      Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+      &mut Vec::new(),
+    );
   }
   count
 }
@@ -100,25 +110,126 @@ fn a_claim_that_is_let_go_reads_dropped() {
   assert_eq!(names(&log), [OutcomeKind::Dropped]);
 
   let (claim, log) = kept(false);
-  assert!(claim.settle(Outcome::Answered(())).is_ok());
+  assert!(settled(claim, Outcome::Answered(())).is_empty());
   assert_eq!(names(&log), [OutcomeKind::Answered]);
 }
 
 #[test]
 fn a_settle_that_panics_is_handed_back_and_never_settled_again() {
   let (claim, log) = kept(true);
-  assert!(claim.settle(Outcome::Answered(())).is_err());
+  assert_eq!(
+    settled(claim, Outcome::Answered(())),
+    [CallbackKind::Settle]
+  );
   assert_eq!(names(&log), [OutcomeKind::Answered]);
 }
 
 #[test]
 fn a_claim_taken_back_out_of_its_guard_is_settled_by_nobody() {
   let (claim, log) = kept(false);
-  let claim = claim.into_claim();
+  let mut caught = Vec::new();
+  let claim = claim.into_claim(&mut caught);
+  assert!(caught.is_empty());
   assert!(names(&log).is_empty());
   // The claim came back whole: its one settlement is still its holder's to make.
   claim.settle(Outcome::Answered(()));
   assert_eq!(names(&log), [OutcomeKind::Answered]);
+}
+
+/// A claim whose outputs are filed under a number, and which counts the calls of its `origin`.
+struct Numbered {
+  number: u32,
+  origins: Arc<AtomicUsize>,
+}
+
+impl Claim for Numbered {
+  type Answer = ();
+  type Fault = ();
+  type Origin = u32;
+
+  fn origin(&self) -> u32 {
+    self.origins.fetch_add(1, Ordering::SeqCst);
+    self.number
+  }
+
+  fn settle(self, _: Outcome<(), ()>) {}
+}
+
+#[test]
+fn a_guard_reads_its_origin_once_and_keeps_its_first_place() {
+  let origins = Arc::new(AtomicUsize::new(0));
+  let mut guarded = Guarded::new(Numbered {
+    number: 7,
+    origins: Arc::clone(&origins),
+  });
+  assert_eq!(origins.load(Ordering::SeqCst), 1);
+  assert_eq!(*guarded.origin(), 7);
+  assert_eq!(guarded.first(), None);
+
+  guarded.receive(Priority::Batch, 4);
+  assert_eq!(guarded.first(), Some((1, 4)));
+  guarded.receive(Priority::Interactive, 9);
+  assert_eq!(guarded.first(), Some((1, 4)));
+
+  let mut caught = Vec::new();
+  let filed = guarded.settle_for_mark(Outcome::Answered(()), &mut caught);
+  assert_eq!(filed, (7, Some((1, 4))));
+  assert!(caught.is_empty());
+  assert_eq!(origins.load(Ordering::SeqCst), 1);
+
+  let (guarded, copy) = Guarded::with_copy(Numbered {
+    number: 8,
+    origins: Arc::clone(&origins),
+  });
+  assert_eq!((*guarded.origin(), copy), (8, 8));
+  assert_eq!(origins.load(Ordering::SeqCst), 2);
+}
+
+/// An origin whose drop panics, but never in a drop that an unwind runs.
+#[derive(Clone)]
+struct Fragile;
+
+impl Drop for Fragile {
+  fn drop(&mut self) {
+    if !thread::panicking() {
+      panic!("an origin whose drop panics");
+    }
+  }
+}
+
+/// A claim whose origin's drop panics.
+struct Brittle;
+
+impl Claim for Brittle {
+  type Answer = ();
+  type Fault = ();
+  type Origin = Fragile;
+
+  fn origin(&self) -> Fragile {
+    Fragile
+  }
+
+  fn settle(self, _: Outcome<(), ()>) {}
+}
+
+#[test]
+fn an_origin_is_let_go_under_a_catch() {
+  let mut caught = Vec::new();
+  Guarded::new(Brittle).settle(Outcome::Answered(()), &mut caught);
+  assert_eq!(caught.len(), 1);
+  assert_eq!(caught[0].call, CallbackKind::Drop);
+  assert_eq!(
+    message(&*caught[0].payload).as_str(),
+    "an origin whose drop panics"
+  );
+
+  let mut caught = Vec::new();
+  let Brittle = Guarded::new(Brittle).into_claim(&mut caught);
+  assert_eq!(caught.len(), 1);
+  assert_eq!(caught[0].call, CallbackKind::Drop);
+
+  // A guard that is let go reads `Dropped`, and lets its origin go: its drop never unwinds.
+  assert!(catch_unwind(|| drop(Guarded::new(Brittle))).is_ok());
 }
 
 /// A payload whose drop panics with the next link, down to the last, whose drop does not. It never
@@ -183,7 +294,7 @@ fn a_closed_cell_takes_every_claim_at_rest_and_leaves_a_later_lend_with_its_brin
   assert_eq!(outcome.kind(), OutcomeKind::Stopped);
   assert_eq!(later.len(), 1);
   for claim in later {
-    assert!(claim.settle(Outcome::Unanswered(outcome.cast())).is_ok());
+    assert!(settled(claim, Outcome::Unanswered(outcome.cast())).is_empty());
   }
   assert_eq!(names(&third_log), [OutcomeKind::Stopped]);
 
@@ -221,7 +332,7 @@ fn a_lend_into_a_closed_cell_leaves_every_claim_as_it_was() {
   );
   assert!(logs.iter().all(|log| names(log).is_empty()));
   for claim in lent {
-    assert!(claim.settle(Outcome::Unanswered(outcome.cast())).is_ok());
+    assert!(settled(claim, Outcome::Unanswered(outcome.cast())).is_empty());
   }
   assert!(logs.iter().all(|log| names(log) == [OutcomeKind::Stopped]));
 }
@@ -280,6 +391,7 @@ fn a_settle_that_panics_at_a_claims_return_to_a_closed_cell_is_caught() {
   let closed = claims.read(0, &mut caught, |_| elsewhere(&claims, close));
   assert_eq!(closed, Some(Ok(0)));
   assert_eq!(caught.len(), 1);
+  assert_eq!(caught[0].call, CallbackKind::Settle);
   assert_eq!(names(&log), [OutcomeKind::Stopped]);
 }
 
@@ -298,9 +410,9 @@ fn compact_renumbers_the_claims_left() {
   let third = claims
     .take(1)
     .expect("the third claim rests in the second place now");
-  assert!(third.settle(Outcome::Answered(())).is_ok());
+  assert!(settled(third, Outcome::Answered(())).is_empty());
   assert_eq!(names(&third_log), [OutcomeKind::Answered]);
-  assert!(second.settle(Outcome::Answered(())).is_ok());
+  assert!(settled(second, Outcome::Answered(())).is_empty());
   assert_eq!(names(&second_log), [OutcomeKind::Answered]);
   assert!(names(&first_log).is_empty());
 }
@@ -341,6 +453,6 @@ fn compact_leaves_every_place_as_it_is_while_a_claim_is_out() {
   claims.compact();
   assert!(claims.holds(0));
   assert!(!claims.holds(1));
-  assert!(first.settle(Outcome::Answered(())).is_ok());
+  assert!(settled(first, Outcome::Answered(())).is_empty());
   assert_eq!(names(&first_log), [OutcomeKind::Answered]);
 }

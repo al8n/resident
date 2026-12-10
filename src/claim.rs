@@ -6,7 +6,8 @@ use std::panic::{catch_unwind, resume_unwind};
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  Outcome, Unanswered,
+  CallbackKind, Outcome, Unanswered,
+  member::Caught,
   sync::{Mutex, lock},
 };
 
@@ -20,6 +21,10 @@ pub trait Claim: Send + 'static {
   type Origin: Clone + Send + Sync + 'static;
 
   /// What an output made from the item is filed under.
+  ///
+  /// It is called once for each item, where the item is sent, on the sender's own thread. The team
+  /// keeps what it answers, clones it once there, and drops each copy under a catch. A panic in it
+  /// unwinds through the sender's own call, and the claim is dropped unsettled.
   fn origin(&self) -> Self::Origin;
 
   /// Whether the caller let go of the item. A withdrawn item that has not been worked yet reads
@@ -45,6 +50,26 @@ pub(crate) fn dispose(payload: Box<dyn Any + Send>) {
   }
 }
 
+/// Drops `value`, a value of the caller's, under a catch: its destructor is the caller's code. What
+/// that drop panicked with goes into `caught`, under the name of `call`.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) fn let_go<T>(value: T, call: CallbackKind, caught: &mut Vec<Caught>) {
+  // The closure owns `value` alone: an unwind out of its drop leaves nothing half written.
+  if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
+    caught.push(Caught { call, payload });
+  }
+}
+
+/// Drops `value` under a catch, where nobody is there to be told: what its drop panicked with is
+/// disposed of.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) fn discard<T>(value: T) {
+  // The closure owns `value` alone: an unwind out of its drop leaves nothing half written.
+  if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
+    dispose(payload);
+  }
+}
+
 /// A caught panic's message, as text: a payload that is a `&'static str` or a `String`. Any other
 /// payload reads the empty text.
 #[allow(dead_code, reason = "driven from step 2")]
@@ -59,52 +84,130 @@ pub(crate) fn message(payload: &(dyn Any + Send)) -> Utf8Bytes {
 }
 
 /// A claim that reads `Dropped` if it is let go: the backstop. Every claim the crate holds rests in
-/// one.
+/// one, with what its outputs are filed under, and where its item was first received: so whoever
+/// settles it tells its mark with no call into the caller's code but the mark itself.
 #[allow(dead_code, reason = "driven from step 2")]
-pub(crate) struct Guarded<G: Claim>(Option<G>);
+pub(crate) struct Guarded<G: Claim> {
+  /// `None` once it was settled, or handed back.
+  claim: Option<G>,
+  /// What its `origin` answered at the send: `None` once the guard was taken apart.
+  origin: Option<G::Origin>,
+  /// Where the item was first received: its lane's index, and its ordinal there.
+  first: Option<(usize, u64)>,
+}
 
 #[allow(dead_code, reason = "driven from step 2")]
 impl<G: Claim> Guarded<G> {
-  /// Guards `claim`.
+  /// Guards `claim`, and reads what its outputs are filed under: once, here.
   pub(crate) fn new(claim: G) -> Self {
-    Self(Some(claim))
+    let origin = claim.origin();
+    Self {
+      claim: Some(claim),
+      origin: Some(origin),
+      first: None,
+    }
   }
 
-  /// The claim, for a reading: what its outputs are filed under, or whether its caller let go.
-  pub(crate) fn claim(&self) -> &G {
+  /// Guards `claim` as [`new`](Self::new) does, and answers one copy of what its outputs are filed
+  /// under beside it: the member's own. Both are made before the guard holds the claim, so that a
+  /// clone that panics leaves the claim unsettled, as an `origin` that panics does.
+  pub(crate) fn with_copy(claim: G) -> (Self, G::Origin) {
+    let origin = claim.origin();
+    let copy = origin.clone();
+    let guarded = Self {
+      claim: Some(claim),
+      origin: Some(origin),
+      first: None,
+    };
+    (guarded, copy)
+  }
+
+  /// What the item's outputs are filed under.
+  pub(crate) const fn origin(&self) -> &G::Origin {
     self
-      .0
+      .origin
+      .as_ref()
+      .expect("a guard holds its origin until it is taken apart")
+  }
+
+  /// Where the item was first received: its lane's index, and its ordinal there. `None` until then.
+  pub(crate) const fn first(&self) -> Option<(usize, u64)> {
+    self.first
+  }
+
+  /// The item was received at `ordinal` of `lane`, a lane of the caller's. Only its first receive
+  /// is kept.
+  pub(crate) fn receive<L: fairlane::Lane>(&mut self, lane: L, ordinal: u64) {
+    if self.first.is_none() {
+      self.first = Some((lane.index(), ordinal));
+    }
+  }
+
+  /// The claim, for a reading: whether its caller let go.
+  fn claim(&self) -> &G {
+    self
+      .claim
       .as_ref()
       .expect("a guarded claim leaves its guard only inside its settle and inside its drop")
   }
 
-  /// Settles the claim with `outcome`. A panic of the caller's `settle` is caught here, and handed
-  /// back to whoever tells the observer.
-  pub(crate) fn settle(
+  /// Settles the claim with `outcome`, and then lets its origin go, each under a catch: what either
+  /// panicked with goes into `caught`, under the name of its call.
+  pub(crate) fn settle(self, outcome: Outcome<G::Answer, G::Fault>, caught: &mut Vec<Caught>) {
+    let (origin, _) = self.settle_for_mark(outcome, caught);
+    let_go(origin, CallbackKind::Drop, caught);
+  }
+
+  /// Settles the claim with `outcome`, under a catch, as [`settle`](Self::settle) does, and hands
+  /// back what its `settled` mark is told under: its origin, and its first place. Whoever takes the
+  /// origin lets it go, under a catch.
+  pub(crate) fn settle_for_mark(
     mut self,
     outcome: Outcome<G::Answer, G::Fault>,
-  ) -> Result<(), Box<dyn Any + Send>> {
-    let claim = self.0.take().expect("a guarded claim is settled once");
-    catch_unwind(AssertUnwindSafe(move || claim.settle(outcome)))
+    caught: &mut Vec<Caught>,
+  ) -> (G::Origin, Option<(usize, u64)>) {
+    let claim = self.claim.take().expect("a guarded claim is settled once");
+    // The closure owns the claim and its outcome alone: an unwind out of the caller's `settle`
+    // leaves nothing of the crate's half written.
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(move || claim.settle(outcome))) {
+      caught.push(Caught {
+        call: CallbackKind::Settle,
+        payload,
+      });
+    }
+    let origin = self
+      .origin
+      .take()
+      .expect("a guard holds its origin until it is taken apart");
+    (origin, self.first)
   }
 
   /// The claim, out of its guard, unsettled: nobody settles it here, and its drop reads nothing.
-  pub(crate) fn into_claim(mut self) -> G {
-    self
-      .0
+  /// Its origin is let go under a catch, and what that drop panicked with goes into `caught`.
+  pub(crate) fn into_claim(mut self, caught: &mut Vec<Caught>) -> G {
+    let claim = self
+      .claim
       .take()
-      .expect("a guarded claim leaves its guard once")
+      .expect("a guarded claim leaves its guard once");
+    if let Some(origin) = self.origin.take() {
+      let_go(origin, CallbackKind::Drop, caught);
+    }
+    claim
   }
 }
 
 impl<G: Claim> Drop for Guarded<G> {
+  /// Never unwinds: the claim reads `Dropped`, and its origin is let go, each under a catch.
   fn drop(&mut self) {
-    if let Some(claim) = self.0.take()
+    if let Some(claim) = self.claim.take()
       && let Err(caught) = catch_unwind(AssertUnwindSafe(move || {
         claim.settle(Outcome::Unanswered(Unanswered::Dropped));
       }))
     {
       dispose(caught);
+    }
+    if let Some(origin) = self.origin.take() {
+      discard(origin);
     }
   }
 }
@@ -112,9 +215,10 @@ impl<G: Claim> Drop for Guarded<G> {
 /// One turn's claims, one place for each item, shared by a member and its supervisor's driver.
 ///
 /// No code of a caller's runs under its lock, where a door unwinds too. A caller's code is a
-/// claim's `settle`, `origin`, `is_withdrawn` and destructor, a payload's destructor, and a body's:
-/// here, a claim's four. So under the lock no door can unwind while a claim it moved is held by
-/// anything but its own locals, which an unwind drops after the lock.
+/// claim's `settle`, `origin`, `is_withdrawn` and destructor, an origin's clone and destructor, a
+/// payload's destructor, and a body's: here, a claim's four, and its origin's destructor. So under
+/// the lock no door can unwind while a claim it moved is held by anything but its own locals, which
+/// an unwind drops after the lock.
 ///
 /// The global allocator is not a caller's code. A door may allocate under the lock, as std's own
 /// collections do: an allocation that fails aborts, and never unwinds.
@@ -231,12 +335,13 @@ impl<G: Claim> Claims<G> {
   /// and its place is marked so. `None` where no claim rests at `at`.
   ///
   /// The claim comes back whatever `reading` does. A claim that comes back to a closed cell is
-  /// settled at once, by the outcome that closed it, and what that `settle` panicked with goes
-  /// into `caught`. A panic of `reading` is raised again once the claim is back.
+  /// settled at once, by the outcome that closed it, and what that `settle`, or its origin's drop,
+  /// panicked with goes into `caught`, under the name of its call. A panic of `reading` is raised
+  /// again once the claim is back.
   pub(crate) fn read<R>(
     &self,
     at: usize,
-    caught: &mut Vec<Box<dyn Any + Send>>,
+    caught: &mut Vec<Caught>,
     reading: impl FnOnce(&G) -> R,
   ) -> Option<R> {
     let claim = {
@@ -276,10 +381,8 @@ impl<G: Claim> Claims<G> {
       );
       drop(displaced);
     }
-    if let Some((claim, outcome)) = closed
-      && let Err(panic) = claim.settle(Outcome::Unanswered(outcome.cast()))
-    {
-      caught.push(panic);
+    if let Some((claim, outcome)) = closed {
+      claim.settle(Outcome::Unanswered(outcome.cast()), caught);
     }
     match answer {
       Ok(answer) => Some(answer),

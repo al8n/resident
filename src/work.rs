@@ -1,6 +1,10 @@
 //! The body's contract: what a member's state does with the items of one turn.
 
-use core::{fmt, marker::PhantomData};
+use core::{
+  fmt,
+  marker::PhantomData,
+  task::{Context, Poll},
+};
 
 /// The body's contract, on a resident thread: a member's state, which works one turn of items at
 /// a time.
@@ -41,6 +45,9 @@ pub trait Work {
   /// [`Quarantined`](crate::Unanswered::Quarantined), for as long as that fingerprint stays in the
   /// quarantine. The team remembers `quarantine` fingerprints, the oldest out first, and one that
   /// has left can be blamed once more.
+  ///
+  /// A panic here is caught, and told to the observer: the item reads as one with no fingerprint,
+  /// and is neither refused nor quarantined.
   fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
     let _ = item;
     None
@@ -88,6 +95,9 @@ pub trait AsyncWork {
   /// [`Quarantined`](crate::Unanswered::Quarantined), for as long as that fingerprint stays in the
   /// quarantine. The team remembers `quarantine` fingerprints, the oldest out first, and one that
   /// has left can be blamed once more.
+  ///
+  /// A panic here is caught, and told to the observer: the item reads as one with no fingerprint,
+  /// and is neither refused nor quarantined.
   fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
     let _ = item;
     None
@@ -209,6 +219,30 @@ impl Fingerprint {
   }
 }
 
+/// One `emit`, as its body holds it between two polls: the item it is filed under, the output
+/// until it is sent, and whether it was polled.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) struct Emit<O> {
+  /// The item's place in the turn.
+  pub(crate) at: usize,
+  /// The output, until it is sent, or handed back.
+  pub(crate) output: Option<O>,
+  /// Whether the door was polled before.
+  pub(crate) polled: bool,
+}
+
+#[allow(dead_code, reason = "driven from step 2")]
+impl<O> Emit<O> {
+  /// The `emit` of `output`, filed under the item at `at`, and not polled yet.
+  pub(crate) const fn new(at: usize, output: O) -> Self {
+    Self {
+      at,
+      output: Some(output),
+      polled: false,
+    }
+  }
+}
+
 /// A turn's doors, with the claim's and the downstream's types erased: what a [`Turn`] calls into.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) trait Doors<O, A> {
@@ -218,6 +252,15 @@ pub(crate) trait Doors<O, A> {
   fn is_withdrawn(&self, at: usize) -> bool;
   /// Settles the item at `at` with `answer`, or hands `answer` back where it was settled before.
   fn answer(&mut self, at: usize, answer: A) -> Result<(), AlreadySettled<A>>;
+  /// One poll of `emit`, which holds the door's own state. `Ready(Ok)`: the output was sent, and
+  /// what its send made ready below is flushed. `Ready(Err)`: the output is handed back, with why,
+  /// and a refusal of an output never sent tells the turn nothing. `Pending`: the door waits for
+  /// room below, or, once its output is sent, for its flush; its next poll goes on from there.
+  fn poll_emit(
+    &mut self,
+    cx: &mut Context<'_>,
+    emit: &mut Emit<O>,
+  ) -> Poll<Result<(), EmitError<O>>>;
 }
 
 /// One turn of a member, lent to [`Work::work`]: the items it lends the body, and the doors

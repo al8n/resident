@@ -1,5 +1,7 @@
 //! A turn's claims, between a member and its supervisor's driver.
 
+use core::{convert::Infallible, task::Waker};
+
 use loom::{
   sync::{
     Arc,
@@ -11,6 +13,7 @@ use loom::{
 use super::model;
 use crate::{
   Claim, Generation, Member, MemberIndex, Outcome, Stopping, Unanswered,
+  cell::DownstreamCell,
   claim::{Claims, Guarded},
   ledger::{Action, Input, Ledger, TurnKind},
   member::MemberDoors,
@@ -56,7 +59,10 @@ fn settle_in_hand(claims: &Claims<Counted>) -> usize {
   let taken = claims.close(Unanswered::Stopped(Stopping::Aborting));
   let count = taken.len();
   for claim in taken {
-    let _ = claim.settle(Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)));
+    claim.settle(
+      Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+      &mut Vec::new(),
+    );
   }
   count
 }
@@ -88,8 +94,11 @@ fn r1_of_an_answer_and_a_settlement_one_settles() {
             entries: vec![None],
           },
         );
-        let mut doors = MemberDoors::new(&mut ledger, &claims);
-        <MemberDoors<'_, _> as Doors<(), _>>::answer(&mut doors, 0, ()).is_ok()
+        // An empty cell, and no item filed: the member's two looks into the cell, for the mark
+        // and for the flush, find no clone, and tell nothing.
+        let below = DownstreamCell::<()>::new();
+        let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
+        <MemberDoors<'_, _, ()> as Doors<Infallible, _>>::answer(&mut doors, 0, ()).is_ok()
       })
     };
     let driver = {
@@ -122,7 +131,7 @@ fn r19_a_lend_against_a_settlement_settles_each_claim_once() {
         ];
         if let Some(outcome) = claims.lend(&mut lent) {
           for claim in lent {
-            let _ = claim.settle(Outcome::Unanswered(outcome.cast()));
+            claim.settle(Outcome::Unanswered(outcome.cast()), &mut Vec::new());
           }
         }
       })
