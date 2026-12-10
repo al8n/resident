@@ -8,13 +8,14 @@
 //!
 //! Every actor moves one step at a time, and a step is never interrupted. One round of
 //! [`settle`](Sim::settle) moves the driver until it has nothing left; then each member, by its
-//! index, until it cannot move; then the flusher, and the guard. The audit reads the team after
-//! every step.
+//! index, until it cannot move; then the flusher, the guard, and each producer. The audit reads
+//! the team after every step.
 
 mod audit;
 mod freeze;
 mod member;
 mod plan;
+mod run;
 mod stand;
 
 use core::{
@@ -184,6 +185,8 @@ struct Sim {
   stop_read_at: Option<Moment>,
   /// The moment the finish was answered.
   finished_at: Option<Moment>,
+  /// The producers of a seeded run.
+  producers: Vec<run::Producer>,
 }
 
 impl Sim {
@@ -269,17 +272,23 @@ impl Sim {
       places: None,
       stop_read_at: None,
       finished_at: None,
+      producers: Vec::new(),
     }
   }
 
   /// The launch's answer is run, and the team settles.
   fn launch(&mut self) {
+    self.start();
+    self.settle();
+  }
+
+  /// The launch's answer waits for the driver; nobody has moved yet.
+  fn start(&mut self) {
     let width = self.resolved.width();
     let (supervisor, actions) =
       Supervisor::launch(self.resolved.team(), width, self.plan.kind, self.now);
     self.supervisor = Some(supervisor);
     self.answer.extend(actions);
-    self.settle();
   }
 
   /// A producer commits the item `id` to `lane`, through a permit; its ticket's id is `id`.
@@ -352,6 +361,12 @@ impl Sim {
       while self.guard_step() {
         moved = true;
         self.audit("the guard");
+      }
+      for p in 0..self.producers.len() {
+        while self.producer_step(p) {
+          moved = true;
+          self.audit("a producer");
+        }
       }
       if !moved {
         self.read_clauses();

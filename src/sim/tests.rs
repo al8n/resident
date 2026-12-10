@@ -2,6 +2,7 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use fairlane::Moment;
+use proptest::{prelude::*, test_runner::RngSeed};
 use smol_bytes::Utf8Bytes;
 
 use super::{
@@ -9,6 +10,7 @@ use super::{
   freeze::landings,
   member::At,
   plan::{Act, DropAct, FAIL, Gate, PANIC, Plan},
+  run::{Script, Timed},
 };
 use crate::{
   Displacement, Event, Generation, Loss, LossKind, LossReport, Member, MemberIndex, MemberState,
@@ -994,4 +996,228 @@ fn p32_c_every_member_but_one_frozen() {
       }
     }
   });
+}
+
+/// The reference run's ticks as a seeded run's own acts: each tick's drain and its sends, and the
+/// input's end after tick 8.
+fn reference_script() -> Script {
+  let mut acts = Vec::new();
+  for tick in 1..=LAST_TICK {
+    acts.push((at(tick), Timed::Drain));
+    for &id in reference_sends(tick) {
+      acts.push((at(tick), Timed::Send(Priority::Batch, id)));
+    }
+    if tick == 8 {
+      acts.push((at(tick), Timed::EndInput));
+    }
+  }
+  Script {
+    acts,
+    steps: 20_000,
+    freeze: None,
+  }
+}
+
+#[test]
+fn p11_the_same_seed_gives_the_same_run() {
+  // Under Miri, a slice: one kind, and one seed.
+  let kinds: &[MemberKind] = if cfg!(miri) {
+    &[MemberKind::Thread]
+  } else {
+    &[MemberKind::Thread, MemberKind::Task]
+  };
+  let seeds: &[u64] = if cfg!(miri) {
+    &[7]
+  } else {
+    &[7, 1_234_567, u64::MAX]
+  };
+  let outcomes = |sim: &Sim| (1..=8).map(|id| sim.outcome(id)).collect::<Vec<_>>();
+  for &kind in kinds {
+    for &seed in seeds {
+      let label = format!("{kind:?}, seed {seed}");
+      let first = Sim::run(reference(kind), reference_script(), seed, &label);
+      let second = Sim::run(reference(kind), reference_script(), seed, &label);
+      assert_eq!(first.events(), second.events(), "{label}");
+      assert_eq!(outcomes(&first), outcomes(&second), "{label}");
+      assert_eq!(first.below().sent(), second.below().sent(), "{label}");
+    }
+  }
+}
+
+/// The acts a drawn item's script holds, by the number drawn for it; `Stall` is last.
+const DRAWN_ACTS: [&[Act]; 8] = [
+  &[],
+  &[Act::Emit],
+  &[Act::Emit, Act::Panic],
+  &[Act::Panic],
+  &[Act::Forget],
+  &[Act::Fail],
+  &[Act::Lose],
+  &[Act::Stall(Gate(u32::MAX))],
+];
+
+/// One item of a drawn plan.
+#[derive(Debug, Clone)]
+struct DrawnItem {
+  period: u64,
+  lane: Priority,
+  acts: usize,
+  let_go: bool,
+  fingerprint: u8,
+}
+
+/// How a drawn plan's input ends.
+#[derive(Debug, Clone, Copy)]
+enum DrawnEnd {
+  Input,
+  Abort { period: u64, grace: u64 },
+}
+
+/// A drawn plan: its team, its items, its end, and its seed.
+#[derive(Debug, Clone)]
+struct Drawn {
+  kind: MemberKind,
+  width: usize,
+  batch: usize,
+  room: usize,
+  items: Vec<DrawnItem>,
+  end: DrawnEnd,
+  seed: u64,
+}
+
+/// An item: the period it is sent at, from 1 to 6; its lane; its acts, with `Stall` among them
+/// where `stall` holds; whether its caller lets go before it is sent; its fingerprint, none, 1 or 2.
+fn drawn_item(stall: bool) -> impl Strategy<Value = DrawnItem> {
+  let acts = if stall {
+    DRAWN_ACTS.len()
+  } else {
+    DRAWN_ACTS.len() - 1
+  };
+  (1..=6_u64, any::<bool>(), 0..acts, any::<bool>(), 0..3_u8).prop_map(
+    |(period, batch, acts, let_go, fingerprint)| DrawnItem {
+      period,
+      lane: if batch {
+        Priority::Batch
+      } else {
+        Priority::Interactive
+      },
+      acts,
+      let_go,
+      fingerprint,
+    },
+  )
+}
+
+/// A plan: the kind of member; a width of 1 to 3; a batch cap of 1 to 3; the node below's room,
+/// 1 or 2; up to ten items; its end, the input's at period 8, or, where `abort` holds, an aborting
+/// stop at a period from 2 to 8 with a grace of 0 to 2 s; and a seed.
+fn drawn(stall: bool, abort: bool) -> impl Strategy<Value = Drawn> {
+  let end = if abort {
+    prop_oneof![
+      Just(DrawnEnd::Input),
+      (2..=8_u64, 0..=2_u64).prop_map(|(period, grace)| DrawnEnd::Abort { period, grace }),
+    ]
+    .boxed()
+  } else {
+    Just(DrawnEnd::Input).boxed()
+  };
+  (
+    any::<bool>(),
+    1..=3_usize,
+    1..=3_usize,
+    1..=2_usize,
+    proptest::collection::vec(drawn_item(stall), 0..=10),
+    end,
+    any::<u64>(),
+  )
+    .prop_map(|(task, width, batch, room, items, end, seed)| Drawn {
+      kind: if task {
+        MemberKind::Task
+      } else {
+        MemberKind::Thread
+      },
+      width,
+      batch,
+      room,
+      items,
+      end,
+      seed,
+    })
+}
+
+/// A seeded run of `drawn`'s plan: each lane's capacity 4; a stall timeout of 5 s, a sample period
+/// of 1 s, a restart limit of 3 and a backoff of 1 s; one output taken below at each period. It
+/// freezes as `freeze` says.
+fn drawn_run(drawn: &Drawn, freeze: Option<(MemberIndex, u64)>) {
+  let mut plan = Plan::standing(drawn.kind, drawn.width)
+    .batch(drawn.batch)
+    .capacity(4)
+    .room(drawn.room);
+  plan.stall_timeout = secs(STALL);
+  plan.restart_limit = 3;
+  let mut acts: Vec<(Moment, Timed)> = (1..=LAST_TICK)
+    .map(|period| (at(period), Timed::Drain))
+    .collect();
+  for (id, item) in (1..).zip(&drawn.items) {
+    plan = plan.acts(id, DRAWN_ACTS[item.acts]);
+    if item.fingerprint > 0 {
+      plan = plan.fingerprint(id, item.fingerprint);
+    }
+    if item.let_go {
+      plan = plan.let_go_before_send(id);
+    }
+    acts.push((at(item.period), Timed::Send(item.lane, id)));
+  }
+  match drawn.end {
+    DrawnEnd::Input => {
+      // A run that freezes a member ends its input by the freeze.
+      if freeze.is_none() {
+        acts.push((at(8), Timed::EndInput));
+      }
+    }
+    DrawnEnd::Abort { period, grace } => acts.push((at(period), Timed::Abort(secs(grace)))),
+  }
+  // Of one moment: the drain, then the sends, then the end.
+  acts.sort_by_key(|&(moment, _)| moment);
+  let label = format!("{drawn:?}, frozen {freeze:?}");
+  let script = Script {
+    acts,
+    steps: 20_000,
+    freeze,
+  };
+  Sim::run(plan, script, drawn.seed, &label);
+}
+
+/// The properties' configuration: 64 cases, each a whole team's run. Under Miri, two cases from
+/// one fixed seed, with no failure written down.
+fn properties() -> ProptestConfig {
+  if cfg!(miri) {
+    ProptestConfig {
+      cases: 2,
+      rng_seed: RngSeed::Fixed(0x5EED),
+      failure_persistence: None,
+      ..ProptestConfig::default()
+    }
+  } else {
+    ProptestConfig::with_cases(64)
+  }
+}
+
+proptest! {
+  #![proptest_config(properties())]
+
+  #[test]
+  fn every_schedule_ends_on_its_oracles(drawn in drawn(true, true)) {
+    drawn_run(&drawn, None);
+  }
+
+  #[test]
+  fn p32_holds_over_random_schedules(
+    drawn in drawn(false, false),
+    member in 0..3_u32,
+    count in 1..400_u64,
+  ) {
+    let width = u32::try_from(drawn.width).expect("a width of three at most");
+    drawn_run(&drawn, Some((MemberIndex::new(member % width), count)));
+  }
 }

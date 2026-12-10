@@ -1,0 +1,389 @@
+//! A seeded run: at each step a generator of the `Sim`'s own picks who moves next, among those that
+//! can; where nobody can, time passes to the next armed timer, or to the run's next act, whichever
+//! is earlier. Its producers wait for room where their lane is full.
+
+use core::{
+  pin::Pin,
+  task::{Context, Poll},
+  time::Duration,
+};
+use std::{collections::VecDeque, sync::Arc, task::Waker};
+
+use fairlane::{Moment, ReserveOwned, TryReserveError};
+
+use super::{
+  Message, Plan, Policy, Sim,
+  stand::{MemberWaker, RunWord},
+};
+use crate::{
+  MemberIndex, Priority, Stopping,
+  fixtures::Ticket,
+  pooled::{self, Band, Envelope},
+};
+
+/// A generator of the `Sim`'s own: a few lines of arithmetic, seeded, the same on every machine.
+pub(super) struct Draw(u64);
+
+impl Draw {
+  pub(super) const fn new(seed: u64) -> Self {
+    Self(seed)
+  }
+
+  /// The next number.
+  pub(super) const fn number(&mut self) -> u64 {
+    self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = self.0;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+  }
+
+  /// A number below `count`, which is not zero.
+  pub(super) fn below(&mut self, count: usize) -> usize {
+    let count = u64::try_from(count).expect("a count fits in 64 bits");
+    usize::try_from(self.number() % count).expect("a number below a count fits in memory")
+  }
+}
+
+/// A producer of the tests': it sends one item, and waits for room where its lane is full. Its
+/// claim goes back to it unsent where the team refuses it, or its lane closes.
+pub(super) struct Producer {
+  id: u64,
+  lane: Priority,
+  /// The claim, until it is sent.
+  ticket: Option<Ticket>,
+  run: Arc<RunWord>,
+  waker: Waker,
+  reserve: Option<ReserveOwned<Message, Band<Priority>, Policy>>,
+  done: bool,
+}
+
+impl Producer {
+  /// Whether it can make a step: its first door is still to come, or its wait was woken.
+  fn can_move(&self) -> bool {
+    !self.done && (self.reserve.is_none() || self.run.read().woken)
+  }
+}
+
+/// What a seeded run does at its moments, beside what its team does.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Timed {
+  /// A producer sends the item to the lane.
+  Send(Priority, u64),
+  /// The node below takes one output.
+  Drain,
+  /// The input ends.
+  EndInput,
+  /// An aborting stop, with that grace.
+  Abort(Duration),
+}
+
+/// A seeded run's own acts, and its bounds.
+pub(super) struct Script {
+  /// Each act, at its moment; those of one moment in their order.
+  pub(super) acts: Vec<(Moment, Timed)>,
+  /// The count of steps the run must end within.
+  pub(super) steps: u64,
+  /// The member, and the count of its steps after the launch's `Staff`, after which its
+  /// generation is frozen; with it, the input ends at the first period at or after the freeze's
+  /// moment, the stall timeout and two sample periods, and after the last send.
+  pub(super) freeze: Option<(MemberIndex, u64)>,
+}
+
+/// Who makes the next step.
+#[derive(Debug, Clone, Copy)]
+enum Mover {
+  Driver,
+  Member(usize),
+  Flusher,
+  Guard,
+  Producer(usize),
+}
+
+/// What a producer's door did.
+enum Door {
+  /// The item was committed.
+  Sent,
+  /// The claim went back to its producer.
+  HandedBack,
+  /// The producer waits for room.
+  Waits,
+}
+
+impl Sim {
+  /// A producer that sends the item `id` to `lane`: its claim is made now, and its item is
+  /// committed by its first door where its lane has room, or once room is made.
+  pub(super) fn produce(&mut self, lane: Priority, id: u64) {
+    let (ticket, stub) = Ticket::new(id, &self.log);
+    if self.plan.withdrawn(id) {
+      stub.let_go();
+      self.withdrawn.insert(id);
+    }
+    self.stubs.insert(id, stub);
+    // Until it is committed, its claim is in its producer's hands.
+    self.unsent.insert(id);
+    let run = Arc::new(RunWord::default());
+    let waker = MemberWaker::waker(&run);
+    self.producers.push(Producer {
+      id,
+      lane,
+      ticket: Some(ticket),
+      run,
+      waker,
+      reserve: None,
+      done: false,
+    });
+  }
+
+  /// One step of producer `p`: its first door, a reserve that does not wait; or one poll of the
+  /// reserve that waits. Answers whether it moved.
+  pub(super) fn producer_step(&mut self, p: usize) -> bool {
+    if !self.producers[p].can_move() {
+      return false;
+    }
+    let producer = &mut self.producers[p];
+    let (id, lane) = (producer.id, producer.lane);
+    let door = match self.tx.as_ref().filter(|_| !self.refused) {
+      None => Door::HandedBack,
+      Some(tx) => match producer.reserve.as_mut() {
+        None => match tx.try_reserve(Band::Work(lane)) {
+          Ok(permit) => {
+            let ticket = producer
+              .ticket
+              .take()
+              .expect("a producer sends its claim once");
+            let envelope = Envelope::new(self.plan.item(id), ticket);
+            assert!(
+              pooled::send(permit, envelope).is_ok(),
+              "a permit of a caller's lane sends"
+            );
+            Door::Sent
+          }
+          Err(TryReserveError::Full) => {
+            producer.reserve = Some(tx.reserve_owned(Band::Work(lane)));
+            // Its next step polls the reserve, which joins the lane's line.
+            producer.run.wake();
+            Door::Waits
+          }
+          Err(TryReserveError::Closed) => Door::HandedBack,
+        },
+        Some(reserve) => {
+          producer.run.enter();
+          let polled = Pin::new(reserve).poll(&mut Context::from_waker(&producer.waker));
+          producer.run.leave();
+          match polled {
+            Poll::Ready(Ok(permit)) => {
+              let ticket = producer
+                .ticket
+                .take()
+                .expect("a producer sends its claim once");
+              let envelope = Envelope::new(self.plan.item(id), ticket);
+              assert!(
+                pooled::send_owned(permit, envelope).is_ok(),
+                "a permit of a caller's lane sends"
+              );
+              Door::Sent
+            }
+            Poll::Ready(Err(_)) => Door::HandedBack,
+            Poll::Pending => Door::Waits,
+          }
+        }
+      },
+    };
+    match door {
+      Door::Sent => {
+        self.producers[p].done = true;
+        self.unsent.remove(&id);
+        self.unsettled.insert(id);
+        self.note_commits();
+      }
+      Door::HandedBack => {
+        let producer = &mut self.producers[p];
+        producer.done = true;
+        producer.reserve = None;
+        producer.ticket = None;
+      }
+      Door::Waits => {}
+    }
+    self.steps += 1;
+    true
+  }
+
+  /// Whether the driver can make a step: an action of its answer waits, or an input does.
+  fn driver_can_move(&self) -> bool {
+    !self.done
+      && (!self.answer.is_empty()
+        || !self.chain.is_empty()
+        || !self.owed.is_empty()
+        || !self.inputs.is_empty()
+        || !self.facts.is_empty()
+        || self.due.is_some())
+  }
+
+  /// Whether the flusher can make a step: its flag is raised.
+  fn flusher_can_move(&self) -> bool {
+    !self.flusher.ended && self.flusher.generation.is_some() && self.flusher.flag.is_raised()
+  }
+
+  /// Every actor that can make a step now.
+  fn movers(&mut self) -> Vec<Mover> {
+    let mut movers = Vec::new();
+    if self.driver_can_move() {
+      movers.push(Mover::Driver);
+    }
+    for g in 0..self.gens.len() {
+      if self.can_move(g) {
+        movers.push(Mover::Member(g));
+      }
+    }
+    if self.flusher_can_move() {
+      movers.push(Mover::Flusher);
+    }
+    if !self.guard.is_empty() {
+      movers.push(Mover::Guard);
+    }
+    for (p, producer) in self.producers.iter().enumerate() {
+      if producer.can_move() {
+        movers.push(Mover::Producer(p));
+      }
+    }
+    movers
+  }
+
+  /// One step of `mover`, and the audit after it.
+  fn move_one(&mut self, mover: Mover) {
+    match mover {
+      Mover::Driver => {
+        self.driver_step();
+        self.audit("the driver");
+      }
+      Mover::Member(g) => {
+        self.member_step(g);
+        self.audit("a member");
+      }
+      Mover::Flusher => {
+        self.flusher_step();
+        self.audit("the flusher");
+      }
+      Mover::Guard => {
+        self.guard_step();
+        self.audit("the guard");
+      }
+      Mover::Producer(p) => {
+        self.producer_step(p);
+        self.audit("a producer");
+      }
+    }
+  }
+
+  /// Does one act of a run's own.
+  fn perform(&mut self, act: Timed) {
+    match act {
+      Timed::Send(lane, id) => self.produce(lane, id),
+      Timed::Drain => self.below.drain(1),
+      Timed::EndInput => self.end_input(),
+      Timed::Abort(grace) => self.stop(Stopping::Aborting, Some(grace)),
+    }
+  }
+
+  /// Where a run's input ends by its freeze: at the first period at or after the freeze's moment,
+  /// the stall timeout and two sample periods; at period 8, where nobody was frozen; and after the
+  /// last send.
+  fn end_by_freeze(&self, last_send: Moment) -> Moment {
+    let period =
+      u64::try_from(self.plan.sample_period.as_nanos()).expect("a period in nanoseconds");
+    let due = match self.frozen_moments().first() {
+      Some(&frozen) => {
+        let silence = self.plan.stall_timeout + self.plan.sample_period * 2;
+        let silence = u64::try_from(silence.as_nanos()).expect("a silence in nanoseconds");
+        (frozen.as_nanos() + silence).div_ceil(period) * period
+      }
+      None => 8 * period,
+    };
+    Moment::from_nanos(due).max(last_send)
+  }
+
+  /// A seeded run of `plan`, with `script`'s own acts: at each step `seed`'s generator picks who
+  /// moves next among those that can; at rest, time passes to the next armed timer, or to the
+  /// next act, a timer first where the two share a moment. It reads the audit after every step,
+  /// the freeze law's clauses where `script` freezes a member, and its last readings at its end.
+  ///
+  /// # Panics
+  ///
+  /// Where a reading fails, where the run does not end within `script`'s count of steps, or where
+  /// nothing is left to happen and the team has not finished.
+  pub(super) fn run(plan: Plan, script: Script, seed: u64, label: &str) -> Self {
+    let mut sim = Self::new(plan);
+    let Script {
+      acts,
+      steps,
+      freeze,
+    } = script;
+    if let Some((index, count)) = freeze {
+      sim.freeze_after(index, count);
+      sim.watch_clauses(label.to_owned());
+    } else {
+      sim.label = label.to_owned();
+    }
+    sim.start();
+    let mut draw = Draw::new(seed);
+    let mut acts = VecDeque::from(acts);
+    let last_send = acts
+      .iter()
+      .filter(|(_, act)| matches!(act, Timed::Send(..)))
+      .map(|&(at, _)| at)
+      .max()
+      .unwrap_or_default();
+    let mut ended = freeze.is_none();
+    let mut made = 0_u64;
+    loop {
+      let movers = sim.movers();
+      if !movers.is_empty() {
+        sim.move_one(movers[draw.below(movers.len())]);
+        made += 1;
+        assert!(
+          made <= steps,
+          "the run ends within {steps} steps, in {}",
+          sim.label
+        );
+        continue;
+      }
+      // At rest.
+      sim.read_clauses();
+      if sim.done {
+        break;
+      }
+      let timer = sim.next_timer(Moment::from_nanos(u64::MAX));
+      let act = acts.front().map(|&(at, _)| at);
+      let end = (!ended).then(|| sim.end_by_freeze(last_send));
+      let next = [timer.map(|(_, at)| at), act, end]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or_else(|| {
+          panic!(
+            "the team finishes before nothing is left to happen, in {}",
+            sim.label
+          )
+        });
+      sim.set_now(next.max(sim.now));
+      if let Some((timer, at)) = timer
+        && at == next
+      {
+        sim.armed.retain(|&(armed, ..)| armed != timer);
+        sim.due = Some(timer);
+      } else if act == Some(next) {
+        let (_, act) = acts.pop_front().expect("an act is left");
+        sim.perform(act);
+      } else {
+        sim.end_input();
+        ended = true;
+      }
+    }
+    if freeze.is_some() {
+      sim.finish_clause();
+    }
+    sim.finished();
+    sim
+  }
+}
