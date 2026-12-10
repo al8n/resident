@@ -421,7 +421,8 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
         out
       }
     };
-    flush::<G::Origin, O, D>(out, cx, false, self.caught.get_mut())
+    // The door answers as its flush does: `Pending` while what the send made ready waits below.
+    flush::<G::Origin, O, D>(out, cx, false, self.caught.get_mut()).map(Ok)
   }
 }
 

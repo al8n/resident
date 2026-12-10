@@ -254,7 +254,8 @@ pub(crate) trait Doors<O, A> {
   fn answer(&mut self, at: usize, answer: A) -> Result<(), AlreadySettled<A>>;
   /// One poll of `emit`, which holds the door's own state. `Ready(Ok)`: the output was sent, and
   /// what its send made ready below is flushed. `Ready(Err)`: the output is handed back, with why,
-  /// and a refusal of an output never sent tells the turn nothing.
+  /// and a refusal of an output never sent tells the turn nothing. `Pending`: the door waits for
+  /// room below, or, once its output is sent, for its flush; its next poll goes on from there.
   fn poll_emit(
     &mut self,
     cx: &mut Context<'_>,

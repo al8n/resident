@@ -295,6 +295,38 @@ fn a_flush_that_panics_ends_its_poll() {
   assert!(cell.close().is_some());
 }
 
+#[test]
+fn a_flush_that_waits_keeps_its_emit_pending() {
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = filled(&below);
+  below.hold_flushes();
+  let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+  let (wakes, waker) = Counter::waker();
+  let cx = &mut Context::from_waker(&waker);
+  let mut emit = Emit::new(0, 70);
+
+  // The output is sent in the first poll; its flush waits, and so does the door.
+  assert!(doors.poll_emit(cx, &mut emit).is_pending());
+  assert_eq!(below.sent(), [(filing(7, 0), 70)]);
+  assert!(!cell.is_parked());
+
+  // Once the node below lets its flushes go on, the door's next poll flushes again, and sends
+  // nothing more.
+  below.flushable();
+  assert_eq!(wakes.wakes(), 1);
+  assert!(matches!(
+    doors.poll_emit(cx, &mut emit),
+    Poll::Ready(Ok(()))
+  ));
+  assert_eq!(
+    log.entries(),
+    [Entry::Sent(filing(7, 0)), Entry::Flush, Entry::Flush]
+  );
+  assert!(below.flushes().iter().all(|flush| flush.will_wake(&waker)));
+}
+
 /// Member 0's first state: whose hands the laws below hold.
 const fn member() -> Member {
   Member::new(MemberIndex::new(0), Generation::new(0))
