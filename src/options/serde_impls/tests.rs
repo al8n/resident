@@ -1,6 +1,6 @@
 use core::{fmt::Debug, num::NonZeroU32};
 
-use fairlane::LaneOptions;
+use fairlane::{LaneOptions, Malformed};
 use serde_core::de::DeserializeOwned;
 
 use super::*;
@@ -31,6 +31,27 @@ fn each_lane(capacity: usize) -> fairlane::Options<Priority> {
 /// Each lane's streams of `depth` items.
 fn depths(depth: usize) -> PerLane<NonZeroUsize, Priority> {
   PerLane::from_fn(|_| cap(depth))
+}
+
+/// One lane, written by hand and safe, that breaks `Lane`'s contract: `from_index(0)` answers a
+/// lane whose own index is 1, past the count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Askew;
+
+impl Lane for Askew {
+  type N = typenum::U1;
+
+  fn index(self) -> usize {
+    1
+  }
+
+  fn from_index(index: usize) -> Option<Self> {
+    (index == 0).then_some(Self)
+  }
+
+  fn as_str(self) -> &'static str {
+    "askew"
+  }
 }
 
 /// `team()`, as `serde_json` writes it.
@@ -832,4 +853,33 @@ fn a_document_reads_what_resolve_refuses() {
     keyed::Options::new(read, depths(8)).resolve(&machine).err(),
     Some(ResolveError::SamplePeriodZero)
   );
+}
+
+/// A vocabulary whose lane's own index disagrees with `from_index` reads a document that names
+/// that lane in each lane table, with no panic: each value stands at the position whose lane bears
+/// its name, and is written back from there. `resolve` then refuses the index by name, as it does
+/// for options built in code.
+#[test]
+fn a_lane_whose_index_does_not_round_trip_is_read_and_resolve_refuses_it() {
+  let machine = Machine::with_cores(cap(8));
+  let refused = Some(ResolveError::Lanes(Malformed::Indices(0)));
+
+  let read: pooled::Options<Askew> = json(&kind_doc(
+    r#","lanes":{"askew":{"capacity":64}},"batch":{"askew":2},"batch_ceiling":{"askew":4},"pass_limit":{"askew":3},"max_wait":{"askew":"5s"}"#,
+  ));
+  let written = serde_json::to_value(&read).expect("written");
+  assert_eq!(written["batch"], serde_json::json!({ "askew": 2 }));
+  assert_eq!(written["batch_ceiling"], serde_json::json!({ "askew": 4 }));
+  assert_eq!(written["pass_limit"], serde_json::json!({ "askew": 3 }));
+  assert_eq!(written["max_wait"], serde_json::json!({ "askew": "5s" }));
+  assert_eq!(read.resolve(&machine).err(), refused);
+
+  let text = kind_doc(r#","depth":{"askew":8},"pass_limit":{"askew":3},"max_wait":{"askew":"5s"}"#);
+  let read: keyed::Options<Askew> = json(&text);
+  let written = serde_json::to_value(&read).expect("written");
+  assert_eq!(written["pass_limit"], serde_json::json!({ "askew": 3 }));
+  assert_eq!(written["max_wait"], serde_json::json!({ "askew": "5s" }));
+  assert_eq!(read.resolve(&machine).err(), refused);
+  let read: pipelined::Options<Askew> = json(&text);
+  assert_eq!(read.resolve(&machine).err(), refused);
 }

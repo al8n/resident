@@ -33,8 +33,11 @@ use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions};
 /// In TOML, `max_streams` stands above the first table header. Written below `[depth]`, it is that
 /// table's, and is refused there as an unknown lane.
 ///
-/// Reading builds the options through [`new`](Self::new) and each `with_…`, so it panics where
-/// `new` does, for a hand-written vocabulary that breaks `Lane`'s contract.
+/// Reading builds the options through [`new`](Self::new), and puts each value of a lane table at
+/// the position whose lane bears its name, as `fairlane` reads `depth`: it reads no lane's own
+/// index. So it panics only where `new` does, for a hand-written vocabulary that breaks `Lane`'s
+/// contract, and a vocabulary whose index does not round-trip is read, for
+/// [`resolve`](Self::resolve) to refuse.
 ///
 /// ```toml
 /// max_streams = 256
