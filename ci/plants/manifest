@@ -176,6 +176,7 @@ k13-collect-reads-whether-the-stream-started-alone.patch streams::tests::k13_an_
 k16-a-release-reads-first-in-line-live.patch streams::tests::k16_a_release_judges_a_waiting_stream_as_it_stood_at_the_door
 k17-a-departure-reads-first-in-line-live.patch streams::tests::k17_a_departure_judges_a_waiting_stream_as_it_stood_at_the_door
 k17-a-departure-lets-a-state-at-rest-go.patch streams::tests::k17_a_departure_leaves_a_state_at_rest_for_anyone_to_drop
+k17-a-state-left-for-anyone-is-not-listed.patch streams::tests::k17_a_departure_that_leaves_an_ended_state_for_anyone_lists_it_once
 a-missing-width-reads-as-one-member.patch options::serde_impls::tests::a_missing_width_is_refused_by_name
 a-missing-stall-timeout-reads-unlimited.patch options::serde_impls::tests::a_missing_timeout_is_refused_by_name
 a-missing-lanes-table-reads-one-item-each.patch options::serde_impls::tests::a_missing_capacity_or_depth_is_refused_by_name
@@ -196,6 +197,7 @@ a-lane-table-asks-for-every-lane.patch options::serde_impls::tests::a_lane_table
 a-bare-number-is-a-fixed-width.patch options::serde_impls::tests::a_width_is_a_map_of_one_entry
 a-default-is-left-out-of-the-document.patch options::serde_impls::tests::a_written_document_reads_so
 a-missing-label-is-refused.patch options::serde_impls::tests::a_document_without_a_label_reads_the_empty_label
+a-lane-table-stores-by-the-lanes-own-index.patch options::serde_impls::tests::a_lane_whose_index_does_not_round_trip_is_read_and_resolve_refuses_it
 a-zero-sample-period-resolves.patch options::tests::resolve_refuses_a_sample_period_no_clock_can_keep
 the-clock-bound-is-read-in-seconds.patch options::tests::resolve_refuses_a_sample_period_no_clock_can_keep
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom

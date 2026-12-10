@@ -1,0 +1,12 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 786e2ea..a5a95b0 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -1397,7 +1397,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+       Kind::Tombstone { awaits: None, .. } | Kind::Stream { .. } => return,
+     };
+     publish_member(&mut record.member, cells, None);
+-    deferred.actions.push(Action::ListEnded(cells.clone()));
+   }
+ 
+   /// The stream `id`'s member has left, and its state rests in its entry: its member is cleared,

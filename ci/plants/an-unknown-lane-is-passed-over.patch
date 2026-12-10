@@ -1,11 +1,11 @@
 diff --git a/src/options/serde_impls.rs b/src/options/serde_impls.rs
-index 13807d7..9bb4634 100644
+index 8bb41c3..e68fbc4 100644
 --- a/src/options/serde_impls.rs
 +++ b/src/options/serde_impls.rs
-@@ -239,10 +239,8 @@ impl<'de, V: Deserialize<'de>, L: Lane> Visitor<'de> for TableReader<V, L> {
-     let mut values = PerLane::<Option<V>, L>::from_fn(|_| None);
-     while let Some(name) = map.next_key::<Utf8Bytes>()? {
-       let Some(lane) = lanes::<L>().find(|lane| lane.as_str() == name.as_str()) else {
+@@ -280,10 +280,8 @@ impl<'de, V: Deserialize<'de>, L: Lane> Visitor<'de> for TableReader<V, L> {
+         .iter_mut()
+         .find(|(lane, _)| lane.as_str() == name.as_str())
+       else {
 -        return Err(de::Error::custom(UnknownLane::<L> {
 -          name: name.as_str(),
 -          lane: PhantomData,
@@ -13,5 +13,5 @@ index 13807d7..9bb4634 100644
 +        map.next_value::<de::IgnoredAny>()?;
 +        continue;
        };
-       let value = values.get_mut(lane);
        if value.is_some() {
+         return Err(de::Error::custom(format_args!(
