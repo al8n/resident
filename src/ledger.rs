@@ -104,7 +104,8 @@ pub(crate) enum Action {
   Settle(usize, OutcomeKind),
   /// Pooled: ask the item at this position again, alone. Pipelined: prepare it again.
   Isolate(usize),
-  /// Quarantine the fingerprint of the item at this position.
+  /// Quarantine the fingerprint of the item at this position, as the `Settle` that follows blames
+  /// it: where that settle finds the claim gone, nothing is quarantined.
   Quarantine(usize),
   /// Pipelined: what `prepare` made rests in its window, with the claim.
   Rest,
