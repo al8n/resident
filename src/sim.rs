@@ -39,8 +39,8 @@ use self::{
   stand::{FlusherFlag, FlusherWaker, Heard, SimClock},
 };
 use crate::{
-  CallbackKind, CallbackPanic, Downstream, Event, Member, MemberIndex, Outcome, Parent, Priority,
-  ShutdownReport, Stopping, Unanswered,
+  CallbackKind, CallbackPanic, Downstream, Event, Member, MemberIndex, MemberState, Outcome,
+  Parent, Priority, ShutdownReport, Stopping, Unanswered,
   claim::{Claims, Guarded, let_go},
   driver::Fact,
   event::tell,
@@ -164,6 +164,8 @@ struct Sim {
   stop_at: Option<u64>,
   last_settled_at: u64,
   told_at_finish: Option<usize>,
+  /// Whether each `Lost` fact the driver took explains another loss, in order.
+  explained: Vec<bool>,
 }
 
 impl Sim {
@@ -241,6 +243,7 @@ impl Sim {
       stop_at: None,
       last_settled_at: 0,
       told_at_finish: None,
+      explained: Vec::new(),
     }
   }
 
@@ -494,6 +497,25 @@ impl Sim {
     &self.events
   }
 
+  /// Member `index`'s state, as the supervisor reads it.
+  fn state(&self, index: MemberIndex) -> MemberState {
+    self
+      .supervisor
+      .as_ref()
+      .expect("the team was launched")
+      .state(index)
+  }
+
+  /// Whether each `Lost` fact that the driver took explains another loss, in order.
+  fn explained(&self) -> &[bool] {
+    &self.explained
+  }
+
+  /// How many facts were sent, and not taken.
+  fn facts_waiting(&self) -> usize {
+    self.facts.len()
+  }
+
   /// The moment now.
   const fn now(&self) -> Moment {
     self.now
@@ -549,6 +571,9 @@ impl Sim {
       return Some(input);
     }
     if let Some(fact) = self.facts.pop_front() {
+      if let Fact::Lost { explains, .. } = &fact {
+        self.explained.push(explains.is_some());
+      }
       return Some(Input::Fact(fact));
     }
     let timer = self.due.take()?;
@@ -573,7 +598,7 @@ impl Sim {
         supervisor.generation(index) == generation.member.generation()
           && matches!(
             supervisor.state(index),
-            crate::MemberState::Serving | crate::MemberState::Leaving
+            MemberState::Serving | MemberState::Leaving
           )
       })
       .map(Gen::sample)
