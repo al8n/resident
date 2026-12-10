@@ -1,7 +1,10 @@
-use core::{cell::Cell, panic::AssertUnwindSafe};
-use std::panic::catch_unwind;
+use core::{cell::Cell, task::Waker};
+use std::{sync::Arc, task::Wake};
+
+use fairlane::{DefaultPolicy, LaneOptions, Sender};
 
 use super::*;
+use crate::{Priority, fixtures::Counter};
 
 /// What a `take` found: the thing it holds, or the word for the state it met.
 fn took<T>(taken: Taken<T>) -> Result<T, &'static str> {
@@ -171,4 +174,241 @@ fn a_cell_is_shared_wherever_what_it_holds_is_sent() {
   // `Cell` is sent, and is never shared: a cell of one is shared all the same.
   shared::<Slot<Cell<u32>>>();
   shared::<DownstreamCell<Cell<u32>>>();
+  shared::<ReceiverCell<Cell<u32>, Priority, DefaultPolicy<Priority>>>();
+}
+
+type Cells = ReceiverCell<u32, Priority, DefaultPolicy<Priority>>;
+
+/// A channel of the crate's two lanes, each of which holds `capacity` items.
+fn channel(capacity: usize) -> (Sender<u32, Priority>, fairlane::Receiver<u32, Priority>) {
+  let capacity = NonZeroUsize::new(capacity).expect("a lane holds an item");
+  fairlane::channel(fairlane::Options::from_fn(|_| LaneOptions::new(capacity)))
+    .expect("a channel of two lanes is made")
+}
+
+/// A receiver cell, filled with `receiver`.
+fn filled(receiver: fairlane::Receiver<u32, Priority>) -> Cells {
+  let cell = ReceiverCell::new();
+  assert!(cell.fill(receiver).is_ok());
+  cell
+}
+
+/// The items of `batch`, in order.
+fn items(batch: &[Received<u32, Priority>]) -> Vec<u32> {
+  batch.iter().map(|received| *received.item()).collect()
+}
+
+/// One poll of `cell`'s wait for work, with `waker`.
+fn poll(
+  cell: &Cells,
+  waker: &Waker,
+  batch: &mut Vec<Received<u32, Priority>>,
+  caught: &mut Vec<Caught>,
+) -> Poll<Took> {
+  cell.poll_take(
+    &mut Context::from_waker(waker),
+    batch,
+    &Quota::up_to(4),
+    caught,
+  )
+}
+
+#[test]
+fn p30_a_parked_wait_that_is_passed_on_gives_its_notice_to_the_next_receive() {
+  let (tx, rx) = channel(4);
+  let first = filled(rx.clone());
+  let second = filled(rx.clone());
+  let (first_wakes, first_waker) = Counter::waker();
+  let (second_wakes, second_waker) = Counter::waker();
+  let mut batch = Vec::new();
+  let mut caught = Vec::new();
+
+  assert_eq!(
+    poll(&first, &first_waker, &mut batch, &mut caught),
+    Poll::Pending
+  );
+  assert_eq!(
+    poll(&second, &second_waker, &mut batch, &mut caught),
+    Poll::Pending
+  );
+  assert!(first.is_parked());
+  assert!(second.is_parked());
+
+  // One commit gives one notice: `p` holds it, and `q` waits behind it.
+  assert!(tx.try_send(Priority::Batch, 1).is_ok());
+  let (p, q, q_wakes, q_waker) = match (first_wakes.wakes(), second_wakes.wakes()) {
+    (1, 0) => (&first, &second, &second_wakes, &second_waker),
+    (0, 1) => (&second, &first, &first_wakes, &first_waker),
+    woken => panic!("one commit gives one notice, and the two wakers read {woken:?}"),
+  };
+
+  assert!(p.pass_on(rx.clone(), &mut caught));
+  assert!(!p.is_parked());
+  assert!(caught.is_empty());
+  assert_eq!(q_wakes.wakes(), 1);
+
+  assert_eq!(
+    poll(q, q_waker, &mut batch, &mut caught),
+    Poll::Ready(Took::Work)
+  );
+  assert_eq!(items(&batch), [1]);
+}
+
+/// A waker that panics where it is woken.
+struct Panics;
+
+impl Wake for Panics {
+  fn wake(self: Arc<Self>) {
+    panic!("a waker that panics");
+  }
+}
+
+#[test]
+fn a_waker_that_panics_inside_a_take_leaves_the_batch_whole() {
+  let (tx, rx) = channel(1);
+  let cell = filled(rx);
+  let mut batch = Vec::new();
+  let mut caught = Vec::new();
+  assert_eq!(
+    poll(&cell, Waker::noop(), &mut batch, &mut caught),
+    Poll::Pending
+  );
+
+  // Item 1 fills its lane, and a second producer waits for room with a waker that panics.
+  assert!(tx.try_send(Priority::Batch, 1).is_ok());
+  let mut reserve = tx.reserve(Priority::Batch);
+  let panics = Waker::from(Arc::new(Panics));
+  assert!(
+    Pin::new(&mut reserve)
+      .poll(&mut Context::from_waker(&panics))
+      .is_pending()
+  );
+
+  // The take makes room for that producer, and runs its waker.
+  let polled = catch_unwind(AssertUnwindSafe(|| {
+    poll(&cell, Waker::noop(), &mut batch, &mut caught)
+  }));
+  assert_eq!(polled.ok(), Some(Poll::Ready(Took::Work)));
+  assert_eq!(items(&batch), [1]);
+  assert_eq!(caught.len(), 1);
+  assert_eq!(caught[0].call, CallbackKind::Waker);
+
+  // The cell is whole, and so is the producer's grant.
+  batch.clear();
+  assert_eq!(
+    poll(&cell, Waker::noop(), &mut batch, &mut caught),
+    Poll::Pending
+  );
+  assert!(matches!(
+    Pin::new(&mut reserve).poll(&mut Context::from_waker(Waker::noop())),
+    Poll::Ready(Ok(_))
+  ));
+}
+
+#[test]
+fn a_take_that_finds_work_never_parks() {
+  let (tx, rx) = channel(4);
+  assert!(tx.try_send(Priority::Batch, 1).is_ok());
+  let cell = filled(rx);
+  let (wakes, waker) = Counter::waker();
+  let mut batch = Vec::new();
+  let mut caught = Vec::new();
+  assert_eq!(
+    poll(&cell, &waker, &mut batch, &mut caught),
+    Poll::Ready(Took::Work)
+  );
+  assert_eq!(items(&batch), [1]);
+  assert!(!cell.is_parked());
+  // The take joined no line: a later commit wakes nobody.
+  assert!(tx.try_send(Priority::Batch, 2).is_ok());
+  assert_eq!(wakes.wakes(), 0);
+}
+
+#[test]
+fn a_take_reads_the_end_of_a_closed_channel() {
+  let (tx, rx) = channel(4);
+  assert!(tx.try_send(Priority::Batch, 1).is_ok());
+  assert!(tx.close());
+  let cell = filled(rx);
+  let mut batch = Vec::new();
+  let mut caught = Vec::new();
+  assert_eq!(
+    poll(&cell, Waker::noop(), &mut batch, &mut caught),
+    Poll::Ready(Took::Work)
+  );
+  assert_eq!(items(&batch), [1]);
+  batch.clear();
+  assert_eq!(
+    poll(&cell, Waker::noop(), &mut batch, &mut caught),
+    Poll::Ready(Took::Ended)
+  );
+
+  // A wait that parked reads the end once the channel closes.
+  let (tx, rx) = channel(4);
+  let cell = filled(rx);
+  let (wakes, waker) = Counter::waker();
+  assert_eq!(poll(&cell, &waker, &mut batch, &mut caught), Poll::Pending);
+  assert!(tx.close());
+  assert!(wakes.wakes() > 0);
+  assert_eq!(
+    poll(&cell, &waker, &mut batch, &mut caught),
+    Poll::Ready(Took::Ended)
+  );
+  assert!(!cell.is_parked());
+  assert!(caught.is_empty());
+}
+
+/// A waker that closes its receiver cell where it is woken: inside a take, while the cell's
+/// receiver is out.
+struct Closes(Arc<Cells>);
+
+impl Wake for Closes {
+  fn wake(self: Arc<Self>) {
+    self.0.close(&mut Vec::new());
+  }
+}
+
+#[test]
+fn a_closed_receiver_cell_lets_go_of_what_comes_back() {
+  let mut batch = Vec::new();
+  let mut caught = Vec::new();
+
+  // What rests is let go at the close: here, the channel's last receiver.
+  let (tx, rx) = channel(4);
+  let cell = filled(rx);
+  cell.close(&mut caught);
+  assert!(tx.is_closed());
+  assert_eq!(
+    poll(&cell, Waker::noop(), &mut batch, &mut caught),
+    Poll::Ready(Took::Closed)
+  );
+  let (_sender, rx) = channel(4);
+  let rx = cell.fill(rx).expect_err("a closed cell takes no receiver");
+  assert!(!cell.pass_on(rx, &mut caught));
+  assert!(caught.is_empty());
+
+  // A cell closed while its receiver is out, inside a take: the receiver that comes back is let
+  // go at once, and the batch the take brought is the caller's still.
+  let (tx, rx) = channel(1);
+  let cell = Arc::new(filled(rx));
+  assert!(tx.try_send(Priority::Batch, 1).is_ok());
+  let mut reserve = tx.reserve(Priority::Batch);
+  let closes = Waker::from(Arc::new(Closes(Arc::clone(&cell))));
+  assert!(
+    Pin::new(&mut reserve)
+      .poll(&mut Context::from_waker(&closes))
+      .is_pending()
+  );
+  assert_eq!(
+    poll(&cell, Waker::noop(), &mut batch, &mut caught),
+    Poll::Ready(Took::Work)
+  );
+  assert_eq!(items(&batch), [1]);
+  assert!(tx.is_closed());
+  batch.clear();
+  assert_eq!(
+    poll(&cell, Waker::noop(), &mut batch, &mut caught),
+    Poll::Ready(Took::Closed)
+  );
+  assert!(caught.is_empty());
 }

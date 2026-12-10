@@ -59,5 +59,7 @@ mod sync;
 mod team;
 mod work;
 
+#[cfg(test)]
+mod fixtures;
 #[cfg(all(test, loom))]
 mod models;

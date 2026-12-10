@@ -5,9 +5,25 @@
 //! A cell holds one thing of the member's, which the member takes out for one poll, or one mark,
 //! and puts back; the driver can pass it on, and close the cell, whatever the member is doing.
 
-use core::mem;
+use core::{
+  any::Any,
+  future::poll_fn,
+  mem,
+  num::NonZeroUsize,
+  panic::AssertUnwindSafe,
+  pin::Pin,
+  task::{Context, Poll},
+};
+use std::panic::catch_unwind;
 
-use crate::sync::{Mutex, lock};
+use fairlane::{Lane, Policy, Quota, Received, Receiver, RecvManyError};
+
+use crate::{
+  CallbackKind,
+  claim::let_go,
+  member::Caught,
+  sync::{Mutex, lock},
+};
 
 /// A cell's protocol: a lock of the crate's own around one of four states, empty, resting with a
 /// thing, out, and closed.
@@ -198,6 +214,252 @@ impl<D> Default for DownstreamCell<D> {
   fn default() -> Self {
     Self::new()
   }
+}
+
+/// Where a pooled generation's receiver rests, with its place in each lane's line while it waits.
+/// It is generic over the channel, and knows nothing of what the channel carries.
+///
+/// What rests is one of two: the receiver; or a parked wait, a future of the crate's own that owns
+/// the receiver, a batch and a quota. So no code of a member's holds a receiver, or a wait, between
+/// two polls: the cell owns the whole wait, and the driver can pass it on, or close it, whatever the
+/// member is doing.
+pub(crate) struct ReceiverCell<T, L: Lane, Y: Policy<L>> {
+  slot: Slot<Resting<T, L, Y>>,
+}
+
+/// What rests in a receiver cell.
+enum Resting<T, L: Lane, Y: Policy<L>> {
+  /// The receiver, with no wait.
+  Receiver(Receiver<T, L, Y>),
+  /// A wait for work, parked: it owns the receiver.
+  Parked(Parked<T, L, Y>),
+}
+
+/// A wait for work, parked: a future that owns its receiver, its batch and its quota, and answers
+/// all of them back, with how the receive ended.
+type Parked<T, L, Y> = Pin<Box<dyn Future<Output = Waited<T, L, Y>> + Send>>;
+
+/// What a parked wait answers: its receiver, its batch, and how its receive ended, or what that
+/// receive panicked with.
+struct Waited<T, L: Lane, Y: Policy<L>> {
+  receiver: Receiver<T, L, Y>,
+  batch: Vec<Received<T, L>>,
+  ended: Result<Result<NonZeroUsize, RecvManyError>, Box<dyn Any + Send>>,
+}
+
+/// How one poll of the wait for work ended, where it did not park.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Took {
+  /// The batch holds what a take brought: nothing, where a panic was caught before any item came.
+  Work,
+  /// The channel is closed, and empty: the end of the member's work.
+  Ended,
+  /// The cell is closed: the generation was reclaimed.
+  Closed,
+  /// The cell was never filled, or its receiver is out: nothing was polled.
+  Unfilled,
+  /// The quota admitted no lane: a defect of the crate's own.
+  Defect,
+}
+
+impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
+  /// An empty cell.
+  pub(crate) fn new() -> Self {
+    Self { slot: Slot::new() }
+  }
+
+  /// The enlistment: `receiver` rests here. A cell that is not empty hands it back.
+  pub(crate) fn fill(&self, receiver: Receiver<T, L, Y>) -> Result<(), Receiver<T, L, Y>> {
+    self
+      .slot
+      .fill(Resting::Receiver(receiver))
+      .map_err(|resting| match resting {
+        Resting::Receiver(receiver) => receiver,
+        Resting::Parked(_) => unreachable!("a refused fill hands back the receiver it was given"),
+      })
+  }
+
+  /// One poll of the wait for work, into `batch`, which is empty. A take that finds work never
+  /// parks; a wait that parks rests here, and is polled again by the next call.
+  ///
+  /// What another party's waker panicked with, inside a take or where a wait is let go, goes into
+  /// `caught`, as a `Waker`: no item is lost by it.
+  pub(crate) fn poll_take(
+    &self,
+    cx: &mut Context<'_>,
+    batch: &mut Vec<Received<T, L>>,
+    quota: &Quota<L>,
+    caught: &mut Vec<Caught>,
+  ) -> Poll<Took> {
+    debug_assert!(batch.is_empty(), "a take begins with an empty batch");
+    match self.slot.take() {
+      Taken::Held(Resting::Receiver(receiver)) => self.try_take(cx, receiver, batch, quota, caught),
+      Taken::Held(Resting::Parked(wait)) => self.poll_wait(cx, wait, batch, caught),
+      Taken::Nothing => Poll::Ready(Took::Unfilled),
+      Taken::Closed => Poll::Ready(Took::Closed),
+    }
+  }
+
+  /// Lets a parked wait go, and rests `fresh` in its place: the wait's notice, where it held one,
+  /// goes to the next receive in line. Answers whether a wait was parked. Where a receiver rests,
+  /// or nothing does, `fresh` is let go, and nothing changes.
+  pub(crate) fn pass_on(&self, fresh: Receiver<T, L, Y>, caught: &mut Vec<Caught>) -> bool {
+    let swapped = self.slot.swap_where(Resting::Receiver(fresh), |resting| {
+      matches!(resting, Resting::Parked(_))
+    });
+    match swapped {
+      Ok(wait) => {
+        let_go(wait, CallbackKind::Waker, caught);
+        true
+      }
+      Err(fresh) => {
+        let_go(fresh, CallbackKind::Waker, caught);
+        false
+      }
+    }
+  }
+
+  /// Lets go of what rests, and closes the cell.
+  pub(crate) fn close(&self, caught: &mut Vec<Caught>) {
+    if let Some(resting) = self.slot.close() {
+      let_go(resting, CallbackKind::Waker, caught);
+    }
+  }
+
+  /// Whether a wait for work is parked here.
+  pub(crate) fn is_parked(&self) -> bool {
+    self
+      .slot
+      .peek(|resting| matches!(resting, Resting::Parked(_)))
+      .unwrap_or(false)
+  }
+
+  /// A receiver rests: one take that never waits, and a wait that parks where it found nothing.
+  fn try_take(
+    &self,
+    cx: &mut Context<'_>,
+    receiver: Receiver<T, L, Y>,
+    batch: &mut Vec<Received<T, L>>,
+    quota: &Quota<L>,
+    caught: &mut Vec<Caught>,
+  ) -> Poll<Took> {
+    // A take runs the wakers of the producers it made room for, and raises the first panic of one
+    // once all have run: the items it took are in `batch` by then, and the receiver is whole.
+    let took = match catch_unwind(AssertUnwindSafe(|| receiver.try_recv_many(batch, quota))) {
+      Ok(Ok(0)) => {
+        let wait = park(receiver, mem::take(batch), quota.clone());
+        return self.poll_wait(cx, wait, batch, caught);
+      }
+      Ok(Ok(_)) => Took::Work,
+      Ok(Err(RecvManyError::Ended)) => Took::Ended,
+      Ok(Err(RecvManyError::EmptyQuota)) => Took::Defect,
+      Err(payload) => {
+        caught.push(Caught {
+          call: CallbackKind::Waker,
+          payload,
+        });
+        Took::Work
+      }
+    };
+    self.rest(Resting::Receiver(receiver), Poll::Ready(took), caught)
+  }
+
+  /// One poll of a parked wait. `Ready`: its receiver rests here again, and its batch is the
+  /// caller's.
+  fn poll_wait(
+    &self,
+    cx: &mut Context<'_>,
+    mut wait: Parked<T, L, Y>,
+    batch: &mut Vec<Received<T, L>>,
+    caught: &mut Vec<Caught>,
+  ) -> Poll<Took> {
+    let polled = wait.as_mut().poll(cx);
+    let Poll::Ready(waited) = polled else {
+      return self.rest(Resting::Parked(wait), Poll::Pending, caught);
+    };
+    // What the wait owned has moved out of it: what is left of it holds nothing.
+    drop(wait);
+    let Waited {
+      receiver,
+      batch: taken,
+      ended,
+    } = waited;
+    *batch = taken;
+    let took = match ended {
+      Ok(Ok(_)) => Took::Work,
+      Ok(Err(RecvManyError::Ended)) => Took::Ended,
+      Ok(Err(RecvManyError::EmptyQuota)) => Took::Defect,
+      Err(payload) => {
+        caught.push(Caught {
+          call: CallbackKind::Waker,
+          payload,
+        });
+        Took::Work
+      }
+    };
+    self.rest(Resting::Receiver(receiver), Poll::Ready(took), caught)
+  }
+
+  /// Rests `resting` here again, and answers `answer`. A cell that was closed meanwhile hands it
+  /// back: it is let go at once, under a catch, and the answer is `Closed`; but where a batch was
+  /// taken, it is still `Work`, and the member's lend meets its closed claims.
+  fn rest(
+    &self,
+    resting: Resting<T, L, Y>,
+    answer: Poll<Took>,
+    caught: &mut Vec<Caught>,
+  ) -> Poll<Took> {
+    let Err(resting) = self.slot.put(resting) else {
+      return answer;
+    };
+    let_go(resting, CallbackKind::Waker, caught);
+    match answer {
+      Poll::Ready(Took::Work) => Poll::Ready(Took::Work),
+      Poll::Ready(Took::Ended | Took::Closed | Took::Unfilled | Took::Defect) | Poll::Pending => {
+        Poll::Ready(Took::Closed)
+      }
+    }
+  }
+}
+
+impl<T: Send + 'static, L: Lane, Y: Policy<L>> Default for ReceiverCell<T, L, Y> {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+/// The wait for work, parked over `receiver`, `batch` and `quota`, which it owns.
+///
+/// `fairlane` runs, inside a take, the wakers of the producers the take made room for, and raises a
+/// waker's panic again once every waker has run; the items it took stay in the batch it was
+/// handed. So the wait polls its receive under a catch, and ends with its receiver, its batch and
+/// what it caught, whatever a waker did: written as a receive awaited plainly, it would drop its
+/// batch in its own unwind.
+fn park<T: Send + 'static, L: Lane, Y: Policy<L>>(
+  receiver: Receiver<T, L, Y>,
+  mut batch: Vec<Received<T, L>>,
+  quota: Quota<L>,
+) -> Parked<T, L, Y> {
+  Box::pin(async move {
+    let ended = {
+      let mut receive = receiver.recv_many(&mut batch, quota);
+      // The catch wraps one poll of the receive alone: an unwind out of it leaves the receive out
+      // of every line, and every item it took in `batch`.
+      poll_fn(
+        |cx| match catch_unwind(AssertUnwindSafe(|| Pin::new(&mut receive).poll(cx))) {
+          Ok(Poll::Pending) => Poll::Pending,
+          Ok(Poll::Ready(answer)) => Poll::Ready(Ok(answer)),
+          Err(payload) => Poll::Ready(Err(payload)),
+        },
+      )
+      .await
+    };
+    Waited {
+      receiver,
+      batch,
+      ended,
+    }
+  })
 }
 
 #[cfg(all(test, not(loom)))]
