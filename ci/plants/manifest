@@ -53,6 +53,9 @@ s9-the-stall-rows-read-serving-members-alone.patch sim::tests::p22_a_member_that
 a-mark-keeps-its-clone-out.patch sim::tests::p22_a_member_that_hangs_in_a_graceful_stop_is_settled
 the-lend-keeps-the-claims-in-the-members-hands.patch sim::tests::e41_a_hang_before_the_call_finds_every_claim_lent
 r19-a-lend-does-not-read-closed.patch sim::tests::e29_a_grace_between_a_take_and_its_lend_reads_stopped
+p30-a-pending-emit-keeps-its-clone.patch sim::tests::p32_one_member_frozen_at_each_instant_of_a_run
+pass-on-leaves-a-clone-with-a-wait-parked.patch sim::tests::p32_one_member_frozen_at_each_instant_of_a_run
+pass-on-leaves-a-parked-wait-for-work.patch sim::tests::p32_c_every_member_but_one_frozen
 an-emit-after-its-answer-is-recorded.patch ledger::tests::an_emit_after_its_answer_is_a_defect_and_answers_nothing
 p2-a-member-is-rebuilt-after-a-build-panicked.patch supervisor::tests::p2_nothing_is_built_once_a_build_has_panicked
 p3-every-suspect-death-is-excepted.patch supervisor::tests::p3_a_state_that_fails_on_every_call_retires_its_member
