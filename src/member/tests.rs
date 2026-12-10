@@ -4,7 +4,10 @@ use core::{
   task::{Context, Poll, Waker},
   time::Duration,
 };
-use std::sync::Arc;
+use std::sync::{
+  Arc,
+  atomic::{AtomicUsize, Ordering},
+};
 
 use fairlane::{Lane, Moment};
 
@@ -335,6 +338,114 @@ fn a_flush_that_waits_keeps_its_emit_pending() {
     flush.wake_by_ref();
     assert_eq!(wakes.wakes(), before + 1);
   }
+}
+
+/// An output that counts its drops, and whose drop panics where its test says so, but never in a
+/// drop that an unwind runs.
+struct Fragile {
+  drops: Arc<AtomicUsize>,
+  panics: bool,
+}
+
+impl Drop for Fragile {
+  fn drop(&mut self) {
+    self.drops.fetch_add(1, Ordering::SeqCst);
+    if self.panics && !std::thread::panicking() {
+      panic!("an output whose drop panics");
+    }
+  }
+}
+
+/// What a door's poll unwound with, as text: a poll that returned fails the law.
+fn unwound<R>(poll: impl FnOnce() -> R) -> Utf8Bytes {
+  match catch_unwind(AssertUnwindSafe(poll)) {
+    Ok(_) => panic!("the downstream's own panic goes on to the body"),
+    Err(payload) => {
+      let said = message(&*payload);
+      dispose(payload);
+      said
+    }
+  }
+}
+
+#[test]
+fn a_poll_ready_that_panics_goes_on_once_its_output_is_let_go() {
+  let log = Log::default();
+  let below = Below::<Fragile>::new(8, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = DownstreamCell::new();
+  assert!(cell.fill(below.edge()).is_ok());
+  let drops = Arc::new(AtomicUsize::new(0));
+  let output = Fragile {
+    drops: Arc::clone(&drops),
+    panics: true,
+  };
+  let mut emit = Emit::new(0, output);
+  let mut doors = MemberDoors::new(
+    &mut turn.ledger,
+    &turn.claims,
+    &cell,
+    &turn.filed,
+    Waker::noop(),
+  );
+  let cx = &mut Context::from_waker(Waker::noop());
+  below.panic_next_ready();
+
+  let said = unwound(|| Doors::<Fragile, u64>::poll_emit(&mut doors, cx, &mut emit));
+  // The panic is the downstream's own: the output's drop, which panics too, was caught.
+  assert_eq!(said.as_str(), "a poll_ready that panics");
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
+  assert!(emit.output.is_none());
+  assert_eq!(calls(&doors.caught()), [CallbackKind::Drop]);
+  // The clone is back in its cell, as one that a wait may be pending in, and nothing was sent.
+  assert!(cell.is_parked());
+  assert_eq!(below.clones(), 1);
+  assert!(log.entries().is_empty());
+}
+
+#[test]
+fn a_downstream_clone_that_panics_goes_on_once_the_output_is_let_go() {
+  let log = Log::default();
+  let below = Below::<Fragile>::new(0, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = DownstreamCell::new();
+  assert!(cell.fill(below.edge()).is_ok());
+  let drops = Arc::new(AtomicUsize::new(0));
+  let mut doors = MemberDoors::new(
+    &mut turn.ledger,
+    &turn.claims,
+    &cell,
+    &turn.filed,
+    Waker::noop(),
+  );
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  // An earlier door, with no room below, leaves its wait in the clone.
+  let earlier = Fragile {
+    drops: Arc::clone(&drops),
+    panics: false,
+  };
+  let mut earlier = Emit::new(0, earlier);
+  assert!(Doors::<Fragile, u64>::poll_emit(&mut doors, cx, &mut earlier).is_pending());
+  assert!(cell.is_parked());
+
+  // The next door's first poll changes that clone for a fresh one, and the clone panics.
+  below.panic_next_clone();
+  let next = Fragile {
+    drops: Arc::clone(&drops),
+    panics: true,
+  };
+  let mut next = Emit::new(0, next);
+  let said = unwound(|| Doors::<Fragile, u64>::poll_emit(&mut doors, cx, &mut next));
+  // The panic is the downstream's own: the output's drop, which panics too, was caught.
+  assert_eq!(said.as_str(), "a clone of the downstream that panics");
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
+  assert!(next.output.is_none());
+  assert_eq!(calls(&doors.caught()), [CallbackKind::Drop]);
+  // The clone that holds the earlier wait is back in its cell, parked, and no other was made.
+  assert!(cell.is_parked());
+  assert_eq!(below.clones(), 1);
+  assert_eq!(below.permits(), 1);
 }
 
 /// Member 0's first state: whose hands the laws below hold.

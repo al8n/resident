@@ -10,7 +10,7 @@ use core::{
   panic::AssertUnwindSafe,
   task::{Context, Poll, Waker},
 };
-use std::panic::catch_unwind;
+use std::panic::{catch_unwind, resume_unwind};
 
 use smol_bytes::Utf8Bytes;
 
@@ -273,6 +273,22 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
   }
 }
 
+/// The downstream's own call in an `emit` unwound: its `poll_ready`, or its `clone`, which no door
+/// catches. Its panic goes on, as it was, once the clone is back in its cell as one that a wait may
+/// be pending in, and the output that was to be sent is let go under a catch, as a `Drop`. So no
+/// drop of the caller's runs inside that unwind, where a second panic would abort the process.
+#[allow(dead_code, reason = "driven from step 2")]
+fn uncaught<D, O>(
+  panic: Box<dyn Any + Send>,
+  out: Out<'_, D>,
+  output: O,
+  caught: &mut Vec<Caught>,
+) -> ! {
+  out.put(true, caught);
+  let_go(output, CallbackKind::Drop, caught);
+  resume_unwind(panic)
+}
+
 /// A member's side of a turn's doors: its ledger, its claims, the generation's downstream cell,
 /// what each item is filed under, the flusher's waker, and what a caller's code panicked with at
 /// those doors.
@@ -362,6 +378,10 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
 
   /// One poll of `emit`: a refusal touches nothing, `send` follows a `poll_ready` that answers
   /// `Ready` in the same poll, and the clone goes back to its cell on every path.
+  ///
+  /// The downstream's `poll_ready`, `send` and `clone` are not caught here: a panic of one goes on
+  /// to the body. Where it is a `poll_ready`'s or a `clone`'s, the output, which is not sent yet, is
+  /// let go first, under a catch.
   fn poll_emit(
     &mut self,
     cx: &mut Context<'_>,
@@ -384,8 +404,12 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
         };
         let caught = self.caught.get_mut();
         if !mem::replace(&mut emit.polled, true) && out.parked {
-          // An earlier door left its wait in this clone: this door polls a fresh one.
-          let fresh = D::clone(out.downstream());
+          // An earlier door left its wait in this clone: this door polls a fresh one. The closure
+          // reads the clone, which goes back on every path.
+          let fresh = match catch_unwind(AssertUnwindSafe(|| D::clone(out.downstream()))) {
+            Ok(fresh) => fresh,
+            Err(panic) => uncaught(panic, out, output, caught),
+          };
           let left = mem::replace(out.downstream(), fresh);
           out.parked = false;
           let_go(left, CallbackKind::Drop, caught);
@@ -395,7 +419,13 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
         // Should the downstream's own code unwind, the clone goes back as one that a wait may be
         // pending in.
         out.parked = true;
-        match out.downstream().poll_ready(cx, parent) {
+        // The closure holds the clone, which goes back on every path, and the door's context.
+        let ready = catch_unwind(AssertUnwindSafe(|| out.downstream().poll_ready(cx, parent)));
+        let ready = match ready {
+          Ok(ready) => ready,
+          Err(panic) => uncaught(panic, out, output, caught),
+        };
+        match ready {
           Poll::Pending => {
             emit.output = Some(output);
             out.put(true, caught);
