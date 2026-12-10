@@ -690,9 +690,15 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
 
   /// Every scope the table knows, each once, in order: what a release asks its caller about. It
   /// clones a scope once for each scope it answers. What it gathers on the way grows with the
-  /// scopes it answers, not with how many lines have seen each.
+  /// scopes it answers, not with how many lines have seen each: each scope a line has seen is
+  /// inserted, borrowed, into one set as the lines are visited.
   pub(crate) fn scopes(&self) -> Scopes<C> {
-    let known: BTreeSet<&C> = self.lines.iter().flat_map(|line| &line.seen).collect();
+    let mut known: BTreeSet<&C> = BTreeSet::new();
+    for line in &self.lines {
+      for scope in &line.seen {
+        known.insert(scope);
+      }
+    }
     Scopes(known.into_iter().cloned().collect())
   }
 
