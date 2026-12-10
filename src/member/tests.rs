@@ -1,14 +1,22 @@
-use core::task::{Context, Poll, Waker};
+use core::{
+  convert::Infallible,
+  num::NonZeroUsize,
+  task::{Context, Poll, Waker},
+  time::Duration,
+};
 use std::sync::Arc;
 
-use fairlane::Lane;
+use fairlane::{Lane, Moment};
 
 use super::*;
 use crate::{
-  OutcomeKind, Priority,
-  claim::Guarded,
-  fixtures::{Below, Counter, Edge, Entry, Filing, Log, Stub, Ticket},
-  ledger::{Action, TurnKind},
+  Event, Limit, LossKind, Phase, Priority, Stopping, TeamOptions, Width,
+  fixtures::{
+    self, Below, Counter, Edge, Entry, Filing, Item, LABEL, Log, Resent, Rx, Stub, Ticket, Tx,
+    fingerprint,
+  },
+  pooled::{self, Band, Resolved},
+  supervisor::{self, MemberKind, Supervisor},
 };
 
 #[test]
@@ -285,4 +293,565 @@ fn a_flush_that_panics_ends_its_poll() {
   assert_eq!(below.sent(), [(filing(7, 0), 70)]);
   assert!(!cell.is_parked());
   assert!(cell.close().is_some());
+}
+
+/// Member 0's first state: whose hands the laws below hold.
+const fn member() -> Member {
+  Member::new(MemberIndex::new(0), Generation::new(0))
+}
+
+/// A loss of member 0's first state, of the tests' team.
+fn loss(kind: LossKind, in_hand: usize, reason: &str) -> Loss {
+  Loss::new(
+    Utf8Bytes::from(LABEL),
+    member(),
+    kind,
+    in_hand,
+    Utf8Bytes::from(reason),
+  )
+}
+
+/// A displaced outcome, by `loss`.
+fn displaced(loss: &Loss) -> Option<Result<u64, Unanswered<&'static str>>> {
+  Some(Err(Unanswered::Displaced(Displacement::Lost(loss.clone()))))
+}
+
+/// What the laws of the hands stand on: their log, the node below, the team's channel, and what the
+/// hands share with their member and their team.
+struct Bench {
+  log: Log,
+  below: Below<u64>,
+  resolved: Resolved<Priority>,
+  tx: Tx,
+  rx: Rx,
+  claims: Arc<Claims<Ticket>>,
+  cell: Arc<DownstreamCell<Edge<u64>>>,
+  quarantine: Arc<Quarantine>,
+  suspects: Resent<Item>,
+  flusher: Waker,
+}
+
+impl Bench {
+  /// A bench whose node below has eight units of room, and whose suspects lane keeps what it is
+  /// sent; or, with `Some(full)`, hands it back so.
+  fn new(refusal: Option<bool>) -> Self {
+    let log = Log::default();
+    let below = Below::new(8, &log);
+    let resolved = fixtures::resolved(1, 4);
+    let (tx, rx) = fixtures::channel(&resolved);
+    let cell = Arc::new(DownstreamCell::new());
+    assert!(cell.fill(below.edge()).is_ok());
+    let suspects = match refusal {
+      None => Resent::keeping(&log),
+      Some(full) => Resent::refusing(full, &log),
+    };
+    let (_, flusher) = Counter::waker();
+    Self {
+      log,
+      below,
+      resolved,
+      tx,
+      rx,
+      claims: Arc::new(Claims::new()),
+      cell,
+      quarantine: Arc::new(Quarantine::new(8)),
+      suspects,
+      flusher,
+    }
+  }
+
+  /// Sends `items` through the batch lane, and answers each ticket's stub.
+  fn send(&self, items: &[Item]) -> Vec<Arc<Stub>> {
+    items
+      .iter()
+      .map(|&item| {
+        let (ticket, stub) = Ticket::new(item.id, &self.log);
+        let permit = self
+          .tx
+          .try_reserve(Band::Work(Priority::Batch))
+          .expect("the batch lane has room");
+        assert!(pooled::send(permit, Envelope::new(item, ticket)).is_ok());
+        stub
+      })
+      .collect()
+  }
+
+  /// What one take of a member's brings.
+  fn take(&self) -> Batch<Item, Ticket, Priority> {
+    let mut batch = Vec::new();
+    assert!(
+      self
+        .rx
+        .try_recv_many(&mut batch, &self.resolved.quota())
+        .is_ok()
+    );
+    batch
+  }
+
+  /// The hands of member 0's first state, over this bench's shares.
+  fn hands(&self) -> Hands<Item, Ticket, Edge<u64>, u64> {
+    let shares = Shares {
+      claims: Arc::clone(&self.claims),
+      downstream: Arc::clone(&self.cell),
+      quarantine: Arc::clone(&self.quarantine),
+      suspects: Box::new(self.suspects.clone()),
+      flusher: self.flusher.clone(),
+      fingerprint,
+    };
+    Hands::new(member(), Utf8Bytes::from(LABEL), shares)
+  }
+
+  /// A turn by hand: `items` are sent and taken, lent, and begun, and the hands run to the call.
+  /// Answers the hands, and each ticket's stub.
+  fn turn(&self, items: &[Item]) -> (Hands<Item, Ticket, Edge<u64>, u64>, Vec<Arc<Stub>>) {
+    let stubs = self.send(items);
+    let mut batch = self.take();
+    let mut hands = self.hands();
+    assert_eq!(hands.lend(&mut batch), Lent::Turn);
+    hands.begin();
+    loop {
+      match hands.run() {
+        Ran::More => {}
+        Ran::Call => break,
+        ran => panic!("a turn whose entries were lent comes to its call: {ran:?}"),
+      }
+    }
+    (hands, stubs)
+  }
+
+  /// The marks the node below was told, in order.
+  fn marks(&self) -> Vec<(Mark, Filing)> {
+    self.below.marks()
+  }
+}
+
+/// Runs `hands` until its turn is done, or its member exits. Answers each run, by name, and the
+/// fact it sealed, where it sealed one.
+fn finish(hands: &mut Hands<Item, Ticket, Edge<u64>, u64>) -> (Vec<&'static str>, Option<Fact>) {
+  let mut ran = Vec::new();
+  let mut fact = None;
+  loop {
+    match hands.run() {
+      Ran::More => ran.push("More"),
+      Ran::DropState => ran.push("DropState"),
+      Ran::Report(unsealed) => {
+        ran.push("Report");
+        fact = Some(unsealed.seal());
+      }
+      Ran::Exit => {
+        ran.push("Exit");
+        return (ran, fact);
+      }
+      Ran::Done => {
+        ran.push("Done");
+        return (ran, fact);
+      }
+      Ran::Call => panic!("no second call comes in one turn"),
+    }
+  }
+}
+
+/// A payload of a panic that says nothing.
+fn silent() -> Ended<&'static str> {
+  Ended::Panicked(Box::new(()))
+}
+
+#[test]
+fn p12_an_item_that_emitted_is_displaced_at_a_loss() {
+  let bench = Bench::new(None);
+  let (mut hands, stubs) = bench.turn(&[Item::new(1), Item::new(2)]);
+  let emitted = hands.with_doors(|_, doors| {
+    doors.poll_emit(
+      &mut Context::from_waker(Waker::noop()),
+      &mut Emit::new(0, 10_u64),
+    )
+  });
+  assert!(matches!(emitted, Poll::Ready(Ok(()))));
+  hands.conclude(silent());
+  let (ran, fact) = finish(&mut hands);
+
+  let lost = loss(LossKind::Panicked, 2, "");
+  assert_eq!(stubs[0].outcome(), displaced(&lost));
+  assert!(bench.marks().contains(&(Mark::Settled, filing(1, 0))));
+  let resent = bench.suspects.take();
+  assert_eq!(resent.len(), 1);
+  assert_eq!(stubs[1].outcome(), None);
+  assert!(bench.marks().contains(&(Mark::Requeued, filing(2, 1))));
+  assert_eq!(ran, ["More", "More", "DropState", "Report", "Exit"]);
+  assert!(matches!(
+    fact,
+    Some(Fact::Lost {
+      kind: LossKind::Panicked,
+      turn: TurnKind::Fresh,
+      left: 2,
+      blamed: false,
+      ..
+    })
+  ));
+
+  // The suspect is the second item's: its guard is the one that was first received there.
+  let (item, guard, origin) = resent
+    .into_iter()
+    .next()
+    .expect("one suspect was sent")
+    .open();
+  assert_eq!(
+    (item.id, origin, guard.first()),
+    (2, 2, Some((batch_lane(), 1)))
+  );
+  let _ = guard.into_claim(&mut Vec::new());
+}
+
+#[test]
+fn the_claims_are_lent_before_any_code_of_a_callers_runs() {
+  let bench = Bench::new(None);
+  let stubs = bench.send(&[Item::new(1), Item::new(2), Item::new(3)]);
+  let mut batch = bench.take();
+  let mut hands = bench.hands();
+  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  assert_eq!(bench.claims.in_hand(), 3);
+
+  // A reclaim's close finds every claim lent, and settles each.
+  let lost = loss(LossKind::Stalled, 3, "");
+  let outcome: Unanswered<Infallible> = Unanswered::Displaced(Displacement::Lost(lost.clone()));
+  let closed = bench.claims.close(outcome.clone());
+  assert_eq!(closed.len(), 3);
+  for claim in closed {
+    claim.settle(Outcome::Unanswered(outcome.cast()), &mut Vec::new());
+  }
+  for stub in &stubs {
+    assert_eq!(stub.outcome(), displaced(&lost));
+    assert_eq!(stub.readings(), 0);
+    assert_eq!(stub.origins(), 1);
+  }
+}
+
+#[test]
+fn a_lost_batch_is_asked_again_alone_each_under_its_first_place() {
+  let bench = Bench::new(None);
+  let (mut hands, stubs) = bench.turn(&[Item::new(1), Item::new(2), Item::new(3)]);
+  hands.conclude(silent());
+  let (_, fact) = finish(&mut hands);
+
+  let begun = (0..3).map(|at| (Mark::Begun, filing(at + 1, at)));
+  let requeued = (0..3).map(|at| (Mark::Requeued, filing(at + 1, at)));
+  assert_eq!(bench.marks(), begun.chain(requeued).collect::<Vec<_>>());
+  // Each `requeued` stands before its own item's envelope.
+  let asked_again: Vec<Entry> = bench
+    .log
+    .entries()
+    .into_iter()
+    .filter(|entry| matches!(entry, Entry::Mark(Mark::Requeued, _) | Entry::Envelope))
+    .collect();
+  let expected: Vec<Entry> = (0..3)
+    .flat_map(|at| {
+      [
+        Entry::Mark(Mark::Requeued, filing(at + 1, at)),
+        Entry::Envelope,
+      ]
+    })
+    .collect();
+  assert_eq!(asked_again, expected);
+
+  let resent = bench.suspects.take();
+  assert_eq!(resent.len(), 3);
+  let lost = resent[0]
+    .batch()
+    .map(Arc::clone)
+    .expect("a suspect carries its lost batch");
+  assert_eq!(lost.member(), member());
+  for ((ordinal, id), envelope) in (0..).zip(1..).zip(resent) {
+    let batch = envelope.batch().expect("a suspect carries its lost batch");
+    assert!(Arc::ptr_eq(batch, &lost));
+    let (item, guard, origin) = envelope.open();
+    assert_eq!(
+      (item.id, origin, guard.first()),
+      (id, id, Some((batch_lane(), ordinal)))
+    );
+    let _ = guard.into_claim(&mut Vec::new());
+  }
+  assert!(stubs.iter().all(|stub| stub.outcome().is_none()));
+  assert!(matches!(
+    fact,
+    Some(Fact::Lost {
+      left: 3,
+      blamed: false,
+      ..
+    })
+  ));
+}
+
+#[test]
+fn an_isolate_into_a_closed_channel_reads_displaced() {
+  for full in [false, true] {
+    let bench = Bench::new(Some(full));
+    let (mut hands, stubs) = bench.turn(&[Item::new(1), Item::new(2)]);
+    hands.conclude(silent());
+    let (ran, _) = finish(&mut hands);
+    assert_eq!(ran, ["More", "More", "DropState", "Report", "Exit"]);
+
+    let lost = loss(LossKind::Panicked, 2, "");
+    for stub in &stubs {
+      assert_eq!(stub.outcome(), displaced(&lost));
+    }
+    assert_eq!(
+      bench.marks(),
+      [
+        (Mark::Begun, filing(1, 0)),
+        (Mark::Begun, filing(2, 1)),
+        (Mark::Requeued, filing(1, 0)),
+        (Mark::Settled, filing(1, 0)),
+        (Mark::Requeued, filing(2, 1)),
+        (Mark::Settled, filing(2, 1)),
+      ]
+    );
+    let defects = hands.defects();
+    if full {
+      let defect = Defect::new(SUSPECTS_FULL);
+      assert_eq!(defects, [defect.clone(), defect]);
+    } else {
+      assert!(defects.is_empty());
+    }
+    assert!(hands.caught().is_empty());
+  }
+}
+
+#[test]
+fn a_members_own_loss_is_the_one_its_supervisor_tells() {
+  let bench = Bench::new(None);
+  let (mut hands, stubs) = bench.turn(&[Item::new(1), Item::new(2), Item::new(3)]);
+  let called = hands.with_doors(|_, doors| {
+    let answered = Doors::<u64, u64>::answer(doors, 0, 1);
+    let emitted = doors.poll_emit(
+      &mut Context::from_waker(Waker::noop()),
+      &mut Emit::new(1, 20_u64),
+    );
+    (answered.is_ok(), matches!(emitted, Poll::Ready(Ok(()))))
+  });
+  assert_eq!(called, (true, true));
+  hands.conclude(Ended::Panicked(Box::new("boom")));
+  let (_, fact) = finish(&mut hands);
+
+  let Some(Err(Unanswered::Displaced(Displacement::Lost(lost)))) = stubs[1].outcome() else {
+    panic!("the item that emitted is displaced by its member's loss");
+  };
+  assert_eq!(lost, loss(LossKind::Panicked, 2, "boom"));
+
+  // The sealed fact, fed to a supervisor of that team, whose member serves.
+  let team = TeamOptions::new(
+    LABEL,
+    Width::Fixed(NonZeroUsize::MIN),
+    Limit::After(Duration::from_secs(60)),
+    Limit::Unlimited,
+  );
+  let (mut watch, _) = Supervisor::launch(
+    &team,
+    NonZeroUsize::MIN,
+    MemberKind::Thread,
+    Moment::from_nanos(0),
+  );
+  watch.handle(
+    Moment::from_nanos(1_000_000_000),
+    supervisor::Input::Fact(Fact::Built(member())),
+  );
+  assert_eq!(watch.phase(), Phase::Running);
+  let fact = fact.expect("a lost turn reports its loss");
+  let mut told = Vec::new();
+  for action in watch.handle(
+    Moment::from_nanos(2_000_000_000),
+    supervisor::Input::Fact(fact),
+  ) {
+    if let supervisor::Action::Tell(Event::Lost(report)) = action {
+      told.push(report.loss().clone());
+    }
+  }
+  assert_eq!(told, [lost]);
+}
+
+#[test]
+fn a_wake_token_is_let_go_at_the_lend() {
+  let bench = Bench::new(None);
+  assert!(bench.tx.try_send(Band::Wake, Banded::Wake).is_ok());
+  let mut batch = bench.take();
+  assert_eq!(batch.len(), 1);
+  let mut hands = bench.hands();
+  assert_eq!(hands.lend(&mut batch), Lent::Nothing);
+  assert!(batch.is_empty());
+  assert_eq!(bench.claims.in_hand(), 0);
+  assert!(bench.marks().is_empty());
+  assert!(hands.caught().is_empty());
+}
+
+#[test]
+fn a_withdrawn_entry_is_refused_before_the_lend() {
+  // An entry beside it is lent.
+  let bench = Bench::new(None);
+  let stubs = bench.send(&[Item::new(1), Item::new(2)]);
+  stubs[0].let_go();
+  let mut batch = bench.take();
+  let mut hands = bench.hands();
+  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  hands.begin();
+  assert!(matches!(hands.run(), Ran::More));
+  assert!(matches!(hands.run(), Ran::Call));
+  assert_eq!(stubs[0].outcome(), Some(Err(Unanswered::Withdrawn)));
+  assert_eq!(
+    bench.log.entries()[1..],
+    [
+      Entry::Mark(Mark::Settled, filing(1, 0)),
+      Entry::Flush,
+      Entry::Mark(Mark::Begun, filing(2, 1)),
+    ]
+  );
+  let flushes = bench.below.flushes();
+  assert_eq!(flushes.len(), 1);
+  assert!(flushes[0].will_wake(&bench.flusher));
+
+  // None is: no lend comes, and the flush is polled before the turn's end.
+  let bench = Bench::new(None);
+  let stubs = bench.send(&[Item::new(1)]);
+  stubs[0].let_go();
+  let mut batch = bench.take();
+  let mut hands = bench.hands();
+  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  hands.begin();
+  assert!(matches!(hands.run(), Ran::More));
+  assert!(matches!(hands.run(), Ran::Done));
+  assert_eq!(stubs[0].outcome(), Some(Err(Unanswered::Withdrawn)));
+  assert_eq!(bench.marks(), [(Mark::Settled, filing(1, 0))]);
+  assert_eq!(bench.below.flushes().len(), 1);
+}
+
+#[test]
+fn a_quarantined_entry_is_refused_with_the_loss_that_blamed_it() {
+  let bench = Bench::new(None);
+  let blamed = Loss::new(
+    Utf8Bytes::from(LABEL),
+    Member::new(MemberIndex::new(1), Generation::new(0)),
+    LossKind::Panicked,
+    1,
+    Utf8Bytes::from("earlier"),
+  );
+  bench
+    .quarantine
+    .add(Fingerprint::new([5; 32]), blamed.clone());
+  let stubs = bench.send(&[Item::new(1).with_fingerprint(5)]);
+  let mut batch = bench.take();
+  let mut hands = bench.hands();
+  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  hands.begin();
+  assert!(matches!(hands.run(), Ran::More));
+  assert!(matches!(hands.run(), Ran::Done));
+  assert_eq!(
+    stubs[0].outcome(),
+    Some(Err(Unanswered::Quarantined(blamed)))
+  );
+}
+
+#[test]
+fn a_suspect_blamed_alone_explains_its_batch_once() {
+  let bench = Bench::new(None);
+  let lost = Arc::new(LostBatch::new(Member::new(
+    MemberIndex::new(1),
+    Generation::new(0),
+  )));
+  let mut stubs = Vec::new();
+  for (ordinal, id) in (0..).zip([1, 2]) {
+    let (ticket, stub) = Ticket::new(id, &bench.log);
+    let (mut guard, origin) = Guarded::with_copy(ticket);
+    guard.receive(Priority::Batch, ordinal);
+    let suspect = Envelope::suspect(Item::new(id), guard, origin, Arc::clone(&lost));
+    assert!(pooled::resend(&bench.tx, suspect).is_ok());
+    stubs.push(stub);
+  }
+
+  let mut explains = Vec::new();
+  for _ in 0..2 {
+    let mut batch = bench.take();
+    let mut hands = bench.hands();
+    assert_eq!(hands.lend(&mut batch), Lent::Turn);
+    hands.begin();
+    assert!(matches!(hands.run(), Ran::Call));
+    hands.conclude(silent());
+    let (ran, fact) = finish(&mut hands);
+    assert_eq!(ran, ["More", "More", "DropState", "More", "Report", "Exit"]);
+    match fact {
+      Some(Fact::Lost {
+        turn: TurnKind::Suspect,
+        blamed: true,
+        explains: explained,
+        ..
+      }) => explains.push(explained),
+      fact => panic!("a suspect blamed alone reports its loss: {fact:?}"),
+    }
+  }
+  assert_eq!(explains, [Some(lost.member()), None]);
+  let blamed = loss(LossKind::Panicked, 1, "");
+  for stub in &stubs {
+    assert_eq!(
+      stub.outcome(),
+      Some(Err(Unanswered::Blamed(blamed.clone())))
+    );
+  }
+}
+
+#[test]
+fn a_blamed_item_is_quarantined_by_its_fingerprint() {
+  let bench = Bench::new(None);
+  let (mut hands, stubs) = bench.turn(&[Item::new(1).with_fingerprint(9)]);
+  hands.conclude(silent());
+  let (ran, _) = finish(&mut hands);
+  assert_eq!(ran, ["More", "More", "DropState", "Report", "Exit"]);
+  let blamed = loss(LossKind::Panicked, 1, "");
+  assert_eq!(
+    stubs[0].outcome(),
+    Some(Err(Unanswered::Blamed(blamed.clone())))
+  );
+  assert_eq!(
+    bench.quarantine.blamed(&Fingerprint::new([9; 32])),
+    Some(blamed)
+  );
+}
+
+#[test]
+fn a_fingerprint_that_panics_reads_as_none() {
+  let bench = Bench::new(None);
+  bench
+    .quarantine
+    .add(Fingerprint::new([3; 32]), loss(LossKind::Panicked, 1, ""));
+  let (mut hands, stubs) = bench.turn(&[Item::new(1).whose_fingerprint_panics()]);
+  // The reading before the lend panicked: the item was lent, as one with no fingerprint.
+  assert_eq!(calls(&hands.caught()), [CallbackKind::Fingerprint]);
+  hands.conclude(silent());
+  let _ = finish(&mut hands);
+  // So did the reading of its blame: nothing more was quarantined.
+  assert_eq!(calls(&hands.caught()), [CallbackKind::Fingerprint]);
+  assert_eq!(bench.quarantine.len(), 1);
+  assert!(matches!(
+    stubs[0].outcome(),
+    Some(Err(Unanswered::Blamed(_)))
+  ));
+}
+
+#[test]
+fn a_lend_into_closed_claims_settles_by_the_closing_outcome() {
+  let bench = Bench::new(None);
+  let stubs = bench.send(&[Item::new(1), Item::new(2)]);
+  let mut batch = bench.take();
+  assert!(
+    bench
+      .claims
+      .close(Unanswered::Stopped(Stopping::Aborting))
+      .is_empty()
+  );
+  let mut hands = bench.hands();
+  assert_eq!(hands.lend(&mut batch), Lent::Closed);
+  for stub in &stubs {
+    assert_eq!(
+      stub.outcome(),
+      Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+    );
+  }
+  assert!(bench.marks().is_empty());
+  assert!(hands.caught().is_empty());
 }

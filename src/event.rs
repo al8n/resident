@@ -614,6 +614,9 @@ pub enum CallbackKind {
   /// One of a downstream's three marks: [`begun`](crate::Downstream::begun),
   /// [`requeued`](crate::Downstream::requeued) or [`settled`](crate::Downstream::settled).
   Mark,
+  /// A body's fingerprint of an item: [`Work::fingerprint`](crate::Work::fingerprint), or
+  /// [`AsyncWork::fingerprint`](crate::AsyncWork::fingerprint).
+  Fingerprint,
 }
 
 /// A defect of the crate's own, met where the design says that it cannot come.

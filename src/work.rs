@@ -45,6 +45,9 @@ pub trait Work {
   /// [`Quarantined`](crate::Unanswered::Quarantined), for as long as that fingerprint stays in the
   /// quarantine. The team remembers `quarantine` fingerprints, the oldest out first, and one that
   /// has left can be blamed once more.
+  ///
+  /// A panic here is caught, and told to the observer: the item reads as one with no fingerprint,
+  /// and is neither refused nor quarantined.
   fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
     let _ = item;
     None
@@ -92,6 +95,9 @@ pub trait AsyncWork {
   /// [`Quarantined`](crate::Unanswered::Quarantined), for as long as that fingerprint stays in the
   /// quarantine. The team remembers `quarantine` fingerprints, the oldest out first, and one that
   /// has left can be blamed once more.
+  ///
+  /// A panic here is caught, and told to the observer: the item reads as one with no fingerprint,
+  /// and is neither refused nor quarantined.
   fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
     let _ = item;
     None
