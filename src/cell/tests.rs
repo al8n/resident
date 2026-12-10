@@ -1,5 +1,5 @@
 use core::{cell::Cell, task::Waker};
-use std::{sync::Arc, task::Wake};
+use std::{panic::resume_unwind, sync::Arc, task::Wake};
 
 use fairlane::{DefaultPolicy, LaneOptions, Sender};
 
@@ -42,7 +42,11 @@ fn closed() -> Slot<u32> {
 fn put_back_unasked(slot: &Slot<u32>, thing: u32) {
   match catch_unwind(AssertUnwindSafe(|| slot.put(thing))) {
     Ok(answer) => assert_eq!(answer, Err(thing)),
-    Err(_) => assert!(cfg!(debug_assertions)),
+    Err(payload) => {
+      if !cfg!(debug_assertions) {
+        resume_unwind(payload);
+      }
+    }
   }
 }
 

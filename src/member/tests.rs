@@ -160,7 +160,7 @@ fn an_answer_tells_settled_and_polls_the_flush_once() {
   let mut turn = by_hand(&[7], &log);
   let stub = Arc::clone(&turn.stubs[0]);
   let cell = filled(&below);
-  let (_, flusher) = Counter::waker();
+  let (raised, flusher) = Counter::waker();
   let mut doors = doors_of(&mut turn, &cell, &flusher);
   let doors: &mut dyn Doors<u64, u64> = &mut doors;
 
@@ -170,7 +170,11 @@ fn an_answer_tells_settled_and_polls_the_flush_once() {
   assert_eq!(below.marks().last(), Some(&settled));
   let flushes = below.flushes();
   assert_eq!(flushes.len(), 1);
+  #[cfg(not(miri))]
   assert!(flushes[0].will_wake(&flusher));
+  let before = raised.wakes();
+  flushes[0].wake_by_ref();
+  assert_eq!(raised.wakes(), before + 1);
 
   // An answer that is handed back tells nothing, and polls nothing.
   let again = doors.answer(0, 8).map_err(AlreadySettled::into_inner);
@@ -324,7 +328,13 @@ fn a_flush_that_waits_keeps_its_emit_pending() {
     log.entries(),
     [Entry::Sent(filing(7, 0)), Entry::Flush, Entry::Flush]
   );
-  assert!(below.flushes().iter().all(|flush| flush.will_wake(&waker)));
+  for flush in below.flushes() {
+    #[cfg(not(miri))]
+    assert!(flush.will_wake(&waker));
+    let before = wakes.wakes();
+    flush.wake_by_ref();
+    assert_eq!(wakes.wakes(), before + 1);
+  }
 }
 
 /// Member 0's first state: whose hands the laws below hold.
@@ -364,6 +374,7 @@ struct Bench {
   quarantine: Arc<Quarantine>,
   suspects: Resent<Item>,
   flusher: Waker,
+  raised: Arc<Counter>,
 }
 
 impl Bench {
@@ -380,7 +391,7 @@ impl Bench {
       None => Resent::keeping(&log),
       Some(full) => Resent::refusing(full, &log),
     };
-    let (_, flusher) = Counter::waker();
+    let (raised, flusher) = Counter::waker();
     Self {
       log,
       below,
@@ -392,6 +403,7 @@ impl Bench {
       quarantine: Arc::new(Quarantine::new(8)),
       suspects,
       flusher,
+      raised,
     }
   }
 
@@ -417,7 +429,7 @@ impl Bench {
     assert!(
       self
         .rx
-        .try_recv_many(&mut batch, &self.resolved.quota())
+        .try_recv_many(&mut batch, self.resolved.quota())
         .is_ok()
     );
     batch
@@ -740,7 +752,11 @@ fn a_withdrawn_entry_is_refused_before_the_lend() {
   );
   let flushes = bench.below.flushes();
   assert_eq!(flushes.len(), 1);
+  #[cfg(not(miri))]
   assert!(flushes[0].will_wake(&bench.flusher));
+  let before = bench.raised.wakes();
+  flushes[0].wake_by_ref();
+  assert_eq!(bench.raised.wakes(), before + 1);
 
   // None is: no lend comes, and the flush is polled before the turn's end.
   let bench = Bench::new(None);
