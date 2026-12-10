@@ -52,6 +52,7 @@ mod member;
 mod options;
 mod outcome;
 mod permit;
+mod quarantine;
 mod requests;
 mod streams;
 mod supervisor;
