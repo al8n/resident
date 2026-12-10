@@ -1,0 +1,265 @@
+//! What a law hands the `Sim`: its team, and the scripts of its parties, each keyed by coordinate,
+//! so that one plan is one run.
+
+use core::{num::NonZeroUsize, time::Duration};
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::{
+  Fingerprint, Limit, Machine, Member, MemberIndex, Priority, TeamOptions, Width,
+  fixtures::{Item, LABEL},
+  pooled::{self, Resolved},
+  supervisor::MemberKind,
+};
+
+/// A gate that a script waits on, until its law opens it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct Gate(pub(super) u32);
+
+/// One act of a body's script, for one item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Act {
+  /// One output, polled to its end.
+  Emit,
+  /// One poll of a door that stays open: a task's.
+  PollEmit,
+  /// A future of the body's own, which resolves once its gate is opened: a task's.
+  Await(Gate),
+  /// It reads whether the item's caller let go.
+  Withdrawn,
+  /// It leaves the item unanswered.
+  Forget,
+  /// The call panics, with [`PANIC`].
+  Panic,
+  /// The call returns `Fatal`, with [`LOSE`].
+  Lose,
+  /// The call returns `Recoverable`, with [`FAIL`].
+  Fail,
+  /// It does not go on until its gate is opened.
+  Stall(Gate),
+}
+
+/// What a build does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum BuildAct {
+  /// It builds a state.
+  #[default]
+  Builds,
+  /// It answers `Later`.
+  Later,
+  /// It answers `Never`.
+  Never,
+  /// It panics inside its catch.
+  Panic,
+  /// It dies outside its catch.
+  Die,
+  /// It does not go on until its gate is opened, and then builds.
+  Stall(Gate),
+  /// The system gives it no thread.
+  NoThread,
+}
+
+/// What a hook does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum HookAct {
+  /// It returns.
+  #[default]
+  Returns,
+  /// It does not return until its gate is opened.
+  Stall(Gate),
+}
+
+/// What a state's drop does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum DropAct {
+  /// It returns.
+  #[default]
+  Returns,
+  /// It panics.
+  Panic,
+  /// It does not return until its gate is opened.
+  Stall(Gate),
+}
+
+/// What a scripted panic says.
+pub(super) const PANIC: &str = "the script panicked";
+
+/// The fault a scripted `Fatal` carries.
+pub(super) const LOSE: &str = "the script lost its state";
+
+/// The fault a scripted `Recoverable` carries.
+pub(super) const FAIL: &str = "the script failed";
+
+/// What a build that answers `Later` or `Never` says, and what one that panics says.
+pub(super) const UNBUILT: &str = "the script gave no state";
+
+/// A law's team and its scripts.
+pub(super) struct Plan {
+  /// Threads, or tasks.
+  pub(super) kind: MemberKind,
+  pub(super) width: usize,
+  /// Each lane's batch cap; the crate's default where `None`.
+  pub(super) batch: Option<usize>,
+  /// Each lane's capacity.
+  pub(super) capacity: usize,
+  /// The node below's room.
+  pub(super) room: usize,
+  pub(super) stall_timeout: Duration,
+  pub(super) sample_period: Duration,
+  pub(super) restart_limit: u32,
+  pub(super) backoff: Duration,
+  pub(super) max_backoff: Duration,
+  acts: BTreeMap<u64, Vec<Act>>,
+  fingerprints: BTreeMap<u64, u8>,
+  withdrawn: BTreeSet<u64>,
+  builds: BTreeMap<(u32, u64), BuildAct>,
+  hooks: BTreeMap<u32, HookAct>,
+  drops: BTreeMap<(u32, u64), DropAct>,
+}
+
+impl Plan {
+  /// The standing plan, for a team of `width` members of `kind`: no stall notice; a sample period
+  /// of 1 s; a stall timeout of 60 s; no build timeout; a restart limit of 5; a backoff of 1 s,
+  /// and a longest backoff of 60 s; each lane's capacity 8; the node below's room 8; no item with
+  /// a fingerprint, and no act.
+  pub(super) fn standing(kind: MemberKind, width: usize) -> Self {
+    Self {
+      kind,
+      width,
+      batch: None,
+      capacity: 8,
+      room: 8,
+      stall_timeout: Duration::from_secs(60),
+      sample_period: Duration::from_secs(1),
+      restart_limit: 5,
+      backoff: Duration::from_secs(1),
+      max_backoff: Duration::from_secs(60),
+      acts: BTreeMap::new(),
+      fingerprints: BTreeMap::new(),
+      withdrawn: BTreeSet::new(),
+      builds: BTreeMap::new(),
+      hooks: BTreeMap::new(),
+      drops: BTreeMap::new(),
+    }
+  }
+
+  /// Each lane's batch cap is `batch`.
+  pub(super) fn batch(mut self, batch: usize) -> Self {
+    self.batch = Some(batch);
+    self
+  }
+
+  /// Each lane holds `capacity` items.
+  pub(super) fn capacity(mut self, capacity: usize) -> Self {
+    self.capacity = capacity;
+    self
+  }
+
+  /// The node below has `room` units of room.
+  pub(super) fn room(mut self, room: usize) -> Self {
+    self.room = room;
+    self
+  }
+
+  /// The item `id`'s acts, in order.
+  pub(super) fn acts(mut self, id: u64, acts: &[Act]) -> Self {
+    self.acts.insert(id, acts.to_vec());
+    self
+  }
+
+  /// The item `id`'s fingerprint is `byte`, thirty-two times.
+  pub(super) fn fingerprint(mut self, id: u64, byte: u8) -> Self {
+    self.fingerprints.insert(id, byte);
+    self
+  }
+
+  /// The item `id`'s caller lets go before it is sent.
+  pub(super) fn let_go_before_send(mut self, id: u64) -> Self {
+    self.withdrawn.insert(id);
+    self
+  }
+
+  /// The build of member `index`'s generation `generation` does `act`.
+  pub(super) fn build(mut self, index: u32, generation: u64, act: BuildAct) -> Self {
+    self.builds.insert((index, generation), act);
+    self
+  }
+
+  /// Member `index`'s hook does `act`.
+  pub(super) fn set_hook(&mut self, index: u32, act: HookAct) {
+    self.hooks.insert(index, act);
+  }
+
+  /// The drop of the state of member `index`'s generation `generation` does `act`.
+  pub(super) fn set_drop(&mut self, index: u32, generation: u64, act: DropAct) {
+    self.drops.insert((index, generation), act);
+  }
+
+  /// The item `id`'s acts.
+  pub(super) fn acts_of(&self, id: u64) -> &[Act] {
+    self.acts.get(&id).map(Vec::as_slice).unwrap_or_default()
+  }
+
+  /// The item `id`, as its producer sends it.
+  pub(super) fn item(&self, id: u64) -> Item {
+    match self.fingerprints.get(&id) {
+      Some(&byte) => Item::new(id).with_fingerprint(byte),
+      None => Item::new(id),
+    }
+  }
+
+  /// The item `id`'s fingerprint, where it has one.
+  pub(super) fn fingerprint_of(&self, id: u64) -> Option<Fingerprint> {
+    self
+      .fingerprints
+      .get(&id)
+      .map(|&byte| Fingerprint::new([byte; 32]))
+  }
+
+  /// Whether the item `id`'s caller lets go before it is sent.
+  pub(super) fn withdrawn(&self, id: u64) -> bool {
+    self.withdrawn.contains(&id)
+  }
+
+  /// What `member`'s build does.
+  pub(super) fn build_of(&self, member: Member) -> BuildAct {
+    let key = (member.index().get(), member.generation().get());
+    self.builds.get(&key).copied().unwrap_or_default()
+  }
+
+  /// What member `index`'s hook does.
+  pub(super) fn hook_of(&self, index: MemberIndex) -> HookAct {
+    self.hooks.get(&index.get()).copied().unwrap_or_default()
+  }
+
+  /// What the drop of `member`'s state does.
+  pub(super) fn drop_of(&self, member: Member) -> DropAct {
+    let key = (member.index().get(), member.generation().get());
+    self.drops.get(&key).copied().unwrap_or_default()
+  }
+
+  /// The team, resolved by the crate's own `resolve`.
+  pub(super) fn resolved(&self) -> Resolved<Priority> {
+    let at_least_one = |n: usize| NonZeroUsize::new(n).expect("a count of at least one");
+    let team = TeamOptions::new(
+      LABEL,
+      Width::Fixed(at_least_one(self.width)),
+      Limit::After(self.stall_timeout),
+      Limit::Unlimited,
+    )
+    .with_stall_notice(None)
+    .with_sample_period(self.sample_period)
+    .with_restart_limit(self.restart_limit)
+    .with_backoff(self.backoff)
+    .with_max_backoff(self.max_backoff);
+    let lane = fairlane::LaneOptions::new(at_least_one(self.capacity));
+    let mut options = pooled::Options::new(team, fairlane::Options::from_fn(|_| lane));
+    if let Some(batch) = self.batch {
+      options = options
+        .with_batch(Priority::Interactive, at_least_one(batch))
+        .with_batch(Priority::Batch, at_least_one(batch));
+    }
+    options
+      .resolve(&Machine::with_cores(NonZeroUsize::MIN))
+      .expect("the plan's team resolves")
+  }
+}

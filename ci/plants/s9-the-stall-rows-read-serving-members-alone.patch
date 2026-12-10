@@ -1,0 +1,16 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index a67b8b4..90fefee 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -797,8 +797,9 @@ impl Supervisor {
+         continue;
+       }
+       match self.members[at].state() {
+-        MemberState::Serving | MemberState::Leaving => self.watch(now, at, &sample, actions),
+-        MemberState::Building
++        MemberState::Serving => self.watch(now, at, &sample, actions),
++        MemberState::Leaving
++        | MemberState::Building
+         | MemberState::Backoff
+         | MemberState::Cancelling
+         | MemberState::OutOfService
