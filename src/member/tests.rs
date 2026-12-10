@@ -316,6 +316,9 @@ fn displaced(loss: &Loss) -> Option<Result<u64, Unanswered<&'static str>>> {
   Some(Err(Unanswered::Displaced(Displacement::Lost(loss.clone()))))
 }
 
+/// The hands the laws below hold: of a team of the tests', whose node below takes numbers.
+type BenchHands = Hands<Item, Ticket, Edge<u64>, u64>;
+
 /// What the laws of the hands stand on: their log, the node below, the team's channel, and what the
 /// hands share with their member and their team.
 struct Bench {
@@ -389,7 +392,7 @@ impl Bench {
   }
 
   /// The hands of member 0's first state, over this bench's shares.
-  fn hands(&self) -> Hands<Item, Ticket, Edge<u64>, u64> {
+  fn hands(&self) -> BenchHands {
     let shares = Shares {
       claims: Arc::clone(&self.claims),
       downstream: Arc::clone(&self.cell),
@@ -403,7 +406,7 @@ impl Bench {
 
   /// A turn by hand: `items` are sent and taken, lent, and begun, and the hands run to the call.
   /// Answers the hands, and each ticket's stub.
-  fn turn(&self, items: &[Item]) -> (Hands<Item, Ticket, Edge<u64>, u64>, Vec<Arc<Stub>>) {
+  fn turn(&self, items: &[Item]) -> (BenchHands, Vec<Arc<Stub>>) {
     let stubs = self.send(items);
     let mut batch = self.take();
     let mut hands = self.hands();
@@ -427,7 +430,7 @@ impl Bench {
 
 /// Runs `hands` until its turn is done, or its member exits. Answers each run, by name, and the
 /// fact it sealed, where it sealed one.
-fn finish(hands: &mut Hands<Item, Ticket, Edge<u64>, u64>) -> (Vec<&'static str>, Option<Fact>) {
+fn finish(hands: &mut BenchHands) -> (Vec<&'static str>, Option<Fact>) {
   let mut ran = Vec::new();
   let mut fact = None;
   loop {
@@ -557,7 +560,7 @@ fn a_lost_batch_is_asked_again_alone_each_under_its_first_place() {
   assert_eq!(resent.len(), 3);
   let lost = resent[0]
     .batch()
-    .map(Arc::clone)
+    .cloned()
     .expect("a suspect carries its lost batch");
   assert_eq!(lost.member(), member());
   for ((ordinal, id), envelope) in (0..).zip(1..).zip(resent) {
