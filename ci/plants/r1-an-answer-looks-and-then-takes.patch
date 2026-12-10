@@ -1,20 +1,21 @@
 diff --git a/src/member.rs b/src/member.rs
-index 406ffb0..60ab7dc 100644
+index 6cc0c29..ff06bd4 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -159,10 +159,12 @@ impl<O, G: Claim> Doors<O, G::Answer> for MemberDoors<'_, G> {
-   /// ONE take: looking first and taking afterwards would leave room for the supervisor to settle
-   /// the claim in between, and both would then say that they settled it.
+@@ -337,11 +337,13 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+   /// then its `settled` mark is told; then one poll of the flush follows, so that what the mark made
+   /// ready below does not wait for the turn's end.
    fn answer(&mut self, at: usize, answer: G::Answer) -> Result<(), AlreadySettled<G::Answer>> {
 -    let Some(claim) = self.claims.take(at) else {
 +    if !self.claims.holds(at) {
        return Err(AlreadySettled::new(answer));
 -    };
--    if let Err(panic) = claim.settle(Outcome::Answered(answer)) {
 +    }
-+    if let Some(claim) = self.claims.take(at)
-+      && let Err(panic) = claim.settle(Outcome::Answered(answer))
-+    {
-       self.caught.get_mut().push(Caught {
-         call: CallbackKind::Settle,
-         payload: panic,
+     let caught = self.caught.get_mut();
+-    claim.settle(Outcome::Answered(answer), caught);
++    if let Some(claim) = self.claims.take(at) {
++      claim.settle(Outcome::Answered(answer), caught);
++    }
+     let filed = self.filed;
+     mark::<G::Origin, O, D>(
+       self.downstream,

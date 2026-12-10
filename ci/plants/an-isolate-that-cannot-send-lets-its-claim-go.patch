@@ -1,0 +1,25 @@
+diff --git a/src/member.rs b/src/member.rs
+index 6cc0c29..21c6f6b 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1052,19 +1052,7 @@ where
+         return;
+       }
+     };
+-    let (item, claim, origin) = envelope.open();
+-    if let Some(loss) = self.loss.clone() {
+-      let displaced = Unanswered::Displaced(Displacement::Lost(loss));
+-      claim.settle(Outcome::Unanswered(displaced), &mut self.caught);
+-      mark::<G::Origin, O, D>(
+-        &self.shares.downstream,
+-        Mark::Settled,
+-        || Parent::filed(&origin, first),
+-        &mut self.caught,
+-      );
+-    }
+-    let_go(item, CallbackKind::Drop, &mut self.caught);
+-    let_go(origin, CallbackKind::Drop, &mut self.caught);
++    drop(envelope);
+     if full {
+       self.defects.push(Defect::new(SUSPECTS_FULL));
+     }

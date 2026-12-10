@@ -1,13 +1,13 @@
 diff --git a/src/member.rs b/src/member.rs
-index 406ffb0..c94bfc0 100644
+index 6cc0c29..70a44ce 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -148,7 +148,7 @@ impl<O, G: Claim> Doors<O, G::Answer> for MemberDoors<'_, G> {
-       Ok(withdrawn) => withdrawn == Some(true) && self.claims.holds(at),
-       Err(panic) => {
-         caught.push(Caught {
--          call: CallbackKind::IsWithdrawn,
-+          call: CallbackKind::Settle,
-           payload: panic,
-         });
-         false
+@@ -585,7 +585,7 @@ fn withdrawn<G: Claim>(claims: &Claims<G>, at: usize, caught: &mut Vec<Caught>)
+     Ok(withdrawn) => withdrawn == Some(true) && claims.holds(at),
+     Err(payload) => {
+       caught.push(Caught {
+-        call: CallbackKind::IsWithdrawn,
++        call: CallbackKind::Settle,
+         payload,
+       });
+       false
