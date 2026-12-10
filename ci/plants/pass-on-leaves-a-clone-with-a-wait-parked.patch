@@ -1,0 +1,17 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 821796c..4d76682 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -197,11 +197,7 @@ impl<D> DownstreamCell<D> {
+   /// Its caller makes `fresh` only where [`is_parked`](Self::is_parked) read `true`: so a pass that
+   /// finds nothing clones nothing, and no code of the downstream's runs under the cell's lock.
+   pub(crate) fn pass_on(&self, fresh: D) -> Result<D, D> {
+-    self
+-      .slot
+-      .swap_where((fresh, false), |&(_, parked)| parked)
+-      .map(|(old, _)| old)
+-      .map_err(|(fresh, _)| fresh)
++    Err(fresh)
+   }
+ 
+   /// Takes the clone that rests, and closes the cell.

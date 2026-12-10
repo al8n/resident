@@ -64,3 +64,5 @@ mod work;
 mod fixtures;
 #[cfg(all(test, loom))]
 mod models;
+#[cfg(all(test, not(loom)))]
+mod sim;
