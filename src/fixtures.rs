@@ -1,0 +1,745 @@
+#![allow(
+  dead_code,
+  reason = "the tests' own parties: a door that only a later law calls is still theirs"
+)]
+//! The tests' own parties: an item and its claim, the node below with its edges, a suspects lane,
+//! and a waker that counts. They write what they do into one log of their law's. They use std's
+//! locks alone, so that they compile under `--cfg loom` as they are.
+
+use core::{
+  mem,
+  num::NonZeroUsize,
+  task::{Context, Poll, Waker},
+};
+use std::{
+  collections::{BTreeMap, VecDeque},
+  sync::{
+    Arc, Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+  },
+  task::Wake,
+};
+
+use fairlane::{LaneOptions, Receiver, Sender};
+
+use crate::{
+  Claim, Downstream, DownstreamClosed, Fingerprint, Limit, Machine, Outcome, OutcomeKind, Parent,
+  Priority, TeamOptions, Unanswered, Width,
+  member::Mark,
+  pooled::{self, Band, Banded, Envelope, Resolved, Suspects, Unsent},
+};
+
+/// The label of the tests' teams.
+pub(crate) const LABEL: &str = "decode";
+
+/// Locks a lock of the tests', reading through a poison: a law that failed while it held one
+/// leaves the next reading whole.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+  mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A waker that counts how often it was woken.
+#[derive(Debug, Default)]
+pub(crate) struct Counter(AtomicUsize);
+
+impl Counter {
+  /// A counter, and a waker that counts on it.
+  pub(crate) fn waker() -> (Arc<Self>, Waker) {
+    let counter = Arc::new(Self::default());
+    let waker = Waker::from(Arc::clone(&counter));
+    (counter, waker)
+  }
+
+  /// How often its waker was woken.
+  pub(crate) fn wakes(&self) -> usize {
+    self.0.load(Ordering::SeqCst)
+  }
+}
+
+impl Wake for Counter {
+  fn wake(self: Arc<Self>) {
+    self.wake_by_ref();
+  }
+
+  fn wake_by_ref(self: &Arc<Self>) {
+    self.0.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
+/// A parent, as the node below records it: its origin, its lane's index, and its ordinal there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Filing {
+  pub(crate) origin: u64,
+  pub(crate) lane: usize,
+  pub(crate) ordinal: u64,
+}
+
+impl Filing {
+  /// What `parent` names.
+  fn of(parent: Parent<'_, u64>) -> Self {
+    Self {
+      origin: *parent.origin(),
+      lane: parent.lane_index(),
+      ordinal: parent.ordinal(),
+    }
+  }
+}
+
+/// One entry of a law's log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Entry {
+  /// The node below was told a mark of the item it names.
+  Mark(Mark, Filing),
+  /// The node below took an output in, filed so.
+  Sent(Filing),
+  /// The node below was polled for a flush.
+  Flush,
+  /// A ticket was settled: its id, and the outcome's name.
+  Settled(u64, OutcomeKind),
+  /// A suspects lane of the tests' kept an envelope.
+  Envelope,
+}
+
+/// One law's log: what its parties did, in the order it came.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Log(Arc<Mutex<Vec<Entry>>>);
+
+impl Log {
+  fn push(&self, entry: Entry) {
+    lock(&self.0).push(entry);
+  }
+
+  /// Every entry, in order.
+  pub(crate) fn entries(&self) -> Vec<Entry> {
+    lock(&self.0).clone()
+  }
+}
+
+/// What the tests send: an id, and a fingerprint or none, whose reading panics where it is asked
+/// to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Item {
+  pub(crate) id: u64,
+  pub(crate) fingerprint: Option<Fingerprint>,
+  pub(crate) fingerprint_panics: bool,
+}
+
+impl Item {
+  /// The item `id`, with no fingerprint.
+  pub(crate) const fn new(id: u64) -> Self {
+    Self {
+      id,
+      fingerprint: None,
+      fingerprint_panics: false,
+    }
+  }
+
+  /// The same item, whose fingerprint is `byte`, thirty-two times.
+  pub(crate) const fn with_fingerprint(mut self, byte: u8) -> Self {
+    self.fingerprint = Some(Fingerprint::new([byte; 32]));
+    self
+  }
+
+  /// The same item, whose fingerprint's reading panics.
+  pub(crate) const fn whose_fingerprint_panics(mut self) -> Self {
+    self.fingerprint_panics = true;
+    self
+  }
+}
+
+/// What a test's hands read an item's fingerprint with.
+pub(crate) fn fingerprint(item: &Item) -> Option<Fingerprint> {
+  if item.fingerprint_panics {
+    panic!("a fingerprint that panics");
+  }
+  item.fingerprint
+}
+
+/// What a ticket's test says of it, and reads of it.
+#[derive(Debug, Default)]
+pub(crate) struct Stub {
+  withdrawn: AtomicBool,
+  settle_panics: AtomicBool,
+  reading_panics: AtomicBool,
+  origins: AtomicUsize,
+  readings: AtomicUsize,
+  outcomes: Mutex<Vec<Result<u64, Unanswered<&'static str>>>>,
+}
+
+impl Stub {
+  /// Its caller lets go of the item.
+  pub(crate) fn let_go(&self) {
+    self.withdrawn.store(true, Ordering::SeqCst);
+  }
+
+  /// Its `settle` panics, once it has written its outcome.
+  pub(crate) fn panic_in_settle(&self) {
+    self.settle_panics.store(true, Ordering::SeqCst);
+  }
+
+  /// Its `is_withdrawn` panics.
+  pub(crate) fn panic_in_reading(&self) {
+    self.reading_panics.store(true, Ordering::SeqCst);
+  }
+
+  /// How often its `origin` was called.
+  pub(crate) fn origins(&self) -> usize {
+    self.origins.load(Ordering::SeqCst)
+  }
+
+  /// How often its `is_withdrawn` was called.
+  pub(crate) fn readings(&self) -> usize {
+    self.readings.load(Ordering::SeqCst)
+  }
+
+  /// Every outcome it was settled with: an answer, or why there was none.
+  pub(crate) fn outcomes(&self) -> Vec<Result<u64, Unanswered<&'static str>>> {
+    lock(&self.outcomes).clone()
+  }
+
+  /// The one outcome it was settled with; `None` where it is not settled.
+  ///
+  /// # Panics
+  ///
+  /// Where it was settled more than once.
+  pub(crate) fn outcome(&self) -> Option<Result<u64, Unanswered<&'static str>>> {
+    let outcomes = self.outcomes();
+    assert!(
+      outcomes.len() <= 1,
+      "a ticket is settled once: {outcomes:?}"
+    );
+    outcomes.into_iter().next()
+  }
+}
+
+/// A claim of the tests': its answer is a number, its fault a word, and its origin its item's id.
+pub(crate) struct Ticket {
+  id: u64,
+  stub: Arc<Stub>,
+  log: Log,
+}
+
+impl Ticket {
+  /// The ticket of the item `id`, which writes into `log`; and what its test says and reads of it.
+  pub(crate) fn new(id: u64, log: &Log) -> (Self, Arc<Stub>) {
+    let stub = Arc::new(Stub::default());
+    let ticket = Self {
+      id,
+      stub: Arc::clone(&stub),
+      log: log.clone(),
+    };
+    (ticket, stub)
+  }
+}
+
+impl Claim for Ticket {
+  type Answer = u64;
+  type Fault = &'static str;
+  type Origin = u64;
+
+  fn origin(&self) -> u64 {
+    self.stub.origins.fetch_add(1, Ordering::SeqCst);
+    self.id
+  }
+
+  fn is_withdrawn(&self) -> bool {
+    self.stub.readings.fetch_add(1, Ordering::SeqCst);
+    if self.stub.reading_panics.load(Ordering::SeqCst) {
+      panic!("an `is_withdrawn` that panics");
+    }
+    self.stub.withdrawn.load(Ordering::SeqCst)
+  }
+
+  fn settle(self, outcome: Outcome<u64, &'static str>) {
+    self.log.push(Entry::Settled(self.id, outcome.kind()));
+    let outcome = match outcome {
+      Outcome::Answered(answer) => Ok(answer),
+      Outcome::Unanswered(why) => Err(why),
+    };
+    lock(&self.stub.outcomes).push(outcome);
+    if self.stub.settle_panics.load(Ordering::SeqCst) {
+      panic!("a `settle` that panics");
+    }
+  }
+}
+
+/// What one edge holds of the node below's room.
+#[derive(Debug, Default)]
+enum Reserve {
+  /// Nothing.
+  #[default]
+  Nothing,
+  /// It waits in the line for a unit, with the waker of its last poll.
+  Waiting(Waker),
+  /// A unit was granted to it, and its edge has not polled since: the grant's own number.
+  Granted(u64),
+  /// It holds a unit, which its send takes.
+  Unit,
+}
+
+/// What one edge holds: a permit, from its first poll to its send or its drop; and its reserve.
+#[derive(Debug, Default)]
+struct Hold {
+  permit: bool,
+  reserve: Reserve,
+}
+
+/// The node below's state, which its edges share with it.
+struct Node<O> {
+  /// Units of room that nobody holds.
+  room: usize,
+  /// The edges whose reserves wait for a unit, the oldest first.
+  line: VecDeque<u64>,
+  /// What each edge holds, by edge, where it holds anything.
+  holds: BTreeMap<u64, Hold>,
+  /// The outputs it took in and has not drained: each holds a unit.
+  held: usize,
+  /// Every output it took in, in order, filed under its parent.
+  sent: Vec<(Filing, O)>,
+  /// Every mark it was told, in order.
+  marks: Vec<(Mark, Filing)>,
+  /// The waker of each poll of a flush, in order.
+  flushes: Vec<Waker>,
+  /// The flushes that answered `Pending`, to be woken once flushes go on.
+  waiting_flushes: Vec<Waker>,
+  /// How many edges live, and whether one was ever made.
+  live: usize,
+  made: bool,
+  next_edge: u64,
+  next_grant: u64,
+  closed: bool,
+  flushes_held: bool,
+  panic_next_flush: bool,
+  panic_next_mark: bool,
+}
+
+impl<O> Node<O> {
+  /// One unit is free: it goes to the oldest reserve in line, whose waker goes into `wake`, or back
+  /// to the room.
+  fn free_one(&mut self, wake: &mut Vec<Waker>) {
+    while let Some(edge) = self.line.pop_front() {
+      let Some(hold) = self.holds.get_mut(&edge) else {
+        continue;
+      };
+      if !matches!(hold.reserve, Reserve::Waiting(_)) {
+        continue;
+      }
+      let granted = Reserve::Granted(self.next_grant);
+      self.next_grant += 1;
+      if let Reserve::Waiting(waker) = mem::replace(&mut hold.reserve, granted) {
+        wake.push(waker);
+      }
+      return;
+    }
+    self.room += 1;
+  }
+}
+
+/// The node below: what its edges send to, and what a law reads of what they did.
+pub(crate) struct Below<O> {
+  node: Arc<Mutex<Node<O>>>,
+  log: Log,
+}
+
+impl<O> Below<O> {
+  /// A node with `room` units of room, which writes into `log`.
+  pub(crate) fn new(room: usize, log: &Log) -> Self {
+    let node = Node {
+      room,
+      line: VecDeque::new(),
+      holds: BTreeMap::new(),
+      held: 0,
+      sent: Vec::new(),
+      marks: Vec::new(),
+      flushes: Vec::new(),
+      waiting_flushes: Vec::new(),
+      live: 0,
+      made: false,
+      next_edge: 0,
+      next_grant: 0,
+      closed: false,
+      flushes_held: false,
+      panic_next_flush: false,
+      panic_next_mark: false,
+    };
+    Self {
+      node: Arc::new(Mutex::new(node)),
+      log: log.clone(),
+    }
+  }
+
+  /// A producer's end of the node: an edge, which starts with nothing pending.
+  pub(crate) fn edge(&self) -> Edge<O> {
+    Edge::new(&self.node, &self.log)
+  }
+
+  /// The node takes up to `n` of the outputs it holds: each frees its unit.
+  pub(crate) fn drain(&self, n: usize) {
+    let mut wake = Vec::new();
+    {
+      let mut node = lock(&self.node);
+      let drained = n.min(node.held);
+      node.held -= drained;
+      for _ in 0..drained {
+        node.free_one(&mut wake);
+      }
+    }
+    wake.into_iter().for_each(Waker::wake);
+  }
+
+  /// `n` more units of room, each granted as a drained output's unit is.
+  pub(crate) fn widen(&self, n: usize) {
+    let mut wake = Vec::new();
+    {
+      let mut node = lock(&self.node);
+      for _ in 0..n {
+        node.free_one(&mut wake);
+      }
+    }
+    wake.into_iter().for_each(Waker::wake);
+  }
+
+  /// From now on a reserve answers `Closed`, and a send hands its output back. Every reserve in
+  /// line is woken.
+  pub(crate) fn close(&self) {
+    let wake: Vec<Waker> = {
+      let mut node = lock(&self.node);
+      node.closed = true;
+      let line = mem::take(&mut node.line);
+      line
+        .into_iter()
+        .filter_map(|edge| {
+          let hold = node.holds.get_mut(&edge)?;
+          match mem::replace(&mut hold.reserve, Reserve::Nothing) {
+            Reserve::Waiting(waker) => Some(waker),
+            Reserve::Nothing | Reserve::Granted(_) | Reserve::Unit => None,
+          }
+        })
+        .collect()
+    };
+    wake.into_iter().for_each(Waker::wake);
+  }
+
+  /// From now on a flush answers `Pending`, until [`flushable`](Self::flushable).
+  pub(crate) fn hold_flushes(&self) {
+    lock(&self.node).flushes_held = true;
+  }
+
+  /// Flushes answer `Ready` again, and each that waited is woken.
+  pub(crate) fn flushable(&self) {
+    let wake = {
+      let mut node = lock(&self.node);
+      node.flushes_held = false;
+      mem::take(&mut node.waiting_flushes)
+    };
+    wake.into_iter().for_each(Waker::wake);
+  }
+
+  /// The next flush panics.
+  pub(crate) fn panic_next_flush(&self) {
+    lock(&self.node).panic_next_flush = true;
+  }
+
+  /// The next mark panics.
+  pub(crate) fn panic_next_mark(&self) {
+    lock(&self.node).panic_next_mark = true;
+  }
+
+  /// How many edges live.
+  pub(crate) fn clones(&self) -> usize {
+    lock(&self.node).live
+  }
+
+  /// How many edges hold a permit.
+  pub(crate) fn permits(&self) -> usize {
+    lock(&self.node)
+      .holds
+      .values()
+      .filter(|hold| hold.permit)
+      .count()
+  }
+
+  /// The units granted to a reserve whose edge has not polled since, each by its grant's number.
+  pub(crate) fn idle_grants(&self) -> Vec<u64> {
+    lock(&self.node)
+      .holds
+      .values()
+      .filter_map(|hold| match hold.reserve {
+        Reserve::Granted(grant) => Some(grant),
+        Reserve::Nothing | Reserve::Waiting(_) | Reserve::Unit => None,
+      })
+      .collect()
+  }
+
+  /// Every output it took in, in order, filed under its parent.
+  pub(crate) fn sent(&self) -> Vec<(Filing, O)>
+  where
+    O: Clone,
+  {
+    lock(&self.node).sent.clone()
+  }
+
+  /// Every mark it was told, in order.
+  pub(crate) fn marks(&self) -> Vec<(Mark, Filing)> {
+    lock(&self.node).marks.clone()
+  }
+
+  /// The waker of each poll of a flush, in order.
+  pub(crate) fn flushes(&self) -> Vec<Waker> {
+    lock(&self.node).flushes.clone()
+  }
+
+  /// Whether an edge was made, and none lives: the node saw its producer end.
+  pub(crate) fn ended(&self) -> bool {
+    let node = lock(&self.node);
+    node.made && node.live == 0
+  }
+}
+
+/// A producer's end of the node below: a `Downstream`, made by [`Below::edge`] and by `Clone`.
+pub(crate) struct Edge<O> {
+  id: u64,
+  node: Arc<Mutex<Node<O>>>,
+  log: Log,
+}
+
+impl<O> Edge<O> {
+  /// A new edge of `node`'s, with nothing pending.
+  fn new(node: &Arc<Mutex<Node<O>>>, log: &Log) -> Self {
+    let id = {
+      let mut node = lock(node);
+      node.live += 1;
+      node.made = true;
+      node.next_edge += 1;
+      node.next_edge
+    };
+    Self {
+      id,
+      node: Arc::clone(node),
+      log: log.clone(),
+    }
+  }
+
+  /// Records `mark` of the item `parent` names; or panics, where its test said so.
+  fn mark(&self, mark: Mark, parent: Parent<'_, u64>) {
+    let filing = Filing::of(parent);
+    let panics = {
+      let mut node = lock(&self.node);
+      let panics = mem::take(&mut node.panic_next_mark);
+      if !panics {
+        node.marks.push((mark, filing));
+      }
+      panics
+    };
+    if panics {
+      panic!("a mark that panics");
+    }
+    self.log.push(Entry::Mark(mark, filing));
+  }
+}
+
+impl<O> Clone for Edge<O> {
+  fn clone(&self) -> Self {
+    Self::new(&self.node, &self.log)
+  }
+}
+
+impl<O> Drop for Edge<O> {
+  /// Gives back what it holds: its permit, its place in the line, and a unit granted to it, which
+  /// goes to the next reserve in line, or back to the room.
+  fn drop(&mut self) {
+    let mut wake = Vec::new();
+    {
+      let mut guard = lock(&self.node);
+      let node = &mut *guard;
+      node.live -= 1;
+      if let Some(hold) = node.holds.remove(&self.id) {
+        match hold.reserve {
+          Reserve::Nothing => {}
+          Reserve::Waiting(_) => node.line.retain(|&edge| edge != self.id),
+          Reserve::Granted(_) | Reserve::Unit => node.free_one(&mut wake),
+        }
+      }
+    }
+    wake.into_iter().for_each(Waker::wake);
+  }
+}
+
+impl<O: Send + 'static> Downstream<u64, O> for Edge<O> {
+  fn poll_ready(
+    &mut self,
+    cx: &mut Context<'_>,
+    _: Parent<'_, u64>,
+  ) -> Poll<Result<(), fairlane::Closed>> {
+    let mut guard = lock(&self.node);
+    let node = &mut *guard;
+    if node.closed {
+      return Poll::Ready(Err(fairlane::Closed));
+    }
+    let hold = node.holds.entry(self.id).or_default();
+    hold.permit = true;
+    if let Reserve::Waiting(waker) = &mut hold.reserve {
+      waker.clone_from(cx.waker());
+      return Poll::Pending;
+    }
+    if matches!(hold.reserve, Reserve::Unit | Reserve::Granted(_)) {
+      hold.reserve = Reserve::Unit;
+      return Poll::Ready(Ok(()));
+    }
+    // A unit, where one is free and no reserve waits before it; else the line.
+    if node.room > 0 && node.line.is_empty() {
+      node.room -= 1;
+      hold.reserve = Reserve::Unit;
+      Poll::Ready(Ok(()))
+    } else {
+      node.line.push_back(self.id);
+      hold.reserve = Reserve::Waiting(cx.waker().clone());
+      Poll::Pending
+    }
+  }
+
+  fn send(&mut self, parent: Parent<'_, u64>, output: O) -> Result<(), DownstreamClosed<O>> {
+    let filing = Filing::of(parent);
+    {
+      let mut guard = lock(&self.node);
+      let node = &mut *guard;
+      if node.closed {
+        return Err(DownstreamClosed(output));
+      }
+      let hold = node.holds.remove(&self.id);
+      assert!(
+        matches!(
+          hold,
+          Some(Hold {
+            permit: true,
+            reserve: Reserve::Unit
+          })
+        ),
+        "a send follows a `poll_ready` that answered `Ready`"
+      );
+      node.held += 1;
+      node.sent.push((filing, output));
+    }
+    self.log.push(Entry::Sent(filing));
+    Ok(())
+  }
+
+  fn begun(&mut self, parent: Parent<'_, u64>) {
+    self.mark(Mark::Begun, parent);
+  }
+
+  fn requeued(&mut self, parent: Parent<'_, u64>) {
+    self.mark(Mark::Requeued, parent);
+  }
+
+  fn settled(&mut self, parent: Parent<'_, u64>) {
+    self.mark(Mark::Settled, parent);
+  }
+
+  fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    let (panics, held) = {
+      let mut node = lock(&self.node);
+      node.flushes.push(cx.waker().clone());
+      let panics = mem::take(&mut node.panic_next_flush);
+      let held = node.flushes_held && !panics;
+      if held {
+        node.waiting_flushes.push(cx.waker().clone());
+      }
+      (panics, held)
+    };
+    self.log.push(Entry::Flush);
+    if panics {
+      panic!("a flush that panics");
+    }
+    if held { Poll::Pending } else { Poll::Ready(()) }
+  }
+}
+
+/// A suspects lane of the tests': it keeps each envelope it is sent, in order; or, as its test
+/// says, hands each back, as full or as closed.
+pub(crate) struct Resent<I> {
+  kept: Arc<Mutex<Vec<Envelope<I, Ticket>>>>,
+  /// `Some(full)`: each envelope is handed back so.
+  refusal: Option<bool>,
+  log: Log,
+}
+
+impl<I> Resent<I> {
+  /// A lane that keeps what it is sent, and writes into `log`.
+  pub(crate) fn keeping(log: &Log) -> Self {
+    Self {
+      kept: Arc::default(),
+      refusal: None,
+      log: log.clone(),
+    }
+  }
+
+  /// A lane that hands back what it is sent: as full, or as closed.
+  pub(crate) fn refusing(full: bool, log: &Log) -> Self {
+    Self {
+      kept: Arc::default(),
+      refusal: Some(full),
+      log: log.clone(),
+    }
+  }
+
+  /// Takes out what it kept, in order.
+  pub(crate) fn take(&self) -> Vec<Envelope<I, Ticket>> {
+    mem::take(&mut *lock(&self.kept))
+  }
+}
+
+impl<I> Clone for Resent<I> {
+  fn clone(&self) -> Self {
+    Self {
+      kept: Arc::clone(&self.kept),
+      refusal: self.refusal,
+      log: self.log.clone(),
+    }
+  }
+}
+
+impl<I> Suspects<I, Ticket> for Resent<I> {
+  fn resend(&self, envelope: Envelope<I, Ticket>) -> Result<(), Unsent<I, Ticket>> {
+    if let Some(full) = self.refusal {
+      return Err(Unsent { envelope, full });
+    }
+    self.log.push(Entry::Envelope);
+    lock(&self.kept).push(envelope);
+    Ok(())
+  }
+}
+
+/// A message of a pooled team of the tests'.
+pub(crate) type Message = Banded<Item, Ticket, Priority>;
+
+/// A sender of a pooled team of the tests'.
+pub(crate) type Tx = Sender<Message, Band<Priority>>;
+
+/// A receiver of a pooled team of the tests'.
+pub(crate) type Rx = Receiver<Message, Band<Priority>>;
+
+/// A pooled team of the tests': of `width` members, over the crate's two lanes, each of which
+/// holds eight items, with the batch lane's batch cap `batch`.
+pub(crate) fn resolved(width: usize, batch: usize) -> Resolved<Priority> {
+  let at_least_one = |n: usize| NonZeroUsize::new(n).expect("a count of at least one");
+  let team = TeamOptions::new(
+    LABEL,
+    Width::Fixed(at_least_one(width)),
+    Limit::Unlimited,
+    Limit::Unlimited,
+  );
+  let eight = LaneOptions::new(at_least_one(8));
+  pooled::Options::new(team, fairlane::Options::from_fn(|_| eight))
+    .with_batch(Priority::Batch, at_least_one(batch))
+    .resolve(&Machine::with_cores(NonZeroUsize::MIN))
+    .expect("the team resolves")
+}
+
+/// A pooled team's channel, as `resolved` made its lanes.
+pub(crate) fn channel(resolved: &Resolved<Priority>) -> (Tx, Rx) {
+  fairlane::channel(resolved.bands().clone()).expect("a resolved team's channel is made")
+}
+
+#[cfg(not(loom))]
+mod tests;

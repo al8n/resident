@@ -1,0 +1,13 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 821796c..2d9fd6e 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -102,7 +102,7 @@ impl<T> Slot<T> {
+   /// lets it go. A slot whose thing is not out hands it back too: its caller's defect.
+   pub(crate) fn put(&self, thing: T) -> Result<(), T> {
+     let mut state = lock(&self.state);
+-    if matches!(*state, State::Out) {
++    if matches!(*state, State::Out | State::Closed) {
+       *state = State::Resting(thing);
+       return Ok(());
+     }

@@ -41,6 +41,7 @@ pub mod pooled;
 pub mod runtime;
 
 mod build;
+mod cell;
 mod claim;
 mod downstream;
 mod driver;
@@ -51,6 +52,7 @@ mod member;
 mod options;
 mod outcome;
 mod permit;
+mod quarantine;
 mod requests;
 mod streams;
 mod supervisor;
@@ -58,5 +60,7 @@ mod sync;
 mod team;
 mod work;
 
+#[cfg(test)]
+mod fixtures;
 #[cfg(all(test, loom))]
 mod models;

@@ -36,16 +36,22 @@ pub trait Downstream<Origin, O>: Clone + Send + 'static {
   fn send(&mut self, parent: Parent<'_, Origin>, output: O) -> Result<(), DownstreamClosed<O>>;
 
   /// The item `parent` names is in a member's hands now.
+  ///
+  /// A panic here is caught, and told to the observer; the member goes on.
   fn begun(&mut self, parent: Parent<'_, Origin>) {
     let _ = parent;
   }
 
   /// The item left those hands unsettled, and waits to be taken again.
+  ///
+  /// A panic here is caught, and told to the observer; the member goes on.
   fn requeued(&mut self, parent: Parent<'_, Origin>) {
     let _ = parent;
   }
 
   /// The item emits nothing more.
+  ///
+  /// A panic here is caught, and told to the observer; the member goes on.
   fn settled(&mut self, parent: Parent<'_, Origin>) {
     let _ = parent;
   }
@@ -133,6 +139,21 @@ impl<'a, Origin> Parent<'a, Origin> {
       ordinal,
       last,
       tail,
+    }
+  }
+
+  /// The parent an item's claim files its outputs under: `first` is where the item was first
+  /// received, its lane's index in the caller's vocabulary and its ordinal there. It is no item's
+  /// last, and no tail.
+  #[allow(dead_code, reason = "driven from step 2")]
+  pub(crate) const fn filed(origin: &'a Origin, first: (usize, u64)) -> Self {
+    let (lane, ordinal) = first;
+    Self {
+      origin,
+      lane,
+      ordinal,
+      last: false,
+      tail: false,
     }
   }
 }

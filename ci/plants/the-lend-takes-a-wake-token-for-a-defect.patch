@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index 6cc0c29..8d37632 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -669,7 +669,7 @@ where
+           self.lost = envelope.batch().cloned();
+           (envelope, None)
+         }
+-        Banded::Wake => continue,
++        Banded::Wake => unreachable!("nothing makes a wake token"),
+       };
+       let (item, mut guard, origin) = envelope.open();
+       if let Some(lane) = lane {

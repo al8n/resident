@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index 6cc0c29..1692d03 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -831,7 +831,7 @@ where
+           self.label.clone(),
+           self.member,
+           *kind,
+-          *left,
++          self.places.len(),
+           self.reason.clone(),
+         ));
+       }

@@ -611,6 +611,12 @@ pub enum CallbackKind {
   Waker,
   /// A destructor of a value the team lets go.
   Drop,
+  /// One of a downstream's three marks: [`begun`](crate::Downstream::begun),
+  /// [`requeued`](crate::Downstream::requeued) or [`settled`](crate::Downstream::settled).
+  Mark,
+  /// A body's fingerprint of an item: [`Work::fingerprint`](crate::Work::fingerprint), or
+  /// [`AsyncWork::fingerprint`](crate::AsyncWork::fingerprint).
+  Fingerprint,
 }
 
 /// A defect of the crate's own, met where the design says that it cannot come.
@@ -640,7 +646,7 @@ pub struct ShutdownReport {
 }
 
 impl ShutdownReport {
-  /// How many streams' [`finish`](crate::Work::finish) hooks ran.
+  /// How many streams finished: each stream whose [`finish`](crate::Work::finish) hook returned.
   pub const fn finished(&self) -> usize {
     self.finished
   }

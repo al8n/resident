@@ -1,0 +1,14 @@
+diff --git a/src/member.rs b/src/member.rs
+index 6cc0c29..6d5c1d5 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -690,7 +690,8 @@ where
+     if self.guards.is_empty() {
+       return Lent::Nothing;
+     }
+-    let Some(outcome) = self.shares.claims.lend(&mut self.guards) else {
++    mem::forget(mem::take(&mut self.guards));
++    let Some(outcome) = None::<Unanswered<core::convert::Infallible>> else {
+       return Lent::Turn;
+     };
+     for guard in self.guards.drain(..) {

@@ -1,0 +1,22 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 821796c..8ddc878 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -445,13 +445,10 @@ fn park<T: Send + 'static, L: Lane, Y: Policy<L>>(
+       let mut receive = receiver.recv_many(&mut batch, quota);
+       // The catch wraps one poll of the receive alone: an unwind out of it leaves the receive out
+       // of every line, and every item it took in `batch`.
+-      poll_fn(
+-        |cx| match catch_unwind(AssertUnwindSafe(|| Pin::new(&mut receive).poll(cx))) {
+-          Ok(Poll::Pending) => Poll::Pending,
+-          Ok(Poll::Ready(answer)) => Poll::Ready(Ok(answer)),
+-          Err(payload) => Poll::Ready(Err(payload)),
+-        },
+-      )
++      poll_fn(|cx| match Pin::new(&mut receive).poll(cx) {
++        Poll::Pending => Poll::Pending,
++        Poll::Ready(answer) => Poll::Ready(Ok(answer)),
++      })
+       .await
+     };
+     Waited {

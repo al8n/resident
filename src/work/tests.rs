@@ -1,4 +1,4 @@
-use core::{panic::AssertUnwindSafe, time::Duration};
+use core::{convert::Infallible, panic::AssertUnwindSafe, task::Waker, time::Duration};
 use std::{
   panic::catch_unwind,
   sync::{Arc, Weak, mpsc},
@@ -8,17 +8,19 @@ use std::{
 use super::*;
 use crate::{
   CallbackKind, Claim, Generation, Member, MemberIndex, Outcome, OutcomeKind, Stopping, Unanswered,
+  cell::DownstreamCell,
   claim::{Claims, Guarded, message},
   ledger::{Action, Input, Ledger, TurnKind},
   member::{Caught, MemberDoors},
 };
 
-/// A body whose items are numbers, answered with numbers.
+/// A body whose items are numbers, answered with numbers. It makes no output: the downstream of
+/// these laws is `()`, which takes none.
 struct Body;
 
 impl Work for Body {
   type Item = u32;
-  type Output = ();
+  type Output = Infallible;
   type Answer = u32;
   type Fault = ();
   type Stream = ();
@@ -62,7 +64,10 @@ impl Claim for Kept {
       let (closed, answered) = mpsc::channel();
       thread::spawn(move || {
         for claim in cell.close(Unanswered::Stopped(Stopping::Aborting)) {
-          let _ = claim.settle(Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)));
+          claim.settle(
+            Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+            &mut Vec::new(),
+          );
         }
         let _ = closed.send(());
       });
@@ -73,7 +78,10 @@ impl Claim for Kept {
       // The cell is closed while this claim is out for its reading: the close answers no claim,
       // and the reading settles this one once it is back.
       for claim in cell.close(Unanswered::Stopped(Stopping::Aborting)) {
-        let _ = claim.settle(Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)));
+        claim.settle(
+          Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+          &mut Vec::new(),
+        );
       }
     }
     self.withdrawn
@@ -129,7 +137,7 @@ fn drive(claims: &Claims<Kept>, actions: Vec<Action>) {
     match action {
       Action::Settle(at, OutcomeKind::Forgotten) => {
         if let Some(claim) = claims.take(at) {
-          let _ = claim.settle(Outcome::Unanswered(Unanswered::Forgotten));
+          claim.settle(Outcome::Unanswered(Unanswered::Forgotten), &mut Vec::new());
         }
       }
       Action::Report(_) => {}
@@ -145,7 +153,8 @@ fn an_answer_settles_at_once_and_the_end_forgets_the_rest() {
   let (mut ledger, claims) = lent(vec![first, second]);
   let items = [1_u32, 2];
   {
-    let mut doors = MemberDoors::new(&mut ledger, &claims);
+    let below = DownstreamCell::<()>::new();
+    let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
     let mut turn = Turn::<Body>::new(&items, false, &mut doors);
     assert!(turn.answer(0, 10).is_ok());
     assert_eq!(names(&first_log), [OutcomeKind::Answered]);
@@ -162,7 +171,8 @@ fn a_second_answer_is_handed_back() {
   let (only, log) = kept(Kept::default());
   let (mut ledger, claims) = lent(vec![only]);
   let items = [1_u32];
-  let mut doors = MemberDoors::new(&mut ledger, &claims);
+  let below = DownstreamCell::<()>::new();
+  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
   let mut turn = Turn::<Body>::new(&items, false, &mut doors);
   assert!(turn.answer(0, 10).is_ok());
   assert!(turn.is_answered(0));
@@ -176,10 +186,14 @@ fn an_answer_after_a_settlement_by_the_supervisor_is_handed_back() {
   let (only, log) = kept(Kept::default());
   let (mut ledger, claims) = lent(vec![only]);
   for claim in claims.close(Unanswered::Stopped(Stopping::Aborting)) {
-    let _ = claim.settle(Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)));
+    claim.settle(
+      Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+      &mut Vec::new(),
+    );
   }
   let items = [1_u32];
-  let mut doors = MemberDoors::new(&mut ledger, &claims);
+  let below = DownstreamCell::<()>::new();
+  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
   let mut turn = Turn::<Body>::new(&items, false, &mut doors);
   assert!(turn.is_answered(0));
   let answered = turn.answer(0, 10).map_err(AlreadySettled::into_inner);
@@ -195,7 +209,8 @@ fn a_settle_that_panics_at_an_answer_leaves_the_call_whole_and_is_caught() {
   });
   let (mut ledger, claims) = lent(vec![only]);
   let items = [1_u32];
-  let mut doors = MemberDoors::new(&mut ledger, &claims);
+  let below = DownstreamCell::<()>::new();
+  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
   {
     let mut turn = Turn::<Body>::new(&items, false, &mut doors);
     assert!(turn.answer(0, 10).is_ok());
@@ -217,7 +232,8 @@ fn an_is_withdrawn_that_panics_reads_false_and_is_caught() {
   });
   let (mut ledger, claims) = lent(vec![panics, withdrawn]);
   let items = [1_u32, 2];
-  let mut doors = MemberDoors::new(&mut ledger, &claims);
+  let below = DownstreamCell::<()>::new();
+  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
   {
     let turn = Turn::<Body>::new(&items, false, &mut doors);
     assert!(!turn.is_withdrawn(0));
@@ -233,7 +249,8 @@ fn a_position_past_the_end_panics() {
   let (only, _) = kept(Kept::default());
   let (mut ledger, claims) = lent(vec![only]);
   let items = [1_u32];
-  let mut doors = MemberDoors::new(&mut ledger, &claims);
+  let below = DownstreamCell::<()>::new();
+  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
   let mut turn = Turn::<Body>::new(&items, false, &mut doors);
   assert!(catch_unwind(AssertUnwindSafe(|| turn.is_answered(1))).is_err());
   assert!(catch_unwind(AssertUnwindSafe(|| turn.is_withdrawn(1))).is_err());
@@ -262,7 +279,8 @@ fn a_withdrawal_after_a_settlement_during_the_reading_reads_false() {
   assert!(claims.lend(&mut vec![claim]).is_none());
   claims.compact();
   let items = [1_u32];
-  let mut doors = MemberDoors::new(&mut ledger, &claims);
+  let below = DownstreamCell::<()>::new();
+  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
   {
     let turn = Turn::<Body>::new(&items, false, &mut doors);
     assert!(!turn.is_withdrawn(0));
@@ -286,7 +304,8 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
     ..Kept::default()
   });
   let (mut ledger, claims) = lent(vec![reading]);
-  let mut doors = MemberDoors::new(&mut ledger, &claims);
+  let below = DownstreamCell::<()>::new();
+  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
   assert!(!Turn::<Body>::new(&items, false, &mut doors).is_withdrawn(0));
   let caught = doors.caught();
   assert_eq!(calls(&caught), [CallbackKind::IsWithdrawn]);
@@ -300,7 +319,8 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
     ..Kept::default()
   });
   let (mut ledger, claims) = lent(vec![settling]);
-  let mut doors = MemberDoors::new(&mut ledger, &claims);
+  let below = DownstreamCell::<()>::new();
+  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
   assert!(
     Turn::<Body>::new(&items, false, &mut doors)
       .answer(0, 10)
@@ -334,7 +354,8 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
   assert_eq!(began, [Action::Lend]);
   assert!(claims.lend(&mut vec![closing]).is_none());
   claims.compact();
-  let mut doors = MemberDoors::new(&mut ledger, &claims);
+  let below = DownstreamCell::<()>::new();
+  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
   {
     let turn = Turn::<Body>::new(&items, false, &mut doors);
     assert!(!turn.is_withdrawn(0));

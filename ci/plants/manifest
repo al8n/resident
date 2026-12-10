@@ -33,6 +33,17 @@ a-reading-settles-under-the-lock.patch claim::tests::a_claim_that_a_reading_sett
 compact-moves-a-place-that-is-out.patch claim::tests::compact_leaves_every_place_as_it_is_while_a_claim_is_out
 is-withdrawn-answers-the-callback-alone.patch work::tests::a_withdrawal_after_a_settlement_during_the_reading_reads_false
 member-doors-tag-every-caught-panic-as-a-settle.patch work::tests::a_caught_panic_keeps_the_name_of_its_call
+r22-a-thing-comes-back-to-rest-in-a-closed-cell.patch cell::tests::r22_a_thing_brought_back_to_a_closed_cell_is_handed_back
+pass-on-leaves-a-parked-wait-for-work.patch cell::tests::p30_a_parked_wait_that_is_passed_on_gives_its_notice_to_the_next_receive
+a-parked-wait-polls-its-receive-with-no-catch.patch cell::tests::a_waker_that_panics_inside_a_take_leaves_the_batch_whole
+p30-a-pending-emit-keeps-its-clone.patch member::tests::p30_a_pending_emit_rests_its_clone_in_its_cell
+p12-an-item-that-emitted-is-asked-again.patch member::tests::p12_an_item_that_emitted_is_displaced_at_a_loss
+an-answer-polls-no-flush.patch member::tests::an_answer_tells_settled_and_polls_the_flush_once
+the-lend-keeps-the-claims-in-the-members-hands.patch member::tests::the_claims_are_lent_before_any_code_of_a_callers_runs
+an-isolate-tells-no-requeued.patch member::tests::a_lost_batch_is_asked_again_alone_each_under_its_first_place
+an-isolate-that-cannot-send-lets-its-claim-go.patch member::tests::an_isolate_into_a_closed_channel_reads_displaced
+a-members-loss-counts-the-whole-turn.patch member::tests::a_members_own_loss_is_the_one_its_supervisor_tells
+the-lend-takes-a-wake-token-for-a-defect.patch member::tests::a_wake_token_is_let_go_at_the_lend
 an-emit-after-its-answer-is-recorded.patch ledger::tests::an_emit_after_its_answer_is_a_defect_and_answers_nothing
 p2-a-member-is-rebuilt-after-a-build-panicked.patch supervisor::tests::p2_nothing_is_built_once_a_build_has_panicked
 p3-every-suspect-death-is-excepted.patch supervisor::tests::p3_a_state_that_fails_on_every_call_retires_its_member
@@ -176,3 +187,4 @@ the-clock-bound-is-read-in-seconds.patch options::tests::resolve_refuses_a_sampl
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom
+r22-a-thing-comes-back-to-rest-in-a-closed-cell.patch models::cell::r22_a_poll_of_a_door_against_the_close_of_its_cell loom
