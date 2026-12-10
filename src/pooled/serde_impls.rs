@@ -4,7 +4,6 @@ use core::{
   num::{NonZeroU32, NonZeroUsize},
 };
 
-use fairlane::PerLane;
 use serde_core::{
   Deserialize, Deserializer, Serialize, Serializer,
   de::{self, MapAccess, Visitor},
@@ -15,7 +14,7 @@ use super::Options;
 use crate::{
   Limit, TeamLane, TeamOptions,
   options::serde_impls::{
-    LaneTable, NumberOrUnlimited, duration_of, limit_of, named, read_required, read_table,
+    LaneTable, Named, NumberOrUnlimited, apply, duration_of, limit_of, read_required, read_table,
   },
 };
 
@@ -54,7 +53,8 @@ impl<L: TeamLane> Serialize for Options<L> {
 }
 
 /// `team` and `lanes` are required; each lane table names any of the lanes, and a lane it leaves
-/// out keeps its default. The options are built through `Options::new` and each `with_…`.
+/// out keeps its default. The options are built through `Options::new`, and each value a lane table
+/// names is put at the position whose lane bears its name: no lane's own index is read.
 impl<'de, L: TeamLane> Deserialize<'de> for Options<L> {
   fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
     deserializer.deserialize_struct("Options", FIELDS, OptionsVisitor(PhantomData))
@@ -74,10 +74,10 @@ impl<'de, L: TeamLane> Visitor<'de> for OptionsVisitor<L> {
   fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Options<L>, A::Error> {
     let mut team: Option<TeamOptions> = None;
     let mut lanes: Option<fairlane::Options<L>> = None;
-    let mut batch: Option<PerLane<Option<NonZeroUsize>, L>> = None;
-    let mut batch_ceiling: Option<PerLane<Option<NonZeroUsize>, L>> = None;
-    let mut pass_limit: Option<PerLane<Option<NumberOrUnlimited<NonZeroU32>>, L>> = None;
-    let mut max_wait: Option<PerLane<Option<Limit>, L>> = None;
+    let mut batch: Option<Named<NonZeroUsize, L>> = None;
+    let mut batch_ceiling: Option<Named<NonZeroUsize, L>> = None;
+    let mut pass_limit: Option<Named<NumberOrUnlimited<NonZeroU32>, L>> = None;
+    let mut max_wait: Option<Named<Limit, L>> = None;
     while let Some(field) = map.next_key::<Field>()? {
       match field {
         Field::Team => read_required(&mut map, &mut team, "team")?,
@@ -91,18 +91,12 @@ impl<'de, L: TeamLane> Visitor<'de> for OptionsVisitor<L> {
     let team = team.ok_or_else(|| de::Error::missing_field("team"))?;
     let lanes = lanes.ok_or_else(|| de::Error::missing_field("lanes"))?;
     let mut options = Options::new(team, lanes);
-    for (lane, cap) in named(batch.as_ref()) {
-      options = options.with_batch(lane, cap);
-    }
-    for (lane, ceiling) in named(batch_ceiling.as_ref()) {
-      options = options.with_batch_ceiling(lane, ceiling);
-    }
-    for (lane, limit) in named(pass_limit.as_ref()) {
-      options = options.with_pass_limit(lane, limit.0);
-    }
-    for (lane, wait) in named(max_wait.as_ref()) {
-      options = options.with_max_wait(lane, duration_of(wait));
-    }
+    apply(&mut options.batch, batch.as_ref(), |cap| cap);
+    apply(&mut options.ceiling, batch_ceiling.as_ref(), Some);
+    apply(&mut options.pass_limit, pass_limit.as_ref(), |limit| {
+      limit.0
+    });
+    apply(&mut options.max_wait, max_wait.as_ref(), duration_of);
     Ok(options)
   }
 }

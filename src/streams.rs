@@ -116,10 +116,19 @@ pub(crate) enum Action<E> {
   Promote(E),
   /// The stream has no member, and reads ready: list it as unassigned.
   List(E),
+  /// The stream's queue was closed, and its state still rests in its cells, but the member that was
+  /// to drop that state has left: list it as unassigned, so that whoever is free drops the state,
+  /// and tells `ended`. Until then its entry stays in its key's line, and nothing behind it is
+  /// promoted. Its queue is not closed again.
+  ListEnded(E),
 }
 
 /// What one door leaves for its driver: its actions, in order; and what the door took out of the
 /// table, which whoever called the door drops once the table's lock is let go.
+///
+/// Up to the sweep, a stream's queue is closed by one `Close`, which names who drops its state. A
+/// later door that leaves that state for whoever is free, because the member named has left, says
+/// so by one `ListEnded`, and never by a second `Close`.
 #[derive(Debug)]
 #[must_use = "its actions are the driver's to run, and what it removed is dropped after the table's lock"]
 pub(crate) struct Deferred<K, C, E> {
@@ -681,9 +690,15 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
 
   /// Every scope the table knows, each once, in order: what a release asks its caller about. It
   /// clones a scope once for each scope it answers. What it gathers on the way grows with the
-  /// scopes it answers, not with how many lines have seen each.
+  /// scopes it answers, not with how many lines have seen each: each scope a line has seen is
+  /// inserted, borrowed, into one set as the lines are visited.
   pub(crate) fn scopes(&self) -> Scopes<C> {
-    let known: BTreeSet<&C> = self.lines.iter().flat_map(|line| &line.seen).collect();
+    let mut known: BTreeSet<&C> = BTreeSet::new();
+    for line in &self.lines {
+      for scope in &line.seen {
+        known.insert(scope);
+      }
+    }
     Scopes(known.into_iter().cloned().collect())
   }
 
@@ -810,10 +825,10 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// waits for that drop no more where the state went with the member: where the team's streams
   /// rest with their members. Where they rest in their entries, and its hands did not hold that
   /// state, the state still rests in its stream's cells: the entry stays, waits for whoever is
-  /// free to drop it, and keeps no member, and its cells are told; nothing behind it is promoted
-  /// before that drop. Each stream is judged as it stood when the door began: one that waited in
-  /// its line was never open, and nobody drops a state of it, though the walk brings it to the
-  /// front.
+  /// free to drop it, and keeps no member; its cells are told, and its driver is told by one
+  /// `ListEnded`, with no second `Close`. Nothing behind it is promoted until `ended` tells that
+  /// drop. Each stream is judged as it stood when the door began: one that waited in its line was
+  /// never open, and nobody drops a state of it, though the walk brings it to the front.
   ///
   /// An interruption's cause is the outcome's displacement: the loss of a blamed item, or the
   /// displacement itself. Any other outcome is a stop's: a queue is closed with that outcome, and
@@ -904,7 +919,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
               // The state rests with the member, and went with it.
               MobilityKind::Pinned => self.stop_waiting(id, &mut deferred),
               // The state still rests in the stream's cells.
-              MobilityKind::Movable => self.wait_for_anyone(id),
+              MobilityKind::Movable => self.wait_for_anyone(id, &mut deferred),
             }
           }
         }
@@ -1364,8 +1379,9 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
 
   /// The member that the entry `id` waits for has left, and the state it was to drop still rests in
   /// its stream's cells: the entry waits for whoever is free to drop it, keeps no member, and its
-  /// cells are told.
-  fn wait_for_anyone(&mut self, id: StreamId) {
+  /// cells are told. Its driver is told by one `ListEnded`, which carries the cells, so that
+  /// whoever is free drops that state.
+  fn wait_for_anyone(&mut self, id: StreamId, deferred: &mut Deferred<K, C, E>) {
     let Some(record) = self.entries.get_mut(&id) else {
       return;
     };
@@ -1381,6 +1397,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       Kind::Tombstone { awaits: None, .. } | Kind::Stream { .. } => return,
     };
     publish_member(&mut record.member, cells, None);
+    deferred.actions.push(Action::ListEnded(cells.clone()));
   }
 
   /// The stream `id`'s member has left, and its state rests in its entry: its member is cleared,

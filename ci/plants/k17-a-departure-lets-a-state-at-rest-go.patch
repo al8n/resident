@@ -1,8 +1,8 @@
 diff --git a/src/streams.rs b/src/streams.rs
-index cb2081a..5880ed4 100644
+index 786e2ea..c243a85 100644
 --- a/src/streams.rs
 +++ b/src/streams.rs
-@@ -896,16 +896,8 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+@@ -911,16 +911,8 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
            displaced += 1;
          }
          Kind::Ended { .. } | Kind::Tombstone { .. } => {
@@ -15,7 +15,7 @@ index cb2081a..5880ed4 100644
 -              // The state rests with the member, and went with it.
 -              MobilityKind::Pinned => self.stop_waiting(id, &mut deferred),
 -              // The state still rests in the stream's cells.
--              MobilityKind::Movable => self.wait_for_anyone(id),
+-              MobilityKind::Movable => self.wait_for_anyone(id, &mut deferred),
 -            }
            }
          }

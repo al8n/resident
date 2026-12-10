@@ -44,8 +44,11 @@ use crate::{
 /// written, with every lane, but `batch_ceiling`, which holds the lanes that have a ceiling and is
 /// left out where none has. In TOML each field is a table of its own.
 ///
-/// Reading builds the options through [`new`](Self::new) and each `with_…`, so it panics where
-/// `new` does, for a hand-written vocabulary that breaks `Lane`'s contract.
+/// Reading builds the options through [`new`](Self::new), and puts each value of a lane table at
+/// the position whose lane bears its name, as `fairlane` reads `lanes`: it reads no lane's own
+/// index. So it panics only where `new` does, for a hand-written vocabulary that breaks `Lane`'s
+/// contract, and a vocabulary whose index does not round-trip is read, for
+/// [`resolve`](Self::resolve) to refuse.
 ///
 /// ```toml
 /// [team]

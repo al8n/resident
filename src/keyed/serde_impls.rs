@@ -15,8 +15,8 @@ use super::Options;
 use crate::{
   Limit, TeamLane, TeamOptions,
   options::serde_impls::{
-    LaneTable, NumberOrUnlimited, duration_of, limit_of, named, read_optional, read_required,
-    read_table,
+    LaneTable, Named, NumberOrUnlimited, apply, duration_of, limit_of, read_optional,
+    read_required, read_table,
   },
 };
 
@@ -58,8 +58,9 @@ pub(crate) fn write_fields<L: TeamLane, S: SerializeStruct>(
 }
 
 /// `team` and `depth` are required, and every other field may be left out; `window` is a
-/// pipelined team's, and an unknown field here. The options are built through `Options::new` and
-/// each `with_…`.
+/// pipelined team's, and an unknown field here. The options are built through `Options::new`, and
+/// each value a lane table names is put at the position whose lane bears its name: no lane's own
+/// index is read.
 impl<'de, L: TeamLane> Deserialize<'de> for Options<L> {
   fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
     KeyedReader::<L>::keyed()
@@ -127,8 +128,8 @@ impl<'de, L: TeamLane> Visitor<'de> for KeyedReader<L> {
     let mut team: Option<TeamOptions> = None;
     let mut depth: Option<PerLane<NonZeroUsize, L>> = None;
     let mut max_streams: Option<NumberOrUnlimited<NonZeroUsize>> = None;
-    let mut pass_limit: Option<PerLane<Option<NumberOrUnlimited<NonZeroU32>>, L>> = None;
-    let mut max_wait: Option<PerLane<Option<Limit>, L>> = None;
+    let mut pass_limit: Option<Named<NumberOrUnlimited<NonZeroU32>, L>> = None;
+    let mut max_wait: Option<Named<Limit, L>> = None;
     let mut window: Option<NonZeroUsize> = None;
     let key = FieldKey {
       window: self.window,
@@ -149,12 +150,10 @@ impl<'de, L: TeamLane> Visitor<'de> for KeyedReader<L> {
     if let Some(max_streams) = max_streams {
       options = options.with_max_streams(max_streams.0);
     }
-    for (lane, limit) in named(pass_limit.as_ref()) {
-      options = options.with_pass_limit(lane, limit.0);
-    }
-    for (lane, wait) in named(max_wait.as_ref()) {
-      options = options.with_max_wait(lane, duration_of(wait));
-    }
+    apply(&mut options.pass_limit, pass_limit.as_ref(), |limit| {
+      limit.0
+    });
+    apply(&mut options.max_wait, max_wait.as_ref(), duration_of);
     Ok((options, window))
   }
 }

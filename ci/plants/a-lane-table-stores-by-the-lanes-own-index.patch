@@ -1,0 +1,21 @@
+diff --git a/src/options/serde_impls.rs b/src/options/serde_impls.rs
+index 8bb41c3..fc82080 100644
+--- a/src/options/serde_impls.rs
++++ b/src/options/serde_impls.rs
+@@ -276,7 +276,7 @@ impl<'de, V: Deserialize<'de>, L: Lane> Visitor<'de> for TableReader<V, L> {
+     while let Some(name) = map.next_key::<Utf8Bytes>()? {
+       // The first position whose lane bears the name: never the lane's own index, which only
+       // `resolve` checks.
+-      let Some((lane, value)) = positions
++      let Some(&mut (lane, _)) = positions
+         .iter_mut()
+         .find(|(lane, _)| lane.as_str() == name.as_str())
+       else {
+@@ -285,6 +285,7 @@ impl<'de, V: Deserialize<'de>, L: Lane> Visitor<'de> for TableReader<V, L> {
+           lane: PhantomData,
+         }));
+       };
++      let (lane, value) = &mut positions[lane.index()];
+       if value.is_some() {
+         return Err(de::Error::custom(format_args!(
+           "duplicate lane `{}`",
