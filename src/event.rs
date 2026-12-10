@@ -611,6 +611,9 @@ pub enum CallbackKind {
   Waker,
   /// A destructor of a value the team lets go.
   Drop,
+  /// One of a downstream's three marks: [`begun`](crate::Downstream::begun),
+  /// [`requeued`](crate::Downstream::requeued) or [`settled`](crate::Downstream::settled).
+  Mark,
 }
 
 /// A defect of the crate's own, met where the design says that it cannot come.
