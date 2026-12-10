@@ -182,10 +182,10 @@ fn read<'de, A: MapAccess<'de>, S: DeserializeSeed<'de>>(
 }
 
 /// Reads the lane table `option` into `slot`, with the same two refusals as `read_optional`. The
-/// table answers `None` for each lane it leaves out.
+/// table holds a value at each position whose lane the document named, and none elsewhere.
 pub(crate) fn read_table<'de, A: MapAccess<'de>, V: Deserialize<'de>, L: Lane>(
   map: &mut A,
-  slot: &mut Option<PerLane<Option<V>, L>>,
+  slot: &mut Option<Named<V, L>>,
   option: &'static str,
 ) -> Result<(), A::Error> {
   let seed = NotNull {
@@ -198,53 +198,93 @@ pub(crate) fn read_table<'de, A: MapAccess<'de>, V: Deserialize<'de>, L: Lane>(
   read(map, slot, seed)
 }
 
-/// Each lane that a lane table named, with the value it named; nothing where the table was left
-/// out.
-pub(crate) fn named<V: Copy, L: Lane>(
-  table: Option<&PerLane<Option<V>, L>>,
-) -> impl Iterator<Item = (L, V)> + '_ {
-  table
-    .into_iter()
-    .flat_map(|table| table.iter())
-    .filter_map(|(lane, value)| value.map(|value| (lane, value)))
+/// A lane table as a document wrote it: at each position of the lanes, in their order, the lane
+/// that `from_index` answers there, and the value the document named for it, if any.
+///
+/// A name is matched to the first position whose lane bears it, as `fairlane` reads a whole table,
+/// and its value is stored there. No lane's own index is read: `resolve` checks it once the options
+/// are read, and refuses by name one that does not round-trip.
+pub(crate) struct Named<V, L> {
+  positions: Vec<(L, Option<V>)>,
+}
+
+/// Writes into `table` what `write` makes of each value that `named` holds, at that value's
+/// position; every other position keeps its value. Nothing changes where the table was left out.
+///
+/// A `PerLane` is built whole, through `from_fn`, which hands each position the lane that
+/// `from_index` answers there. So each position is found again by that lane, at the first position
+/// that answers it, as the document's name was matched: no lane's own index is read.
+pub(crate) fn apply<T: Copy, V: Copy, L: Lane>(
+  table: &mut PerLane<T, L>,
+  named: Option<&Named<V, L>>,
+  write: impl Fn(V) -> T,
+) {
+  let Some(named) = named else {
+    return;
+  };
+  // Each position's lane, with the value it takes: the one named there, or the one it holds.
+  let values: Vec<(L, T)> = table
+    .iter()
+    .zip(&named.positions)
+    .map(|((lane, &held), &(_, value))| {
+      let value = match value {
+        Some(value) => write(value),
+        None => held,
+      };
+      (lane, value)
+    })
+    .collect();
+  let Some(&(_, first)) = values.first() else {
+    return;
+  };
+  *table = PerLane::from_fn(|lane| {
+    values
+      .iter()
+      .find_map(|&(at, value)| (at == lane).then_some(value))
+      // Each position's own lane is found at that position or before it: only an `Eq` that is
+      // not reflexive finds none.
+      .unwrap_or(first)
+  });
 }
 
 /// Reads a lane table: a map keyed by lane name, that names any of the lanes. Each value is read
-/// through the `null` reader, with its lane's name in the refusal. A name that is no lane's, and a
-/// lane named twice, are refused in `fairlane`'s own words.
+/// through the `null` reader, with its lane's name in the refusal, and stored at the first position
+/// whose lane bears that name. A name that is no lane's, and a lane named twice, are refused in
+/// `fairlane`'s own words.
 struct TableReader<V, L> {
   option: &'static str,
   values: PhantomData<fn() -> (V, L)>,
 }
 
 impl<'de, V: Deserialize<'de>, L: Lane> DeserializeSeed<'de> for TableReader<V, L> {
-  type Value = PerLane<Option<V>, L>;
+  type Value = Named<V, L>;
 
-  fn deserialize<D: Deserializer<'de>>(
-    self,
-    deserializer: D,
-  ) -> Result<PerLane<Option<V>, L>, D::Error> {
+  fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Named<V, L>, D::Error> {
     deserializer.deserialize_map(self)
   }
 }
 
 impl<'de, V: Deserialize<'de>, L: Lane> Visitor<'de> for TableReader<V, L> {
-  type Value = PerLane<Option<V>, L>;
+  type Value = Named<V, L>;
 
   fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     write!(f, "a table of `{}`: a map keyed by lane name", self.option)
   }
 
-  fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PerLane<Option<V>, L>, A::Error> {
-    let mut values = PerLane::<Option<V>, L>::from_fn(|_| None);
+  fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Named<V, L>, A::Error> {
+    let mut positions: Vec<(L, Option<V>)> = lanes::<L>().map(|lane| (lane, None)).collect();
     while let Some(name) = map.next_key::<Utf8Bytes>()? {
-      let Some(lane) = lanes::<L>().find(|lane| lane.as_str() == name.as_str()) else {
+      // The first position whose lane bears the name: never the lane's own index, which only
+      // `resolve` checks.
+      let Some((lane, value)) = positions
+        .iter_mut()
+        .find(|(lane, _)| lane.as_str() == name.as_str())
+      else {
         return Err(de::Error::custom(UnknownLane::<L> {
           name: name.as_str(),
           lane: PhantomData,
         }));
       };
-      let value = values.get_mut(lane);
       if value.is_some() {
         return Err(de::Error::custom(format_args!(
           "duplicate lane `{}`",
@@ -260,7 +300,7 @@ impl<'de, V: Deserialize<'de>, L: Lane> Visitor<'de> for TableReader<V, L> {
         of,
       })?);
     }
-    Ok(values)
+    Ok(Named { positions })
   }
 }
 

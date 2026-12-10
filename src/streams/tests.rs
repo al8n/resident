@@ -468,6 +468,10 @@ fn promote(id: StreamId) -> Action<Probe> {
   Action::Promote(Probe::of(id))
 }
 
+fn list_ended(id: StreamId) -> Action<Probe> {
+  Action::ListEnded(Probe::of(id))
+}
+
 /// A key, or a scope, that counts its drops: a number, and a count that the drop of each clone of
 /// it raises.
 #[derive(Debug, Clone)]
@@ -2083,6 +2087,8 @@ struct Drive {
   announced: BTreeSet<StreamId>,
   /// The streams whose queue a door collected, other than a sweep.
   collected: BTreeSet<StreamId>,
+  /// The ended streams listed for whoever is free to drop their state.
+  listed_ended: BTreeSet<StreamId>,
   /// The sweep's outcome, once the table is swept.
   swept: Option<Unanswered<Infallible>>,
 }
@@ -2096,6 +2102,7 @@ impl Drive {
       generations: [0; 2],
       announced: BTreeSet::new(),
       collected: BTreeSet::new(),
+      listed_ended: BTreeSet::new(),
       swept: None,
     }
   }
@@ -2194,6 +2201,18 @@ impl Drive {
           }
         }
         Action::List(_) => {}
+        Action::ListEnded(cells) => {
+          // Its queue was collected by an earlier `Close`, and it is listed so once.
+          let id = cells.opening().id;
+          assert!(
+            self.collected.contains(&id),
+            "{id:?} is listed as ended before its queue was collected"
+          );
+          assert!(
+            self.listed_ended.insert(id),
+            "{id:?} is listed as ended twice"
+          );
+        }
       }
     }
   }
@@ -2884,11 +2903,12 @@ fn k17_a_departure_leaves_a_state_at_rest_for_anyone_to_drop() {
   }
 
   // m0 leaves with an item of S0 in its hands, and not its state: the state still rests in S0's
-  // cells, and S0 waits for whoever is free to drop it. S1 is not promoted before that drop.
+  // cells, S0 waits for whoever is free to drop it, and its driver is told so. S1 is not promoted
+  // before that drop.
   let mut table = refused_at_rest();
   let (moved, step) = table.left(M0, Some(Hold::Item(S0)), &lost());
   assert_eq!(moved, Reassignment::new(M0, 0, 0));
-  quiet(step);
+  assert_eq!(step.actions, [list_ended(S0)]);
   assert_eq!(table.streams.entries[&S0].awaits(), Some(Awaits::Anyone));
   assert_eq!(table.streams.member(S0), None);
   assert_eq!(table.probe(S0).told_member(), None);
@@ -2911,10 +2931,99 @@ fn k17_a_departure_leaves_a_state_at_rest_for_anyone_to_drop() {
   );
   let (moved, step) = table.left(M0, Some(Hold::Item(S0)), &lost());
   assert_eq!(moved, Reassignment::new(M0, 0, 0));
-  quiet(step);
+  assert_eq!(step.actions, [list_ended(S0)]);
   assert_eq!(table.streams.entries[&S0].awaits(), Some(Awaits::Anyone));
   assert_eq!(table.streams.member(S0), None);
   quiet(table.ended(S0, M1));
   assert_eq!(table.streams.entries[&S0].awaits(), None);
   assert_eq!(table.streams.tombstones(), 1);
+}
+
+/// S0's state rests in its cells. Its ending item came, S1 waits behind it, and its last item was
+/// settled in m0's turn before m0 took the state: S0 has ended, and waits for m0 to drop it.
+fn ended_in_m0s_turn() -> Table {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, None, true), existing(S0));
+  assert_eq!(table.look(K, None, false), opened(S1));
+  table.settle(S0);
+  assert_eq!(
+    table.settled(S0, true, Some(M0)).actions,
+    [close(S0, Ended, Dropper::Member(M0))]
+  );
+  table
+}
+
+#[test]
+fn k17_a_departure_that_leaves_an_ended_state_for_anyone_lists_it_once() {
+  // Q's stream S2 ends so too, in m0's turn, with no stream behind it.
+  let mut table = ended_in_m0s_turn();
+  assert_eq!(table.look(Q, None, false), opened(S2));
+  table.commit(S2);
+  assert!(table.assign(S2, M0));
+  assert_eq!(table.look(Q, None, true), existing(S2));
+  table.settle(S2);
+  assert_eq!(
+    table.settled(S2, true, Some(M0)).actions,
+    [close(S2, Ended, Dropper::Member(M0))]
+  );
+  // m0 leaves with nothing in its hands: each state still rests in its stream's cells. The
+  // departure lists each ended stream once, with its own cells, and answers nothing else: no
+  // queue is closed again, and nothing is promoted.
+  let (moved, step) = table.left(M0, None, &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  assert_eq!(step.actions, [list_ended(S0), list_ended(S2)]);
+  assert!(step.removed.is_empty());
+}
+
+#[test]
+fn k17_an_ended_stream_listed_for_anyone_leaves_its_line_once_its_drop_is_told() {
+  let mut table = ended_in_m0s_turn();
+  let (_, step) = table.left(M0, None, &lost());
+  assert_eq!(step.actions, [list_ended(S0)]);
+  // S0 stays first in its line, and waits for whoever is free; S1 is not promoted.
+  assert_eq!(table.streams.entries[&S0].awaits(), Some(Awaits::Anyone));
+  assert_eq!(table.streams.member(S0), None);
+  assert_eq!(table.probe(S0).told_member(), None);
+  assert!(table.streams.fronts().is_empty());
+  // A free member drops the state, and tells it: S0 leaves its line, its cells are handed back,
+  // and S1 is promoted. No queue is closed again.
+  let step = table.ended(S0, M1);
+  assert_eq!(step.actions, [promote(S1)]);
+  assert_eq!(step.removed.queues(), 1);
+  assert!(!table.streams.entries.contains_key(&S0));
+  assert_eq!(table.streams.fronts(), [S1]);
+}
+
+#[test]
+fn k17_a_tombstone_that_waits_for_the_member_that_left_is_listed_for_anyone() {
+  // S0's state rests in its cells, and S0 is withdrawn in m0's turn with no seal: a tombstone that
+  // waits for m0 to drop its state.
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(
+    table.interrupt(S0, Withdrawn, Some(M0)).actions,
+    [close(S0, Withdrawn, Dropper::Member(M0))]
+  );
+  // m0 leaves with nothing in its hands: the tombstone is listed once, as an ended stream is, and
+  // waits for whoever is free.
+  let (moved, step) = table.left(M0, None, &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 0));
+  assert_eq!(step.actions, [list_ended(S0)]);
+  assert_eq!(table.streams.entries[&S0].awaits(), Some(Awaits::Anyone));
+  assert_eq!(table.streams.member(S0), None);
+  // A free member drops the state, and tells it: the tombstone hands its cells back, closes
+  // nothing, and refuses its stream's later items until the stream's own end.
+  let step = table.ended(S0, M1);
+  assert!(step.actions.is_empty(), "{:?}", step.actions);
+  assert_eq!(step.removed.queues(), 1);
+  assert_eq!(table.streams.tombstones(), 1);
+  assert_eq!(table.look(K, None, false), refused(Withdrawn));
+  assert_eq!(table.look(K, None, true), refused(Withdrawn));
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.streams.tracked_keys(), 0);
 }
