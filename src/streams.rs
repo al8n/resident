@@ -27,9 +27,9 @@
 //! remembers one. A B-tree allocates and frees its own nodes as what it holds comes and goes: O(log
 //! n) nodes at most for one entry, and O(log s) for one scope, and none in most doors. The table of
 //! lines allocates only where it grows or is compacted. A door's answer is its caller's to free,
-//! and a walk's list of ids is freed in its door: each is sized by what the door acts on, and step
-//! 3 weighs them. `scopes()` gathers the scopes it answers in a set of borrows, sized by them, and
-//! frees it in its door.
+//! and a walk's list of ids is freed in its door: each is sized by what the door acts on.
+//! `scopes()` gathers the scopes it answers in a set of borrows, sized by them, and frees it in its
+//! door.
 
 use core::{
   cmp::Ordering,
@@ -1177,8 +1177,8 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// nothing changes after.
   ///
   /// In the order of the ids: each stream's cells are closed, and its queue is collected with
-  /// `outcome`; a state that rests is taken out, and dropped with what the sweep lets go. Each entry
-  /// that waits for its state's drop is collected so too, with the handle it kept. Nothing is
+  /// `outcome`; a state that rests is taken out, and dropped with what the sweep lets go. Each
+  /// entry that waits for its state's drop is collected so too, with the handle it kept. Nothing is
   /// promoted. Every entry and every line leaves the table, and is handed back, and the table of
   /// lines gives its allocation back: a swept table holds nothing, and not the room of its floor.
   /// From then on a lookup is refused with `outcome`, and no door changes anything.
