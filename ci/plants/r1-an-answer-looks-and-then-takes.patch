@@ -1,10 +1,10 @@
 diff --git a/src/member.rs b/src/member.rs
-index 6cc0c29..ff06bd4 100644
+index a50d5d7..5e26d7c 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -337,11 +337,13 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
-   /// then its `settled` mark is told; then one poll of the flush follows, so that what the mark made
-   /// ready below does not wait for the turn's end.
+@@ -402,11 +402,13 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+   /// then its `settled` mark is told; then one poll of the flush follows, so that what the mark
+   /// made ready below does not wait for the turn's end.
    fn answer(&mut self, at: usize, answer: G::Answer) -> Result<(), AlreadySettled<G::Answer>> {
 -    let Some(claim) = self.claims.take(at) else {
 +    if !self.claims.holds(at) {

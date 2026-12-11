@@ -347,8 +347,8 @@ pub(crate) struct MemberDoors<'t, G: Claim, D> {
 
 #[allow(dead_code, reason = "driven from step 2")]
 impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
-  /// The doors of one turn of `ledger`'s, over `claims`; its outputs go downstream through the clone
-  /// that rests in `downstream`, each filed under its item's place in `filed`.
+  /// The doors of one turn of `ledger`'s, over `claims`; its outputs go downstream through the
+  /// clone that rests in `downstream`, each filed under its item's place in `filed`.
   pub(crate) fn new(
     ledger: &'t mut Ledger,
     claims: &'t Claims<G>,
@@ -399,8 +399,8 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
 
   /// ONE take: looking first and taking afterwards would leave room for the supervisor to settle
   /// the claim in between, and both would then say that they settled it. The claim is settled, and
-  /// then its `settled` mark is told; then one poll of the flush follows, so that what the mark made
-  /// ready below does not wait for the turn's end.
+  /// then its `settled` mark is told; then one poll of the flush follows, so that what the mark
+  /// made ready below does not wait for the turn's end.
   fn answer(&mut self, at: usize, answer: G::Answer) -> Result<(), AlreadySettled<G::Answer>> {
     let Some(claim) = self.claims.take(at) else {
       return Err(AlreadySettled::new(answer));

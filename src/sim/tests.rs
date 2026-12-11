@@ -1213,7 +1213,8 @@ struct Drawn {
 }
 
 /// An item: the period it is sent at, from 1 to 6; its lane; its acts, with `Stall` among them
-/// where `stall` holds; whether its caller lets go before it is sent; its fingerprint, none, 1 or 2.
+/// where `stall` holds; whether its caller lets go before it is sent; and its fingerprint, which is
+/// none, 1 or 2.
 fn drawn_item(stall: bool) -> impl Strategy<Value = DrawnItem> {
   let acts = if stall {
     DRAWN_ACTS.len()
