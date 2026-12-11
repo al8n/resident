@@ -12,7 +12,7 @@ use core::{
   num::NonZeroUsize,
   panic::AssertUnwindSafe,
   pin::Pin,
-  task::{Context, Poll},
+  task::{Context, Poll, Waker},
 };
 use std::{panic::catch_unwind, sync::PoisonError};
 
@@ -20,9 +20,9 @@ use fairlane::{Lane, Policy, Quota, Received, Receiver, RecvManyError};
 
 use crate::{
   CallbackKind,
-  claim::{discard, let_go},
+  claim::{discard, dispose, let_go},
   member::Caught,
-  sync::{Mutex, lock},
+  sync::{Arc, AtomicU64, Mutex, Ordering, lock},
 };
 
 /// A cell's protocol: a lock of the crate's own around one of four states, empty, resting with a
@@ -238,31 +238,66 @@ impl<D> Default for DownstreamCell<D> {
 /// the receiver, a batch and a quota. So no code of a member's holds a receiver, or a wait, between
 /// two polls: the cell owns the whole wait, and the driver can pass it on, or close it, whatever the
 /// member is doing.
+///
+/// A parked wait is never dropped before it completes. Whoever lets it go, a pass, a close, a
+/// member whose wait comes back to a closed cell, or the cell's own drop, asks it to end and polls
+/// it once, so that it ends as a wait that completes does: no code of another party's runs inside
+/// an unwind.
 pub(crate) struct ReceiverCell<T, L: Lane, Y: Policy<L>> {
   slot: Slot<Resting<T, L, Y>>,
+  /// How the cell asks a wait that it lets go to end: made once, with the cell.
+  asks: Arc<Asks>,
 }
 
 /// What rests in a receiver cell.
 enum Resting<T, L: Lane, Y: Policy<L>> {
   /// The receiver, with no wait.
   Receiver(Receiver<T, L, Y>),
-  /// A wait for work, parked: it owns the receiver.
-  Parked(Parked<T, L, Y>),
+  /// A wait for work, parked: it owns the receiver. It was parked with this number, by which its
+  /// cell asks it to end.
+  Parked(Parked<T, L, Y>, u64),
 }
 
 /// A wait for work, parked: a future that owns its receiver, its batch and its quota, and answers
 /// all of them back, with how the receive ended.
 type Parked<T, L, Y> = Pin<Box<dyn Future<Output = Waited<T, L, Y>> + Send>>;
 
-/// What a parked wait answers: its receiver, its batch, and how its receive ended, or what that
-/// receive panicked with; and what the receive's drop panicked with, where it did.
+/// What a parked wait answers: its receiver, its batch, and how its receive ended; and what the
+/// receive's drop panicked with, where it did.
 struct Waited<T, L: Lane, Y: Policy<L>> {
   receiver: Receiver<T, L, Y>,
   batch: Vec<Received<T, L>>,
-  ended: Result<Result<NonZeroUsize, RecvManyError>, Box<dyn Any + Send>>,
+  end: End,
   /// The receive's drop leaves the lines a caught panic left it in, and gives again the notice it
   /// held there: it runs another party's waker.
   left: Option<Box<dyn Any + Send>>,
+}
+
+/// How a parked wait's receive ended.
+enum End {
+  /// It answered so.
+  Answered(Result<NonZeroUsize, RecvManyError>),
+  /// A poll of it panicked, with this.
+  Panicked(Box<dyn Any + Send>),
+  /// The wait's cell asked it to end: the receive was not polled again.
+  Asked,
+}
+
+/// How a receiver cell asks a wait that it lets go to end: made once, with the cell, and shared
+/// with each wait that the cell parks. Each wait is parked with the next number, and reads, at the
+/// top of each of its polls, whether its number is below the floor.
+///
+/// A word that every wait read alike would be read by a wait that the member parks after a pass
+/// has taken the old wait out, and before the pass polls it: that wait would end at once. So a
+/// wait is asked by its own number. Letting the wait numbered `n` go raises the floor to `n + 1`,
+/// and the floor never falls. A wait is parked only from the receiver that rests in its cell, so
+/// every wait numbered below `n` left the cell before wait `n` was parked: it has ended, or is
+/// being let go itself. A wait parked later is numbered above `n`, and is not asked.
+struct Asks {
+  /// The number of the next wait to be parked.
+  next: AtomicU64,
+  /// Every wait whose number is below it is asked to end.
+  floor: AtomicU64,
 }
 
 /// How one poll of the wait for work ended, where it did not park.
@@ -283,7 +318,13 @@ pub(crate) enum Took {
 impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
   /// An empty cell.
   pub(crate) fn new() -> Self {
-    Self { slot: Slot::new() }
+    Self {
+      slot: Slot::new(),
+      asks: Arc::new(Asks {
+        next: AtomicU64::new(0),
+        floor: AtomicU64::new(0),
+      }),
+    }
   }
 
   /// The enlistment: `receiver` rests here. A cell that is not empty hands it back.
@@ -293,7 +334,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
       .fill(Resting::Receiver(receiver))
       .map_err(|resting| match resting {
         Resting::Receiver(receiver) => receiver,
-        Resting::Parked(_) => unreachable!("a refused fill hands back the receiver it was given"),
+        Resting::Parked(..) => unreachable!("a refused fill hands back the receiver it was given"),
       })
   }
 
@@ -312,7 +353,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     debug_assert!(batch.is_empty(), "a take begins with an empty batch");
     match self.slot.take() {
       Taken::Held(Resting::Receiver(receiver)) => self.try_take(cx, receiver, batch, quota, caught),
-      Taken::Held(Resting::Parked(wait)) => self.poll_wait(cx, wait, batch, caught),
+      Taken::Held(Resting::Parked(wait, number)) => self.poll_wait(cx, wait, number, batch, caught),
       Taken::Nothing => Poll::Ready(Took::Unfilled),
       Taken::Closed => Poll::Ready(Took::Closed),
     }
@@ -322,26 +363,36 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
   /// goes to the next receive in line. Answers whether a wait was parked. Where a receiver rests,
   /// or nothing does, `fresh` is let go, and nothing changes. Where it answers `true`, its caller
   /// wakes the member, which may have parked that wait after the reading that called for the pass.
+  ///
+  /// The wait is let go as [`close`](Self::close) lets it go, and its caller receives the same:
+  /// what the receive's drop, or the receiver's, panicked with goes into `caught`, as a `Waker`.
   pub(crate) fn pass_on(&self, fresh: Receiver<T, L, Y>, caught: &mut Vec<Caught>) -> bool {
     let swapped = self.slot.swap_where(Resting::Receiver(fresh), |resting| {
-      matches!(resting, Resting::Parked(_))
+      matches!(resting, Resting::Parked(..))
     });
     match swapped {
       Ok(wait) => {
-        let_go(wait, CallbackKind::Waker, caught);
+        self.let_go_of(wait, caught);
         true
       }
       Err(fresh) => {
-        let_go(fresh, CallbackKind::Waker, caught);
+        self.let_go_of(fresh, caught);
         false
       }
     }
   }
 
   /// Lets go of what rests, and closes the cell.
+  ///
+  /// A parked wait is not dropped: it is asked to end, and polled once, here, outside the cell's
+  /// lock, so that it ends as a wait that completes does. Its receive is let go under a catch of
+  /// its own, inside the wait; then its receiver, and each item of its batch, each under a catch of
+  /// its own, outside any unwind. What the receive's drop, or the receiver's, panicked with goes
+  /// into `caught`, as a `Waker`, as when a wait completes; what an item's drop panicked with, as
+  /// a `Drop`.
   pub(crate) fn close(&self, caught: &mut Vec<Caught>) {
     if let Some(resting) = self.slot.close() {
-      let_go(resting, CallbackKind::Waker, caught);
+      self.let_go_of(resting, caught);
     }
   }
 
@@ -349,7 +400,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
   pub(crate) fn is_parked(&self) -> bool {
     self
       .slot
-      .peek(|resting| matches!(resting, Resting::Parked(_)))
+      .peek(|resting| matches!(resting, Resting::Parked(..)))
       .unwrap_or(false)
   }
 
@@ -366,8 +417,8 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     // once all have run: the items it took are in `batch` by then, and the receiver is whole.
     let took = match catch_unwind(AssertUnwindSafe(|| receiver.try_recv_many(batch, quota))) {
       Ok(Ok(0)) => {
-        let wait = park(receiver, mem::take(batch), quota.clone());
-        return self.poll_wait(cx, wait, batch, caught);
+        let (wait, number) = park(receiver, mem::take(batch), quota.clone(), &self.asks);
+        return self.poll_wait(cx, wait, number, batch, caught);
       }
       Ok(Ok(_)) => Took::Work,
       Ok(Err(RecvManyError::Ended)) => Took::Ended,
@@ -383,39 +434,43 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     self.rest(Resting::Receiver(receiver), Poll::Ready(took), caught)
   }
 
-  /// One poll of a parked wait. `Ready`: its receiver rests here again, and its batch is the
-  /// caller's.
+  /// One poll of a parked wait, which was parked with `number`. `Ready`: its receiver rests here
+  /// again, and its batch is the caller's.
   fn poll_wait(
     &self,
     cx: &mut Context<'_>,
     mut wait: Parked<T, L, Y>,
+    number: u64,
     batch: &mut Vec<Received<T, L>>,
     caught: &mut Vec<Caught>,
   ) -> Poll<Took> {
     let polled = wait.as_mut().poll(cx);
     let Poll::Ready(waited) = polled else {
-      return self.rest(Resting::Parked(wait), Poll::Pending, caught);
+      return self.rest(Resting::Parked(wait, number), Poll::Pending, caught);
     };
     // What the wait owned has moved out of it: what is left of it holds nothing.
     drop(wait);
     let Waited {
       receiver,
       batch: taken,
-      ended,
+      end,
       left,
     } = waited;
     *batch = taken;
-    let took = match ended {
-      Ok(Ok(_)) => Took::Work,
-      Ok(Err(RecvManyError::Ended)) => Took::Ended,
-      Ok(Err(RecvManyError::EmptyQuota)) => Took::Defect,
-      Err(payload) => {
+    let took = match end {
+      End::Answered(Ok(_)) => Took::Work,
+      End::Answered(Err(RecvManyError::Ended)) => Took::Ended,
+      End::Answered(Err(RecvManyError::EmptyQuota)) => Took::Defect,
+      End::Panicked(payload) => {
         caught.push(Caught {
           call: CallbackKind::Waker,
           payload,
         });
         Took::Work
       }
+      // A wait is asked to end only by whoever lets it go, and its member never polls it again.
+      // Were one polled, it reads as a take of nothing, which its caller looks at again.
+      End::Asked => Took::Work,
     };
     if let Some(payload) = left {
       caught.push(Caught {
@@ -427,8 +482,9 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
   }
 
   /// Rests `resting` here again, and answers `answer`. A cell that was closed meanwhile hands it
-  /// back: it is let go at once, under a catch, and the answer is `Closed`; but where a batch was
-  /// taken, it is still `Work`, and the member's lend meets its closed claims.
+  /// back: it is let go at once, as [`close`](Self::close) lets it go, and the answer is `Closed`;
+  /// but where a batch was taken, it is still `Work`, and the member's lend meets its closed
+  /// claims.
   fn rest(
     &self,
     resting: Resting<T, L, Y>,
@@ -438,7 +494,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     let Err(resting) = self.slot.put(resting) else {
       return answer;
     };
-    let_go(resting, CallbackKind::Waker, caught);
+    self.let_go_of(resting, caught);
     match answer {
       Poll::Ready(Took::Work) => Poll::Ready(Took::Work),
       Poll::Ready(Took::Ended | Took::Closed | Took::Unfilled | Took::Defect) | Poll::Pending => {
@@ -448,9 +504,84 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
   }
 }
 
+impl<T, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
+  /// Lets go of what rested here, outside the cell's lock: a receiver under a catch, and a parked
+  /// wait as [`finish`](Self::finish) lets it go. What either panicked with goes into `caught`.
+  fn let_go_of(&self, resting: Resting<T, L, Y>, caught: &mut Vec<Caught>) {
+    match resting {
+      Resting::Receiver(receiver) => let_go(receiver, CallbackKind::Waker, caught),
+      Resting::Parked(wait, number) => self.finish(wait, number, caught),
+    }
+  }
+
+  /// Lets go of `wait`, parked with `number`, before it completes. It is asked to end, and polled
+  /// once, here, so that it ends as a wait that completes does: its receive is let go under a
+  /// catch of its own, inside the wait, while the wait still owns its receiver and its batch. Then
+  /// the receiver, and each item of the batch, are let go here, each under a catch of its own. A
+  /// wait that was dropped instead would drop its receive in its own drop, and its receiver and its
+  /// batch inside the unwind of a receive whose drop panicked.
+  ///
+  /// What the receiver's drop panicked with goes into `caught`, as a `Waker`; what an item's drop
+  /// panicked with, as a `Drop`; and last, what the receive's drop panicked with, as a `Waker`.
+  fn finish(&self, mut wait: Parked<T, L, Y>, number: u64, caught: &mut Vec<Caught>) {
+    // The wait is polled below, on this thread: it reads the floor this store raised.
+    self
+      .asks
+      .floor
+      .fetch_max(number.saturating_add(1), Ordering::Relaxed);
+    let Poll::Ready(waited) = wait.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+      // A wait reads whether it is asked at the top of each of its polls, so none is pending once
+      // asked. Were one, it is let go as it stands, under a catch.
+      let_go(wait, CallbackKind::Waker, caught);
+      return;
+    };
+    // What the wait owned has moved out of it: what is left of it holds nothing.
+    drop(wait);
+    let Waited {
+      receiver,
+      batch,
+      end,
+      left,
+    } = waited;
+    let_go(receiver, CallbackKind::Waker, caught);
+    for received in batch {
+      let_go(received, CallbackKind::Drop, caught);
+    }
+    // An asked wait ends `Asked`, with nothing to answer; were its end a panic's, that payload is
+    // kept all the same.
+    if let End::Panicked(payload) = end {
+      caught.push(Caught {
+        call: CallbackKind::Waker,
+        payload,
+      });
+    }
+    if let Some(payload) = left {
+      caught.push(Caught {
+        call: CallbackKind::Waker,
+        payload,
+      });
+    }
+  }
+}
+
 impl<T: Send + 'static, L: Lane, Y: Policy<L>> Default for ReceiverCell<T, L, Y> {
   fn default() -> Self {
     Self::new()
+  }
+}
+
+impl<T, L: Lane, Y: Policy<L>> Drop for ReceiverCell<T, L, Y> {
+  /// Never unwinds: what still rests here is let go as `close` lets it go, a parked wait asked to
+  /// end and polled once, each part under a catch of its own, with nobody to tell. Its slot then
+  /// reads closed, and lets nothing go.
+  fn drop(&mut self) {
+    if let Some(resting) = self.slot.close() {
+      let mut caught = Vec::new();
+      self.let_go_of(resting, &mut caught);
+      for caught in caught {
+        dispose(caught.payload);
+      }
+    }
   }
 }
 
@@ -467,33 +598,43 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> Default for ReceiverCell<T, L, Y>
 /// runs another party's waker too. So the receive is dropped under a catch of its own, while the
 /// wait still owns its receiver and its batch, and what that drop panicked with comes back beside
 /// them.
+///
+/// The wait is parked with the next number of `asks`, which it answers beside itself. A wait that
+/// reads, at the top of a poll, that its number is below the floor was asked to end by whoever
+/// lets it go: it polls its receive no more, and ends as above.
 fn park<T: Send + 'static, L: Lane, Y: Policy<L>>(
   receiver: Receiver<T, L, Y>,
   mut batch: Vec<Received<T, L>>,
   quota: Quota<L>,
-) -> Parked<T, L, Y> {
-  Box::pin(async move {
+  asks: &Arc<Asks>,
+) -> (Parked<T, L, Y>, u64) {
+  let number = asks.next.fetch_add(1, Ordering::Relaxed);
+  let asks = Arc::clone(asks);
+  let wait: Parked<T, L, Y> = Box::pin(async move {
     let mut receive = receiver.recv_many(&mut batch, quota);
     // The catch wraps one poll of the receive alone: every item the receive took stays in
     // `batch`, whatever the poll raised.
-    let ended =
-      poll_fn(
-        |cx| match catch_unwind(AssertUnwindSafe(|| Pin::new(&mut receive).poll(cx))) {
-          Ok(Poll::Pending) => Poll::Pending,
-          Ok(Poll::Ready(answer)) => Poll::Ready(Ok(answer)),
-          Err(payload) => Poll::Ready(Err(payload)),
-        },
-      )
-      .await;
+    let end = poll_fn(|cx| {
+      if asks.floor.load(Ordering::Relaxed) > number {
+        return Poll::Ready(End::Asked);
+      }
+      match catch_unwind(AssertUnwindSafe(|| Pin::new(&mut receive).poll(cx))) {
+        Ok(Poll::Pending) => Poll::Pending,
+        Ok(Poll::Ready(answer)) => Poll::Ready(End::Answered(answer)),
+        Err(payload) => Poll::Ready(End::Panicked(payload)),
+      }
+    })
+    .await;
     // The closure owns the receive alone, whose drop leaves the receiver and the batch whole.
     let left = catch_unwind(AssertUnwindSafe(move || drop(receive))).err();
     Waited {
       receiver,
       batch,
-      ended,
+      end,
       left,
     }
-  })
+  });
+  (wait, number)
 }
 
 #[cfg(all(test, not(loom)))]
