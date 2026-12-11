@@ -337,7 +337,8 @@ pub(crate) struct MemberDoors<'t, G: Claim, D> {
   /// Raises the team's flusher.
   flusher: &'t Waker,
   /// What a caller's code panicked with, at these doors, each under the name of its call. It is
-  /// the member's own, and shared with nobody: `is_withdrawn` has `&self`.
+  /// the member's own, and shared with nobody: `is_withdrawn` has `&self`, and borrows it only to
+  /// append what a reading caught, once the claim's code has returned.
   caught: RefCell<Vec<Caught>>,
 }
 
@@ -379,8 +380,18 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
   /// claim is still unsettled after the reading: a settlement by the supervisor during the reading
   /// comes first, and a `settle` that the reading made, where its claim came back to a closed cell,
   /// is kept under its own name.
+  ///
+  /// What the reading caught is kept apart, and joins the doors' own once the claim has answered:
+  /// the doors are not borrowed while the claim's code runs, so a claim that reads a sibling's
+  /// withdrawal through these same doors finds them free.
   fn is_withdrawn(&self, at: usize) -> bool {
-    withdrawn(self.claims, at, &mut self.caught.borrow_mut())
+    // Empty, and so with nothing allocated, unless a call of the caller's panicked.
+    let mut caught = Vec::new();
+    let answer = withdrawn(self.claims, at, &mut caught);
+    if !caught.is_empty() {
+      self.caught.borrow_mut().append(&mut caught);
+    }
+    answer
   }
 
   /// ONE take: looking first and taking afterwards would leave room for the supervisor to settle
@@ -416,9 +427,9 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
   ///
   /// A panic of the downstream's `poll_ready`, `send` or `clone` is not kept here: it goes on to
   /// the body, as it was, once the clone is back in its cell as one that a wait may be pending in.
-  /// Where it is a `poll_ready`'s or a `clone`'s, the output, which is not sent yet, is let go first,
-  /// under a catch. Where it is a `send`'s, the send may have taken the output: it counts as sent,
-  /// and the ledger is told that the item emitted, as it is told of a send that returned.
+  /// Where it is a `poll_ready`'s or a `clone`'s, the output, which is not sent yet, is let go
+  /// first, under a catch. Where it is a `send`'s, the send may have taken the output: it counts as
+  /// sent, and the ledger is told that the item emitted, as it is told of a send that returned.
   fn poll_emit(
     &mut self,
     cx: &mut Context<'_>,
