@@ -1901,10 +1901,24 @@ fn line_table(table: &Table) -> (usize, usize) {
   (table.streams.lines.len(), table.streams.lines.capacity())
 }
 
-/// The capacity of a table that was given room for `LINES_FLOOR` lines: the table rounds what it
-/// is asked for up.
-fn floor_of_lines() -> usize {
-  hashbrown::HashTable::<()>::with_capacity(LINES_FLOOR).capacity()
+/// What the table of lines may allocate, in bytes, where it holds `held` lines: what hashbrown
+/// allocates for a table sized for the larger of `LINES_FLOOR` and `SLACK` times them. The table
+/// is measured by its allocation, and not by its capacity: a capacity counts the growth that a
+/// table has left, which an erase lowers with no bucket freed.
+fn lines_bound(held: usize) -> usize {
+  hashbrown::HashTable::<Line<u64, u64>>::with_capacity(LINES_FLOOR.max(SLACK * held))
+    .allocation_size()
+}
+
+/// Asserts that the table of lines allocates no more than `lines_bound` of the lines it holds.
+fn lines_within(table: &Table) {
+  let held = table.streams.tracked_keys();
+  let allocated = table.streams.lines_allocation();
+  assert!(
+    allocated <= lines_bound(held),
+    "a table of {held} lines allocates {allocated} bytes, past {}",
+    lines_bound(held)
+  );
 }
 
 #[test]
@@ -2191,16 +2205,6 @@ fn a_line_kept_by_a_scope_keeps_its_order_buffer_between_streams() {
 #[test]
 fn the_table_gives_back_its_buffer_of_lines_as_its_lines_leave() {
   const KEYS: u64 = 64;
-  // Asserts that the table of lines keeps room for at most the larger of its floor and `SLACK`
-  // times what it holds.
-  fn within(table: &Table) {
-    let (held, capacity) = line_table(table);
-    assert!(
-      capacity <= floor_of_lines().max(SLACK * held),
-      "a table of {held} lines keeps room for {capacity}"
-    );
-  }
-
   // A burst of keys, each with one stream of no scope: each line leaves with its stream.
   let mut table = Table::new();
   for key in 0..KEYS {
@@ -2213,7 +2217,7 @@ fn the_table_gives_back_its_buffer_of_lines_as_its_lines_leave() {
       table.settled(id, true, None).actions,
       [close(id, Ended, Nobody)]
     );
-    within(&table);
+    lines_within(&table);
   }
   assert_eq!(table.streams.tracked_keys(), 0);
 
@@ -2231,7 +2235,7 @@ fn the_table_gives_back_its_buffer_of_lines_as_its_lines_leave() {
   let (_, step) = table.release(&[B1]);
   assert_eq!(step.removed.keys(), KEYS as usize);
   drop(step);
-  within(&table);
+  lines_within(&table);
 
   // A sweep lets every line go.
   for key in 0..KEYS {
@@ -2241,7 +2245,66 @@ fn the_table_gives_back_its_buffer_of_lines_as_its_lines_leave() {
     );
   }
   drop(table.swept(Unanswered::Stopped(Stopping::Aborting)));
-  within(&table);
+  lines_within(&table);
+}
+
+#[test]
+fn a_release_from_a_full_table_gives_its_buckets_back() {
+  // Enough keys that the table is past its floor, and the last of them fills it to its capacity
+  // exactly. The table is then judged by what it allocates, and not by its capacity: an erase that
+  // leaves a tombstone lowers the growth the table has left with no bucket freed, so a capacity
+  // read after a release can fall below what the quarter rule asks, while the buckets stay. Whether
+  // an erase leaves a tombstone depends on the width of hashbrown's groups and on the hashes, so no
+  // plant breaks this law: it would stand red only where the hashes so fall.
+  const LEAST: usize = 100;
+  const KEPT: u64 = 3;
+  let mut table = Table::new();
+  let mut key = 0;
+  loop {
+    // The first few keys are kept by a scope that the release leaves alone.
+    let scope = if key < KEPT { B2 } else { B1 };
+    assert_eq!(table.look(key, Some(scope), true), opened(StreamId(key)));
+    key += 1;
+    let (held, capacity) = line_table(&table);
+    if held >= LEAST && held == capacity {
+      break;
+    }
+  }
+  lines_within(&table);
+  let (ended, step) = table.release(&[B1]);
+  assert_eq!(ended, key as usize - KEPT as usize);
+  assert_eq!(step.removed.keys(), key as usize - KEPT as usize);
+  drop(step);
+  assert_eq!(table.streams.tracked_keys(), KEPT as usize);
+  lines_within(&table);
+  assert_eq!(table.streams.lines_allocation(), lines_bound(0));
+}
+
+#[test]
+fn a_sweep_gives_the_table_of_lines_back() {
+  const KEYS: u64 = 64;
+  let mut table = Table::new();
+  for key in 0..KEYS {
+    assert_eq!(table.look(key, None, false), opened(StreamId(key)));
+  }
+  assert_eq!(table.streams.tracked_keys(), KEYS as usize);
+  assert!(
+    table.streams.lines_allocation() > 0,
+    "the table holds its lines"
+  );
+  drop(table.swept(Unanswered::Stopped(Stopping::Aborting)));
+  assert_eq!(table.streams.tracked_keys(), 0);
+  assert_eq!(
+    table.streams.lines_allocation(),
+    0,
+    "a swept table holds no allocation"
+  );
+  // Each door after the sweep returns at once, and allocates nothing.
+  assert_eq!(
+    table.look(0, None, false),
+    Lookup::Refused(Unanswered::Stopped(Stopping::Aborting))
+  );
+  assert_eq!(table.streams.lines_allocation(), 0);
 }
 
 #[test]
