@@ -931,7 +931,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     // apart, so that the scopes the pass takes out stay in front of what the leaving lines hand
     // back. The table is visited in its bucket order, and the scopes and the lines come back in
     // that order.
-    let mut left = Removed::default();
+    let mut left: Removed<K, C, E> = Removed::default();
     let forgotten = &mut deferred.removed.scopes;
     for line in self.lines.extract_if(|line| {
       // Run to its end, the extraction moves each covered scope out, and drops none.
