@@ -1875,6 +1875,314 @@ fn a_release_gives_back_the_scope_buffer_of_a_line_it_leaves_mostly_empty() {
   assert_eq!(after[&Q], before[&Q]);
 }
 
+/// The ids of `key`'s line, first to newest; none where the key has no line.
+fn line_order(table: &Table, key: u64) -> Vec<StreamId> {
+  table
+    .streams
+    .lines
+    .iter()
+    .find(|line| line.key == key)
+    .map(|line| line.order.iter().copied().collect())
+    .unwrap_or_default()
+}
+
+/// What each line's `order` buffer holds, by its key: the ids in it, and its capacity.
+fn order_buffers(table: &Table) -> BTreeMap<u64, (usize, usize)> {
+  table
+    .streams
+    .lines
+    .iter()
+    .map(|line| (line.key, (line.order.len(), line.order.capacity())))
+    .collect()
+}
+
+/// What the table of lines holds: its lines, and its capacity.
+fn line_table(table: &Table) -> (usize, usize) {
+  (table.streams.lines.len(), table.streams.lines.capacity())
+}
+
+#[test]
+fn a_release_behind_a_long_line_closes_each_covered_stream_in_order() {
+  const STREAMS: u64 = 64;
+  let mut table = Table::new();
+  // One key's line: `STREAMS` single-item streams under B1, and as many under B2 behind them, each
+  // waiting behind the one before it.
+  for (ids, scope) in [(0..STREAMS, B1), (STREAMS..2 * STREAMS, B2)] {
+    for id in ids {
+      assert_eq!(table.look(K, Some(scope), true), opened(StreamId(id)));
+    }
+  }
+  let (ended, step) = table.release(&[B2]);
+  assert_eq!(ended, STREAMS as usize);
+  // Each B2 stream ends, in the order of the ids. Each waited in its line when the door began, so
+  // nobody drops a state of it; and B1's first stream is still first, so nothing is promoted.
+  let closes: Vec<Action<Probe>> = (STREAMS..2 * STREAMS)
+    .map(|id| close(StreamId(id), Released, Nobody))
+    .collect();
+  assert_eq!(step.actions, closes);
+  drop(step);
+  // The line holds B1's streams, in order, the first of them first. It remembers B1 alone, and
+  // refuses B2 from then on.
+  let prefix: Vec<StreamId> = (0..STREAMS).map(StreamId).collect();
+  assert_eq!(line_order(&table, K), prefix);
+  assert_eq!(table.streams.fronts(), [S0]);
+  assert_eq!(table.streams.open_streams(), STREAMS as usize);
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.streams.tracked_keys(), 1);
+  assert_eq!(table.streams.scopes().as_slice(), [B1]);
+  for id in 0..2 * STREAMS {
+    assert_eq!(
+      table.probe(StreamId(id)).is_closed(),
+      id >= STREAMS,
+      "S{id}"
+    );
+  }
+  assert_eq!(table.look(K, Some(B2), false), refused(Released));
+  assert_eq!(table.look(K, Some(B1), false), refused(Superseded));
+}
+
+#[test]
+fn a_release_takes_each_covered_entry_out_where_it_stands() {
+  let mut table = Table::new();
+  // One key's line of single-item streams: S0, S2 and S4 under B1, and S1 and S3 of no scope, which
+  // no release covers.
+  for (id, scope) in (0..).zip([Some(B1), None, Some(B1), None, Some(B1)]) {
+    assert_eq!(table.look(K, scope, true), opened(StreamId(id)));
+  }
+  let (ended, step) = table.release(&[B1]);
+  assert_eq!(ended, 3);
+  // S0 is first, and leaves from the front, so S1 is promoted. S2 and S4 waited behind S1 when the
+  // door began, and leave from where they stand: nothing else is promoted.
+  assert_eq!(
+    step.actions,
+    [
+      close(S0, Released, Nobody),
+      promote(S1),
+      close(S2, Released, Nobody),
+      close(S4, Released, Nobody)
+    ]
+  );
+  drop(step);
+  assert_eq!(line_order(&table, K), [S1, S3]);
+  assert_eq!(table.streams.fronts(), [S1]);
+  assert_eq!(table.streams.open_streams(), 2);
+  // The line refuses its latest scope, and so an address of none, from then on.
+  assert_eq!(table.look(K, None, false), refused(Released));
+}
+
+#[test]
+fn a_departure_behind_a_long_line_closes_each_of_its_streams_in_order() {
+  const STREAMS: u64 = 64;
+  // The team's streams rest with their members. One key's line: `STREAMS` single-item streams
+  // placed on m1, and as many placed on m0 behind them.
+  let mut table = Table::with(MobilityKind::Pinned, None, &[M0, M1]);
+  for (ids, index) in [(0..STREAMS, 1), (STREAMS..2 * STREAMS, 0)] {
+    for id in ids {
+      let (lookup, step) = table.lookup(K, None, true, Some(index));
+      quiet(step);
+      assert_eq!(lookup, opened(StreamId(id)));
+    }
+  }
+  // m0 leaves with nothing in its hands. Each of its streams waited in its line when the door
+  // began, so nobody drops a state of it; each is sealed, so none leaves a tombstone; and m1's first
+  // stream is still first, so nothing is promoted.
+  let (moved, step) = table.left(M0, None, &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, STREAMS as usize));
+  let closes: Vec<Action<Probe>> = (STREAMS..2 * STREAMS)
+    .map(|id| closed(StreamId(id), lost(), Nobody))
+    .collect();
+  assert_eq!(step.actions, closes);
+  drop(step);
+  let prefix: Vec<StreamId> = (0..STREAMS).map(StreamId).collect();
+  assert_eq!(line_order(&table, K), prefix);
+  assert_eq!(table.streams.fronts(), [S0]);
+  assert_eq!(table.streams.open_streams(), STREAMS as usize);
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.streams.member(S0), Some(M1));
+
+  // Where m0's streams stand among m1's, its first stream leaves from the front, and m1's behind it
+  // is promoted; the others leave from where they stand.
+  let mut table = Table::with(MobilityKind::Pinned, None, &[M0, M1]);
+  for (id, index) in (0..).zip([0, 1, 0, 1, 0]) {
+    let (lookup, step) = table.lookup(K, None, true, Some(index));
+    quiet(step);
+    assert_eq!(lookup, opened(StreamId(id)));
+  }
+  let (moved, step) = table.left(M0, None, &lost());
+  assert_eq!(moved, Reassignment::new(M0, 0, 3));
+  assert_eq!(
+    step.actions,
+    [
+      closed(S0, lost(), Nobody),
+      promote(S1),
+      closed(S2, lost(), Nobody),
+      closed(S4, lost(), Nobody)
+    ]
+  );
+  drop(step);
+  assert_eq!(line_order(&table, K), [S1, S3]);
+  assert_eq!(table.streams.fronts(), [S1]);
+}
+
+#[test]
+fn an_entry_leaves_a_long_line_from_where_it_stands() {
+  const STREAMS: u64 = 64;
+  let mut table = Table::new();
+  // One key's line of `STREAMS` single-item streams, each waiting behind the one before it.
+  for id in 0..STREAMS {
+    assert_eq!(table.look(K, None, true), opened(StreamId(id)));
+  }
+  let newest = StreamId(STREAMS - 1);
+  let middle = StreamId(STREAMS / 2);
+  // The newest stream's ending reserve is dropped: the item sent again would join it, so its seal
+  // is withdrawn; and it holds nothing, and never started, so it leaves from the back.
+  assert_eq!(
+    table.dropped(newest, true).actions,
+    [close(newest, Ended, Nobody)]
+  );
+  assert_eq!(table.probe(newest).told_seal(), None);
+  // A stream in the middle is not its key's newest: it is sealed `Closing`, and leaves from where
+  // it stands, with nothing promoted.
+  assert_eq!(
+    table.dropped(middle, true).actions,
+    [close(middle, Ended, Nobody)]
+  );
+  assert_eq!(table.probe(middle).told_seal(), Some(Seal::Closing));
+  // The first leaves from the front, and the next is promoted.
+  assert_eq!(
+    table.dropped(S0, true).actions,
+    [close(S0, Ended, Nobody), promote(S1)]
+  );
+  let rest: Vec<StreamId> = (1..STREAMS - 1)
+    .filter(|&id| id != STREAMS / 2)
+    .map(StreamId)
+    .collect();
+  assert_eq!(line_order(&table, K), rest);
+  assert_eq!(table.streams.fronts(), [S1]);
+  assert_eq!(table.streams.open_streams(), STREAMS as usize - 3);
+}
+
+#[test]
+fn a_line_gives_back_its_order_buffer_as_it_drains() {
+  const STREAMS: u64 = 64;
+  // Asserts that the order of `key`'s line keeps room for at most `SLACK` times what it holds.
+  fn within(table: &Table, key: u64) {
+    let (held, capacity) = order_buffers(table)[&key];
+    assert!(
+      capacity <= SLACK * held,
+      "a line that holds {held} entries keeps room for {capacity}"
+    );
+  }
+
+  // Four keys in turn. Each opens `STREAMS` single-item streams under one scope, each waiting
+  // behind the one before it; and then each ends in turn, from the front. The scope keeps the line
+  // once its last stream has left.
+  let mut table = Table::new();
+  let mut next = 0;
+  for key in [K, Q, R, U] {
+    let first = next;
+    for _ in 0..STREAMS {
+      assert_eq!(table.look(key, Some(B1), true), opened(StreamId(next)));
+      next += 1;
+    }
+    assert!(order_buffers(&table)[&key].1 >= STREAMS as usize);
+    for id in first..next {
+      let mut actions = vec![close(StreamId(id), Ended, Nobody)];
+      if id + 1 < next {
+        actions.push(promote(StreamId(id + 1)));
+      }
+      assert_eq!(table.settled(StreamId(id), true, None).actions, actions);
+      within(&table, key);
+    }
+  }
+  // Each line stays, and none keeps a buffer for its order.
+  assert_eq!(table.streams.tracked_keys(), 4);
+  assert!(
+    order_buffers(&table)
+      .values()
+      .all(|&buffer| buffer == (0, 0))
+  );
+
+  // Entries leave from the middle of a line, one at a time, outside any walk.
+  let mut table = Table::new();
+  for id in 0..STREAMS {
+    assert_eq!(table.look(K, None, true), opened(StreamId(id)));
+  }
+  for id in 1..STREAMS - 1 {
+    let id = StreamId(id);
+    assert_eq!(table.dropped(id, true).actions, [close(id, Ended, Nobody)]);
+    within(&table, K);
+  }
+  assert_eq!(line_order(&table, K), [S0, StreamId(STREAMS - 1)]);
+
+  // A release takes most of a line's entries out from behind its first, in one pass.
+  let mut table = Table::new();
+  for (ids, scope) in [(0..4, B1), (4..STREAMS, B2)] {
+    for id in ids {
+      assert_eq!(table.look(V, Some(scope), true), opened(StreamId(id)));
+    }
+  }
+  let (_, step) = table.release(&[B2]);
+  drop(step);
+  assert_eq!(order_buffers(&table)[&V].0, 4);
+  within(&table, V);
+}
+
+#[test]
+fn the_table_gives_back_its_buffer_of_lines_as_its_lines_leave() {
+  const KEYS: u64 = 64;
+  // Asserts that the table of lines keeps room for at most `SLACK` times what it holds.
+  fn within(table: &Table) {
+    let (held, capacity) = line_table(table);
+    assert!(
+      capacity <= SLACK * held,
+      "a table of {held} lines keeps room for {capacity}"
+    );
+  }
+
+  // A burst of keys, each with one stream of no scope: each line leaves with its stream.
+  let mut table = Table::new();
+  for key in 0..KEYS {
+    assert_eq!(table.look(key, None, true), opened(StreamId(key)));
+  }
+  assert_eq!(table.streams.tracked_keys(), KEYS as usize);
+  for key in 0..KEYS {
+    let id = StreamId(key);
+    assert_eq!(
+      table.settled(id, true, None).actions,
+      [close(id, Ended, Nobody)]
+    );
+    within(&table);
+  }
+  assert_eq!(table.streams.tracked_keys(), 0);
+
+  // A burst of keys whose lines their scope keeps once their streams have left: a release of that
+  // scope lets them all go at once.
+  for key in 0..KEYS {
+    let id = StreamId(KEYS + key);
+    assert_eq!(table.look(key, Some(B1), true), opened(id));
+    assert_eq!(
+      table.settled(id, true, None).actions,
+      [close(id, Ended, Nobody)]
+    );
+  }
+  assert_eq!(table.streams.tracked_keys(), KEYS as usize);
+  let (_, step) = table.release(&[B1]);
+  assert_eq!(step.removed.keys(), KEYS as usize);
+  drop(step);
+  within(&table);
+
+  // A sweep lets every line go.
+  for key in 0..KEYS {
+    assert_eq!(
+      table.look(key, None, false),
+      opened(StreamId(2 * KEYS + key))
+    );
+  }
+  drop(table.swept(Unanswered::Stopped(Stopping::Aborting)));
+  within(&table);
+}
+
 #[test]
 fn p23_a_refused_scope_is_remembered() {
   let mut table = Table::new();

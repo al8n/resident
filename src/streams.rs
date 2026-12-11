@@ -1778,8 +1778,12 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// - a stream's member, and a member that an entry waits for, stands; and an entry that is no
   ///   stream keeps a member only where it waits for that member;
   /// - a line with no entry has seen a scope that no release has covered;
-  /// - an entry's scope, where it has one, is not later than its line's latest.
+  /// - an entry's scope, where it has one, is not later than its line's latest;
+  /// - a line's ids stand in the order they were counted, and its order keeps room for at most
+  ///   `SLACK` times the ids it holds;
+  /// - no walk's cuts are left for a later door.
   fn audit(&self) {
+    assert!(self.cuts.is_none(), "a walk left its cuts for a later door");
     let mut held = BTreeMap::<StreamId, usize>::new();
     for line in &self.lines {
       assert_eq!(
@@ -1790,6 +1794,16 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       assert!(
         !line.order.is_empty() || !line.seen.is_empty(),
         "a line with no entry remembers no scope"
+      );
+      assert!(
+        line.order.iter().is_sorted(),
+        "a line's ids stand in the order they were counted"
+      );
+      assert!(
+        line.order.capacity() <= SLACK * line.order.len(),
+        "a line of {} entries keeps room for {}",
+        line.order.len(),
+        line.order.capacity()
       );
       let newest = line.order.len().saturating_sub(1);
       for (at, &id) in line.order.iter().enumerate() {
