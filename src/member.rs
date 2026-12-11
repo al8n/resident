@@ -294,6 +294,36 @@ fn uncaught<D, O>(
   resume_unwind(panic)
 }
 
+/// The downstream's `send` unwound. It may have taken the output first, so the output counts as
+/// sent: `ledger` is told that the item at `at` emitted, as it is told of a send that returned,
+/// and the item is never asked again. Then the clone goes back as one that a wait may be pending
+/// in; where its cell was closed meanwhile, it is let go there, under a catch, as a `Drop`. Only
+/// then does the panic go on, as it was: so no drop of the caller's runs inside that unwind.
+#[allow(dead_code, reason = "driven from step 2")]
+fn unwound_send<D>(
+  panic: Box<dyn Any + Send>,
+  ledger: &mut Ledger,
+  at: usize,
+  out: Out<'_, D>,
+  caught: &mut Vec<Caught>,
+) -> ! {
+  emitted(ledger, at);
+  out.put(true, caught);
+  resume_unwind(panic)
+}
+
+/// Tells `ledger` that the item at `at` emitted an output: at a loss, it is never asked again.
+#[allow(dead_code, reason = "driven from step 2")]
+fn emitted(ledger: &mut Ledger, at: usize) {
+  // Empty, and so with nothing allocated: an output sent is recorded, and calls for nothing.
+  let mut recorded = Vec::new();
+  ledger.handle(Input::Emitted(at), &mut recorded);
+  debug_assert!(
+    recorded.is_empty(),
+    "an output sent is recorded, and calls for nothing"
+  );
+}
+
 /// A member's side of a turn's doors: its ledger, its claims, the generation's downstream cell,
 /// what each item is filed under, the flusher's waker, and what a caller's code panicked with at
 /// those doors.
@@ -384,9 +414,11 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
   /// One poll of `emit`: a refusal touches nothing, `send` follows a `poll_ready` that answers
   /// `Ready` in the same poll, and the clone goes back to its cell on every path.
   ///
-  /// The downstream's `poll_ready`, `send` and `clone` are not caught here: a panic of one goes on
-  /// to the body. Where it is a `poll_ready`'s or a `clone`'s, the output, which is not sent yet, is
-  /// let go first, under a catch.
+  /// A panic of the downstream's `poll_ready`, `send` or `clone` is not kept here: it goes on to
+  /// the body, as it was, once the clone is back in its cell as one that a wait may be pending in.
+  /// Where it is a `poll_ready`'s or a `clone`'s, the output, which is not sent yet, is let go first,
+  /// under a catch. Where it is a `send`'s, the send may have taken the output: it counts as sent,
+  /// and the ledger is told that the item emitted, as it is told of a send that returned.
   fn poll_emit(
     &mut self,
     cx: &mut Context<'_>,
@@ -447,17 +479,18 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
           }
           Poll::Ready(Ok(())) => {}
         }
-        if let Err(DownstreamClosed(output)) = out.downstream().send(parent, output) {
-          out.put(false, caught);
-          return Poll::Ready(Err(EmitError::Closed(output)));
+        // The closure holds the clone, which goes back on every path, and the output, which the
+        // send takes.
+        let sent = catch_unwind(AssertUnwindSafe(|| out.downstream().send(parent, output)));
+        match sent {
+          Ok(Ok(())) => {}
+          Ok(Err(DownstreamClosed(output))) => {
+            out.put(false, caught);
+            return Poll::Ready(Err(EmitError::Closed(output)));
+          }
+          Err(panic) => unwound_send(panic, self.ledger, at, out, caught),
         }
-        // Empty, and so with nothing allocated: an output sent is recorded, and calls for nothing.
-        let mut recorded = Vec::new();
-        self.ledger.handle(Input::Emitted(at), &mut recorded);
-        debug_assert!(
-          recorded.is_empty(),
-          "an output sent is recorded, and calls for nothing"
-        );
+        emitted(self.ledger, at);
         out
       }
     };

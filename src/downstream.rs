@@ -30,6 +30,10 @@ pub trait Downstream<Origin, O>: Clone + Send + 'static {
   /// Sends `output`, filed under `parent`. It never waits: `poll_ready` answered `Ready` for
   /// `parent` just before, with no call between.
   ///
+  /// A panic here goes on to the body, and the team counts the output as sent: the item reads as
+  /// one that emitted, and is never asked again. So an output that a send took before it panicked
+  /// is sent at most once.
+  ///
   /// # Errors
   ///
   /// [`DownstreamClosed`], with `output`, where the downstream took its queue away.
