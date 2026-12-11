@@ -1477,6 +1477,65 @@ fn scopes_answers_a_scope_that_many_keys_have_seen_once() {
 }
 
 #[test]
+fn scopes_remembered_in_descending_order_are_each_refused_and_kept_in_order() {
+  const N: u64 = 64;
+  let mut table = Table::new();
+  // One stream open at scope N; then each scope below it, from N - 1 down to 0, is refused as
+  // superseded, and remembered.
+  assert_eq!(table.look(K, Some(N), false), opened(S0));
+  for scope in (0..N).rev() {
+    assert_eq!(table.look(K, Some(scope), false), refused(Superseded));
+  }
+  let all: Vec<u64> = (0..=N).collect();
+  assert_eq!(table.streams.scopes().as_slice(), all);
+  // A release of the even scopes below N forgets exactly those, hands each back, and ends no
+  // stream.
+  let even: Vec<u64> = (0..N).filter(|scope| scope.is_multiple_of(2)).collect();
+  let (ended, step) = table.release(&even);
+  assert_eq!(ended, 0);
+  assert_eq!(step.removed.scopes(), even.len());
+  quiet(step);
+  let kept: Vec<u64> = (0..=N).filter(|scope| !even.contains(scope)).collect();
+  assert_eq!(table.streams.scopes().as_slice(), kept);
+  assert_eq!(table.streams.open_streams(), 1);
+}
+
+#[test]
+fn a_scope_seen_again_is_neither_cloned_nor_dropped_in_its_door() {
+  let drops = Rc::new(Cell::new(0));
+  let tracked = |number| Tracked {
+    number,
+    drops: Rc::clone(&drops),
+  };
+  let (k, b1, b2) = (tracked(1), tracked(1), tracked(2));
+  let mut streams: Streams<Tracked, Tracked, Probe> =
+    Streams::new(MobilityKind::Movable, width(2), None);
+  let mut open = |opening: Opening| Some(Probe::new(opening));
+
+  // A stream opens under B2, and B1 comes after it: B1 is refused as superseded, and the line
+  // remembers it.
+  let (lookup, step) = streams.lookup(&k, Some(&b2), false, None, &mut open);
+  streams.audit();
+  assert!(matches!(lookup, Lookup::Opened { .. }));
+  quiet(step);
+  let (lookup, step) = streams.lookup(&k, Some(&b1), false, None, &mut open);
+  streams.audit();
+  assert_eq!(lookup, refused(Superseded));
+  quiet(step);
+
+  // B1 again: refused as before. The line holds it already, so its door clones none of it, drops
+  // none, and hands none back.
+  let before = drops.get();
+  let (lookup, step) = streams.lookup(&k, Some(&b1), false, None, &mut open);
+  streams.audit();
+  assert_eq!(lookup, refused(Superseded));
+  assert_eq!(drops.get(), before);
+  assert_eq!(step.removed.scopes(), 0);
+  quiet(step);
+  assert_eq!(drops.get(), before);
+}
+
+#[test]
 fn covered_lets_every_clone_go_outside_its_predicates_unwind() {
   let (scope_drops, held_drops) = (Rc::new(Drops::default()), Rc::new(Drops::default()));
   let brittle = |number| Brittle {
@@ -2037,6 +2096,65 @@ fn an_entry_leaves_a_long_line_from_where_it_stands() {
   assert_eq!(line_order(&table, K), rest);
   assert_eq!(table.streams.fronts(), [S1]);
   assert_eq!(table.streams.open_streams(), STREAMS as usize - 3);
+}
+
+#[test]
+fn cancelling_the_middle_of_a_long_line_keeps_both_ends_in_order() {
+  const N: u64 = 32;
+  let mut table = Table::new();
+  // One key's line of 3N single-item streams under B1, each waiting behind the one before it.
+  for id in 0..3 * N {
+    assert_eq!(table.look(K, Some(B1), true), opened(StreamId(id)));
+  }
+  // The middle N are cancelled: each one's ending reserve is dropped, and it holds nothing, so it
+  // leaves from where it stands. None of them was first, so nothing is promoted.
+  for id in N..2 * N {
+    let id = StreamId(id);
+    assert_eq!(table.dropped(id, true).actions, [close(id, Ended, Nobody)]);
+  }
+  // Both ends stand in order: the first N, the first of them still first, and the last N.
+  let rest: Vec<StreamId> = (0..N).chain(2 * N..3 * N).map(StreamId).collect();
+  assert_eq!(line_order(&table, K), rest);
+  assert_eq!(table.streams.fronts(), [S0]);
+  // A release of B1 ends them as on a line that never held the middle: each leaves from the
+  // front in turn, and the one behind it is promoted.
+  let (ended, step) = table.release(&[B1]);
+  assert_eq!(ended, rest.len());
+  let mut actions = Vec::new();
+  for (at, &id) in rest.iter().enumerate() {
+    actions.push(close(id, Released, Nobody));
+    if let Some(&next) = rest.get(at + 1) {
+      actions.push(promote(next));
+    }
+  }
+  assert_eq!(step.actions, actions);
+  // Where the middle stood, the promotion of stream 2N follows the close of stream N - 1.
+  let spliced = [
+    close(StreamId(N - 1), Released, Nobody),
+    promote(StreamId(2 * N)),
+  ];
+  assert!(step.actions.windows(2).any(|pair| pair == spliced));
+  drop(step);
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn a_promoted_stream_is_its_lines_first() {
+  let mut table = Table::new();
+  // One key's line of three single-item streams, each waiting behind the one before it.
+  for id in [S0, S1, S2] {
+    assert_eq!(table.look(K, None, true), opened(id));
+  }
+  // The first leaves from the front, and the next is promoted.
+  assert_eq!(
+    table.dropped(S0, true).actions,
+    [close(S0, Ended, Nobody), promote(S1)]
+  );
+  // The promoted stream is its line's first: a member takes it, and the one behind it still
+  // waits.
+  assert!(table.assign(S1, M0));
+  assert!(!table.assign(S2, M1));
+  assert_eq!(table.streams.member(S2), None);
 }
 
 #[test]
