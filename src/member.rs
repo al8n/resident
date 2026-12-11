@@ -839,8 +839,7 @@ where
   /// was said.
   ///
   /// What a `Fatal` fault said is its `Display`, read under a catch. One that panics says
-  /// [`FAULT_UNWRITTEN`], and its panic is kept as a `Drop`'s: the text is read only on the way to
-  /// the fault's drop. The loss goes on as declared.
+  /// [`FAULT_UNWRITTEN`], and its panic is kept as a `Display`'s. The loss goes on as declared.
   pub(crate) fn conclude(&mut self, ended: Ended<G::Fault>) {
     let filed = self.filed.drain(..);
     self.places.extend(
@@ -863,7 +862,7 @@ where
           Ok(text) => Utf8Bytes::from(text),
           Err(payload) => {
             self.caught.push(Caught {
-              call: CallbackKind::Drop,
+              call: CallbackKind::Display,
               payload,
             });
             Utf8Bytes::from_static(FAULT_UNWRITTEN)
