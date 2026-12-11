@@ -420,3 +420,68 @@ fn a_resend_says_whether_its_lane_was_full() {
   assert!(!closed.full);
   drop(rx);
 }
+
+/// A waker that panics where it is woken.
+struct WakePanics;
+
+impl std::task::Wake for WakePanics {
+  fn wake(self: std::sync::Arc<Self>) {
+    panic!("a waker that panics");
+  }
+}
+
+/// A permit of the suspects band, which `send`, or `send_owned`, refuses.
+enum Stray<'a> {
+  Borrowed(Permit<'a, Message, Bands, fairlane::DefaultPolicy<Bands>>),
+  Owned(OwnedPermit<Message, Bands, fairlane::DefaultPolicy<Bands>>),
+}
+
+#[test]
+fn a_permit_of_another_band_hands_its_envelope_back_whole() {
+  for owning in [false, true] {
+    // The suspects band holds four: a permit that no item is sent through holds one, and three
+    // more hold the rest.
+    let resolved = resolved(1, 4);
+    let (tx, _rx) = channel(&resolved);
+    let log = Log::default();
+    let claim = Counted {
+      log: Log::clone(&log),
+      panics: false,
+    };
+    let envelope = Envelope::new(1, claim);
+    let stray = if owning {
+      Stray::Owned(owned(&tx, Band::Suspect))
+    } else {
+      Stray::Borrowed(tx.try_reserve(Band::Suspect).expect("the band has room"))
+    };
+    let full: Vec<_> = (0..3)
+      .map(|_| tx.try_reserve(Band::Suspect).expect("the band has room"))
+      .collect();
+    // A reserve waits in the band's line with a waker that panics: the room that the stray
+    // permit's drop gives back is granted to it, and its waker is woken.
+    let mut waiting = tx.reserve(Band::Suspect);
+    let panics = core::task::Waker::from(std::sync::Arc::new(WakePanics));
+    let polled =
+      core::pin::Pin::new(&mut waiting).poll(&mut core::task::Context::from_waker(&panics));
+    assert!(polled.is_pending());
+
+    let sent = catch_unwind(AssertUnwindSafe(move || match stray {
+      Stray::Borrowed(permit) => send(permit, envelope),
+      Stray::Owned(permit) => send_owned(permit, envelope),
+    }));
+    // Nothing unwound, and the envelope came back whole, its claim unsettled.
+    let Ok(Err(envelope)) = sent else {
+      panic!("a permit of another band hands its envelope back, and does not unwind");
+    };
+    let (item, guard, ()) = envelope.open();
+    assert_eq!(item, 1);
+    let _ = guard.into_claim(&mut Vec::new());
+    assert!(names(&log).is_empty());
+    // The room went to the reserve in line.
+    let polled = core::pin::Pin::new(&mut waiting).poll(&mut core::task::Context::from_waker(
+      core::task::Waker::noop(),
+    ));
+    assert!(polled.is_ready());
+    drop(full);
+  }
+}

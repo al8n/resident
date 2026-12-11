@@ -317,10 +317,20 @@ struct Node<O> {
   panic_next_mark: bool,
   panic_next_ready: bool,
   panic_next_clone: bool,
+  /// The next send takes its output in, and then panics.
+  panic_next_send: bool,
+  /// Whether an edge's drop panics, but never in a drop that an unwind runs.
+  edges_shatter: bool,
+  /// How many edges were dropped while their thread was unwinding.
+  dropped_unwinding: usize,
+  /// Every `poll_ready`, in order: the edge it was polled on, and the parent it was polled for.
+  readies: Vec<(u64, Filing)>,
   /// Run by the next `poll_ready` that answers `Pending`, before it answers.
   on_pending_ready: Option<Hook>,
   /// Run by the next `poll_flush` that answers `Pending`, before it answers.
   on_pending_flush: Option<Hook>,
+  /// Run by the next `send`, before it takes its output in.
+  on_send: Option<Hook>,
 }
 
 impl<O> Node<O> {
@@ -373,8 +383,13 @@ impl<O> Below<O> {
       panic_next_mark: false,
       panic_next_ready: false,
       panic_next_clone: false,
+      panic_next_send: false,
+      edges_shatter: false,
+      dropped_unwinding: 0,
+      readies: Vec::new(),
       on_pending_ready: None,
       on_pending_flush: None,
+      on_send: None,
     };
     Self {
       node: Arc::new(Mutex::new(node)),
@@ -479,6 +494,33 @@ impl<O> Below<O> {
   /// lock let go.
   pub(crate) fn on_pending_flush(&self, hook: impl FnOnce() + Send + 'static) {
     lock(&self.node).on_pending_flush = Some(Box::new(hook));
+  }
+
+  /// The next send takes its output in, and then panics.
+  pub(crate) fn panic_next_send(&self) {
+    lock(&self.node).panic_next_send = true;
+  }
+
+  /// The next send runs `hook` before it takes its output in, with the node's lock let go.
+  pub(crate) fn on_send(&self, hook: impl FnOnce() + Send + 'static) {
+    lock(&self.node).on_send = Some(Box::new(hook));
+  }
+
+  /// From now on an edge's drop panics, once it has given back what it holds; but never in a drop
+  /// that an unwind runs.
+  pub(crate) fn shatter_edges(&self) {
+    lock(&self.node).edges_shatter = true;
+  }
+
+  /// How many edges were dropped while their thread was unwinding.
+  pub(crate) fn dropped_unwinding(&self) -> usize {
+    lock(&self.node).dropped_unwinding
+  }
+
+  /// Every `poll_ready`, in order: the number of the edge it was polled on, from 1 in the order
+  /// the edges were made, and the parent it was polled for.
+  pub(crate) fn readies(&self) -> Vec<(u64, Filing)> {
+    lock(&self.node).readies.clone()
   }
 
   /// How many edges live.
@@ -617,10 +659,12 @@ impl<O> Clone for Edge<O> {
 
 impl<O> Drop for Edge<O> {
   /// Gives back what it holds: its permit, its place in the line, and a unit granted to it, which
-  /// goes to the next reserve in line, or back to the room.
+  /// goes to the next reserve in line, or back to the room. A drop that an unwind runs is counted;
+  /// where its test said so, any other then panics.
   fn drop(&mut self) {
     let mut wake = Vec::new();
-    {
+    let unwinding = std::thread::panicking();
+    let shatters = {
       let mut guard = lock(&self.node);
       let node = &mut *guard;
       node.live -= 1;
@@ -631,8 +675,15 @@ impl<O> Drop for Edge<O> {
           Reserve::Granted(_) | Reserve::Unit => node.free_one(&mut wake),
         }
       }
-    }
+      if unwinding {
+        node.dropped_unwinding += 1;
+      }
+      node.edges_shatter
+    };
     wake.into_iter().for_each(Waker::wake);
+    if shatters && !unwinding {
+      panic!("a clone of the downstream whose drop panics");
+    }
   }
 }
 
@@ -640,11 +691,12 @@ impl<O: Send + 'static> Downstream<u64, O> for Edge<O> {
   fn poll_ready(
     &mut self,
     cx: &mut Context<'_>,
-    _: Parent<'_, u64>,
+    parent: Parent<'_, u64>,
   ) -> Poll<Result<(), fairlane::Closed>> {
     if mem::take(&mut lock(&self.node).panic_next_ready) {
       panic!("a poll_ready that panics");
     }
+    lock(&self.node).readies.push((self.id, Filing::of(parent)));
     let ready = self.reserve(cx);
     if ready.is_pending() {
       // Taken under the lock, and run once it is let go.
@@ -658,7 +710,12 @@ impl<O: Send + 'static> Downstream<u64, O> for Edge<O> {
 
   fn send(&mut self, parent: Parent<'_, u64>, output: O) -> Result<(), DownstreamClosed<O>> {
     let filing = Filing::of(parent);
-    {
+    // Taken under the lock, and run once it is let go.
+    let hook = lock(&self.node).on_send.take();
+    if let Some(hook) = hook {
+      hook();
+    }
+    let panics = {
       let mut guard = lock(&self.node);
       let node = &mut *guard;
       if node.closed {
@@ -677,8 +734,13 @@ impl<O: Send + 'static> Downstream<u64, O> for Edge<O> {
       );
       node.held += 1;
       node.sent.push((filing, output));
-    }
+      mem::take(&mut node.panic_next_send)
+    };
     self.log.push(Entry::Sent(filing));
+    // The output is taken in, and stays below.
+    if panics {
+      panic!("a send that panics");
+    }
     Ok(())
   }
 

@@ -4,16 +4,19 @@ use core::{
   task::{Context, Poll, Waker},
   time::Duration,
 };
-use std::sync::{
-  Arc,
-  atomic::{AtomicUsize, Ordering},
+use std::{
+  sync::{
+    Arc, Mutex, PoisonError,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+  },
+  task::Wake,
 };
 
 use fairlane::{Lane, Moment};
 
 use super::*;
 use crate::{
-  Event, Limit, LossKind, Phase, Priority, Stopping, TeamOptions, Width,
+  Event, Limit, LossKind, LossReport, Phase, Priority, Stopping, TeamOptions, Width,
   fixtures::{
     self, Below, Counter, Edge, Entry, Filing, Item, LABEL, Log, Resent, Rx, Stub, Ticket, Tx,
     fingerprint,
@@ -387,6 +390,57 @@ fn a_flush_whose_clone_meets_a_closed_cell_answers_ok() {
   assert!(doors.caught().is_empty());
 }
 
+#[test]
+fn a_doors_flush_after_its_send_keeps_the_word_its_clone_came_out_with() {
+  let log = Log::default();
+  let below = Below::new(1, &log);
+  let mut turn = by_hand(&[7, 8], &log);
+  let cell = filled(&below);
+  below.hold_flushes();
+  let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  // The first door sends, takes the one unit below, and waits for its flush.
+  let mut first = Emit::new(0, 70);
+  assert!(Doors::<u64, u64>::poll_emit(&mut doors, cx, &mut first).is_pending());
+  assert!(!cell.is_parked());
+  // The second finds no room, and parks its wait in the clone.
+  let mut second = Emit::new(1, 80);
+  assert!(Doors::<u64, u64>::poll_emit(&mut doors, cx, &mut second).is_pending());
+  assert!(cell.is_parked());
+
+  // The first door's next poll flushes again. A flush lets no wait go: the clone goes back as one
+  // that the second door's wait is pending in.
+  assert!(Doors::<u64, u64>::poll_emit(&mut doors, cx, &mut first).is_pending());
+  assert!(cell.is_parked());
+  assert_eq!(below.sent(), [(filing(7, 0), 70)]);
+}
+
+#[test]
+fn a_cell_closed_inside_a_send_that_panics_lets_its_clone_go_outside_the_unwind() {
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = Arc::new(filled(&below));
+  // A reclaim closes the cell while the door's clone is out, inside its `send`, which then takes
+  // the output in and panics. The clone's drop panics too.
+  let closing = Arc::clone(&cell);
+  below.on_send(move || assert!(closing.close().is_none(), "the clone is out"));
+  below.panic_next_send();
+  below.shatter_edges();
+  let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  let said = unwound(|| Doors::<u64, u64>::poll_emit(&mut doors, cx, &mut Emit::new(0, 70)));
+  // The panic is the send's own. The clone was let go before it went on, under a catch that kept
+  // what its drop panicked with, and no drop ran inside the unwind.
+  assert_eq!(said.as_str(), "a send that panics");
+  assert_eq!(calls(&doors.caught()), [CallbackKind::Drop]);
+  assert_eq!(below.dropped_unwinding(), 0);
+  assert_eq!(below.clones(), 0);
+  assert_eq!(below.sent(), [(filing(7, 0), 70)]);
+}
+
 /// An output that counts its drops, and whose drop panics where its test says so, but never in a
 /// drop that an unwind runs.
 struct Fragile {
@@ -539,8 +593,13 @@ impl Bench {
   /// A bench whose node below has eight units of room, and whose suspects lane keeps what it is
   /// sent; or, with `Some(full)`, hands it back so.
   fn new(refusal: Option<bool>) -> Self {
+    Self::with_room(8, refusal)
+  }
+
+  /// A bench as [`new`](Self::new) makes it, whose node below has `room` units of room.
+  fn with_room(room: usize, refusal: Option<bool>) -> Self {
     let log = Log::default();
-    let below = Below::new(8, &log);
+    let below = Below::new(room, &log);
     let resolved = fixtures::resolved(1, 4);
     let (tx, rx) = fixtures::channel(&resolved);
     let cell = Arc::new(DownstreamCell::new());
@@ -1238,4 +1297,315 @@ fn hands_that_are_let_go_let_their_members_sender_go_under_a_catch() {
   let hands: BenchHands = Hands::new(member(), Utf8Bytes::from(LABEL), shares);
   assert!(catch_unwind(AssertUnwindSafe(move || drop(hands))).is_ok());
   assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_send_that_takes_its_output_in_and_panics_counts_it_as_sent() {
+  let bench = Bench::new(None);
+  let (mut hands, stubs) = bench.turn(&[Item::new(1), Item::new(2)]);
+  bench.below.panic_next_send();
+  // The node below takes the first item's output in, and then its send panics: the panic goes on
+  // to the body.
+  let sent = catch_unwind(AssertUnwindSafe(|| {
+    hands.with_doors(|_, doors| {
+      doors.poll_emit(
+        &mut Context::from_waker(Waker::noop()),
+        &mut Emit::new(0, 10_u64),
+      )
+    })
+  }));
+  let payload = sent.expect_err("the send's own panic goes on to the body");
+  assert_eq!(message(&*payload).as_str(), "a send that panics");
+  assert_eq!(bench.below.sent(), [(filing(1, 0), 10)]);
+  // The clone is back in its cell, as one that a wait may be pending in.
+  assert!(bench.cell.is_parked());
+  assert!(hands.caught().is_empty());
+
+  // The output counts as sent. At the turn's loss, the item that emitted is displaced, and is never
+  // asked again; the other is asked again alone.
+  hands.conclude(Ended::Panicked(payload));
+  let (ran, _) = finish(&mut hands);
+  assert_eq!(ran, ["More", "More", "DropState", "Report", "Exit"]);
+  let lost = loss(LossKind::Panicked, 2, "a send that panics");
+  assert_eq!(stubs[0].outcome(), displaced(&lost));
+  let resent = bench.suspects.take();
+  assert_eq!(resent.len(), 1);
+  let (item, guard, _) = resent
+    .into_iter()
+    .next()
+    .expect("one suspect was sent")
+    .open();
+  assert_eq!(item.id, 2);
+  let _ = guard.into_claim(&mut Vec::new());
+  assert_eq!(bench.below.sent().len(), 1);
+}
+
+#[test]
+fn a_clone_parked_at_the_turns_flush_is_changed_at_the_next_items_first_door() {
+  let bench = Bench::with_room(0, None);
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  // The first item's door finds no room below, and parks its wait in the clone; the body lets the
+  // door go while it is pending, and returns.
+  let (mut hands, stubs) = bench.turn(&[Item::new(1)]);
+  let polled = hands.with_doors(|_, doors| doors.poll_emit(cx, &mut Emit::new(0, 10_u64)));
+  assert!(polled.is_pending());
+  assert!(bench.cell.is_parked());
+  hands.conclude(Ended::Returned(Ok(())));
+  let (ran, _) = finish(&mut hands);
+  assert_eq!(ran, ["More", "Done"]);
+  assert_eq!(stubs[0].outcome(), Some(Err(Unanswered::Forgotten)));
+  // The turn's flush lets no wait go: the clone comes back as one that a wait may be pending in.
+  assert!(hands.poll_flush(cx).is_ready());
+  assert!(bench.cell.is_parked());
+
+  // The next item's first door changes that clone for a fresh one, and lets the old one go with
+  // its wait: only the fresh clone is polled for the next item.
+  let stubs = bench.send(&[Item::new(2)]);
+  let mut batch = bench.take();
+  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  hands.begin();
+  assert!(matches!(hands.run(), Ran::Call));
+  let polled = hands.with_doors(|_, doors| doors.poll_emit(cx, &mut Emit::new(0, 20_u64)));
+  assert!(polled.is_pending());
+  assert_eq!(
+    bench.below.readies(),
+    [(1, filing(1, 0)), (2, filing(2, 1))]
+  );
+  assert_eq!(bench.below.clones(), 1);
+  assert!(hands.caught().is_empty());
+  assert_eq!(stubs[0].outcome(), None);
+}
+
+/// What the test of a label held through an owner of the caller's counts: the owner's drops, and
+/// those that ran while the thread was unwinding.
+#[derive(Default)]
+struct Owners {
+  dropped: AtomicUsize,
+  dropped_unwinding: AtomicUsize,
+}
+
+/// The owner of a label's bytes, whose drop panics, but never in a drop that an unwind runs.
+struct Owner(Arc<Owners>);
+
+impl AsRef<[u8]> for Owner {
+  fn as_ref(&self) -> &[u8] {
+    LABEL.as_bytes()
+  }
+}
+
+impl Drop for Owner {
+  fn drop(&mut self) {
+    self.0.dropped.fetch_add(1, Ordering::SeqCst);
+    if std::thread::panicking() {
+      self.0.dropped_unwinding.fetch_add(1, Ordering::SeqCst);
+    } else {
+      panic!("a label's owner whose drop panics");
+    }
+  }
+}
+
+#[test]
+fn a_label_held_through_a_callers_owner_is_let_go_where_the_team_takes_it() {
+  let owners = Arc::new(Owners::default());
+  let bytes = smol_bytes::Bytes::from_owner(Owner(Arc::clone(&owners)));
+  let Ok(label) = Utf8Bytes::from_utf8(bytes) else {
+    panic!("the owner's bytes are text");
+  };
+  let team = TeamOptions::new(
+    label,
+    Width::Fixed(NonZeroUsize::MIN),
+    Limit::After(Duration::from_secs(60)),
+    Limit::Unlimited,
+  );
+  // The caller's handle was let go where the team took it, once, and its panic with it.
+  assert_eq!(owners.dropped.load(Ordering::SeqCst), 1);
+  assert_eq!(team.label().as_str(), LABEL);
+
+  // The hands, the supervisor and a report of a loss each hold the team's own copy.
+  let bench = Bench::new(None);
+  let shares = Shares {
+    claims: Arc::clone(&bench.claims),
+    downstream: Arc::clone(&bench.cell),
+    quarantine: Arc::clone(&bench.quarantine),
+    suspects: Box::new(bench.suspects.clone()),
+    flusher: bench.flusher.clone(),
+    fingerprint,
+  };
+  let hands: BenchHands = Hands::new(member(), team.label().clone(), shares);
+  let launched = Supervisor::launch(
+    &team,
+    NonZeroUsize::MIN,
+    MemberKind::Thread,
+    Moment::from_nanos(0),
+  );
+  let lost = Loss::new(
+    team.label().clone(),
+    member(),
+    LossKind::Panicked,
+    1,
+    Utf8Bytes::new(),
+  );
+  let report = Event::Lost(LossReport::new(lost, 1, Moment::from_nanos(0)));
+  let dropped = catch_unwind(AssertUnwindSafe(move || {
+    drop(team);
+    drop(hands);
+    drop(launched);
+    drop(report);
+  }));
+  assert!(dropped.is_ok());
+  assert_eq!(owners.dropped.load(Ordering::SeqCst), 1);
+  assert_eq!(owners.dropped_unwinding.load(Ordering::SeqCst), 0);
+}
+
+/// What the test of a `Fraying` waker counts: its drops, and those that ran while the thread was
+/// unwinding.
+#[derive(Default)]
+struct Frays {
+  dropped: AtomicUsize,
+  dropped_unwinding: AtomicUsize,
+}
+
+/// A waker whose drop panics, but never in a drop that an unwind runs.
+struct Fraying(Arc<Frays>);
+
+#[allow(
+  clippy::manual_noop_waker,
+  reason = "the waker is made for its drop, and is never woken"
+)]
+impl Wake for Fraying {
+  fn wake(self: Arc<Self>) {}
+}
+
+impl Drop for Fraying {
+  fn drop(&mut self) {
+    self.0.dropped.fetch_add(1, Ordering::SeqCst);
+    if std::thread::panicking() {
+      self.0.dropped_unwinding.fetch_add(1, Ordering::SeqCst);
+    } else {
+      panic!("a waker whose drop panics");
+    }
+  }
+}
+
+#[test]
+fn hands_that_are_let_go_let_their_flushers_waker_go_under_a_catch() {
+  let bench = Bench::new(None);
+  let frays = Arc::new(Frays::default());
+  let shares = Shares {
+    claims: Arc::clone(&bench.claims),
+    downstream: Arc::clone(&bench.cell),
+    quarantine: Arc::clone(&bench.quarantine),
+    suspects: Box::new(bench.suspects.clone()),
+    flusher: Waker::from(Arc::new(Fraying(Arc::clone(&frays)))),
+    fingerprint,
+  };
+  let hands: BenchHands = Hands::new(member(), Utf8Bytes::from(LABEL), shares);
+  assert!(catch_unwind(AssertUnwindSafe(move || drop(hands))).is_ok());
+  assert_eq!(frays.dropped.load(Ordering::SeqCst), 1);
+  assert_eq!(frays.dropped_unwinding.load(Ordering::SeqCst), 0);
+}
+
+/// What a `Nested` claim's test says of it, and reads of it: whether its caller let go, and what
+/// its reading read of its sibling's.
+#[derive(Default)]
+struct Nest {
+  withdrawn: AtomicBool,
+  sibling: Mutex<Option<bool>>,
+}
+
+/// A claim whose `is_withdrawn` first reads its sibling's withdrawal, where it has one, through the
+/// doors that its own reading came through.
+struct Nested {
+  sibling: Option<usize>,
+  nest: Arc<Nest>,
+}
+
+impl Claim for Nested {
+  type Answer = u64;
+  type Fault = &'static str;
+  type Origin = u64;
+
+  fn origin(&self) -> u64 {
+    0
+  }
+
+  fn is_withdrawn(&self) -> bool {
+    if let Some(sibling) = self.sibling {
+      let read = NESTED.with(|doors| {
+        let doors = doors.borrow();
+        let doors = doors
+          .as_ref()
+          .expect("a claim is read through the doors that its law set");
+        Doors::<u64, u64>::is_withdrawn(doors, sibling)
+      });
+      *self
+        .nest
+        .sibling
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(read);
+    }
+    self.nest.withdrawn.load(Ordering::SeqCst)
+  }
+
+  fn settle(self, _: Outcome<u64, &'static str>) {}
+}
+
+/// The doors that `Nested` claims are read through.
+type NestedDoors = MemberDoors<'static, Nested, Edge<u64>>;
+
+thread_local! {
+  /// The doors that this thread's `Nested` claims are read through, while their law reads them.
+  static NESTED: RefCell<Option<NestedDoors>> = const { RefCell::new(None) };
+}
+
+/// The doors that `Nested` claims were read through, once their law is done, with all that they
+/// borrow: a static keeps it reachable, and so no leak is reported of it.
+static KEPT: Mutex<Vec<NestedDoors>> = Mutex::new(Vec::new());
+
+#[test]
+fn a_claim_that_reads_its_siblings_withdrawal_through_the_same_doors_is_answered() {
+  let first = Arc::new(Nest::default());
+  let second = Arc::new(Nest::default());
+  first.withdrawn.store(true, Ordering::SeqCst);
+  second.withdrawn.store(true, Ordering::SeqCst);
+  // A claim's own code reaches the doors through a thread-local, which holds nothing that a call
+  // can outlive: so what the doors borrow is leaked, and kept in a static once the law is done.
+  let claims: &'static Claims<Nested> = Box::leak(Box::new(Claims::new()));
+  let mut guards = vec![
+    Guarded::new(Nested {
+      sibling: Some(1),
+      nest: Arc::clone(&first),
+    }),
+    Guarded::new(Nested {
+      sibling: None,
+      nest: Arc::clone(&second),
+    }),
+  ];
+  assert!(claims.lend(&mut guards).is_none());
+  let ledger: &'static mut Ledger = Box::leak(Box::new(Ledger::new(member())));
+  let cell: &'static DownstreamCell<Edge<u64>> = Box::leak(Box::new(DownstreamCell::new()));
+  let doors: NestedDoors = MemberDoors::new(ledger, claims, cell, &[], Waker::noop());
+  NESTED.with(|slot| *slot.borrow_mut() = Some(doors));
+
+  // The first claim's reading reads the second's, through the same doors, from inside its own.
+  let read = NESTED.with(|slot| {
+    let slot = slot.borrow();
+    let doors = slot.as_ref().expect("the law set the doors");
+    Doors::<u64, u64>::is_withdrawn(doors, 0)
+  });
+  let mut doors = NESTED
+    .with(|slot| slot.borrow_mut().take())
+    .expect("the law set the doors");
+  // Both readings answered, and nothing was caught.
+  assert!(read);
+  assert_eq!(
+    *first.sibling.lock().unwrap_or_else(PoisonError::into_inner),
+    Some(true)
+  );
+  assert!(doors.caught().is_empty());
+  KEPT
+    .lock()
+    .unwrap_or_else(PoisonError::into_inner)
+    .push(doors);
 }
