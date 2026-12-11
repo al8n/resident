@@ -9,11 +9,11 @@
 //! door that names one stream or one key does O(log n) through the map of entries, O(log s) for a
 //! scope, O(log w) in the roster, and O(1) through the table of lines: expected, for a `Hash` that
 //! tells its keys apart, and amortized over the table's growth and compaction. A walk (`left`,
-//! `passed_over`, `release`, `swept`) visits every entry once, and does O(log n) for each entry it
-//! changes or removes. `release` also visits every line and every scope a line remembers, once,
-//! and reads each scope it meets against the covered list by halves; `scopes()` visits every
-//! remembered scope once, and clones each distinct one. No door scans or shifts a line's entries,
-//! and none shifts its scopes.
+//! `passed_over`, `release`, `swept`) visits every entry once, and does O(log n), and O(log w) in
+//! the roster, for each entry it changes or removes. `release` also visits every line and every
+//! scope a line remembers, once, and reads each scope it meets against the covered list by halves;
+//! `scopes()` visits every remembered scope once, and clones each distinct one. No door scans or
+//! shifts a line's entries, and none shifts its scopes.
 //!
 //! **Memory.** The table's state is the table of lines, bounded as now and freed by a sweep, and
 //! B-trees: the entries, the roster, and each line's scopes. A B-tree frees its nodes as it
@@ -1499,20 +1499,19 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       }
     };
     queue.close(LOCKED);
-    let holder_left = turn == Turn::Departed
-      || record.member.is_some_and(|member| {
-        (turn == Turn::Of(member) || self.mobility == MobilityKind::Pinned)
-          && !stands_in(&self.roster, member)
-      });
     // Whether the stream never started is known only once its count reads drained: an item
     // committed, and one settled, take no lock. Where a reserve is still out, the other rules
-    // decide.
+    // decide. Whether the holder left comes last, and only there is the roster searched: a stream
+    // that the earlier tests settle pays for no search.
     let state = if !record.had_member
       || (queue.is_drained(LOCKED) && !queue.has_started(LOCKED))
       || turn == Turn::NeverOpen
       || record.prev.is_some()
-      || holder_left
-    {
+      || turn == Turn::Departed
+      || record.member.is_some_and(|member| {
+        (turn == Turn::Of(member) || self.mobility == MobilityKind::Pinned)
+          && !stands_in(&self.roster, member)
+      }) {
       Dropper::Nobody
     } else if let Some(member) = record.member.filter(|&member| turn == Turn::Of(member)) {
       Dropper::Member(member)
