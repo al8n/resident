@@ -3,7 +3,10 @@ use core::{
   fmt,
   hash::Hasher,
 };
-use std::{collections::BTreeSet, rc::Rc};
+use std::{
+  collections::{BTreeSet, VecDeque},
+  rc::Rc,
+};
 
 use proptest::prelude::*;
 use smol_bytes::Utf8Bytes;
@@ -1588,7 +1591,8 @@ fn a_table_lets_each_key_and_scope_go_under_a_catch_of_its_own() {
     Line {
       hash,
       key,
-      order: VecDeque::from([S0]),
+      first: Some(S0),
+      last: Some(S0),
       latest: Some(brittle(B1, &drops)),
       released: false,
       seen: vec![brittle(B1, &drops)],
@@ -1602,6 +1606,8 @@ fn a_table_lets_each_key_and_scope_go_under_a_catch_of_its_own() {
     member: None,
     had_member: false,
     epoch: Some(0),
+    prev: None,
+    next: None,
     kind: Kind::Stream {
       queue: Probe::of(S0),
       seal: None,
@@ -1875,25 +1881,26 @@ fn a_release_gives_back_the_scope_buffer_of_a_line_it_leaves_mostly_empty() {
   assert_eq!(after[&Q], before[&Q]);
 }
 
-/// The ids of `key`'s line, first to newest; none where the key has no line.
+/// The ids of `key`'s line, first to newest, as the walk from its first by each record's next
+/// meets them; none where the key has no line. The walk fails once it has taken more steps than
+/// the table has entries, as the audit's does.
 fn line_order(table: &Table, key: u64) -> Vec<StreamId> {
-  table
-    .streams
+  let streams = &table.streams;
+  let mut order = Vec::new();
+  let mut at = streams
     .lines
     .iter()
     .find(|line| line.key == key)
-    .map(|line| line.order.iter().copied().collect())
-    .unwrap_or_default()
-}
-
-/// What each line's `order` buffer holds, by its key: the ids in it, and its capacity.
-fn order_buffers(table: &Table) -> BTreeMap<u64, (usize, usize)> {
-  table
-    .streams
-    .lines
-    .iter()
-    .map(|line| (line.key, (line.order.len(), line.order.capacity())))
-    .collect()
+    .and_then(|line| line.first);
+  while let Some(id) = at {
+    assert!(
+      order.len() < streams.entries.len(),
+      "the walk of {key}'s line takes more steps than the table has entries"
+    );
+    order.push(id);
+    at = streams.entries.get(&id).and_then(|record| record.next);
+  }
+  order
 }
 
 /// What the table of lines holds: its lines, and its capacity.
@@ -2083,79 +2090,12 @@ fn an_entry_leaves_a_long_line_from_where_it_stands() {
 }
 
 #[test]
-fn a_line_gives_back_its_order_buffer_as_it_drains() {
-  const STREAMS: u64 = 64;
-  // Asserts that the order of `key`'s line keeps room for at most the larger of its floor and
-  // `SLACK` times what it holds.
-  fn within(table: &Table, key: u64) {
-    let (held, capacity) = order_buffers(table)[&key];
-    assert!(
-      capacity <= ORDER_FLOOR.max(SLACK * held),
-      "a line that holds {held} entries keeps room for {capacity}"
-    );
-  }
-
-  // Four keys in turn. Each opens `STREAMS` single-item streams under one scope, each waiting
-  // behind the one before it; and then each ends in turn, from the front. The scope keeps the line
-  // once its last stream has left.
-  let mut table = Table::new();
-  let mut next = 0;
-  for key in [K, Q, R, U] {
-    let first = next;
-    for _ in 0..STREAMS {
-      assert_eq!(table.look(key, Some(B1), true), opened(StreamId(next)));
-      next += 1;
-    }
-    assert!(order_buffers(&table)[&key].1 >= STREAMS as usize);
-    for id in first..next {
-      let mut actions = vec![close(StreamId(id), Ended, Nobody)];
-      if id + 1 < next {
-        actions.push(promote(StreamId(id + 1)));
-      }
-      assert_eq!(table.settled(StreamId(id), true, None).actions, actions);
-      within(&table, key);
-    }
-  }
-  // Each line stays, and none keeps more than its floor for its order.
-  assert_eq!(table.streams.tracked_keys(), 4);
-  assert!(
-    order_buffers(&table)
-      .values()
-      .all(|&(held, capacity)| held == 0 && capacity <= ORDER_FLOOR)
-  );
-
-  // Entries leave from the middle of a line, one at a time, outside any walk.
-  let mut table = Table::new();
-  for id in 0..STREAMS {
-    assert_eq!(table.look(K, None, true), opened(StreamId(id)));
-  }
-  for id in 1..STREAMS - 1 {
-    let id = StreamId(id);
-    assert_eq!(table.dropped(id, true).actions, [close(id, Ended, Nobody)]);
-    within(&table, K);
-  }
-  assert_eq!(line_order(&table, K), [S0, StreamId(STREAMS - 1)]);
-
-  // A release takes most of a line's entries out from behind its first, in one pass.
-  let mut table = Table::new();
-  for (ids, scope) in [(0..4, B1), (4..STREAMS, B2)] {
-    for id in ids {
-      assert_eq!(table.look(V, Some(scope), true), opened(StreamId(id)));
-    }
-  }
-  let (_, step) = table.release(&[B2]);
-  drop(step);
-  assert_eq!(order_buffers(&table)[&V].0, 4);
-  within(&table, V);
-}
-
-#[test]
-fn a_line_kept_by_a_scope_keeps_its_order_buffer_between_streams() {
+fn one_stream_at_a_time_reuses_a_kept_line_and_the_tables_buckets() {
   const STREAMS: u64 = 100;
 
   // One key under one scope that is never released: its line outlives each stream, one stream at
-  // a time. After the first stream, its order keeps the same buffer, and no stream frees or
-  // allocates one.
+  // a time. The line empties as each stream leaves, and takes the next as its first: that one does
+  // not wait, and the table still tracks the one key.
   let mut table = Table::new();
   assert_eq!(table.look(K, Some(B1), true), opened(S0));
   assert_eq!(
@@ -2163,18 +2103,15 @@ fn a_line_kept_by_a_scope_keeps_its_order_buffer_between_streams() {
     [close(S0, Ended, Nobody)]
   );
   assert_eq!(table.streams.tracked_keys(), 1);
-  let (held, kept) = order_buffers(&table)[&K];
-  assert_eq!(held, 0);
-  assert!(kept > 0, "the line gave back its order buffer");
   for next in 1..STREAMS {
     let id = StreamId(next);
     assert_eq!(table.look(K, Some(B1), true), opened(id));
-    assert_eq!(order_buffers(&table)[&K], (1, kept));
+    assert!(!table.probe(id).opening().waits);
+    assert_eq!(table.streams.tracked_keys(), 1);
     assert_eq!(
       table.settled(id, true, None).actions,
       [close(id, Ended, Nobody)]
     );
-    assert_eq!(order_buffers(&table)[&K], (0, kept));
   }
   assert_eq!(table.streams.tracked_keys(), 1);
 
