@@ -205,46 +205,68 @@ pub(crate) fn read_table<'de, A: MapAccess<'de>, V: Deserialize<'de>, L: Lane>(
 /// and its value is stored there. No lane's own index is read: `resolve` checks it once the options
 /// are read, and refuses by name one that does not round-trip.
 pub(crate) struct Named<V, L> {
+  /// The table's name in the document.
+  option: &'static str,
   positions: Vec<(L, Option<V>)>,
 }
 
 /// Writes into `table` what `write` makes of each value that `named` holds, at that value's
 /// position; every other position keeps its value. Nothing changes where the table was left out.
 ///
-/// A `PerLane` is built whole, through `from_fn`, which hands each position the lane that
-/// `from_index` answers there. So each position is found again by that lane, at the first position
-/// that answers it, as the document's name was matched: no lane's own index is read.
-pub(crate) fn apply<T: Copy, V: Copy, L: Lane>(
+/// Each value stays at the position its name was matched at: no lane is looked for again, by its
+/// own index or by `Eq`, which a hand-written vocabulary may answer alike for two lanes. A
+/// `PerLane` is made only through `from_fn`, whose calls `fairlane` documents in no order. So the
+/// values are handed over in the lanes' order, one at each call, and the table is taken only where
+/// `iter`, which `fairlane` documents in the lanes' order, reads each position back with its own.
+///
+/// # Errors
+///
+/// [`Unordered`], where `from_fn` handed the positions over in another order: nothing is written,
+/// and the document is refused by the table's name.
+pub(crate) fn apply<T: Copy + PartialEq, V: Copy, L: Lane>(
   table: &mut PerLane<T, L>,
   named: Option<&Named<V, L>>,
   write: impl Fn(V) -> T,
-) {
+) -> Result<(), Unordered> {
   let Some(named) = named else {
-    return;
+    return Ok(());
   };
-  // Each position's lane, with the value it takes: the one named there, or the one it holds.
-  let values: Vec<(L, T)> = table
+  // Each position's value, in the lanes' order: the one named there, or the one it holds.
+  let values: Vec<T> = table
     .iter()
     .zip(&named.positions)
-    .map(|((lane, &held), &(_, value))| {
-      let value = match value {
-        Some(value) => write(value),
-        None => held,
-      };
-      (lane, value)
+    .map(|((_, &held), &(_, value))| match value {
+      Some(value) => write(value),
+      None => held,
     })
     .collect();
-  let Some(&(_, first)) = values.first() else {
-    return;
+  let Some(&first) = values.first() else {
+    return Ok(());
   };
-  *table = PerLane::from_fn(|lane| {
-    values
-      .iter()
-      .find_map(|&(at, value)| (at == lane).then_some(value))
-      // Each position's own lane is found at that position or before it: only an `Eq` that is
-      // not reflexive finds none.
-      .unwrap_or(first)
-  });
+  let mut handed = values.iter().copied();
+  let built: PerLane<T, L> = PerLane::from_fn(|_| handed.next().unwrap_or(first));
+  if built
+    .iter()
+    .map(|(_, &value)| value)
+    .ne(values.iter().copied())
+  {
+    return Err(Unordered(named.option));
+  }
+  *table = built;
+  Ok(())
+}
+
+/// A lane table that `PerLane::from_fn` did not build in its lanes' order: the table's name.
+pub(crate) struct Unordered(&'static str);
+
+impl fmt::Display for Unordered {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(
+      f,
+      "the lane table `{}` was not built in its lanes' order",
+      self.0
+    )
+  }
 }
 
 /// Reads a lane table: a map keyed by lane name, that names any of the lanes. Each value is read
@@ -300,7 +322,10 @@ impl<'de, V: Deserialize<'de>, L: Lane> Visitor<'de> for TableReader<V, L> {
         of,
       })?);
     }
-    Ok(Named { positions })
+    Ok(Named {
+      option: self.option,
+      positions,
+    })
   }
 }
 
