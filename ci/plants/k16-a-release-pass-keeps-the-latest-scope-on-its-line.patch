@@ -1,0 +1,17 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index a75b61a..672b2ef 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -934,7 +934,11 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+     let forgotten = &mut deferred.removed.scopes;
+     for line in self.lines.extract_if(|line| {
+       // Run to its end, the extraction moves each covered scope out, and drops none.
+-      forgotten.extend(line.seen.extract_if(.., covers));
++      forgotten.extend(
++        line
++          .seen
++          .extract_if(.., |scope| covers(scope) && line.latest.as_ref() != Some(scope)),
++      );
+       if line.latest.as_ref().is_some_and(covers) {
+         line.released = true;
+       }

@@ -1,12 +1,17 @@
 diff --git a/src/streams.rs b/src/streams.rs
-index 92012b5..3777ae8 100644
+index 7ea0b9a..cbe8fdb 100644
 --- a/src/streams.rs
 +++ b/src/streams.rs
-@@ -1507,7 +1507,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+@@ -1511,11 +1511,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
        || (queue.is_drained(LOCKED) && !queue.has_started(LOCKED))
        || turn == Turn::NeverOpen
        || record.prev.is_some()
--      || holder_left
-     {
+-      || turn == Turn::Departed
+-      || record.member.is_some_and(|member| {
+-        (turn == Turn::Of(member) || self.mobility == MobilityKind::Pinned)
+-          && !stands_in(&self.roster, member)
+-      }) {
++    {
        Dropper::Nobody
      } else if let Some(member) = record.member.filter(|&member| turn == Turn::Of(member)) {
+       Dropper::Member(member)
