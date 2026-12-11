@@ -1595,7 +1595,7 @@ fn a_table_lets_each_key_and_scope_go_under_a_catch_of_its_own() {
       last: Some(S0),
       latest: Some(brittle(B1, &drops)),
       released: false,
-      seen: vec![brittle(B1, &drops)],
+      seen: BTreeSet::from([brittle(B1, &drops)]),
       epoch: Some(0),
     },
     |line| line.hash,
@@ -1829,56 +1829,6 @@ fn p23_a_release_forgets_the_scopes_it_covers_and_no_others() {
   assert_eq!(step.removed.keys(), 1);
   quiet(step);
   assert_eq!(table.streams.tracked_keys(), 0);
-}
-
-/// What each line's `seen` buffer holds, by its key: the scopes in it, and its capacity.
-fn seen_buffers(table: &Table) -> BTreeMap<u64, (usize, usize)> {
-  table
-    .streams
-    .lines
-    .iter()
-    .map(|line| (line.key, (line.seen.len(), line.seen.capacity())))
-    .collect()
-}
-
-#[test]
-fn a_release_gives_back_the_scope_buffer_of_a_line_it_leaves_mostly_empty() {
-  const SCOPES: u64 = 64;
-  let mut table = Table::new();
-  // Each of three keys sees `SCOPES` scopes, in a range of its own.
-  for (key, first) in [(K, 1), (Q, 101), (R, 201)] {
-    for scope in first..first + SCOPES {
-      assert!(matches!(
-        table.look(key, Some(scope), false),
-        Lookup::Opened { .. }
-      ));
-    }
-  }
-  let before = seen_buffers(&table);
-  for (held, capacity) in before.values() {
-    assert_eq!(*held, SCOPES as usize);
-    assert!(capacity >= held);
-  }
-
-  // The release covers every scope of the first key but its latest, one scope of the third, and
-  // none of the second's.
-  let covered: Vec<u64> = (1..SCOPES).chain([201]).collect();
-  let (_, step) = table.release(&covered);
-  drop(step);
-  let after = seen_buffers(&table);
-
-  // The first key has seen one scope: the release left its buffer all but empty, and it is given
-  // back, down to what the line may keep: its floor.
-  let (held, capacity) = after[&K];
-  assert_eq!(held, 1);
-  assert!(
-    capacity <= SEEN_FLOOR.max(SLACK * held),
-    "a line that holds {held} scope keeps room for {capacity}"
-  );
-  // The third key lost one of its scopes: most of its buffer is still full, and it is left as it
-  // was. The second key lost none, and its line is not touched.
-  assert_eq!(after[&R], (before[&R].0 - 1, before[&R].1));
-  assert_eq!(after[&Q], before[&Q]);
 }
 
 /// The ids of `key`'s line, first to newest, as the walk from its first by each record's next

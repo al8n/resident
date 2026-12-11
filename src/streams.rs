@@ -365,17 +365,10 @@ pub(crate) struct Streams<K, C, E> {
   swept: Option<Unanswered<Infallible>>,
 }
 
-/// How much of a buffer that the table keeps may stand empty once what it holds has shrunk. A
-/// line's `seen` is compacted where its capacity is above its floor and it holds at most one part
-/// in this many of it: it then shrinks to the larger of what it holds and its floor, never below.
-/// The table of lines is compacted by its buckets: wherever lines leave, it shrinks to the size
-/// class that holds the larger of its floor and this many times its lines, and it does so only
-/// where it has more buckets than that class.
+/// How much of the table of lines may stand empty once its lines have left. It is compacted by its
+/// buckets: wherever lines leave, it shrinks to the size class that holds the larger of its floor
+/// and this many times its lines, and it does so only where it has more buckets than that class.
 const SLACK: usize = 4;
-
-/// The scopes that a line's `seen` keeps room for however empty it stands: a constant per line,
-/// so that a line which forgets its scopes and sees one again allocates no buffer to do so.
-const SEEN_FLOOR: usize = 4;
 
 /// The lines that the table of lines keeps room for however empty it stands: the room of the
 /// 16-bucket size class, which holds 14 lines. The table rounds what it is asked for up to a size
@@ -392,6 +385,10 @@ const LINES_FLOOR: usize = 14;
 /// joins at the back, and leaves from wherever it stands: its two neighbours are linked to each
 /// other, each through the map of entries in O(log n), and the line's own two names change only
 /// where it stood at an end. Nothing is shifted, and a line allocates nothing for its entries.
+///
+/// Its scopes are a B-tree set: a scope is seen, or found, in O(log s), and a release takes the
+/// covered ones out where they stand. The set allocates nothing until the line sees its first
+/// scope, and frees its nodes as it shrinks; it may keep one empty node until the line leaves.
 #[derive(Debug)]
 struct Line<K, C> {
   /// The key's hash, under which the line is stored.
@@ -409,8 +406,9 @@ struct Line<K, C> {
   latest: Option<C>,
   /// Whether a release has covered that latest scope.
   released: bool,
-  /// Each scope it has seen that no release has covered, in order.
-  seen: Vec<C>,
+  /// Each scope it has seen that no release has covered, in order. Two scopes that compare equal
+  /// are the same scope, so it holds each once.
+  seen: BTreeSet<C>,
   /// Its scope epoch: how many times a later scope has become its latest. `None` once that count
   /// is spent.
   epoch: Option<u64>,
@@ -526,41 +524,32 @@ impl<C, E> Record<C, E> {
 
 impl<K, C: Ord + Clone> Line<K, C> {
   /// A new line of `key`, stored under `hash`, which holds no entry, whose latest is `scope`, and
-  /// which has seen it.
+  /// which has seen it. Its set is filled by `see`, one insert into the empty set: nothing is
+  /// allocated for its scopes where it has none.
   fn new(hash: u64, key: K, scope: Option<&C>) -> Self {
-    Self {
+    let mut line = Self {
       hash,
       key,
       first: None,
       last: None,
       latest: scope.cloned(),
       released: false,
-      seen: scope.cloned().into_iter().collect(),
+      seen: BTreeSet::new(),
       epoch: Some(0),
-    }
-  }
-
-  /// Gives back the buffer of `seen` where its capacity is above `SEEN_FLOOR` and a release left
-  /// at most one part in `SLACK` of it holding a scope: it shrinks to the larger of what it holds
-  /// and `SEEN_FLOOR`. So a line which once saw many scopes does not hold their buffer for as long
-  /// as one scope keeps it alive. A buffer that is fuller is left as it is: the capacity a line
-  /// keeps stays within the larger of the floor and `SLACK` times what it holds, and a buffer is
-  /// moved only after a release took most of what it held, which is paid for by the scopes that
-  /// grew it.
-  fn compact_seen(&mut self) {
-    let capacity = self.seen.capacity();
-    if capacity > SEEN_FLOOR && self.seen.len() <= capacity / SLACK {
-      self.seen.shrink_to(self.seen.len().max(SEEN_FLOOR));
-    }
+    };
+    line.see(scope);
+    line
   }
 
   /// The line has seen `scope`: a clone of it joins `seen`, in its order, where the line has not
-  /// seen it yet. No scope is nothing to see.
+  /// seen it yet. No scope is nothing to see. A scope the set holds already is neither cloned nor
+  /// inserted again: an insert of a scope that is there would drop the clone, and no door drops a
+  /// scope. O(log s).
   fn see(&mut self, scope: Option<&C>) {
     if let Some(scope) = scope
-      && let Err(at) = self.seen.binary_search(scope)
+      && !self.seen.contains(scope)
     {
-      self.seen.insert(at, scope.clone());
+      self.seen.insert(scope.clone());
     }
   }
 }
@@ -832,9 +821,9 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   }
 
   /// Every scope the table knows, each once, in order: what a release asks its caller about. It
-  /// clones a scope once for each scope it answers. What it gathers on the way grows with the
-  /// scopes it answers, not with how many lines have seen each: each scope a line has seen is
-  /// inserted, borrowed, into one set as the lines are visited.
+  /// visits every scope a line remembers, once, and clones a scope once for each scope it answers.
+  /// What it gathers on the way grows with the scopes it answers, not with how many lines have seen
+  /// each: each scope a line has seen is inserted, borrowed, into one set as the lines are visited.
   pub(crate) fn scopes(&self) -> Scopes<C> {
     let mut known: BTreeSet<&C> = BTreeSet::new();
     for line in &self.lines {
@@ -861,10 +850,10 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// entry that leaves from the front promotes the one behind it in its own step. The walk visits
   /// every entry once, and every line, and every scope a line remembers, once: it reads each scope
   /// it meets against `covered` by halves, and does O(log n) for each entry it ends or takes out.
-  /// No line's entries are scanned or shifted. The scopes leave a line in place, and a line that
-  /// forgot none keeps its buffer and allocates nothing. A line that forgot scopes, and keeps the
-  /// rest, gives back its buffer where it is now mostly empty, as `Line::compact_seen` says. Where
-  /// lines leave, the table of lines does so too, as `compact_lines` says.
+  /// No line's entries are scanned or shifted. The covered scopes are taken out of a line's set
+  /// where they stand, and handed back whole: the set frees its nodes as it shrinks, and a line
+  /// that forgot none allocates nothing. Where lines leave, the table of lines is compacted, as
+  /// `compact_lines` says.
   pub(crate) fn release(&mut self, covered: &Covered<C>) -> (usize, Deferred<K, C, E>) {
     let mut deferred = Deferred::default();
     if self.swept.is_some() {
@@ -904,14 +893,11 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     }
     let tracked = self.lines.len();
     for line in self.lines.iter_mut() {
-      let held = line.seen.len();
+      // Run to its end, the extraction moves each covered scope out, and drops none.
       deferred
         .removed
         .scopes
-        .extend(line.seen.extract_if(.., |scope| covers(scope)));
-      if line.seen.len() < held {
-        line.compact_seen();
-      }
+        .extend(line.seen.extract_if(.., covers));
       if line.latest.as_ref().is_some_and(covers) {
         line.released = true;
       }
@@ -1797,8 +1783,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   ///   stream keeps a member only where it waits for that member;
   /// - a line with no entry has seen a scope that no release has covered;
   /// - an entry's scope, where it has one, is not later than its line's latest;
-  /// - a line's ids rise along its walk, in the order they were counted, and its `seen` keeps room
-  ///   for at most the larger of `SEEN_FLOOR` and `SLACK` times the scopes it holds;
+  /// - a line's ids rise along its walk, in the order they were counted;
   /// - the table of lines allocates at most what a table sized for the larger of `LINES_FLOOR` and
   ///   `SLACK` times its lines does: lines leave only where `compact_lines` follows, and the table
   ///   grows past what it holds only to the size class above the one it has, which is below what
@@ -1826,12 +1811,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       assert!(
         line.first.is_some() || !line.seen.is_empty(),
         "a line with no entry remembers no scope"
-      );
-      assert!(
-        line.seen.capacity() <= SEEN_FLOOR.max(SLACK * line.seen.len()),
-        "a line of {} scopes keeps room for {}",
-        line.seen.len(),
-        line.seen.capacity()
       );
       // The walk from the line's first, by each record's next.
       let mut before: Option<StreamId> = None;
