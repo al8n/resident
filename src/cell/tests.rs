@@ -586,7 +586,7 @@ fn a_wait_parked_with_one_of_the_last_numbers_is_asked_to_end_when_let_go() {
       // Asked to end, the wait polled its receive no more: the item is still queued, for the
       // receive that comes next, and nothing was caught.
       assert_eq!(
-        rx.try_recv_many(&mut batch, &Quota::up_to(4)).ok(),
+        rx.try_recv_many(&mut batch, Quota::up_to(4)).ok(),
         Some(1),
         "{number} {how:?}"
       );

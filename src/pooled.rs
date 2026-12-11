@@ -40,9 +40,10 @@ use crate::{
 /// lane tables: maps keyed by lane name, each of which names any of the lanes, and a lane it leaves
 /// out keeps its default. A pass limit is a number above zero, and a longest wait a duration;
 /// either may be the word `unlimited`, which takes that rule off the lane. A `null` is refused by
-/// name, and so is an unknown field, an unknown lane, or a lane named twice. Every field is
-/// written, with every lane, but `batch_ceiling`, which holds the lanes that have a ceiling and is
-/// left out where none has. In TOML each field is a table of its own.
+/// name, as is an unknown field, an unknown lane, or a lane named twice; but inside `lanes` each
+/// value is `fairlane`'s to read, and a lane's `express` that is `null` reads as left out. Every
+/// field is written, with every lane, but `batch_ceiling`, which holds the lanes that have a
+/// ceiling and is left out where none has. In TOML each field is a table of its own.
 ///
 /// Reading builds the options through [`new`](Self::new), and puts each value of a lane table at
 /// the position whose lane bears its name, as `fairlane` reads `lanes`: it reads no lane's own
