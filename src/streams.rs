@@ -727,8 +727,8 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// the latest scope its key has seen. Otherwise it is sealed `Closing`, and ends once nothing of
   /// it is pending. Then the stream is checked.
   ///
-  /// Its work: the entry, through the map of entries in O(log n); and, for its key's newest entry
-  /// alone, its line, found under the entry's hash in O(1) expected.
+  /// Its work: the entry, through the map of entries in O(log n); and its line, found under the
+  /// entry's hash in O(1) expected, only where the entry stands at an end of that line.
   pub(crate) fn dropped(&mut self, id: StreamId, ending: bool) -> Deferred<K, C, E> {
     let mut deferred = Deferred::default();
     if self.swept.is_some() {
