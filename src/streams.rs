@@ -714,18 +714,15 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       }) = self.entries.get_mut(&id)
       && *seal == Some(Seal::Last)
     {
-      // Overtaken: a later scope came to the line since the stream opened, and its epoch is no
-      // longer the line's. A spent epoch matches none, so every stream of its line is overtaken.
-      // Released: a release covered the line's latest scope, and the line refuses the item sent
-      // again. Only a later scope lifts that, and it overtakes the stream.
+      // Only its key's newest stream reopens, so its line is found by its newest entry alone: an id
+      // stands in one line. Overtaken: a later scope came to the line since the stream opened, and
+      // its epoch is no longer the line's. A spent epoch matches none, so every stream of its line
+      // is overtaken. Released: a release covered the line's latest scope, and the line refuses the
+      // item sent again. Only a later scope lifts that, and it overtakes the stream.
       let reopens = self
         .lines
-        .find(*hash, |line| line.order.contains(&id))
-        .is_some_and(|line| {
-          line.order.back() == Some(&id)
-            && line.epoch.is_some_and(|now| *epoch == Some(now))
-            && !line.released
-        });
+        .find(*hash, |line| line.order.back() == Some(&id))
+        .is_some_and(|line| line.epoch.is_some_and(|now| *epoch == Some(now)) && !line.released);
       let then = if reopens { None } else { Some(Seal::Closing) };
       publish_seal(seal, queue, then);
     }
