@@ -1984,8 +1984,8 @@ fn a_departure_behind_a_long_line_closes_each_of_its_streams_in_order() {
     }
   }
   // m0 leaves with nothing in its hands. Each of its streams waited in its line when the door
-  // began, so nobody drops a state of it; each is sealed, so none leaves a tombstone; and m1's first
-  // stream is still first, so nothing is promoted.
+  // began, so nobody drops a state of it; each is sealed, so none leaves a tombstone; and m1's
+  // first stream is still first, so nothing is promoted.
   let (moved, step) = table.left(M0, None, &lost());
   assert_eq!(moved, Reassignment::new(M0, 0, STREAMS as usize));
   let closes: Vec<Action<Probe>> = (STREAMS..2 * STREAMS)
