@@ -133,6 +133,10 @@ pub(crate) enum Action<E> {
 /// Up to the sweep, a stream's queue is closed by one `Close`, which names who drops its state. A
 /// later door that leaves that state for whoever is free, because the member named has left, says
 /// so by one `ListEnded`, and never by a second `Close`.
+///
+/// It has no drop of its own: its driver takes it apart by move, its actions to run and what the
+/// door removed to let go. Dropped whole, it lets no key or scope go outside a catch of its own:
+/// [`Removed`] lets each go so, and an action holds only a handle and an outcome of the crate's.
 #[derive(Debug)]
 #[must_use = "its actions are the driver's to run, and what it removed is dropped after the table's lock"]
 pub(crate) struct Deferred<K, C, E> {
@@ -169,8 +173,8 @@ impl<C> Scopes<C> {
   /// unwind. Where `is_covered` panics, it is let go, and then every clone, and then its panic goes
   /// on. Otherwise it is let go, and then each clone that it does not cover. What one of those
   /// drops panics with is disposed of, with nobody to tell.
-  pub(crate) fn covered(self, mut is_covered: impl FnMut(&C) -> bool) -> Covered<C> {
-    let Self(scopes) = self;
+  pub(crate) fn covered(mut self, mut is_covered: impl FnMut(&C) -> bool) -> Covered<C> {
+    let scopes = mem::take(&mut self.0);
     let answers = catch_unwind(AssertUnwindSafe(|| {
       scopes.iter().map(&mut is_covered).collect::<Vec<bool>>()
     }));
@@ -196,10 +200,26 @@ impl<C> Scopes<C> {
   }
 }
 
+impl<C> Drop for Scopes<C> {
+  /// Never unwinds: each scope that the snapshot still holds is let go under a catch of its own,
+  /// with nobody to tell, so that none is dropped inside the unwind of another value's drop.
+  fn drop(&mut self) {
+    self.0.drain(..).for_each(discard);
+  }
+}
+
 /// The scopes a release covers: some of `scopes()`'s answer, each once, in its order. Only
 /// `Scopes::covered` makes one, so `release` may search it by halves.
 #[derive(Debug)]
 pub(crate) struct Covered<C>(Vec<C>);
+
+impl<C> Drop for Covered<C> {
+  /// Never unwinds: each scope that a release covered is let go under a catch of its own, with
+  /// nobody to tell, so that none is dropped inside the unwind of another value's drop.
+  fn drop(&mut self) {
+    self.0.drain(..).for_each(discard);
+  }
+}
 
 /// The keys, the scopes and the handles that a door took out of the table. They have no order.
 #[derive(Debug)]
@@ -207,6 +227,16 @@ pub(crate) struct Removed<K, C, E> {
   keys: Vec<K>,
   scopes: Vec<C>,
   queues: Vec<E>,
+}
+
+impl<K, C, E> Drop for Removed<K, C, E> {
+  /// Never unwinds: each key and each scope is let go under a catch of its own, with nobody to
+  /// tell, so that none is dropped inside the unwind of another value's drop. Each handle is let
+  /// go by its own drop, which does not unwind.
+  fn drop(&mut self) {
+    self.keys.drain(..).for_each(discard);
+    self.scopes.drain(..).for_each(discard);
+  }
 }
 
 impl<K, C, E> Default for Removed<K, C, E> {
@@ -266,6 +296,11 @@ const LOCKED: &Locked = &Locked(());
 /// - the count is read, by `is_drained`, before whether the stream started, by `has_started`:
 ///   wherever the table decides that a stream holds no state because it never started, a reading
 ///   that it never started counts only after its count has read drained.
+///
+/// An implementor is a handle of its driver's own, as the opener that `lookup` is given is: its
+/// doors, its `Clone` and its `Drop` do not unwind. The table clones handles and lets them go
+/// inside its doors, and hands them out in its answers, where nothing of the table's catches for
+/// them: what a handle owns of a caller's, it lets go under catches inside its own drop.
 pub(crate) trait Cells {
   /// One more is pending: a reserve joined the stream.
   fn admit(&self, locked: &Locked);
@@ -294,8 +329,13 @@ pub(crate) trait Cells {
 /// A key's and a scope's `Hash`, `Eq`, `Ord` and `Clone` are pure, and do not panic: they run in
 /// the table's doors, under its lock. Two scopes that compare equal are the same scope: nothing
 /// that tells them apart may decide a release. The opener that `lookup` is given does not unwind
-/// either. An unwind out of any door is a defect of the crate, after which the table promises
-/// nothing.
+/// either, and neither does a stream's handle, as `Cells` says. An unwind out of any door is a
+/// defect of the crate, after which the table promises nothing.
+///
+/// A key's or a scope's drop may panic. No door drops one: what leaves the table is handed back
+/// in a [`Removed`]. That holder, [`Scopes`], [`Covered`] and the table itself each let every key
+/// and scope they hold go under a catch of its own, with nobody to tell, so that none is dropped
+/// inside the unwind of another value's drop.
 #[derive(Debug)]
 pub(crate) struct Streams<K, C, E> {
   /// Where the team's streams keep their state between two items.
@@ -1536,6 +1576,27 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     if line.order.is_empty() && line.seen.is_empty() {
       let (line, _) = found.remove();
       deferred.removed.line(line);
+    }
+  }
+}
+
+impl<K, C, E> Drop for Streams<K, C, E> {
+  /// Never unwinds: each key and each scope the table still holds is let go under a catch of its
+  /// own, with nobody to tell, so that none is dropped inside the unwind of another value's drop.
+  /// Each handle is let go by its own drop, which does not unwind. It closes no queue: that is the
+  /// sweep's, after which the table holds nothing.
+  fn drop(&mut self) {
+    for record in mem::take(&mut self.entries).into_values() {
+      if let Some(scope) = record.scope {
+        discard(scope);
+      }
+    }
+    for line in self.lines.drain() {
+      discard(line.key);
+      if let Some(latest) = line.latest {
+        discard(latest);
+      }
+      line.seen.into_iter().for_each(discard);
     }
   }
 }
