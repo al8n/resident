@@ -224,6 +224,11 @@ a-teams-label-is-kept-as-given.patch member::tests::a_label_held_through_a_calle
 the-hands-drop-their-flushers-waker-with-no-catch.patch member::tests::hands_that_are_let_go_let_their_flushers_waker_go_under_a_catch
 a-stray-permit-is-dropped-as-its-envelope-goes-back.patch pooled::tests::a_permit_of_another_band_hands_its_envelope_back_whole
 a-stray-owned-permit-is-dropped-as-its-envelope-goes-back.patch pooled::tests::a_permit_of_another_band_hands_its_envelope_back_whole
+covered-filters-the-clones-it-owns.patch streams::tests::covered_lets_every_clone_go_outside_its_predicates_unwind
+covered-drops-its-predicate-with-no-catch.patch streams::tests::covered_lets_every_clone_go_outside_its_predicates_unwind
+covered-drops-a-clone-it-does-not-cover-with-no-catch.patch streams::tests::covered_lets_each_clone_it_does_not_cover_go_under_a_catch
+k9-a-dropped-ending-reserve-reopens-a-released-line.patch streams::tests::k9_a_dropped_ending_reserve_on_a_released_line_ends_its_stream
+the-floor-is-one-past-the-last-number-let-go.patch cell::tests::a_wait_parked_with_one_of_the_last_numbers_is_asked_to_end_when_let_go
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom

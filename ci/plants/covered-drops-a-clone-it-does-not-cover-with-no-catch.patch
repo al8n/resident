@@ -1,0 +1,13 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 8329023..b7a74b8 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -189,7 +189,7 @@ impl<C> Scopes<C> {
+       if covers {
+         covered.push(scope);
+       } else {
+-        discard(scope);
++        drop(scope);
+       }
+     }
+     Covered(covered)

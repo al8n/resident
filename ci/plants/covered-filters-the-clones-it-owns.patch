@@ -1,0 +1,35 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 8329023..9a4b369 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -170,29 +170,7 @@ impl<C> Scopes<C> {
+   /// on. Otherwise it is let go, and then each clone that it does not cover. What one of those
+   /// drops panics with is disposed of, with nobody to tell.
+   pub(crate) fn covered(self, mut is_covered: impl FnMut(&C) -> bool) -> Covered<C> {
+-    let Self(scopes) = self;
+-    let answers = catch_unwind(AssertUnwindSafe(|| {
+-      scopes.iter().map(&mut is_covered).collect::<Vec<bool>>()
+-    }));
+-    discard(is_covered);
+-    let answers = match answers {
+-      Ok(answers) => answers,
+-      Err(payload) => {
+-        for scope in scopes {
+-          discard(scope);
+-        }
+-        resume_unwind(payload)
+-      }
+-    };
+-    let mut covered = Vec::new();
+-    for (scope, covers) in scopes.into_iter().zip(answers) {
+-      if covers {
+-        covered.push(scope);
+-      } else {
+-        discard(scope);
+-      }
+-    }
+-    Covered(covered)
++    Covered(self.0.into_iter().filter(is_covered).collect())
+   }
+ }
+ 

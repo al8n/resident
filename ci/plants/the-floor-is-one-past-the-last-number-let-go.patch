@@ -1,0 +1,22 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 2aa9253..1c8b7f7 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -531,7 +531,7 @@ impl<T, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
+   /// panicked with, as a `Drop`; and last, what the receive's drop panicked with, as a `Waker`.
+   fn finish(&self, mut wait: Parked<T, L, Y>, number: u64, caught: &mut Vec<Caught>) {
+     // The wait is polled below, on this thread: it reads the floor this store raised.
+-    self.asks.floor.fetch_max(number, Ordering::Relaxed);
++    self.asks.floor.fetch_max(number.saturating_add(1), Ordering::Relaxed);
+     let Poll::Ready(waited) = wait.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+       // A wait reads whether it is asked at the top of each of its polls, so none is pending once
+       // asked. Were one, it is let go as it stands, under a catch.
+@@ -619,7 +619,7 @@ fn park<T: Send + 'static, L: Lane, Y: Policy<L>>(
+     // The catch wraps one poll of the receive alone: every item the receive took stays in
+     // `batch`, whatever the poll raised.
+     let end = poll_fn(|cx| {
+-      if asks.floor.load(Ordering::Relaxed) >= number {
++      if asks.floor.load(Ordering::Relaxed) > number {
+         return Poll::Ready(End::Asked);
+       }
+       match catch_unwind(AssertUnwindSafe(|| Pin::new(&mut receive).poll(cx))) {
