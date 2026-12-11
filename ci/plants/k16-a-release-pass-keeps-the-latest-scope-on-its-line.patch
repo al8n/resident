@@ -1,8 +1,8 @@
 diff --git a/src/streams.rs b/src/streams.rs
-index 7ea0b9a..1d93a98 100644
+index a75b61a..672b2ef 100644
 --- a/src/streams.rs
 +++ b/src/streams.rs
-@@ -932,7 +932,11 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+@@ -934,7 +934,11 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
      let forgotten = &mut deferred.removed.scopes;
      for line in self.lines.extract_if(|line| {
        // Run to its end, the extraction moves each covered scope out, and drops none.

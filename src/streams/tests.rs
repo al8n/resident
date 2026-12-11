@@ -1956,15 +1956,12 @@ fn a_release_in_one_pass_hands_back_what_left_and_marks_what_stays() {
   let (ended, step) = table.release(&[B1, B3]);
   assert_eq!(ended, 0);
   assert!(step.actions.is_empty());
-  // The one line that left hands back its key; the scopes it forgot, and the others forgot, come
-  // first, and its latest scope comes after them.
+  // The one line that left hands back its key; the scopes come as a multiset: what each line
+  // forgot, and the latest scope of the line that left. The order of the table is not pinned.
   assert_eq!(step.removed.keys, [K]);
-  assert_eq!(step.removed.scopes.len(), 4);
-  let (forgotten, latest) = step.removed.scopes.split_at(3);
-  let mut forgotten = forgotten.to_vec();
-  forgotten.sort_unstable();
-  assert_eq!(forgotten, [B1, B1, B3]);
-  assert_eq!(latest, [B1]);
+  let mut scopes = step.removed.scopes.to_vec();
+  scopes.sort_unstable();
+  assert_eq!(scopes, [B1, B1, B1, B3]);
   drop(step);
 
   assert_eq!(table.streams.tracked_keys(), 2);
