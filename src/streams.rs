@@ -362,6 +362,24 @@ pub(crate) struct Streams<K, C, E> {
   roster: BTreeMap<MemberIndex, Enlistment>,
   /// The sweep's outcome, once the table is swept: from then on no door changes anything.
   swept: Option<Unanswered<Infallible>>,
+  /// While a walk over the entries is under way, each entry that it took out from behind the first
+  /// entry of its line: the walk takes them out of their lines' orders together, at its end, so
+  /// that no line's order is moved once for each entry that leaves it. `None` between doors, and
+  /// in every door that takes out one entry, which leaves its line's order at once.
+  cuts: Option<Vec<Cut>>,
+}
+
+/// An entry that a walk took out from behind the first entry of its line. At the walk's end it
+/// leaves the line's order with every other such entry of that line, in one pass. Cuts sort by
+/// their line's first entry, and then by their own ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Cut {
+  /// The line's first entry, by which the line is found: it stays first until the walk's end.
+  front: StreamId,
+  /// The entry that left.
+  id: StreamId,
+  /// The line's hash.
+  hash: u64,
 }
 
 /// How much of a line's `seen` buffer a release may leave empty before the line gives it back: the
@@ -376,7 +394,9 @@ struct Line<K, C> {
   hash: u64,
   /// The key.
   key: K,
-  /// Its entries' ids, first to newest.
+  /// Its entries' ids, first to newest, which is the order of the ids: an entry's id is counted
+  /// as the entry is made, and the entry joins the back of its line. So an id is found in it by
+  /// halves.
   order: VecDeque<StreamId>,
   /// The latest scope it has seen: what an address's scope is compared with.
   latest: Option<C>,
@@ -546,6 +566,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       width,
       roster: BTreeMap::new(),
       swept: None,
+      cuts: None,
     }
   }
 
@@ -807,9 +828,10 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// covered refuses that scope from then on. A line that then holds no entry, and has seen no
   /// scope, leaves. What is forgotten, and what leaves, is handed back.
   ///
-  /// The scopes leave a line in place, and a line that forgot none keeps its buffer and allocates
-  /// nothing. A line that forgot scopes, and keeps the rest, gives back its buffer where it is now
-  /// mostly empty, as `Line::compact_seen` says.
+  /// The entries that leave a line from behind its first entry leave the line's order together, in
+  /// one pass at the walk's end, as `cuts` says. The scopes leave a line in place, and a line that
+  /// forgot none keeps its buffer and allocates nothing. A line that forgot scopes, and keeps the
+  /// rest, gives back its buffer where it is now mostly empty, as `Line::compact_seen` says.
   pub(crate) fn release(&mut self, covered: &Covered<C>) -> (usize, Deferred<K, C, E>) {
     let mut deferred = Deferred::default();
     if self.swept.is_some() {
@@ -825,6 +847,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       .filter(|(_, record)| record.scope.as_ref().is_some_and(covers))
       .map(|(&id, record)| (id, is_first(&self.lines, record.hash, id)))
       .collect();
+    self.cuts = Some(Vec::new());
     let mut ended = 0;
     for (id, first) in hit {
       match self.entries.get(&id).map(|record| &record.kind) {
@@ -847,6 +870,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         Some(Kind::Ended { .. }) | None => {}
       }
     }
+    self.cut_lines();
     for line in self.lines.iter_mut() {
       let held = line.seen.len();
       deferred
@@ -1544,6 +1568,9 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// its line's first, and the entry that is first now is a stream, that stream is promoted. Where
   /// the line then holds no entry, and has seen no scope that a release has not covered, the line
   /// leaves too, and is handed back. No entry leaves a line by another step.
+  ///
+  /// An entry behind its line's first leaves the line's order at once; inside a walk, at the
+  /// walk's end, as `cuts` says.
   fn remove(
     &mut self,
     id: StreamId,
@@ -1575,16 +1602,30 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
           .extend(awaits.map(|(_, cells)| cells));
       }
     }
-    // The line is found by the id it still holds.
+    // The line is found by the id it still holds: each line under the hash is searched by halves.
     let Ok(mut found) = self
       .lines
-      .find_entry(record.hash, |line| line.order.contains(&id))
+      .find_entry(record.hash, |line| line.order.binary_search(&id).is_ok())
     else {
       return;
     };
     let line = found.get_mut();
-    let first = line.order.front() == Some(&id);
-    if let Some(at) = line.order.iter().position(|held| *held == id) {
+    let Ok(at) = line.order.binary_search(&id) else {
+      return;
+    };
+    let first = at == 0;
+    if first {
+      line.order.pop_front();
+    } else if let Some(cuts) = &mut self.cuts {
+      // The walk takes entries out in the order of their ids, so the line's first stays first until
+      // the walk's end; and what a step reads of a line, its first entry and whether it holds any,
+      // reads the same meanwhile.
+      cuts.push(Cut {
+        front: line.order[0],
+        id,
+        hash: record.hash,
+      });
+    } else {
       line.order.remove(at);
     }
     if first
@@ -1599,6 +1640,30 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     if line.order.is_empty() && line.seen.is_empty() {
       let (line, _) = found.remove();
       deferred.removed.line(line);
+    }
+  }
+
+  /// Ends a walk: each line that the walk took entries out of, from behind its first entry, loses
+  /// them from its order in one pass. Such a line keeps its first entry, so it stays.
+  fn cut_lines(&mut self) {
+    let Some(mut cuts) = self.cuts.take() else {
+      return;
+    };
+    cuts.sort_unstable();
+    for run in cuts.chunk_by(|one, other| one.front == other.front) {
+      let Some(&Cut { front, hash, .. }) = run.first() else {
+        continue;
+      };
+      let Some(line) = self
+        .lines
+        .find_mut(hash, |line| line.order.front() == Some(&front))
+      else {
+        continue;
+      };
+      // The line's ids and the run's are both in their order, so each id that left is met where it
+      // stands.
+      let mut gone = run.iter().map(|cut| cut.id).peekable();
+      line.order.retain(|id| gone.next_if_eq(id).is_none());
     }
   }
 }
