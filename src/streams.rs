@@ -965,7 +965,9 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// free to drop it, and keeps no member; its cells are told, and its driver is told by one
   /// `ListEnded`, with no second `Close`. Nothing behind it is promoted until `ended` tells that
   /// drop. Each stream is judged as it stood when the door began: one that waited in its line was
-  /// never open, and nobody drops a state of it, though the walk brings it to the front.
+  /// never open, and nobody drops a state of it, though the walk brings it to the front. The
+  /// entries that leave a line from behind its first entry leave the line's order together, in one
+  /// pass at the walk's end, as `cuts` says.
   ///
   /// An interruption's cause is the outcome's displacement: the loss of a blamed item, or the
   /// displacement itself. Any other outcome is a stop's: a queue is closed with that outcome, and
@@ -1022,6 +1024,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       .map(|(&id, record)| (id, is_first(&self.lines, record.hash, id)))
       .collect();
     let (mut handed_off, mut displaced) = (0, 0);
+    self.cuts = Some(Vec::new());
     for (id, first) in ids {
       let Some(record) = self.entries.get(&id) else {
         continue;
@@ -1062,6 +1065,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         }
       }
     }
+    self.cut_lines();
     (Reassignment::new(member, handed_off, displaced), deferred)
   }
 
