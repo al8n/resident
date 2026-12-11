@@ -601,8 +601,9 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   ///
   /// Where it would have ended a stream that is sealed `Last`, that last item will not come. Where
   /// the item sent again would join this very stream, its seal is withdrawn: the stream is its
-  /// key's newest, and no later scope has come to its key since it opened. Otherwise it is sealed
-  /// `Closing`, and ends once nothing of it is pending. Then the stream is checked.
+  /// key's newest, no later scope has come to its key since it opened, and no release has covered
+  /// the latest scope its key has seen. Otherwise it is sealed `Closing`, and ends once nothing of
+  /// it is pending. Then the stream is checked.
   pub(crate) fn dropped(&mut self, id: StreamId, ending: bool) -> Deferred<K, C, E> {
     let mut deferred = Deferred::default();
     if self.swept.is_some() {
@@ -619,11 +620,15 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     {
       // Overtaken: a later scope came to the line since the stream opened, and its epoch is no
       // longer the line's. A spent epoch matches none, so every stream of its line is overtaken.
+      // Released: a release covered the line's latest scope, and the line refuses the item sent
+      // again. Only a later scope lifts that, and it overtakes the stream.
       let reopens = self
         .lines
         .find(*hash, |line| line.order.contains(&id))
         .is_some_and(|line| {
-          line.order.back() == Some(&id) && line.epoch.is_some_and(|now| *epoch == Some(now))
+          line.order.back() == Some(&id)
+            && line.epoch.is_some_and(|now| *epoch == Some(now))
+            && !line.released
         });
       let then = if reopens { None } else { Some(Seal::Closing) };
       publish_seal(seal, queue, then);
