@@ -703,3 +703,60 @@ fn a_closed_receiver_cell_lets_go_of_what_comes_back() {
   );
   assert!(caught.is_empty());
 }
+
+/// A waker whose last clone, where it is dropped, closes its receiver cell, as a reclaim does, and
+/// then panics, but never in a drop that an unwind runs.
+struct Reclaims(Arc<Cells>);
+
+#[allow(
+  clippy::manual_noop_waker,
+  reason = "the waker is made for its drop, and is never woken"
+)]
+impl Wake for Reclaims {
+  fn wake(self: Arc<Self>) {}
+}
+
+impl Drop for Reclaims {
+  fn drop(&mut self) {
+    self.0.close(&mut Vec::new());
+    if !std::thread::panicking() {
+      panic!("a waker that closes its cell where it is dropped");
+    }
+  }
+}
+
+#[test]
+fn a_cell_closed_inside_a_take_that_brought_nothing_answers_closed() {
+  let (tx, rx) = channel(4);
+  let cell = Arc::new(filled(rx));
+  let mut batch = Vec::new();
+  let mut caught = Vec::new();
+
+  // On an empty queue, the take parks its wait with a waker whose last clone closes the cell where
+  // it is dropped. Once the test lets its own go, the receive holds every clone of it.
+  let reclaims = Waker::from(Arc::new(Reclaims(Arc::clone(&cell))));
+  assert_eq!(
+    poll(&cell, &reclaims, &mut batch, &mut caught),
+    Poll::Pending
+  );
+  drop(reclaims);
+  assert!(cell.is_parked());
+
+  // Polled with another waker, the receive registers it, and lets the clones it held go before
+  // any item comes: the last closes the cell while the wait is out, and panics. A clone of the new
+  // waker that panics takes the same path, but a waker made with no `unsafe` runs no code of its
+  // own in a clone.
+  let polled = catch_unwind(AssertUnwindSafe(|| {
+    poll(&cell, Waker::noop(), &mut batch, &mut caught)
+  }));
+  assert_eq!(polled.ok(), Some(Poll::Ready(Took::Closed)));
+  assert!(batch.is_empty());
+  assert_eq!(caught.len(), 1);
+  assert_eq!(caught[0].call, CallbackKind::Waker);
+  assert_eq!(
+    message(&*caught[0].payload).as_str(),
+    "a waker that closes its cell where it is dropped"
+  );
+  // The receiver that came back to the closed cell was let go at once: it was the channel's last.
+  assert!(tx.is_closed());
+}

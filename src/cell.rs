@@ -437,7 +437,12 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
         Took::Work
       }
     };
-    self.rest(Resting::Receiver(receiver), Poll::Ready(took), caught)
+    self.rest(
+      Resting::Receiver(receiver),
+      Poll::Ready(took),
+      batch,
+      caught,
+    )
   }
 
   /// One poll of a parked wait, which was parked with `number`. `Ready`: its receiver rests here
@@ -452,7 +457,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
   ) -> Poll<Took> {
     let polled = wait.as_mut().poll(cx);
     let Poll::Ready(waited) = polled else {
-      return self.rest(Resting::Parked(wait, number), Poll::Pending, caught);
+      return self.rest(Resting::Parked(wait, number), Poll::Pending, batch, caught);
     };
     // What the wait owned has moved out of it: what is left of it holds nothing.
     drop(wait);
@@ -484,17 +489,23 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
         payload,
       });
     }
-    self.rest(Resting::Receiver(receiver), Poll::Ready(took), caught)
+    self.rest(
+      Resting::Receiver(receiver),
+      Poll::Ready(took),
+      batch,
+      caught,
+    )
   }
 
   /// Rests `resting` here again, and answers `answer`. A cell that was closed meanwhile hands it
   /// back: it is let go at once, as [`close`](Self::close) lets it go, and the answer is `Closed`;
-  /// but where a batch was taken, it is still `Work`, and the member's lend meets its closed
+  /// but where the batch holds an item, it is still `Work`, and the member's lend meets its closed
   /// claims.
   fn rest(
     &self,
     resting: Resting<T, L, Y>,
     answer: Poll<Took>,
+    batch: &[Received<T, L>],
     caught: &mut Vec<Caught>,
   ) -> Poll<Took> {
     let Err(resting) = self.slot.put(resting) else {
@@ -502,10 +513,9 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     };
     self.let_go_of(resting, caught);
     match answer {
-      Poll::Ready(Took::Work) => Poll::Ready(Took::Work),
-      Poll::Ready(Took::Ended | Took::Closed | Took::Unfilled | Took::Defect) | Poll::Pending => {
-        Poll::Ready(Took::Closed)
-      }
+      Poll::Ready(Took::Work) if !batch.is_empty() => Poll::Ready(Took::Work),
+      Poll::Ready(Took::Work | Took::Ended | Took::Closed | Took::Unfilled | Took::Defect)
+      | Poll::Pending => Poll::Ready(Took::Closed),
     }
   }
 }
