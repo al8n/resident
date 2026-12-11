@@ -1,0 +1,13 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index f32d225..7af4a72 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -204,7 +204,7 @@ impl<C> Drop for Scopes<C> {
+   /// Never unwinds: each scope that the snapshot still holds is let go under a catch of its own,
+   /// with nobody to tell, so that none is dropped inside the unwind of another value's drop.
+   fn drop(&mut self) {
+-    self.0.drain(..).for_each(discard);
++    drop(mem::take(&mut self.0));
+   }
+ }
+ 

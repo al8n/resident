@@ -575,6 +575,11 @@ pub(crate) struct Hands<I, G: Claim, D, O> {
   /// The blamed item's place, and its fingerprint, read with its claim at rest: the settle that
   /// blames it quarantines the fingerprint, once it has taken the claim and before it answers.
   blame: Option<(usize, Fingerprint)>,
+  /// Whether the settle that blames the turn's item took its claim: whether this member blamed it.
+  /// Where the supervisor settled the claim first, nobody did. It decides the `Lost` fact's
+  /// `blamed`, and whether its `Explain` spends the lost batch's explanation, whether or not the
+  /// item has a fingerprint.
+  blamed: bool,
   /// Whether a refusal told a mark, so that the flush is polled once before the call, or before
   /// the turn's end where no call comes.
   marked: bool,
@@ -732,6 +737,7 @@ where
       filed: Vec::new(),
       quarantined: Vec::new(),
       blame: None,
+      blamed: false,
       marked: false,
       fault: None,
       panic: None,
@@ -858,7 +864,9 @@ where
         Ran::DropState
       }
       Action::Explain => {
-        self.explain = true;
+        // Only a member that blamed its item explains: one whose claim the supervisor settled
+        // first blamed nothing, and leaves the batch's explanation to a suspect that is blamed.
+        self.explain = self.blamed;
         Ran::More
       }
       Action::Report(fact) => Ran::Report(self.report(fact)),
@@ -1093,9 +1101,11 @@ where
   /// The claim at `at`, where it is still there, is settled so, and then its `settled` mark is
   /// told. One that the claims no longer hold was settled by the supervisor: nothing is told.
   ///
-  /// A blamed item's fingerprint is quarantined between the take and the answer. So a caller that
-  /// reads `Blamed` finds the content quarantined already; and where the supervisor settled the
-  /// claim first, its outcome stands and nothing is quarantined, since no item reads `Blamed`.
+  /// A blame rests on the take. A settle that blames its item, and finds its claim, records that
+  /// this member blamed the item, and quarantines its fingerprint, where it has one, between the
+  /// take and the answer: so a caller that reads `Blamed` finds the content quarantined already.
+  /// Where the supervisor settled the claim first, its outcome stands, and nobody blamed the item:
+  /// nothing is quarantined, the loss's fact names no blame, and its `Explain` spends nothing.
   fn settle(&mut self, at: usize, kind: OutcomeKind) {
     let blame = self.blame.take_if(|(blamed, _)| *blamed == at);
     let Some(outcome) = self.outcome(kind) else {
@@ -1104,10 +1114,13 @@ where
     let Some(claim) = self.shares.claims.take(at) else {
       return;
     };
-    if let Some((_, fingerprint)) = blame
-      && let Some(loss) = &self.loss
-    {
-      self.shares.quarantine.add(fingerprint, loss.clone());
+    if kind == OutcomeKind::Blamed {
+      self.blamed = true;
+      if let Some((_, fingerprint)) = blame
+        && let Some(loss) = &self.loss
+      {
+        self.shares.quarantine.add(fingerprint, loss.clone());
+      }
     }
     claim.settle(Outcome::Unanswered(outcome), &mut self.caught);
     if let Some(Some(place)) = self.places.get(at) {
@@ -1196,11 +1209,14 @@ where
   }
 
   /// The fact to report: every payload that is left is let go first, and a `Lost` fact is given
-  /// what was said.
+  /// what was said, and whether this member blamed its item.
   fn report(&mut self, mut fact: Fact) -> Unsealed {
     self.let_go_of_places();
-    if let Fact::Lost { reason, .. } = &mut fact {
+    if let Fact::Lost { reason, blamed, .. } = &mut fact {
       *reason = self.reason.clone();
+      // The ledger names a blame wherever it settles one item `Blamed`: it is this member's only
+      // where that settle found the claim.
+      *blamed = mem::take(&mut self.blamed);
     }
     let batch = if mem::take(&mut self.explain) {
       self.lost.clone()
@@ -1226,6 +1242,7 @@ where
     }
     self.quarantined.clear();
     self.blame = None;
+    self.blamed = false;
     self.loss = None;
     self.reason = Utf8Bytes::new();
     self.explain = false;

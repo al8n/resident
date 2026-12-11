@@ -284,19 +284,25 @@ enum End {
 }
 
 /// How a receiver cell asks a wait that it lets go to end: made once, with the cell, and shared
-/// with each wait that the cell parks. Each wait is parked with the next number, and reads, at the
-/// top of each of its polls, whether its number is below the floor.
+/// with each wait that the cell parks. Each wait is parked with the next number, counted from 1,
+/// and reads, at the top of each of its polls, whether its number is at or below the floor.
 ///
 /// A word that every wait read alike would be read by a wait that the member parks after a pass
 /// has taken the old wait out, and before the pass polls it: that wait would end at once. So a
-/// wait is asked by its own number. Letting the wait numbered `n` go raises the floor to `n + 1`,
-/// and the floor never falls. A wait is parked only from the receiver that rests in its cell, so
-/// every wait numbered below `n` left the cell before wait `n` was parked: it has ended, or is
-/// being let go itself. A wait parked later is numbered above `n`, and is not asked.
+/// wait is asked by its own number. The floor is the highest number that was let go, and 0 while
+/// none was: letting the wait numbered `n` go raises it to `n`, and it never falls. A wait is
+/// parked only from the receiver that rests in its cell, so every wait numbered below `n` left the
+/// cell before wait `n` was parked: it has ended, or is being let go itself. A wait parked later
+/// is numbered above `n`, and is not asked.
+///
+/// The count does not go round within a cell's life: a cell parks one wait at most for each poll
+/// of its member, and 2^64 parks is beyond any run. A wait numbered 0 would mean that it went
+/// round, which a debug build asserts never comes.
 struct Asks {
-  /// The number of the next wait to be parked.
+  /// The number of the next wait to be parked: 1 at first.
   next: AtomicU64,
-  /// Every wait whose number is below it is asked to end.
+  /// The highest number of a wait that was let go, 0 while none was. Every wait numbered at or
+  /// below it is asked to end.
   floor: AtomicU64,
 }
 
@@ -321,7 +327,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     Self {
       slot: Slot::new(),
       asks: Arc::new(Asks {
-        next: AtomicU64::new(0),
+        next: AtomicU64::new(1),
         floor: AtomicU64::new(0),
       }),
     }
@@ -525,10 +531,7 @@ impl<T, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
   /// panicked with, as a `Drop`; and last, what the receive's drop panicked with, as a `Waker`.
   fn finish(&self, mut wait: Parked<T, L, Y>, number: u64, caught: &mut Vec<Caught>) {
     // The wait is polled below, on this thread: it reads the floor this store raised.
-    self
-      .asks
-      .floor
-      .fetch_max(number.saturating_add(1), Ordering::Relaxed);
+    self.asks.floor.fetch_max(number, Ordering::Relaxed);
     let Poll::Ready(waited) = wait.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
       // A wait reads whether it is asked at the top of each of its polls, so none is pending once
       // asked. Were one, it is let go as it stands, under a catch.
@@ -600,8 +603,8 @@ impl<T, L: Lane, Y: Policy<L>> Drop for ReceiverCell<T, L, Y> {
 /// them.
 ///
 /// The wait is parked with the next number of `asks`, which it answers beside itself. A wait that
-/// reads, at the top of a poll, that its number is below the floor was asked to end by whoever
-/// lets it go: it polls its receive no more, and ends as above.
+/// reads, at the top of a poll, that its number is at or below the floor was asked to end by
+/// whoever lets it go: it polls its receive no more, and ends as above.
 fn park<T: Send + 'static, L: Lane, Y: Policy<L>>(
   receiver: Receiver<T, L, Y>,
   mut batch: Vec<Received<T, L>>,
@@ -609,13 +612,14 @@ fn park<T: Send + 'static, L: Lane, Y: Policy<L>>(
   asks: &Arc<Asks>,
 ) -> (Parked<T, L, Y>, u64) {
   let number = asks.next.fetch_add(1, Ordering::Relaxed);
+  debug_assert_ne!(number, 0, "the count of a cell's waits went round");
   let asks = Arc::clone(asks);
   let wait: Parked<T, L, Y> = Box::pin(async move {
     let mut receive = receiver.recv_many(&mut batch, quota);
     // The catch wraps one poll of the receive alone: every item the receive took stays in
     // `batch`, whatever the poll raised.
     let end = poll_fn(|cx| {
-      if asks.floor.load(Ordering::Relaxed) > number {
+      if asks.floor.load(Ordering::Relaxed) >= number {
         return Poll::Ready(End::Asked);
       }
       match catch_unwind(AssertUnwindSafe(|| Pin::new(&mut receive).poll(cx))) {

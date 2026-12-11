@@ -6,6 +6,8 @@ use core::{
   task::{Context, Poll},
 };
 
+use crate::claim::discard;
+
 /// The body's contract, on a resident thread: a member's state, which works one turn of items at
 /// a time.
 ///
@@ -221,6 +223,13 @@ impl Fingerprint {
 
 /// One `emit`, as its body holds it between two polls: the item it is filed under, the output
 /// until it is sent, and whether it was polled.
+///
+/// An emit that is let go with its output unsent, as a body lets go a door that answered
+/// `Pending`, lets that output go under a catch, with nobody to tell: the output's drop is the
+/// caller's code, and its panic never leaves the emit's drop. That holds inside an unwind too, so
+/// no output is kept back for a later drop: a destructor that runs during an unwind and catches a
+/// panic inside itself does not abort the process. Only a panic that leaves a destructor during an
+/// unwind does.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Emit<O> {
   /// The item's place in the turn.
@@ -239,6 +248,15 @@ impl<O> Emit<O> {
       at,
       output: Some(output),
       polled: false,
+    }
+  }
+}
+
+impl<O> Drop for Emit<O> {
+  /// Never unwinds: an output that was not sent is let go under a catch, with nobody to tell.
+  fn drop(&mut self) {
+    if let Some(output) = self.output.take() {
+      discard(output);
     }
   }
 }

@@ -1,0 +1,15 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index f32d225..97af06d 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -234,8 +234,8 @@ impl<K, C, E> Drop for Removed<K, C, E> {
+   /// tell, so that none is dropped inside the unwind of another value's drop. Each handle is let
+   /// go by its own drop, which does not unwind.
+   fn drop(&mut self) {
+-    self.keys.drain(..).for_each(discard);
+-    self.scopes.drain(..).for_each(discard);
++    drop(mem::take(&mut self.keys));
++    drop(mem::take(&mut self.scopes));
+   }
+ }
+ 

@@ -485,3 +485,61 @@ fn a_permit_of_another_band_hands_its_envelope_back_whole() {
     drop(full);
   }
 }
+
+/// A work permit of the batch lane: borrowed from its sender, or owning its channel.
+enum Granted<'a> {
+  Borrowed(Permit<'a, Message, Bands, fairlane::DefaultPolicy<Bands>>),
+  Owned(OwnedPermit<Message, Bands, fairlane::DefaultPolicy<Bands>>),
+}
+
+#[test]
+fn a_work_send_whose_receivers_waker_panics_answers_ok_with_its_item_queued_once() {
+  for owning in [false, true] {
+    let resolved = resolved(1, 4);
+    let (tx, rx) = channel(&resolved);
+    let log = Log::default();
+    let claim = Counted {
+      log: Log::clone(&log),
+      panics: false,
+    };
+    let envelope = Envelope::new(1, claim);
+    let permit = if owning {
+      Granted::Owned(owned(&tx, Band::Work(Priority::Batch)))
+    } else {
+      Granted::Borrowed(
+        tx.try_reserve(Band::Work(Priority::Batch))
+          .expect("the lane has room"),
+      )
+    };
+    // A receive waits with a waker that panics: the send gives it the lane's notice once the item
+    // is committed, and wakes it.
+    let mut waiting = rx.recv();
+    let panics = core::task::Waker::from(std::sync::Arc::new(WakePanics));
+    let polled =
+      core::pin::Pin::new(&mut waiting).poll(&mut core::task::Context::from_waker(&panics));
+    assert!(polled.is_pending());
+
+    let sent = catch_unwind(AssertUnwindSafe(move || match permit {
+      Granted::Borrowed(permit) => send(permit, envelope),
+      Granted::Owned(permit) => send_owned(permit, envelope),
+    }));
+    // Nothing unwound, and the send answered `Ok`.
+    assert!(matches!(sent, Ok(Ok(()))));
+    // The woken receive takes the one envelope, and none is left behind it.
+    let polled = core::pin::Pin::new(&mut waiting).poll(&mut core::task::Context::from_waker(
+      core::task::Waker::noop(),
+    ));
+    let core::task::Poll::Ready(Ok(received)) = polled else {
+      panic!("the woken receive takes the item");
+    };
+    let mut batch = Vec::new();
+    assert_eq!(rx.try_recv_many(&mut batch, resolved.quota()), Ok(0));
+    let Banded::Work(Priority::Batch, envelope) = received.into_item() else {
+      panic!("the item was sent through its permit's lane");
+    };
+    let (item, guard, ()) = envelope.open();
+    assert_eq!(item, 1);
+    let _ = guard.into_claim(&mut Vec::new());
+    assert!(names(&log).is_empty());
+  }
+}

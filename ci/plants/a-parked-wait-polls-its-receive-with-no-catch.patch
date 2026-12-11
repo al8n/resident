@@ -1,9 +1,9 @@
 diff --git a/src/cell.rs b/src/cell.rs
-index b74b504..b07a123 100644
+index 2aa9253..4fe3f2b 100644
 --- a/src/cell.rs
 +++ b/src/cell.rs
-@@ -618,10 +618,9 @@ fn park<T: Send + 'static, L: Lane, Y: Policy<L>>(
-       if asks.floor.load(Ordering::Relaxed) > number {
+@@ -622,10 +622,9 @@ fn park<T: Send + 'static, L: Lane, Y: Policy<L>>(
+       if asks.floor.load(Ordering::Relaxed) >= number {
          return Poll::Ready(End::Asked);
        }
 -      match catch_unwind(AssertUnwindSafe(|| Pin::new(&mut receive).poll(cx))) {

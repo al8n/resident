@@ -561,6 +561,17 @@ pub(crate) fn resend<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
 /// caller's. A permit of another band is a defect of the crate's own, and hands the envelope back,
 /// once the permit is let go under a catch; so does a lane that closed after its permit was
 /// granted.
+///
+/// `Ok` says that the envelope has left the caller's hands, and not that its item was queued. The
+/// permit's send runs wakers, which are not the crate's own code, and one that panics unwinds out
+/// of it. That panic is caught here, and its payload is discarded with nobody to tell, since this
+/// door keeps no list of what it caught. The send answers `Ok`, since such a send never leaves the
+/// envelope with the caller. Either its item was committed, and the waker of a receive it made
+/// ready panicked: its member settles its claim. Or its lane had spent its last position: the
+/// close of that lane woke the waker that panicked before the item was handed back, and that
+/// unwind dropped the envelope, whose guard settled the claim `Dropped`. The claim tells which,
+/// and no caller has a reason to send the item again. `Err` keeps its meaning: the envelope was
+/// refused, and it is still the caller's.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) fn send<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
   permit: Permit<'_, Banded<I, G, L>, Band<L>, Y>,
@@ -572,12 +583,15 @@ pub(crate) fn send<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
     discard(permit);
     return Err(envelope);
   };
-  permit
-    .send(Banded::Work(lane, envelope))
-    .map_err(|SendError(message)| handed_back(message))
+  caught_send(move || permit.send(Banded::Work(lane, envelope)))
 }
 
-/// [`send`], through a permit that owns its channel.
+/// [`send`], through a permit that owns its channel. Its answers mean what `send`'s do, and its
+/// item can be dropped one more way. The permit's sender goes once its send has answered; where it
+/// was the channel's last sender, it closes the channel, and a waker that close runs can panic. A
+/// panic after a commit leaves the item queued, as in `send`. A panic after a refusal drops the
+/// refused envelope in that unwind, and its guard settles the claim `Dropped`. Either panic is
+/// caught, its payload is discarded with nobody to tell, and the send answers `Ok`.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) fn send_owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
   permit: OwnedPermit<Banded<I, G, L>, Band<L>, Y>,
@@ -588,9 +602,25 @@ pub(crate) fn send_owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
     discard(permit);
     return Err(envelope);
   };
-  permit
-    .send(Banded::Work(lane, envelope))
-    .map_err(|SendError(message)| handed_back(message))
+  caught_send(move || permit.send(Banded::Work(lane, envelope)))
+}
+
+/// A permit's send of a work item, `send`, run under a catch, and answered as [`send`] says: `Ok`
+/// where it committed its item, or unwound; the envelope, where the channel refused it.
+#[allow(dead_code, reason = "driven from step 2")]
+fn caught_send<I, G: Claim, L>(
+  send: impl FnOnce() -> Result<(), SendError<Banded<I, G, L>>>,
+) -> Result<(), Envelope<I, G>> {
+  // The closure owns the permit and the message alone: an unwind out of the send has committed the
+  // item, or dropped it.
+  match catch_unwind(AssertUnwindSafe(send)) {
+    Ok(Ok(())) => Ok(()),
+    Ok(Err(SendError(message))) => Err(handed_back(message)),
+    Err(payload) => {
+      dispose(payload);
+      Ok(())
+    }
+  }
 }
 
 /// The envelope of a message that the channel handed back: the message these doors made, which
