@@ -927,11 +927,10 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     }
     let tracked = self.lines.len();
     // One pass over the lines: each forgets its covered scopes, learns whether its latest is
-    // covered, and answers whether it now holds no entry and no scope. A line that leaves is kept
-    // apart, so that the scopes the pass takes out stay in front of what the leaving lines hand
-    // back. The table is visited in its bucket order, and the scopes and the lines come back in
-    // that order.
-    let mut left: Removed<K, C, E> = Removed::default();
+    // covered, and answers whether it now holds no entry and no scope. A line that leaves hands its
+    // latest scope to the answer where it leaves, behind its covered scopes, and its key follows in
+    // the loop: nothing is gathered apart and copied over at the end. The table is visited in its
+    // bucket order, and the scopes come back in that order.
     let forgotten = &mut deferred.removed.scopes;
     for line in self.lines.extract_if(|line| {
       // Run to its end, the extraction moves each covered scope out, and drops none.
@@ -939,12 +938,20 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       if line.latest.as_ref().is_some_and(covers) {
         line.released = true;
       }
-      line.first.is_none() && line.seen.is_empty()
+      let leaves = line.first.is_none() && line.seen.is_empty();
+      if leaves {
+        forgotten.extend(line.latest.take());
+      }
+      leaves
     }) {
-      left.line(line);
+      // No key or scope of a caller is dropped in a door. The key is handed back, the covered
+      // scopes and the latest are in the answer, and `seen` is empty, so what drops here is none.
+      let Line {
+        key, latest, seen, ..
+      } = line;
+      debug_assert!(latest.is_none() && seen.is_empty());
+      deferred.removed.keys.push(key);
     }
-    deferred.removed.keys.append(&mut left.keys);
-    deferred.removed.scopes.append(&mut left.scopes);
     if self.lines.len() < tracked {
       self.compact_lines();
     }
