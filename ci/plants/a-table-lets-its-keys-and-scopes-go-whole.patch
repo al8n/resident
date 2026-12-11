@@ -1,0 +1,25 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index f32d225..494261b 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -1586,18 +1586,8 @@ impl<K, C, E> Drop for Streams<K, C, E> {
+   /// Each handle is let go by its own drop, which does not unwind. It closes no queue: that is the
+   /// sweep's, after which the table holds nothing.
+   fn drop(&mut self) {
+-    for record in mem::take(&mut self.entries).into_values() {
+-      if let Some(scope) = record.scope {
+-        discard(scope);
+-      }
+-    }
+-    for line in self.lines.drain() {
+-      discard(line.key);
+-      if let Some(latest) = line.latest {
+-        discard(latest);
+-      }
+-      line.seen.into_iter().for_each(discard);
+-    }
++    self.entries.clear();
++    self.lines.clear();
+   }
+ }
+ 

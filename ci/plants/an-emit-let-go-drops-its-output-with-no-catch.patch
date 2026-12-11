@@ -1,0 +1,20 @@
+diff --git a/src/work.rs b/src/work.rs
+index 60bd99f..6ebde0a 100644
+--- a/src/work.rs
++++ b/src/work.rs
+@@ -252,15 +252,6 @@ impl<O> Emit<O> {
+   }
+ }
+ 
+-impl<O> Drop for Emit<O> {
+-  /// Never unwinds: an output that was not sent is let go under a catch, with nobody to tell.
+-  fn drop(&mut self) {
+-    if let Some(output) = self.output.take() {
+-      discard(output);
+-    }
+-  }
+-}
+-
+ /// A turn's doors, with the claim's and the downstream's types erased: what a [`Turn`] calls into.
+ #[allow(dead_code, reason = "driven from step 2")]
+ pub(crate) trait Doors<O, A> {

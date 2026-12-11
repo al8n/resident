@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index e414409..3538777 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -866,7 +866,7 @@ where
+       Action::Explain => {
+         // Only a member that blamed its item explains: one whose claim the supervisor settled
+         // first blamed nothing, and leaves the batch's explanation to a suspect that is blamed.
+-        self.explain = self.blamed;
++        self.explain = true;
+         Ran::More
+       }
+       Action::Report(fact) => Ran::Report(self.report(fact)),

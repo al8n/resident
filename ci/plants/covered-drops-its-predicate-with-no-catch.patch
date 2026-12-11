@@ -1,0 +1,12 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 8329023..62d7ffe 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -174,7 +174,6 @@ impl<C> Scopes<C> {
+     let answers = catch_unwind(AssertUnwindSafe(|| {
+       scopes.iter().map(&mut is_covered).collect::<Vec<bool>>()
+     }));
+-    discard(is_covered);
+     let answers = match answers {
+       Ok(answers) => answers,
+       Err(payload) => {

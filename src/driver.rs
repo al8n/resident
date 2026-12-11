@@ -26,7 +26,9 @@ pub(crate) enum Fact {
     turn: TurnKind,
     /// How many claims the turn still held when its call ended.
     left: usize,
-    /// Whether one of them was blamed.
+    /// Whether one of them was blamed. The ledger answers whether it blames one; the driver writes
+    /// whether the settle that blames it found the claim, since a claim that the supervisor settled
+    /// first was blamed by nobody.
     blamed: bool,
     /// The lost state this loss explains: a suspect's, where it was the first of its batch to be
     /// blamed alone. The driver writes it at `Explain`; the ledger leaves `None`.
