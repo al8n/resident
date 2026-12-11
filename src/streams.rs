@@ -12,8 +12,9 @@
 //! `passed_over`, `release`, `swept`) visits every entry once, and does O(log n), and O(log w) in
 //! the roster, for each entry it changes or removes. `release` also visits every line and every
 //! scope a line remembers, once, and reads each scope it meets against the covered list by halves;
-//! `scopes()` visits every remembered scope once, and clones each distinct one. No door scans or
-//! shifts a line's entries, and none shifts its scopes.
+//! `swept` also visits every line and every scope a line remembers, once, to hand each back, and
+//! the sweep is the table's last door; `scopes()` visits every remembered scope once, and clones
+//! each distinct one. No door scans or shifts a line's entries, and none shifts its scopes.
 //!
 //! **Memory.** The table's state is the table of lines, bounded as now and freed by a sweep, and
 //! B-trees: the entries, the roster, and each line's scopes. A B-tree frees its nodes as it
@@ -24,10 +25,11 @@
 //!
 //! **Allocation.** A line allocates nothing for its entries, and nothing for its scopes before it
 //! remembers one. A B-tree allocates and frees its own nodes as what it holds comes and goes:
-//! O(log n) nodes at most for one entry or one scope, and none in most doors. The table of lines
-//! allocates only where it grows or is compacted, as now. A door's answer is its caller's to free,
-//! and a walk's list of ids is freed in its door: each is sized by what the door acts on, and
-//! step 3 weighs them.
+//! O(log n) nodes at most for one entry, and O(log s) for one scope, and none in most doors. The
+//! table of lines allocates only where it grows or is compacted, as now. A door's answer is its
+//! caller's to free, and a walk's list of ids is freed in its door: each is sized by what the door
+//! acts on, and step 3 weighs them. `scopes()` gathers the scopes it answers in a set of
+//! borrows, sized by them, and frees it in its door.
 
 use core::{
   cmp::Ordering,
@@ -927,7 +929,8 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     // One pass over the lines: each forgets its covered scopes, learns whether its latest is
     // covered, and answers whether it now holds no entry and no scope. A line that leaves is kept
     // apart, so that the scopes the pass takes out stay in front of what the leaving lines hand
-    // back. The table is visited in its bucket order, and the scopes and the lines come back in that order.
+    // back. The table is visited in its bucket order, and the scopes and the lines come back in
+    // that order.
     let mut left = Removed::default();
     let forgotten = &mut deferred.removed.scopes;
     for line in self.lines.extract_if(|line| {
