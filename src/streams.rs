@@ -382,9 +382,10 @@ struct Cut {
   hash: u64,
 }
 
-/// How much of a line's `seen` buffer a release may leave empty before the line gives it back: the
-/// buffer is compacted where it holds at most one part in this many of its capacity.
-const SEEN_SLACK: usize = 4;
+/// How much of a buffer that a line keeps may stand empty once what it holds has shrunk: a line's
+/// `seen` and its `order` are each compacted where they hold at most one part in this many of
+/// their capacity.
+const SLACK: usize = 4;
 
 /// One key's line: its entries, first to newest, and the scopes it has seen. Its first entry is
 /// the one that may run: a stream that is first is open, and every stream behind it waits.
@@ -524,14 +525,24 @@ impl<K, C: Ord + Clone> Line<K, C> {
     }
   }
 
-  /// Gives back the buffer of `seen` where a release left at most one part in `SEEN_SLACK` of it
+  /// Gives back the buffer of `seen` where a release left at most one part in `SLACK` of it
   /// holding a scope, so that a line which once saw many scopes does not hold their buffer for as
   /// long as one scope keeps it alive. A buffer that is fuller is left as it is: the capacity a
-  /// line keeps stays within `SEEN_SLACK` times what it holds, and a buffer is moved only after a
+  /// line keeps stays within `SLACK` times what it holds, and a buffer is moved only after a
   /// release took most of what it held, which is paid for by the scopes that grew it.
   fn compact_seen(&mut self) {
-    if self.seen.len() <= self.seen.capacity() / SEEN_SLACK {
+    if self.seen.len() <= self.seen.capacity() / SLACK {
       self.seen.shrink_to_fit();
+    }
+  }
+
+  /// Gives back the buffer of `order` where it holds at most one part in `SLACK` of its capacity,
+  /// so that a line which once queued many entries does not hold their buffer for as long as its
+  /// scopes keep it alive: an order that is empty gives its buffer back whole. It is called only
+  /// where an entry left the order, and a buffer that is fuller is left as it is, as `seen`'s is.
+  fn compact_order(&mut self) {
+    if self.order.len() <= self.order.capacity() / SLACK {
+      self.order.shrink_to_fit();
     }
   }
 
@@ -1616,6 +1627,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     let first = at == 0;
     if first {
       line.order.pop_front();
+      line.compact_order();
     } else if let Some(cuts) = &mut self.cuts {
       // The walk takes entries out in the order of their ids, so the line's first stays first until
       // the walk's end; and what a step reads of a line, its first entry and whether it holds any,
@@ -1627,6 +1639,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       });
     } else {
       line.order.remove(at);
+      line.compact_order();
     }
     if first
       && let Some(next) = line.order.front()
@@ -1644,7 +1657,8 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   }
 
   /// Ends a walk: each line that the walk took entries out of, from behind its first entry, loses
-  /// them from its order in one pass. Such a line keeps its first entry, so it stays.
+  /// them from its order in one pass, and its buffer is compacted as `Line::compact_order` says.
+  /// Such a line keeps its first entry, so it stays.
   fn cut_lines(&mut self) {
     let Some(mut cuts) = self.cuts.take() else {
       return;
@@ -1664,6 +1678,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       // stands.
       let mut gone = run.iter().map(|cut| cut.id).peekable();
       line.order.retain(|id| gone.next_if_eq(id).is_none());
+      line.compact_order();
     }
   }
 }

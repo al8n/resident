@@ -1866,7 +1866,7 @@ fn a_release_gives_back_the_scope_buffer_of_a_line_it_leaves_mostly_empty() {
   let (held, capacity) = after[&K];
   assert_eq!(held, 1);
   assert!(
-    capacity <= SEEN_SLACK * held,
+    capacity <= SLACK * held,
     "a line that holds {held} scope keeps room for {capacity}"
   );
   // The third key lost one of its scopes: most of its buffer is still full, and it is left as it
