@@ -236,8 +236,8 @@ impl<D> Default for DownstreamCell<D> {
 ///
 /// What rests is one of two: the receiver; or a parked wait, a future of the crate's own that owns
 /// the receiver, a batch and a quota. So no code of a member's holds a receiver, or a wait, between
-/// two polls: the cell owns the whole wait, and the driver can pass it on, or close it, whatever the
-/// member is doing.
+/// two polls: the cell owns the whole wait, and the driver can pass it on, or close it, whatever
+/// the member is doing.
 ///
 /// A parked wait is never dropped before it completes. Whoever lets it go, a pass, a close, a
 /// member whose wait comes back to a closed cell, or the cell's own drop, asks it to end and polls
