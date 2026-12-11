@@ -1862,11 +1862,11 @@ fn a_release_gives_back_the_scope_buffer_of_a_line_it_leaves_mostly_empty() {
   let after = seen_buffers(&table);
 
   // The first key has seen one scope: the release left its buffer all but empty, and it is given
-  // back, down to what the line may keep.
+  // back, down to what the line may keep: its floor.
   let (held, capacity) = after[&K];
   assert_eq!(held, 1);
   assert!(
-    capacity <= SLACK * held,
+    capacity <= SEEN_FLOOR.max(SLACK * held),
     "a line that holds {held} scope keeps room for {capacity}"
   );
   // The third key lost one of its scopes: most of its buffer is still full, and it is left as it
@@ -1899,6 +1899,12 @@ fn order_buffers(table: &Table) -> BTreeMap<u64, (usize, usize)> {
 /// What the table of lines holds: its lines, and its capacity.
 fn line_table(table: &Table) -> (usize, usize) {
   (table.streams.lines.len(), table.streams.lines.capacity())
+}
+
+/// The capacity of a table that was given room for `LINES_FLOOR` lines: the table rounds what it
+/// is asked for up.
+fn floor_of_lines() -> usize {
+  hashbrown::HashTable::<()>::with_capacity(LINES_FLOOR).capacity()
 }
 
 #[test]
@@ -2065,11 +2071,12 @@ fn an_entry_leaves_a_long_line_from_where_it_stands() {
 #[test]
 fn a_line_gives_back_its_order_buffer_as_it_drains() {
   const STREAMS: u64 = 64;
-  // Asserts that the order of `key`'s line keeps room for at most `SLACK` times what it holds.
+  // Asserts that the order of `key`'s line keeps room for at most the larger of its floor and
+  // `SLACK` times what it holds.
   fn within(table: &Table, key: u64) {
     let (held, capacity) = order_buffers(table)[&key];
     assert!(
-      capacity <= SLACK * held,
+      capacity <= ORDER_FLOOR.max(SLACK * held),
       "a line that holds {held} entries keeps room for {capacity}"
     );
   }
@@ -2095,12 +2102,12 @@ fn a_line_gives_back_its_order_buffer_as_it_drains() {
       within(&table, key);
     }
   }
-  // Each line stays, and none keeps a buffer for its order.
+  // Each line stays, and none keeps more than its floor for its order.
   assert_eq!(table.streams.tracked_keys(), 4);
   assert!(
     order_buffers(&table)
       .values()
-      .all(|&buffer| buffer == (0, 0))
+      .all(|&(held, capacity)| held == 0 && capacity <= ORDER_FLOOR)
   );
 
   // Entries leave from the middle of a line, one at a time, outside any walk.
@@ -2131,11 +2138,12 @@ fn a_line_gives_back_its_order_buffer_as_it_drains() {
 #[test]
 fn the_table_gives_back_its_buffer_of_lines_as_its_lines_leave() {
   const KEYS: u64 = 64;
-  // Asserts that the table of lines keeps room for at most `SLACK` times what it holds.
+  // Asserts that the table of lines keeps room for at most the larger of its floor and `SLACK`
+  // times what it holds.
   fn within(table: &Table) {
     let (held, capacity) = line_table(table);
     assert!(
-      capacity <= SLACK * held,
+      capacity <= floor_of_lines().max(SLACK * held),
       "a table of {held} lines keeps room for {capacity}"
     );
   }

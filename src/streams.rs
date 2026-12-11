@@ -383,9 +383,23 @@ struct Cut {
 }
 
 /// How much of a buffer that the table keeps may stand empty once what it holds has shrunk: a
-/// line's `seen` and its `order`, and the table of lines, are each compacted where they hold at
-/// most one part in this many of their capacity.
+/// line's `seen` and its `order`, and the table of lines, are each compacted where their capacity
+/// is above their floor and they hold at most one part in this many of it. A buffer then shrinks
+/// to the larger of what it holds and its floor, never below.
 const SLACK: usize = 4;
+
+/// The ids that a line's `order` keeps room for however empty it stands. A line that empties and
+/// fills again, one stream after another under a scope that keeps it, then allocates no buffer at
+/// its edge; and the room is a constant per line.
+const ORDER_FLOOR: usize = 8;
+
+/// The scopes that a line's `seen` keeps room for however empty it stands: a constant per line,
+/// so that a line which forgets its scopes and sees one again allocates no buffer to do so.
+const SEEN_FLOOR: usize = 4;
+
+/// The lines that the table of lines keeps room for however empty it stands. A lone key whose line
+/// comes and goes then allocates no table at its edge; and the room is a constant for the table.
+const LINES_FLOOR: usize = 16;
 
 /// One key's line: its entries, first to newest, and the scopes it has seen. Its first entry is
 /// the one that may run: a stream that is first is open, and every stream behind it waits.
@@ -525,24 +539,30 @@ impl<K, C: Ord + Clone> Line<K, C> {
     }
   }
 
-  /// Gives back the buffer of `seen` where a release left at most one part in `SLACK` of it
-  /// holding a scope, so that a line which once saw many scopes does not hold their buffer for as
-  /// long as one scope keeps it alive. A buffer that is fuller is left as it is: the capacity a
-  /// line keeps stays within `SLACK` times what it holds, and a buffer is moved only after a
-  /// release took most of what it held, which is paid for by the scopes that grew it.
+  /// Gives back the buffer of `seen` where its capacity is above `SEEN_FLOOR` and a release left
+  /// at most one part in `SLACK` of it holding a scope: it shrinks to the larger of what it holds
+  /// and `SEEN_FLOOR`. So a line which once saw many scopes does not hold their buffer for as long
+  /// as one scope keeps it alive. A buffer that is fuller is left as it is: the capacity a line
+  /// keeps stays within the larger of the floor and `SLACK` times what it holds, and a buffer is
+  /// moved only after a release took most of what it held, which is paid for by the scopes that
+  /// grew it.
   fn compact_seen(&mut self) {
-    if self.seen.len() <= self.seen.capacity() / SLACK {
-      self.seen.shrink_to_fit();
+    let capacity = self.seen.capacity();
+    if capacity > SEEN_FLOOR && self.seen.len() <= capacity / SLACK {
+      self.seen.shrink_to(self.seen.len().max(SEEN_FLOOR));
     }
   }
 
-  /// Gives back the buffer of `order` where it holds at most one part in `SLACK` of its capacity,
-  /// so that a line which once queued many entries does not hold their buffer for as long as its
-  /// scopes keep it alive: an order that is empty gives its buffer back whole. It is called only
-  /// where an entry left the order, and a buffer that is fuller is left as it is, as `seen`'s is.
+  /// Gives back the buffer of `order` where its capacity is above `ORDER_FLOOR` and it holds at
+  /// most one part in `SLACK` of that capacity: it shrinks to the larger of what it holds and
+  /// `ORDER_FLOOR`. So a line which once queued many entries does not hold their buffer for as
+  /// long as its scopes keep it alive, and a line that empties between streams keeps the room of
+  /// its floor and allocates none at its next stream. It is called only where an entry left the
+  /// order, and a buffer that is fuller is left as it is, as `seen`'s is.
   fn compact_order(&mut self) {
-    if self.order.len() <= self.order.capacity() / SLACK {
-      self.order.shrink_to_fit();
+    let capacity = self.order.capacity();
+    if capacity > ORDER_FLOOR && self.order.len() <= capacity / SLACK {
+      self.order.shrink_to(self.order.len().max(ORDER_FLOOR));
     }
   }
 
@@ -1665,13 +1685,18 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     }
   }
 
-  /// Gives back the buffer of the table of lines where it holds at most one part in `SLACK` of its
-  /// capacity, so that a burst of keys does not leave its buffer behind once their lines have left.
-  /// It is called only where a line left, and a table that is fuller is left as it is. Each line
-  /// moves under the hash it is stored with: no key is hashed.
+  /// Gives back the buffer of the table of lines where its capacity is above `LINES_FLOOR` and it
+  /// holds at most one part in `SLACK` of that capacity: it shrinks to the larger of what it holds
+  /// and `LINES_FLOOR`. So a burst of keys does not leave its buffer behind once their lines have
+  /// left, and a lone key whose line comes and goes allocates no table at its edge. It is called
+  /// only where a line left, and a table that is fuller is left as it is. Each line moves under the
+  /// hash it is stored with: no key is hashed.
   fn compact_lines(&mut self) {
-    if self.lines.len() <= self.lines.capacity() / SLACK {
-      self.lines.shrink_to_fit(|line| line.hash);
+    let capacity = self.lines.capacity();
+    if capacity > LINES_FLOOR && self.lines.len() <= capacity / SLACK {
+      self
+        .lines
+        .shrink_to(self.lines.len().max(LINES_FLOOR), |line| line.hash);
     }
   }
 
@@ -1780,7 +1805,8 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// - a line with no entry has seen a scope that no release has covered;
   /// - an entry's scope, where it has one, is not later than its line's latest;
   /// - a line's ids stand in the order they were counted, and its order keeps room for at most
-  ///   `SLACK` times the ids it holds;
+  ///   the larger of `ORDER_FLOOR` and `SLACK` times the ids it holds, and its `seen` for at most
+  ///   the larger of `SEEN_FLOOR` and `SLACK` times the scopes it holds;
   /// - no walk's cuts are left for a later door.
   fn audit(&self) {
     assert!(self.cuts.is_none(), "a walk left its cuts for a later door");
@@ -1800,10 +1826,16 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         "a line's ids stand in the order they were counted"
       );
       assert!(
-        line.order.capacity() <= SLACK * line.order.len(),
+        line.order.capacity() <= ORDER_FLOOR.max(SLACK * line.order.len()),
         "a line of {} entries keeps room for {}",
         line.order.len(),
         line.order.capacity()
+      );
+      assert!(
+        line.seen.capacity() <= SEEN_FLOOR.max(SLACK * line.seen.len()),
+        "a line of {} scopes keeps room for {}",
+        line.seen.len(),
+        line.seen.capacity()
       );
       let newest = line.order.len().saturating_sub(1);
       for (at, &id) in line.order.iter().enumerate() {
