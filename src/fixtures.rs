@@ -284,6 +284,10 @@ struct Hold {
   reserve: Reserve,
 }
 
+/// What a law runs inside one poll of an edge's, as another party would while that poll is still
+/// running: once, with the node's lock let go.
+type Hook = Box<dyn FnOnce() + Send>;
+
 /// The node below's state, which its edges share with it.
 struct Node<O> {
   /// Units of room that nobody holds.
@@ -313,6 +317,10 @@ struct Node<O> {
   panic_next_mark: bool,
   panic_next_ready: bool,
   panic_next_clone: bool,
+  /// Run by the next `poll_ready` that answers `Pending`, before it answers.
+  on_pending_ready: Option<Hook>,
+  /// Run by the next `poll_flush` that answers `Pending`, before it answers.
+  on_pending_flush: Option<Hook>,
 }
 
 impl<O> Node<O> {
@@ -365,6 +373,8 @@ impl<O> Below<O> {
       panic_next_mark: false,
       panic_next_ready: false,
       panic_next_clone: false,
+      on_pending_ready: None,
+      on_pending_flush: None,
     };
     Self {
       node: Arc::new(Mutex::new(node)),
@@ -459,6 +469,18 @@ impl<O> Below<O> {
     lock(&self.node).panic_next_clone = true;
   }
 
+  /// The next `poll_ready` that answers `Pending` runs `hook` before it answers, with the node's
+  /// lock let go.
+  pub(crate) fn on_pending_ready(&self, hook: impl FnOnce() + Send + 'static) {
+    lock(&self.node).on_pending_ready = Some(Box::new(hook));
+  }
+
+  /// The next `poll_flush` that answers `Pending` runs `hook` before it answers, with the node's
+  /// lock let go.
+  pub(crate) fn on_pending_flush(&self, hook: impl FnOnce() + Send + 'static) {
+    lock(&self.node).on_pending_flush = Some(Box::new(hook));
+  }
+
   /// How many edges live.
   pub(crate) fn clones(&self) -> usize {
     lock(&self.node).live
@@ -550,6 +572,37 @@ impl<O> Edge<O> {
     }
     self.log.push(Entry::Mark(mark, filing));
   }
+
+  /// What a `poll_ready` of this edge answers, under the node's lock: a unit where it holds one, or
+  /// where one is free and no reserve waits before it; else its place in the line, with `cx`'s
+  /// waker.
+  fn reserve(&self, cx: &Context<'_>) -> Poll<Result<(), fairlane::Closed>> {
+    let mut guard = lock(&self.node);
+    let node = &mut *guard;
+    if node.closed {
+      return Poll::Ready(Err(fairlane::Closed));
+    }
+    let hold = node.holds.entry(self.id).or_default();
+    hold.permit = true;
+    if let Reserve::Waiting(waker) = &mut hold.reserve {
+      waker.clone_from(cx.waker());
+      return Poll::Pending;
+    }
+    if matches!(hold.reserve, Reserve::Unit | Reserve::Granted(_)) {
+      hold.reserve = Reserve::Unit;
+      return Poll::Ready(Ok(()));
+    }
+    // A unit, where one is free and no reserve waits before it; else the line.
+    if node.room > 0 && node.line.is_empty() {
+      node.room -= 1;
+      hold.reserve = Reserve::Unit;
+      Poll::Ready(Ok(()))
+    } else {
+      node.line.push_back(self.id);
+      hold.reserve = Reserve::Waiting(cx.waker().clone());
+      Poll::Pending
+    }
+  }
 }
 
 impl<O> Clone for Edge<O> {
@@ -592,31 +645,15 @@ impl<O: Send + 'static> Downstream<u64, O> for Edge<O> {
     if mem::take(&mut lock(&self.node).panic_next_ready) {
       panic!("a poll_ready that panics");
     }
-    let mut guard = lock(&self.node);
-    let node = &mut *guard;
-    if node.closed {
-      return Poll::Ready(Err(fairlane::Closed));
+    let ready = self.reserve(cx);
+    if ready.is_pending() {
+      // Taken under the lock, and run once it is let go.
+      let hook = lock(&self.node).on_pending_ready.take();
+      if let Some(hook) = hook {
+        hook();
+      }
     }
-    let hold = node.holds.entry(self.id).or_default();
-    hold.permit = true;
-    if let Reserve::Waiting(waker) = &mut hold.reserve {
-      waker.clone_from(cx.waker());
-      return Poll::Pending;
-    }
-    if matches!(hold.reserve, Reserve::Unit | Reserve::Granted(_)) {
-      hold.reserve = Reserve::Unit;
-      return Poll::Ready(Ok(()));
-    }
-    // A unit, where one is free and no reserve waits before it; else the line.
-    if node.room > 0 && node.line.is_empty() {
-      node.room -= 1;
-      hold.reserve = Reserve::Unit;
-      Poll::Ready(Ok(()))
-    } else {
-      node.line.push_back(self.id);
-      hold.reserve = Reserve::Waiting(cx.waker().clone());
-      Poll::Pending
-    }
+    ready
   }
 
   fn send(&mut self, parent: Parent<'_, u64>, output: O) -> Result<(), DownstreamClosed<O>> {
@@ -658,19 +695,26 @@ impl<O: Send + 'static> Downstream<u64, O> for Edge<O> {
   }
 
   fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-    let (panics, held) = {
+    let (panics, held, hook) = {
       let mut node = lock(&self.node);
       node.flushes.push(cx.waker().clone());
       let panics = mem::take(&mut node.panic_next_flush);
       let held = node.flushes_held && !panics;
-      if held {
+      let hook = if held {
         node.waiting_flushes.push(cx.waker().clone());
-      }
-      (panics, held)
+        node.on_pending_flush.take()
+      } else {
+        None
+      };
+      (panics, held, hook)
     };
     self.log.push(Entry::Flush);
     if panics {
       panic!("a flush that panics");
+    }
+    // Run with the lock let go.
+    if let Some(hook) = hook {
+      hook();
     }
     if held { Poll::Pending } else { Poll::Ready(()) }
   }

@@ -173,14 +173,17 @@ impl<'c, D> Out<'c, D> {
       .expect("a clone that is out stays out until it goes back")
   }
 
-  /// Puts the clone back, with `parked`. A cell that was closed meanwhile hands it back: it is let
-  /// go under a catch, and what its drop panicked with goes into `caught`, as a `Drop`.
-  fn put(mut self, parked: bool, caught: &mut Vec<Caught>) {
+  /// Puts the clone back, with `parked`, and answers whether it went back. A cell that was closed
+  /// meanwhile hands it back: it is let go under a catch, with any wait parked in it, what its drop
+  /// panicked with goes into `caught`, as a `Drop`, and the answer is `false`.
+  fn put(mut self, parked: bool, caught: &mut Vec<Caught>) -> bool {
     if let Some(clone) = self.clone.take()
       && let Err(clone) = self.cell.put(clone, parked)
     {
       let_go(clone, CallbackKind::Drop, caught);
+      return false;
     }
+    true
   }
 }
 
@@ -249,7 +252,8 @@ pub(crate) fn flush_once<Origin, O, D: Downstream<Origin, O>>(
 
 /// One poll of the downstream's `poll_flush` on the clone that `out` holds, under a catch; then the
 /// clone goes back, with `parked`. A panic there goes into `caught`, as a `PollFlush`, and reads as
-/// `Ready`.
+/// `Ready`. So does a `Pending` whose clone came back to a closed cell, as a flush that finds its
+/// cell closed does: the clone was let go with the wait its poll parked, and nothing would wake it.
 #[allow(dead_code, reason = "driven from step 2")]
 fn flush<Origin, O, D: Downstream<Origin, O>>(
   mut out: Out<'_, D>,
@@ -260,8 +264,9 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
   let clone = out.downstream();
   // The closure holds the clone alone, and the clone goes back whatever the poll did.
   let polled = catch_unwind(AssertUnwindSafe(|| clone.poll_flush(cx)));
-  out.put(parked, caught);
+  let back = out.put(parked, caught);
   match polled {
+    Ok(Poll::Pending) if !back => Poll::Ready(()),
     Ok(poll) => poll,
     Err(payload) => {
       caught.push(Caught {
@@ -427,8 +432,13 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
         };
         match ready {
           Poll::Pending => {
+            // A clone that came back to a closed cell was let go with the wait its `poll_ready`
+            // parked, and nothing would wake this door: it hands its output back, as a door that
+            // finds its cell closed does.
+            if !out.put(true, caught) {
+              return Poll::Ready(Err(EmitError::Stopping(output)));
+            }
             emit.output = Some(output);
-            out.put(true, caught);
             return Poll::Pending;
           }
           Poll::Ready(Err(fairlane::Closed)) => {

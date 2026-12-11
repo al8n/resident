@@ -340,6 +340,53 @@ fn a_flush_that_waits_keeps_its_emit_pending() {
   }
 }
 
+#[test]
+fn a_door_whose_clone_meets_a_closed_cell_answers_stopping_with_its_output() {
+  let log = Log::default();
+  let below = Below::new(0, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = Arc::new(filled(&below));
+  // A reclaim closes the cell while the door's clone is out, inside its `poll_ready`.
+  let closing = Arc::clone(&cell);
+  below.on_pending_ready(move || assert!(closing.close().is_none(), "the clone is out"));
+  let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+  let cx = &mut Context::from_waker(Waker::noop());
+  assert_eq!(below.clones(), 1);
+
+  match doors.poll_emit(cx, &mut Emit::new(0, 70)) {
+    Poll::Ready(Err(EmitError::Stopping(output))) => assert_eq!(output, 70),
+    other => panic!("a door whose clone met a closed cell hands its output back: {other:?}"),
+  }
+  // The clone was let go once, with the wait its `poll_ready` parked, and nothing was caught.
+  assert_eq!(below.clones(), 0);
+  assert_eq!(below.permits(), 0);
+  assert!(doors.caught().is_empty());
+  assert!(below.sent().is_empty());
+}
+
+#[test]
+fn a_flush_whose_clone_meets_a_closed_cell_answers_ok() {
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = Arc::new(filled(&below));
+  below.hold_flushes();
+  // A reclaim closes the cell while the door's clone is out, inside the flush after its send.
+  let closing = Arc::clone(&cell);
+  below.on_pending_flush(move || assert!(closing.close().is_none(), "the clone is out"));
+  let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  // The output is sent: the door answers as one whose cell was closed before its flush.
+  assert!(matches!(
+    doors.poll_emit(cx, &mut Emit::new(0, 70)),
+    Poll::Ready(Ok(()))
+  ));
+  assert_eq!(below.sent(), [(filing(7, 0), 70)]);
+  assert_eq!(below.clones(), 0);
+  assert!(doors.caught().is_empty());
+}
+
 /// An output that counts its drops, and whose drop panics where its test says so, but never in a
 /// drop that an unwind runs.
 struct Fragile {
