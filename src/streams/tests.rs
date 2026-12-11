@@ -2136,6 +2136,59 @@ fn a_line_gives_back_its_order_buffer_as_it_drains() {
 }
 
 #[test]
+fn a_line_kept_by_a_scope_keeps_its_order_buffer_between_streams() {
+  const STREAMS: u64 = 100;
+
+  // One key under one scope that is never released: its line outlives each stream, one stream at
+  // a time. After the first stream, its order keeps the same buffer, and no stream frees or
+  // allocates one.
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), true), opened(S0));
+  assert_eq!(
+    table.settled(S0, true, None).actions,
+    [close(S0, Ended, Nobody)]
+  );
+  assert_eq!(table.streams.tracked_keys(), 1);
+  let (held, kept) = order_buffers(&table)[&K];
+  assert_eq!(held, 0);
+  assert!(kept > 0, "the line gave back its order buffer");
+  for next in 1..STREAMS {
+    let id = StreamId(next);
+    assert_eq!(table.look(K, Some(B1), true), opened(id));
+    assert_eq!(order_buffers(&table)[&K], (1, kept));
+    assert_eq!(
+      table.settled(id, true, None).actions,
+      [close(id, Ended, Nobody)]
+    );
+    assert_eq!(order_buffers(&table)[&K], (0, kept));
+  }
+  assert_eq!(table.streams.tracked_keys(), 1);
+
+  // A lone key with no scope: its line comes with its stream and leaves with it, and the table of
+  // lines keeps its buffer between them.
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, true), opened(S0));
+  assert_eq!(
+    table.settled(S0, true, None).actions,
+    [close(S0, Ended, Nobody)]
+  );
+  assert_eq!(table.streams.tracked_keys(), 0);
+  let (held, kept) = line_table(&table);
+  assert_eq!(held, 0);
+  assert!(kept > 0, "the table gave back its buffer of lines");
+  for next in 1..STREAMS {
+    let id = StreamId(next);
+    assert_eq!(table.look(K, None, true), opened(id));
+    assert_eq!(line_table(&table), (1, kept));
+    assert_eq!(
+      table.settled(id, true, None).actions,
+      [close(id, Ended, Nobody)]
+    );
+    assert_eq!(line_table(&table), (0, kept));
+  }
+}
+
+#[test]
 fn the_table_gives_back_its_buffer_of_lines_as_its_lines_leave() {
   const KEYS: u64 = 64;
   // Asserts that the table of lines keeps room for at most the larger of its floor and `SLACK`
