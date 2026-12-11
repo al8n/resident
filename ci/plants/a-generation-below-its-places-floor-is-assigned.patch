@@ -1,10 +1,10 @@
 diff --git a/src/streams.rs b/src/streams.rs
-index 878303d..27c634a 100644
+index 92012b5..c5b81ca 100644
 --- a/src/streams.rs
 +++ b/src/streams.rs
-@@ -744,7 +744,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
-   /// may be given work: its generation stands, at or above its place's floor, and its place is
-   /// not spent. The stream has had a member from then on, and its cells are told.
+@@ -949,7 +949,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+   /// Its work: the member's place, in O(log w), and the entry, in O(log n). Whether the entry is
+   /// first is read from its own record: its line is not read.
    pub(crate) fn assign(&mut self, id: StreamId, member: Member) -> bool {
 -    if self.swept.is_some() || self.worker(member.index()) != Some(member) {
 +    if self.swept.is_some() || !self.stands(member) {

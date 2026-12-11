@@ -1,0 +1,14 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 92012b5..923fe81 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -1704,9 +1704,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+     if record.prev.is_none() {
+       line.first = record.next;
+     }
+-    if record.next.is_none() {
+-      line.last = record.prev;
+-    }
+     // It was first: the entry behind it is first now, and runs where it is a stream.
+     if record.prev.is_none()
+       && let Some(after) = record.next

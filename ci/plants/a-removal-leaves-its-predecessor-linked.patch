@@ -1,0 +1,16 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 92012b5..725c561 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -1681,11 +1681,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+       }
+     }
+     // Its neighbours are linked past it.
+-    if let Some(before) = record.prev
+-      && let Some(previous) = self.entries.get_mut(&before)
+-    {
+-      previous.next = record.next;
+-    }
+     if let Some(after) = record.next
+       && let Some(following) = self.entries.get_mut(&after)
+     {
