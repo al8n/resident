@@ -876,6 +876,8 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// entry that leaves from the front promotes the one behind it in its own step. The walk visits
   /// every entry once, and every line, and every scope a line remembers, once: it reads each scope
   /// it meets against `covered` by halves, and does O(log n) for each entry it ends or takes out.
+  /// Each line is visited once, by one pass that forgets its covered scopes, marks it released, and
+  /// takes it out where it holds nothing.
   /// No line's entries are scanned or shifted. The covered scopes are taken out of a line's set
   /// where they stand, and handed back whole: the set frees its nodes as it shrinks, and a line
   /// that forgot none allocates nothing. Where lines leave, the table of lines is compacted, as
@@ -922,22 +924,24 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       }
     }
     let tracked = self.lines.len();
-    for line in self.lines.iter_mut() {
+    // One pass over the lines: each forgets its covered scopes, learns whether its latest is
+    // covered, and answers whether it now holds no entry and no scope. A line that leaves is kept
+    // apart, so that the scopes the pass takes out stay in front of what the leaving lines hand
+    // back. The table is visited in its bucket order, and the scopes and the lines come back in that order.
+    let mut left = Removed::default();
+    let forgotten = &mut deferred.removed.scopes;
+    for line in self.lines.extract_if(|line| {
       // Run to its end, the extraction moves each covered scope out, and drops none.
-      deferred
-        .removed
-        .scopes
-        .extend(line.seen.extract_if(.., covers));
+      forgotten.extend(line.seen.extract_if(.., covers));
       if line.latest.as_ref().is_some_and(covers) {
         line.released = true;
       }
+      line.first.is_none() && line.seen.is_empty()
+    }) {
+      left.line(line);
     }
-    for line in self
-      .lines
-      .extract_if(|line| line.first.is_none() && line.seen.is_empty())
-    {
-      deferred.removed.line(line);
-    }
+    deferred.removed.keys.append(&mut left.keys);
+    deferred.removed.scopes.append(&mut left.scopes);
     if self.lines.len() < tracked {
       self.compact_lines();
     }
