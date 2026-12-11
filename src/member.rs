@@ -491,11 +491,16 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
           Err(panic) => unwound_send(panic, self.ledger, at, out, caught),
         }
         emitted(self.ledger, at);
+        // The wait that this door's `poll_ready` answered `Ready` from is spent: none is pending in
+        // the clone.
+        out.parked = false;
         out
       }
     };
-    // The door answers as its flush does: `Pending` while what the send made ready waits below.
-    flush::<G::Origin, O, D>(out, cx, false, self.caught.get_mut()).map(Ok)
+    // The door answers as its flush does: `Pending` while what the send made ready waits below. A
+    // flush lets no wait go, so the clone goes back with its word.
+    let parked = out.parked;
+    flush::<G::Origin, O, D>(out, cx, parked, self.caught.get_mut()).map(Ok)
   }
 }
 
@@ -935,10 +940,16 @@ where
   }
 
   /// One poll of the flush that follows a turn that returned: the clone is out for one poll of
-  /// `poll_flush`, under a catch, and goes back with no wait parked in it.
+  /// `poll_flush`, under a catch, and goes back with the word it came out with, as `flush_once`
+  /// puts it back. A flush lets no wait go: a clone that a door left its wait in, where the body
+  /// dropped that door while it was pending or caught the panic of its `poll_ready`, comes back as
+  /// one that a wait may be pending in, and the next item's first door changes it for a fresh one.
   pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
     match Out::of(&self.shares.downstream) {
-      Some(out) => flush::<G::Origin, O, D>(out, cx, false, &mut self.caught),
+      Some(out) => {
+        let parked = out.parked;
+        flush::<G::Origin, O, D>(out, cx, parked, &mut self.caught)
+      }
       None => Poll::Ready(()),
     }
   }

@@ -170,9 +170,10 @@ impl<T> Drop for Slot<T> {
 /// Where a generation's clone of the downstream rests while no poll of a door, and no mark, has it
 /// out; with the word a sample reads, whether a door's wait is parked in that clone.
 ///
-/// The word comes out with the clone, and goes back with it: a mark puts the clone back with the
-/// word it found, and a door's poll with `true` where its `poll_ready` answered `Pending`. A clone
-/// that is out, a cell that is empty, and a cell that is closed all read `false`.
+/// The word comes out with the clone, and goes back with it: a mark, or a flush, puts the clone
+/// back with the word it found, since neither lets a wait go; and a door's poll with `true` where
+/// its `poll_ready` answered `Pending`. A clone that is out, a cell that is empty, and a cell that
+/// is closed all read `false`.
 pub(crate) struct DownstreamCell<D> {
   slot: Slot<(D, bool)>,
 }
