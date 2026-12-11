@@ -16,20 +16,20 @@
 //! the sweep is the table's last door; `scopes()` visits every remembered scope once, and clones
 //! each distinct one. No door scans or shifts a line's entries, and none shifts its scopes.
 //!
-//! **Memory.** The table's state is the table of lines, bounded as now and freed by a sweep, and
-//! B-trees: the entries, the roster, and each line's scopes. A B-tree frees its nodes as it
-//! shrinks, and may keep one empty node until it is dropped. A line that remembers a scope holds
-//! one node of 11 slots at least, until the line leaves. The roster keeps one record for each
-//! place that ever had a generation, at most the width, for the table's life. A swept table holds
-//! its roster and the sweep's outcome, and nothing else.
+//! **Memory.** The table's state is the table of lines, bounded as `compact_lines` says and freed
+//! by a sweep, and B-trees: the entries, the roster, and each line's scopes. A B-tree frees its
+//! nodes as it shrinks, and may keep one empty node until it is dropped. A line that remembers a
+//! scope holds one node of 11 slots at least, until the line leaves. The roster keeps one record
+//! for each place that ever had a generation, at most the width, for the table's life. A swept
+//! table holds its roster and the sweep's outcome, and nothing else.
 //!
 //! **Allocation.** A line allocates nothing for its entries, and nothing for its scopes before it
-//! remembers one. A B-tree allocates and frees its own nodes as what it holds comes and goes:
-//! O(log n) nodes at most for one entry, and O(log s) for one scope, and none in most doors. The
-//! table of lines allocates only where it grows or is compacted, as now. A door's answer is its
-//! caller's to free, and a walk's list of ids is freed in its door: each is sized by what the door
-//! acts on, and step 3 weighs them. `scopes()` gathers the scopes it answers in a set of
-//! borrows, sized by them, and frees it in its door.
+//! remembers one. A B-tree allocates and frees its own nodes as what it holds comes and goes: O(log
+//! n) nodes at most for one entry, and O(log s) for one scope, and none in most doors. The table of
+//! lines allocates only where it grows or is compacted. A door's answer is its caller's to free,
+//! and a walk's list of ids is freed in its door: each is sized by what the door acts on, and step
+//! 3 weighs them. `scopes()` gathers the scopes it answers in a set of borrows, sized by them, and
+//! frees it in its door.
 
 use core::{
   cmp::Ordering,
@@ -1744,6 +1744,13 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// about a quarter of what its buckets hold, the table shrinks, and it grows again only when it
   /// is full, so it does not shrink and grow in turn. Each line moves under the hash it is stored
   /// with: no key is hashed.
+  ///
+  /// It relies on what `hashbrown`'s `HashTable::shrink_to` does, which its own doc words as a
+  /// panic where the table's capacity is below the minimum asked: the implementation resizes only
+  /// where the size class for the target has fewer buckets than the table, and does nothing
+  /// otherwise. So a small table, whose capacity is below the target, is left as it is. The
+  /// table's laws exercise exactly that case at every door that takes a line out, so a `hashbrown`
+  /// that panicked there would turn them red.
   fn compact_lines(&mut self) {
     self
       .lines
