@@ -1185,6 +1185,64 @@ fn a_quarantined_entry_is_refused_with_the_loss_that_blamed_it() {
 }
 
 #[test]
+fn a_batch_of_withdrawn_and_quarantined_entries_settles_each_with_its_own_outcome_in_order() {
+  let bench = Bench::new(None);
+  let first = loss(LossKind::Panicked, 1, "first");
+  let second = loss(LossKind::Declared, 2, "second");
+  bench
+    .quarantine
+    .add(Fingerprint::new([5; 32]), first.clone());
+  bench
+    .quarantine
+    .add(Fingerprint::new([6; 32]), second.clone());
+  // Two entries of one quarantined content, one of another, and a withdrawn entry between them
+  // whose content is quarantined too: its caller's letting go is what stands against it.
+  let stubs = bench.send(&[
+    Item::new(1).with_fingerprint(5),
+    Item::new(2).with_fingerprint(5),
+    Item::new(3).with_fingerprint(6),
+    Item::new(4).with_fingerprint(5),
+  ]);
+  stubs[1].let_go();
+  let mut batch = bench.take();
+  let mut hands = bench.hands();
+  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  hands.begin();
+  for _ in 0..4 {
+    assert!(matches!(hands.run(), Ran::More));
+  }
+  assert!(matches!(hands.run(), Ran::Done));
+  assert_eq!(
+    stubs[0].outcome(),
+    Some(Err(Unanswered::Quarantined(first.clone())))
+  );
+  assert_eq!(stubs[1].outcome(), Some(Err(Unanswered::Withdrawn)));
+  assert_eq!(
+    stubs[2].outcome(),
+    Some(Err(Unanswered::Quarantined(second)))
+  );
+  assert_eq!(
+    stubs[3].outcome(),
+    Some(Err(Unanswered::Quarantined(first)))
+  );
+  // The order of the refusals is in the log: each entry was settled in its place in the batch.
+  let settled: Vec<_> = bench
+    .marks()
+    .into_iter()
+    .filter(|(mark, _)| *mark == Mark::Settled)
+    .collect();
+  assert_eq!(
+    settled,
+    [
+      (Mark::Settled, filing(1, 0)),
+      (Mark::Settled, filing(2, 1)),
+      (Mark::Settled, filing(3, 2)),
+      (Mark::Settled, filing(4, 3)),
+    ]
+  );
+}
+
+#[test]
 fn a_suspect_blamed_alone_explains_its_batch_once() {
   let bench = Bench::new(None);
   let lost = Arc::new(LostBatch::new(Member::new(
