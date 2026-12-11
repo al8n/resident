@@ -1,0 +1,19 @@
+diff --git a/src/member.rs b/src/member.rs
+index a571d40..4a87349 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -385,13 +385,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+   /// the doors are not borrowed while the claim's code runs, so a claim that reads a sibling's
+   /// withdrawal through these same doors finds them free.
+   fn is_withdrawn(&self, at: usize) -> bool {
+-    // Empty, and so with nothing allocated, unless a call of the caller's panicked.
+-    let mut caught = Vec::new();
+-    let answer = withdrawn(self.claims, at, &mut caught);
+-    if !caught.is_empty() {
+-      self.caught.borrow_mut().append(&mut caught);
+-    }
+-    answer
++    withdrawn(self.claims, at, &mut self.caught.borrow_mut())
+   }
+ 
+   /// ONE take: looking first and taking afterwards would leave room for the supervisor to settle

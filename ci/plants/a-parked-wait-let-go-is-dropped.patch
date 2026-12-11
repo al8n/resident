@@ -1,0 +1,13 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index b74b504..dfc2d39 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -510,7 +510,7 @@ impl<T, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
+   fn let_go_of(&self, resting: Resting<T, L, Y>, caught: &mut Vec<Caught>) {
+     match resting {
+       Resting::Receiver(receiver) => let_go(receiver, CallbackKind::Waker, caught),
+-      Resting::Parked(wait, number) => self.finish(wait, number, caught),
++      Resting::Parked(wait, _) => let_go(wait, CallbackKind::Waker, caught),
+     }
+   }
+ 

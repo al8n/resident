@@ -1,0 +1,15 @@
+diff --git a/src/member.rs b/src/member.rs
+index a571d40..6ab3580 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1271,10 +1271,6 @@ impl<I, G: Claim, D, O> Drop for Hands<I, G, D, O> {
+       dispose(payload);
+     }
+     discard(mem::replace(&mut self.shares.suspects, Box::new(Nowhere)));
+-    discard(mem::replace(
+-      &mut self.shares.flusher,
+-      Waker::noop().clone(),
+-    ));
+     for caught in self.caught.drain(..) {
+       dispose(caught.payload);
+     }

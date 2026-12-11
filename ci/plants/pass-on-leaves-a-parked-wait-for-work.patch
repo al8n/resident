@@ -1,15 +1,15 @@
 diff --git a/src/cell.rs b/src/cell.rs
-index 3ffbdbe..e647154 100644
+index b74b504..0bca744 100644
 --- a/src/cell.rs
 +++ b/src/cell.rs
-@@ -322,9 +322,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
-   /// or nothing does, `fresh` is let go, and nothing changes. Where it answers `true`, its caller
-   /// wakes the member, which may have parked that wait after the reading that called for the pass.
+@@ -367,9 +367,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
+   /// The wait is let go as [`close`](Self::close) lets it go, and its caller receives the same:
+   /// what the receive's drop, or the receiver's, panicked with goes into `caught`, as a `Waker`.
    pub(crate) fn pass_on(&self, fresh: Receiver<T, L, Y>, caught: &mut Vec<Caught>) -> bool {
 -    let swapped = self.slot.swap_where(Resting::Receiver(fresh), |resting| {
--      matches!(resting, Resting::Parked(_))
+-      matches!(resting, Resting::Parked(..))
 -    });
 +    let swapped = self.slot.swap_where(Resting::Receiver(fresh), |_| false);
      match swapped {
        Ok(wait) => {
-         let_go(wait, CallbackKind::Waker, caught);
+         self.let_go_of(wait, caught);

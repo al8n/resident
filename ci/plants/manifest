@@ -214,6 +214,16 @@ a-door-back-in-a-closed-cell-answers-pending.patch member::tests::a_door_whose_c
 a-door-back-in-a-closed-cell-answers-pending.patch member::tests::a_flush_whose_clone_meets_a_closed_cell_answers_ok
 s9d-a-pass-wakes-nobody.patch sim::tests::s9d_a_pass_wakes_a_member_that_parked_again
 s9d-a-pass-wakes-nobody.patch sim::tests::s9d_a_pass_wakes_a_member_that_parked_its_door_again
+a-send-that-panics-is-not-recorded-as-emitted.patch member::tests::a_send_that_takes_its_output_in_and_panics_counts_it_as_sent
+the-turns-flush-puts-its-clone-back-unparked.patch member::tests::a_clone_parked_at_the_turns_flush_is_changed_at_the_next_items_first_door
+a-sent-doors-flush-puts-its-clone-back-unparked.patch member::tests::a_doors_flush_after_its_send_keeps_the_word_its_clone_came_out_with
+a-withdrawal-read-holds-the-doors-buffer.patch member::tests::a_claim_that_reads_its_siblings_withdrawal_through_the_same_doors_is_answered
+a-send-is-called-with-no-catch.patch member::tests::a_cell_closed_inside_a_send_that_panics_lets_its_clone_go_outside_the_unwind
+a-parked-wait-let-go-is-dropped.patch cell::tests::a_parked_wait_that_is_let_go_lets_its_receiver_go_outside_any_unwind
+a-teams-label-is-kept-as-given.patch member::tests::a_label_held_through_a_callers_owner_is_let_go_where_the_team_takes_it
+the-hands-drop-their-flushers-waker-with-no-catch.patch member::tests::hands_that_are_let_go_let_their_flushers_waker_go_under_a_catch
+a-stray-permit-is-dropped-as-its-envelope-goes-back.patch pooled::tests::a_permit_of_another_band_hands_its_envelope_back_whole
+a-stray-owned-permit-is-dropped-as-its-envelope-goes-back.patch pooled::tests::a_permit_of_another_band_hands_its_envelope_back_whole
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom
