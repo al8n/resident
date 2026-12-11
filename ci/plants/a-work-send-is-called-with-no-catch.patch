@@ -1,0 +1,23 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 8871db7..5d8de5d 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -611,15 +611,9 @@ pub(crate) fn send_owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
+ fn caught_send<I, G: Claim, L>(
+   send: impl FnOnce() -> Result<(), SendError<Banded<I, G, L>>>,
+ ) -> Result<(), Envelope<I, G>> {
+-  // The closure owns the permit and the message alone: an unwind out of the send has committed the
+-  // item, or dropped it.
+-  match catch_unwind(AssertUnwindSafe(send)) {
+-    Ok(Ok(())) => Ok(()),
+-    Ok(Err(SendError(message))) => Err(handed_back(message)),
+-    Err(payload) => {
+-      dispose(payload);
+-      Ok(())
+-    }
++  match send() {
++    Ok(()) => Ok(()),
++    Err(SendError(message)) => Err(handed_back(message)),
+   }
+ }
+ 

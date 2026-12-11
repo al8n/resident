@@ -229,6 +229,15 @@ covered-drops-its-predicate-with-no-catch.patch streams::tests::covered_lets_eve
 covered-drops-a-clone-it-does-not-cover-with-no-catch.patch streams::tests::covered_lets_each_clone_it_does_not_cover_go_under_a_catch
 k9-a-dropped-ending-reserve-reopens-a-released-line.patch streams::tests::k9_a_dropped_ending_reserve_on_a_released_line_ends_its_stream
 the-floor-is-one-past-the-last-number-let-go.patch cell::tests::a_wait_parked_with_one_of_the_last_numbers_is_asked_to_end_when_let_go
+an-emit-let-go-drops-its-output-with-no-catch.patch member::tests::an_emit_let_go_while_it_waits_lets_its_output_go_under_a_catch
+a-work-send-is-called-with-no-catch.patch pooled::tests::a_work_send_whose_receivers_waker_panics_answers_ok_with_its_item_queued_once
+an-explain-spends-its-batch-whatever-its-take-found.patch member::tests::a_suspect_settled_first_by_its_supervisor_leaves_the_explanation_to_one_that_is_blamed
+k7-a-refused-ending-item-is-not-its-streams-own-end.patch streams::tests::k7_an_ending_item_refused_on_a_released_line_ends_its_stream
+k7-a-refused-ending-item-is-not-its-streams-own-end.patch streams::tests::k7_an_ending_item_refused_on_a_released_line_ends_its_tombstone
+scopes-lets-its-scopes-go-whole.patch streams::tests::scopes_lets_each_scope_go_under_a_catch_of_its_own
+covered-lets-its-scopes-go-whole.patch streams::tests::covered_lets_each_scope_go_under_a_catch_of_its_own
+removed-lets-its-keys-and-scopes-go-whole.patch streams::tests::removed_lets_each_key_and_scope_go_under_a_catch_of_its_own
+a-table-lets-its-keys-and-scopes-go-whole.patch streams::tests::a_table_lets_each_key_and_scope_go_under_a_catch_of_its_own
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom
