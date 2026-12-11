@@ -1613,10 +1613,15 @@ fn scope_order<C: Ord>(scope: Option<&C>, latest: Option<&C>) -> Ordering {
 
 /// Whether `id` is the first entry of its line, which is stored under `hash`: the entry that may
 /// run.
+///
+/// The front of a line decides, and no line is searched for `id`: an id stands in at most one line,
+/// its key's, so the line whose front is `id` is that line. An id that stands in no line is first
+/// of none. A search through a line would cost a line's length at each call, and a walk over a
+/// line's entries asks it of each.
 fn is_first<K, C>(lines: &HashTable<Line<K, C>>, hash: u64, id: StreamId) -> bool {
   lines
-    .find(hash, |line| line.order.contains(&id))
-    .is_some_and(|line| line.order.front() == Some(&id))
+    .find(hash, |line| line.order.front() == Some(&id))
+    .is_some()
 }
 
 /// Whether `member`'s generation stands at its place in `roster`.
