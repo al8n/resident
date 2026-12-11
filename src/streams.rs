@@ -364,6 +364,10 @@ pub(crate) struct Streams<K, C, E> {
   swept: Option<Unanswered<Infallible>>,
 }
 
+/// How much of a line's `seen` buffer a release may leave empty before the line gives it back: the
+/// buffer is compacted where it holds at most one part in this many of its capacity.
+const SEEN_SLACK: usize = 4;
+
 /// One key's line: its entries, first to newest, and the scopes it has seen. Its first entry is
 /// the one that may run: a stream that is first is open, and every stream behind it waits.
 #[derive(Debug)]
@@ -497,6 +501,17 @@ impl<K, C: Ord + Clone> Line<K, C> {
       released: false,
       seen: scope.cloned().into_iter().collect(),
       epoch: Some(0),
+    }
+  }
+
+  /// Gives back the buffer of `seen` where a release left at most one part in `SEEN_SLACK` of it
+  /// holding a scope, so that a line which once saw many scopes does not hold their buffer for as
+  /// long as one scope keeps it alive. A buffer that is fuller is left as it is: the capacity a
+  /// line keeps stays within `SEEN_SLACK` times what it holds, and a buffer is moved only after a
+  /// release took most of what it held, which is paid for by the scopes that grew it.
+  fn compact_seen(&mut self) {
+    if self.seen.len() <= self.seen.capacity() / SEEN_SLACK {
+      self.seen.shrink_to_fit();
     }
   }
 
@@ -791,6 +806,10 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// release. Then every line forgets each covered scope it had seen, and a line whose latest is
   /// covered refuses that scope from then on. A line that then holds no entry, and has seen no
   /// scope, leaves. What is forgotten, and what leaves, is handed back.
+  ///
+  /// The scopes leave a line in place, and a line that forgot none keeps its buffer and allocates
+  /// nothing. A line that forgot scopes, and keeps the rest, gives back its buffer where it is now
+  /// mostly empty, as `Line::compact_seen` says.
   pub(crate) fn release(&mut self, covered: &Covered<C>) -> (usize, Deferred<K, C, E>) {
     let mut deferred = Deferred::default();
     if self.swept.is_some() {
@@ -829,10 +848,14 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       }
     }
     for line in self.lines.iter_mut() {
+      let held = line.seen.len();
       deferred
         .removed
         .scopes
         .extend(line.seen.extract_if(.., |scope| covers(scope)));
+      if line.seen.len() < held {
+        line.compact_seen();
+      }
       if line.latest.as_ref().is_some_and(covers) {
         line.released = true;
       }
