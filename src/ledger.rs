@@ -111,7 +111,8 @@ pub(crate) enum Action {
   Rest,
   /// Drop the state.
   DropState,
-  /// Set the lost batch's bit, and write into the fact whether it was clear.
+  /// Set the lost batch's bit, and write into the fact whether it was clear, as the `Settle` before
+  /// it blamed the item: where that settle found the claim gone, nothing is explained.
   Explain,
   /// Tell the supervisor this fact.
   Report(Fact),
