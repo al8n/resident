@@ -14,13 +14,13 @@ use core::{
   pin::Pin,
   task::{Context, Poll},
 };
-use std::panic::catch_unwind;
+use std::{panic::catch_unwind, sync::PoisonError};
 
 use fairlane::{Lane, Policy, Quota, Received, Receiver, RecvManyError};
 
 use crate::{
   CallbackKind,
-  claim::let_go,
+  claim::{discard, let_go},
   member::Caught,
   sync::{Mutex, lock},
 };
@@ -36,6 +36,7 @@ use crate::{
 ///   it to its caller.
 /// - No code of a caller's runs under the lock: what `swap_where` and `peek` run there is the
 ///   crate's own few lines, each of which reads a flag.
+/// - A slot that is let go unclosed lets the thing that rests in it go under a catch.
 pub(crate) struct Slot<T> {
   state: Mutex<State<T>>,
 }
@@ -154,6 +155,18 @@ impl<T> Default for Slot<T> {
   }
 }
 
+impl<T> Drop for Slot<T> {
+  /// Never unwinds: a thing that still rests here is let go under a catch, with nobody to tell. It
+  /// is a downstream's clone, which is a caller's value, or a receiver or a wait, whose drop runs
+  /// another party's wakers. Nobody shares the slot by now, so its state is read with no lock.
+  fn drop(&mut self) {
+    let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+    if let State::Resting(thing) = mem::replace(state, State::Closed) {
+      discard(thing);
+    }
+  }
+}
+
 /// Where a generation's clone of the downstream rests while no poll of a door, and no mark, has it
 /// out; with the word a sample reads, whether a door's wait is parked in that clone.
 ///
@@ -240,11 +253,14 @@ enum Resting<T, L: Lane, Y: Policy<L>> {
 type Parked<T, L, Y> = Pin<Box<dyn Future<Output = Waited<T, L, Y>> + Send>>;
 
 /// What a parked wait answers: its receiver, its batch, and how its receive ended, or what that
-/// receive panicked with.
+/// receive panicked with; and what the receive's drop panicked with, where it did.
 struct Waited<T, L: Lane, Y: Policy<L>> {
   receiver: Receiver<T, L, Y>,
   batch: Vec<Received<T, L>>,
   ended: Result<Result<NonZeroUsize, RecvManyError>, Box<dyn Any + Send>>,
+  /// The receive's drop leaves the lines a caught panic left it in, and gives again the notice it
+  /// held there: it runs another party's waker.
+  left: Option<Box<dyn Any + Send>>,
 }
 
 /// How one poll of the wait for work ended, where it did not park.
@@ -383,6 +399,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
       receiver,
       batch: taken,
       ended,
+      left,
     } = waited;
     *batch = taken;
     let took = match ended {
@@ -397,6 +414,12 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
         Took::Work
       }
     };
+    if let Some(payload) = left {
+      caught.push(Caught {
+        call: CallbackKind::Waker,
+        payload,
+      });
+    }
     self.rest(Resting::Receiver(receiver), Poll::Ready(took), caught)
   }
 
@@ -435,16 +458,22 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> Default for ReceiverCell<T, L, Y>
 /// handed. So the wait polls its receive under a catch, and ends with its receiver, its batch and
 /// what it caught, whatever a waker did: written as a receive awaited plainly, it would drop its
 /// batch in its own unwind.
+///
+/// A panic that a poll raises once its receive is back in its lines, as a dropped waker's can,
+/// leaves the receive there; its drop then leaves them, and gives again the notice it held, which
+/// runs another party's waker too. So the receive is dropped under a catch of its own, while the
+/// wait still owns its receiver and its batch, and what that drop panicked with comes back beside
+/// them.
 fn park<T: Send + 'static, L: Lane, Y: Policy<L>>(
   receiver: Receiver<T, L, Y>,
   mut batch: Vec<Received<T, L>>,
   quota: Quota<L>,
 ) -> Parked<T, L, Y> {
   Box::pin(async move {
-    let ended = {
-      let mut receive = receiver.recv_many(&mut batch, quota);
-      // The catch wraps one poll of the receive alone: an unwind out of it leaves the receive out
-      // of every line, and every item it took in `batch`.
+    let mut receive = receiver.recv_many(&mut batch, quota);
+    // The catch wraps one poll of the receive alone: every item the receive took stays in
+    // `batch`, whatever the poll raised.
+    let ended =
       poll_fn(
         |cx| match catch_unwind(AssertUnwindSafe(|| Pin::new(&mut receive).poll(cx))) {
           Ok(Poll::Pending) => Poll::Pending,
@@ -452,12 +481,14 @@ fn park<T: Send + 'static, L: Lane, Y: Policy<L>>(
           Err(payload) => Poll::Ready(Err(payload)),
         },
       )
-      .await
-    };
+      .await;
+    // The closure owns the receive alone, whose drop leaves the receiver and the batch whole.
+    let left = catch_unwind(AssertUnwindSafe(move || drop(receive))).err();
     Waited {
       receiver,
       batch,
       ended,
+      left,
     }
   })
 }

@@ -152,8 +152,10 @@ impl<'de, L: TeamLane> Visitor<'de> for KeyedReader<L> {
     }
     apply(&mut options.pass_limit, pass_limit.as_ref(), |limit| {
       limit.0
-    });
-    apply(&mut options.max_wait, max_wait.as_ref(), duration_of);
+    })
+    .map_err(<A::Error as de::Error>::custom)?;
+    apply(&mut options.max_wait, max_wait.as_ref(), duration_of)
+      .map_err(<A::Error as de::Error>::custom)?;
     Ok((options, window))
   }
 }

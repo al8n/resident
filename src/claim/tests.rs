@@ -3,7 +3,7 @@ use std::{
   panic::panic_any,
   sync::{
     Arc, Weak,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc::{self, RecvTimeoutError},
   },
   thread,
@@ -230,6 +230,113 @@ fn an_origin_is_let_go_under_a_catch() {
 
   // A guard that is let go reads `Dropped`, and lets its origin go: its drop never unwinds.
   assert!(catch_unwind(|| drop(Guarded::new(Brittle))).is_ok());
+}
+
+/// What the test of a `Shaken` claim says of it, and counts of it and of its origin.
+#[derive(Default)]
+struct Shakes {
+  origin_panics: AtomicBool,
+  clone_panics: AtomicBool,
+  settled: AtomicUsize,
+  claims_dropped: AtomicUsize,
+  origins_dropped: AtomicUsize,
+}
+
+/// An origin whose clone panics where its claim's test says so, and whose drop panics, but never
+/// in a drop that an unwind runs.
+struct Shard(Arc<Shakes>);
+
+impl Clone for Shard {
+  fn clone(&self) -> Self {
+    if self.0.clone_panics.load(Ordering::SeqCst) {
+      panic!("an origin whose clone panics");
+    }
+    Self(Arc::clone(&self.0))
+  }
+}
+
+impl Drop for Shard {
+  fn drop(&mut self) {
+    self.0.origins_dropped.fetch_add(1, Ordering::SeqCst);
+    if !thread::panicking() {
+      panic!("an origin whose drop panics");
+    }
+  }
+}
+
+/// A claim whose `origin` panics where its test says so, and whose drop panics, but never in a drop
+/// that an unwind runs.
+struct Shaken(Arc<Shakes>);
+
+impl Claim for Shaken {
+  type Answer = ();
+  type Fault = ();
+  type Origin = Shard;
+
+  fn origin(&self) -> Shard {
+    if self.0.origin_panics.load(Ordering::SeqCst) {
+      panic!("an origin that panics");
+    }
+    Shard(Arc::clone(&self.0))
+  }
+
+  fn settle(self, _: Outcome<(), ()>) {
+    self.0.settled.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
+impl Drop for Shaken {
+  fn drop(&mut self) {
+    self.0.claims_dropped.fetch_add(1, Ordering::SeqCst);
+    if !thread::panicking() {
+      panic!("a claim whose drop panics");
+    }
+  }
+}
+
+/// What `door` unwound with, as text. A door that returned fails the law.
+fn unwound(door: impl FnOnce()) -> Utf8Bytes {
+  match catch_unwind(AssertUnwindSafe(door)) {
+    Ok(()) => panic!("the sender's own call unwinds"),
+    Err(payload) => {
+      let said = message(&*payload);
+      dispose(payload);
+      said
+    }
+  }
+}
+
+#[test]
+fn an_origin_that_panics_goes_on_once_its_claim_is_let_go_unsettled() {
+  for with_copy in [false, true] {
+    let shakes = Arc::new(Shakes::default());
+    shakes.origin_panics.store(true, Ordering::SeqCst);
+    let claim = Shaken(Arc::clone(&shakes));
+    let said = if with_copy {
+      unwound(move || drop(Guarded::with_copy(claim)))
+    } else {
+      unwound(move || drop(Guarded::new(claim)))
+    };
+    // The panic is the origin's own: the claim's drop, which panics too, was caught.
+    assert_eq!(said.as_str(), "an origin that panics");
+    assert_eq!(shakes.claims_dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(shakes.settled.load(Ordering::SeqCst), 0);
+    assert_eq!(shakes.origins_dropped.load(Ordering::SeqCst), 0);
+  }
+}
+
+#[test]
+fn an_origin_clone_that_panics_goes_on_once_the_origin_and_the_claim_are_let_go() {
+  let shakes = Arc::new(Shakes::default());
+  shakes.clone_panics.store(true, Ordering::SeqCst);
+  let claim = Shaken(Arc::clone(&shakes));
+  let said = unwound(move || drop(Guarded::with_copy(claim)));
+  // The panic is the clone's own: the drops of the origin and the claim, which panic too, were
+  // each caught.
+  assert_eq!(said.as_str(), "an origin whose clone panics");
+  assert_eq!(shakes.origins_dropped.load(Ordering::SeqCst), 1);
+  assert_eq!(shakes.claims_dropped.load(Ordering::SeqCst), 1);
+  assert_eq!(shakes.settled.load(Ordering::SeqCst), 0);
 }
 
 /// A payload whose drop panics with the next link, down to the last, whose drop does not. It never

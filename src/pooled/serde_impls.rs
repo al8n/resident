@@ -91,12 +91,16 @@ impl<'de, L: TeamLane> Visitor<'de> for OptionsVisitor<L> {
     let team = team.ok_or_else(|| de::Error::missing_field("team"))?;
     let lanes = lanes.ok_or_else(|| de::Error::missing_field("lanes"))?;
     let mut options = Options::new(team, lanes);
-    apply(&mut options.batch, batch.as_ref(), |cap| cap);
-    apply(&mut options.ceiling, batch_ceiling.as_ref(), Some);
+    apply(&mut options.batch, batch.as_ref(), |cap| cap)
+      .map_err(<A::Error as de::Error>::custom)?;
+    apply(&mut options.ceiling, batch_ceiling.as_ref(), Some)
+      .map_err(<A::Error as de::Error>::custom)?;
     apply(&mut options.pass_limit, pass_limit.as_ref(), |limit| {
       limit.0
-    });
-    apply(&mut options.max_wait, max_wait.as_ref(), duration_of);
+    })
+    .map_err(<A::Error as de::Error>::custom)?;
+    apply(&mut options.max_wait, max_wait.as_ref(), duration_of)
+      .map_err(<A::Error as de::Error>::custom)?;
     Ok(options)
   }
 }

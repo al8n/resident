@@ -200,6 +200,16 @@ a-missing-label-is-refused.patch options::serde_impls::tests::a_document_without
 a-lane-table-stores-by-the-lanes-own-index.patch options::serde_impls::tests::a_lane_whose_index_does_not_round_trip_is_read_and_resolve_refuses_it
 a-zero-sample-period-resolves.patch options::tests::resolve_refuses_a_sample_period_no_clock_can_keep
 the-clock-bound-is-read-in-seconds.patch options::tests::resolve_refuses_a_sample_period_no_clock_can_keep
+a-fatal-faults-display-is-read-with-no-catch.patch member::tests::a_fatal_fault_whose_display_panics_is_lost_as_declared
+an-origin-that-panics-drops-its-claim-with-no-catch.patch claim::tests::an_origin_that_panics_goes_on_once_its_claim_is_let_go_unsettled
+an-origin-clone-that-panics-drops-the-origin-with-no-catch.patch claim::tests::an_origin_clone_that_panics_goes_on_once_the_origin_and_the_claim_are_let_go
+an-envelope-whose-origin-panics-drops-its-item-with-no-catch.patch pooled::tests::an_envelope_whose_origin_panics_goes_on_once_its_item_is_let_go
+a-poll-ready-is-called-with-no-catch.patch member::tests::a_poll_ready_that_panics_goes_on_once_its_output_is_let_go
+a-downstream-clone-is-called-with-no-catch.patch member::tests::a_downstream_clone_that_panics_goes_on_once_the_output_is_let_go
+a-parked-wait-drops-its-receive-with-no-catch.patch cell::tests::a_parked_receive_whose_drop_panics_gives_its_receiver_back
+a-slot-let-go-drops-what-rests-with-no-catch.patch cell::tests::a_cell_let_go_unclosed_lets_what_rests_there_go_under_a_catch
+the-hands-drop-their-members-sender-with-no-catch.patch member::tests::hands_that_are_let_go_let_their_members_sender_go_under_a_catch
+a-lane-table-finds-each-position-by-eq.patch options::serde_impls::tests::two_lanes_that_compare_equal_read_back_each_its_own_value
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom

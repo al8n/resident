@@ -10,7 +10,7 @@ use core::{
   panic::AssertUnwindSafe,
   task::{Context, Poll, Waker},
 };
-use std::panic::catch_unwind;
+use std::panic::{catch_unwind, resume_unwind};
 
 use smol_bytes::Utf8Bytes;
 
@@ -273,6 +273,22 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
   }
 }
 
+/// The downstream's own call in an `emit` unwound: its `poll_ready`, or its `clone`, which no door
+/// catches. Its panic goes on, as it was, once the clone is back in its cell as one that a wait may
+/// be pending in, and the output that was to be sent is let go under a catch, as a `Drop`. So no
+/// drop of the caller's runs inside that unwind, where a second panic would abort the process.
+#[allow(dead_code, reason = "driven from step 2")]
+fn uncaught<D, O>(
+  panic: Box<dyn Any + Send>,
+  out: Out<'_, D>,
+  output: O,
+  caught: &mut Vec<Caught>,
+) -> ! {
+  out.put(true, caught);
+  let_go(output, CallbackKind::Drop, caught);
+  resume_unwind(panic)
+}
+
 /// A member's side of a turn's doors: its ledger, its claims, the generation's downstream cell,
 /// what each item is filed under, the flusher's waker, and what a caller's code panicked with at
 /// those doors.
@@ -362,6 +378,10 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
 
   /// One poll of `emit`: a refusal touches nothing, `send` follows a `poll_ready` that answers
   /// `Ready` in the same poll, and the clone goes back to its cell on every path.
+  ///
+  /// The downstream's `poll_ready`, `send` and `clone` are not caught here: a panic of one goes on
+  /// to the body. Where it is a `poll_ready`'s or a `clone`'s, the output, which is not sent yet, is
+  /// let go first, under a catch.
   fn poll_emit(
     &mut self,
     cx: &mut Context<'_>,
@@ -384,8 +404,12 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
         };
         let caught = self.caught.get_mut();
         if !mem::replace(&mut emit.polled, true) && out.parked {
-          // An earlier door left its wait in this clone: this door polls a fresh one.
-          let fresh = D::clone(out.downstream());
+          // An earlier door left its wait in this clone: this door polls a fresh one. The closure
+          // reads the clone, which goes back on every path.
+          let fresh = match catch_unwind(AssertUnwindSafe(|| D::clone(out.downstream()))) {
+            Ok(fresh) => fresh,
+            Err(panic) => uncaught(panic, out, output, caught),
+          };
           let left = mem::replace(out.downstream(), fresh);
           out.parked = false;
           let_go(left, CallbackKind::Drop, caught);
@@ -395,7 +419,13 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
         // Should the downstream's own code unwind, the clone goes back as one that a wait may be
         // pending in.
         out.parked = true;
-        match out.downstream().poll_ready(cx, parent) {
+        // The closure holds the clone, which goes back on every path, and the door's context.
+        let ready = catch_unwind(AssertUnwindSafe(|| out.downstream().poll_ready(cx, parent)));
+        let ready = match ready {
+          Ok(ready) => ready,
+          Err(panic) => uncaught(panic, out, output, caught),
+        };
+        match ready {
           Poll::Pending => {
             emit.output = Some(output);
             out.put(true, caught);
@@ -429,6 +459,10 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
 /// What the `Defect` of a full suspects lane says.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) const SUSPECTS_FULL: &str = "the suspects lane was full";
+
+/// What was said of a loss whose `Fatal` fault's `Display` panicked.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) const FAULT_UNWRITTEN: &str = "the fault's `Display` panicked";
 
 /// What a member's hands are made over: its shares of what the member and its team hold together.
 #[allow(dead_code, reason = "driven from step 2")]
@@ -803,6 +837,10 @@ where
   /// loss, the member's own `Loss` is made now, before any action runs, from the five values its
   /// supervisor makes its own from: the label, the member, the kind, what the turn left, and what
   /// was said.
+  ///
+  /// What a `Fatal` fault said is its `Display`, read under a catch. One that panics says
+  /// [`FAULT_UNWRITTEN`], and its panic is kept as a `Drop`'s: the text is read only on the way to
+  /// the fault's drop. The loss goes on as declared.
   pub(crate) fn conclude(&mut self, ended: Ended<G::Fault>) {
     let filed = self.filed.drain(..);
     self.places.extend(
@@ -819,7 +857,18 @@ where
         Input::CallReturned(Err(Fault::Recoverable(())))
       }
       Ended::Returned(Err(Fault::Fatal(fault))) => {
-        self.reason = Utf8Bytes::from(fault.to_string());
+        // The closure reads the fault, which stays the hands' to let go, and writes nothing of the
+        // crate's: a `Display` that panics costs the loss its text, and nothing else.
+        self.reason = match catch_unwind(AssertUnwindSafe(|| fault.to_string())) {
+          Ok(text) => Utf8Bytes::from(text),
+          Err(payload) => {
+            self.caught.push(Caught {
+              call: CallbackKind::Drop,
+              payload,
+            });
+            Utf8Bytes::from_static(FAULT_UNWRITTEN)
+          }
+        };
         let_go(fault, CallbackKind::Drop, &mut self.caught);
         Input::CallReturned(Err(Fault::Fatal(())))
       }
@@ -1139,7 +1188,8 @@ where
 
 impl<I, G: Claim, D, O> Drop for Hands<I, G, D, O> {
   /// Never unwinds: what the hands still hold of a caller's is let go, each under a catch, with
-  /// nobody to tell.
+  /// nobody to tell; and so is their member's own sender, the last of which closes the team's
+  /// channel, which runs the wakers of whoever waits on it.
   fn drop(&mut self) {
     for Place { item, filed } in self.places.drain(..).flatten() {
       discard(item);
@@ -1155,9 +1205,24 @@ impl<I, G: Claim, D, O> Drop for Hands<I, G, D, O> {
     if let Some(payload) = self.panic.take() {
       dispose(payload);
     }
+    discard(mem::replace(&mut self.shares.suspects, Box::new(Nowhere)));
     for caught in self.caught.drain(..) {
       dispose(caught.payload);
     }
+  }
+}
+
+/// What the hands hold in the place of their member's sender once they let it go: it sends
+/// nothing, and hands each suspect back as a closed channel does.
+#[allow(dead_code, reason = "driven from step 2")]
+struct Nowhere;
+
+impl<I, G: Claim> Suspects<I, G> for Nowhere {
+  fn resend(&self, envelope: Envelope<I, G>) -> Result<(), Unsent<I, G>> {
+    Err(Unsent {
+      envelope,
+      full: false,
+    })
   }
 }
 

@@ -1,0 +1,14 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 65b9380..0e92b8a 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -483,7 +483,8 @@ fn park<T: Send + 'static, L: Lane, Y: Policy<L>>(
+       )
+       .await;
+     // The closure owns the receive alone, whose drop leaves the receiver and the batch whole.
+-    let left = catch_unwind(AssertUnwindSafe(move || drop(receive))).err();
++    drop(receive);
++    let left = None;
+     Waited {
+       receiver,
+       batch,

@@ -1,14 +1,14 @@
 diff --git a/src/options/serde_impls.rs b/src/options/serde_impls.rs
-index 8bb41c3..228bfe3 100644
+index 3618e1b..9e94943 100644
 --- a/src/options/serde_impls.rs
 +++ b/src/options/serde_impls.rs
-@@ -300,6 +300,9 @@ impl<'de, V: Deserialize<'de>, L: Lane> Visitor<'de> for TableReader<V, L> {
+@@ -322,6 +322,9 @@ impl<'de, V: Deserialize<'de>, L: Lane> Visitor<'de> for TableReader<V, L> {
          of,
        })?);
      }
 +    if let Some((lane, _)) = positions.iter().find(|(_, value)| value.is_none()) {
 +      return Err(de::Error::missing_field(lane.as_str()));
 +    }
-     Ok(Named { positions })
-   }
- }
+     Ok(Named {
+       option: self.option,
+       positions,

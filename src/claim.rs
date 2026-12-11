@@ -23,8 +23,9 @@ pub trait Claim: Send + 'static {
   /// What an output made from the item is filed under.
   ///
   /// It is called once for each item, where the item is sent, on the sender's own thread. The team
-  /// keeps what it answers, clones it once there, and drops each copy under a catch. A panic in it
-  /// unwinds through the sender's own call, and the claim is dropped unsettled.
+  /// keeps what it answers, clones it once there, and drops each copy under a catch. A panic in it,
+  /// or in that clone, unwinds through the sender's own call, and the claim is dropped unsettled:
+  /// the item, the claim and what `origin` answered are each dropped under a catch first.
   fn origin(&self) -> Self::Origin;
 
   /// Whether the caller let go of the item. A withdrawn item that has not been worked yet reads
@@ -83,6 +84,23 @@ pub(crate) fn message(payload: &(dyn Any + Send)) -> Utf8Bytes {
   }
 }
 
+/// `claim`, and what its `origin` answered, read once.
+///
+/// The call is the sender's own, and is not caught: where it unwinds, the claim is dropped under a
+/// catch, unsettled, with nobody to tell, and only then does its panic go on, as it was. So no drop
+/// of the caller's runs inside that unwind, where a second panic would abort the process.
+#[allow(dead_code, reason = "driven from step 2")]
+fn origin_of<G: Claim>(claim: G) -> (G, G::Origin) {
+  // The closure reads the claim, which stays this door's to let go, and writes nothing.
+  match catch_unwind(AssertUnwindSafe(|| claim.origin())) {
+    Ok(origin) => (claim, origin),
+    Err(panic) => {
+      discard(claim);
+      resume_unwind(panic)
+    }
+  }
+}
+
 /// A claim that reads `Dropped` if it is let go: the backstop. Every claim the crate holds rests in
 /// one, with what its outputs are filed under, and where its item was first received: so whoever
 /// settles it tells its mark with no call into the caller's code but the mark itself.
@@ -98,9 +116,10 @@ pub(crate) struct Guarded<G: Claim> {
 
 #[allow(dead_code, reason = "driven from step 2")]
 impl<G: Claim> Guarded<G> {
-  /// Guards `claim`, and reads what its outputs are filed under: once, here.
+  /// Guards `claim`, and reads what its outputs are filed under: once, here. An `origin` that
+  /// panics unwinds this call, as [`origin_of`] says.
   pub(crate) fn new(claim: G) -> Self {
-    let origin = claim.origin();
+    let (claim, origin) = origin_of(claim);
     Self {
       claim: Some(claim),
       origin: Some(origin),
@@ -111,9 +130,21 @@ impl<G: Claim> Guarded<G> {
   /// Guards `claim` as [`new`](Self::new) does, and answers one copy of what its outputs are filed
   /// under beside it: the member's own. Both are made before the guard holds the claim, so that a
   /// clone that panics leaves the claim unsettled, as an `origin` that panics does.
+  ///
+  /// The clone is the sender's own call, and is not caught either: where it unwinds, the origin
+  /// and the claim are each dropped under a catch of its own, with nobody to tell, and only then
+  /// does its panic go on, as it was. So no drop of the caller's runs inside that unwind.
   pub(crate) fn with_copy(claim: G) -> (Self, G::Origin) {
-    let origin = claim.origin();
-    let copy = origin.clone();
+    let (claim, origin) = origin_of(claim);
+    // The closure reads the origin, which stays this door's to let go, and writes nothing.
+    let copy = match catch_unwind(AssertUnwindSafe(|| origin.clone())) {
+      Ok(copy) => copy,
+      Err(panic) => {
+        discard(origin);
+        discard(claim);
+        resume_unwind(panic)
+      }
+    };
     let guarded = Self {
       claim: Some(claim),
       origin: Some(origin),
