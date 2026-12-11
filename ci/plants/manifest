@@ -152,6 +152,7 @@ a-drained-line-keeps-its-peak-order-buffer.patch streams::tests::a_line_gives_ba
 the-table-of-lines-keeps-its-peak-buffer.patch streams::tests::the_table_gives_back_its_buffer_of_lines_as_its_lines_leave
 a-compaction-frees-a-buffer-at-a-lines-edge.patch streams::tests::a_line_kept_by_a_scope_keeps_its_order_buffer_between_streams
 a-compaction-frees-the-table-at-a-lines-edge.patch streams::tests::a_line_kept_by_a_scope_keeps_its_order_buffer_between_streams
+a-sweep-keeps-the-table-of-lines.patch streams::tests::a_sweep_gives_the_table_of_lines_back
 k4-a-refused-scope-is-not-remembered.patch streams::tests::p23_a_refused_scope_is_remembered
 k1-a-released-latest-scope-opens-a-stream.patch streams::tests::p23_a_released_scopes_late_item_is_refused
 k14-an-ended-stream-waits-for-its-own-member.patch streams::tests::p27_an_ended_stream_at_rest_is_dropped_by_whoever_is_free
