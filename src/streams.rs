@@ -2,6 +2,32 @@
 //! A keyed team's stream table: the pure machine that is told what happened to an item's stream,
 //! and answers which stream takes an item, which streams end, which one is next in its key's line,
 //! and what its driver closes and lists.
+//!
+//! # What the table keeps, and what each door costs
+//!
+//! **Work** (n: the table's entries; s: the scopes a line remembers; w: the roster's places). A
+//! door that names one stream or one key does O(log n) through the map of entries, O(log s) for a
+//! scope, O(log w) in the roster, and O(1) through the table of lines: expected, for a `Hash` that
+//! tells its keys apart, and amortized over the table's growth and compaction. A walk (`left`,
+//! `passed_over`, `release`, `swept`) visits every entry once, and does O(log n) for each entry it
+//! changes or removes. `release` also visits every line and every scope a line remembers, once,
+//! and reads each scope it meets against the covered list by halves; `scopes()` visits every
+//! remembered scope once, and clones each distinct one. No door scans or shifts a line's entries,
+//! and none shifts its scopes.
+//!
+//! **Memory.** The table's state is the table of lines, bounded as now and freed by a sweep, and
+//! B-trees: the entries, the roster, and each line's scopes. A B-tree frees its nodes as it
+//! shrinks, and may keep one empty node until it is dropped. A line that remembers a scope holds
+//! one node of 11 slots at least, until the line leaves. The roster keeps one record for each
+//! place that ever had a generation, at most the width, for the table's life. A swept table holds
+//! its roster and the sweep's outcome, and nothing else.
+//!
+//! **Allocation.** A line allocates nothing for its entries, and nothing for its scopes before it
+//! remembers one. A B-tree allocates and frees its own nodes as what it holds comes and goes:
+//! O(log n) nodes at most for one entry or one scope, and none in most doors. The table of lines
+//! allocates only where it grows or is compacted, as now. A door's answer is its caller's to free,
+//! and a walk's list of ids is freed in its door: each is sized by what the door acts on, and
+//! step 3 weighs them.
 
 use core::{
   cmp::Ordering,
