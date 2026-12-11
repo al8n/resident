@@ -147,6 +147,7 @@ k8-an-ending-item-refused-at-its-opening-leaves-a-tombstone.patch streams::tests
 k4-an-earlier-scope-joins-the-newest-stream.patch streams::tests::p23_an_earlier_scopes_late_item_is_superseded
 k19-a-line-goes-with-its-last-entry.patch streams::tests::p23_a_line_remembers_after_its_last_stream_has_left
 k16-a-line-is-forgotten-at-the-release-of-its-latest-scope.patch streams::tests::p23_a_release_forgets_the_scopes_it_covers_and_no_others
+k16-a-release-pass-keeps-the-latest-scope-on-its-line.patch streams::tests::a_release_in_one_pass_hands_back_what_left_and_marks_what_stays
 the-table-of-lines-keeps-its-peak-buffer.patch streams::tests::the_table_gives_back_its_buffer_of_lines_as_its_lines_leave
 a-compaction-frees-the-table-at-a-lines-edge.patch streams::tests::one_stream_at_a_time_reuses_a_kept_line_and_the_tables_buckets
 a-sweep-keeps-the-table-of-lines.patch streams::tests::a_sweep_gives_the_table_of_lines_back
