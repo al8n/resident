@@ -341,6 +341,10 @@ fn a_waker_that_panics_inside_a_take_leaves_the_batch_whole() {
 /// panics, but never in a drop that an unwind runs.
 struct Commits(std::sync::Mutex<Option<Sender<u32, Priority>>>);
 
+#[allow(
+  clippy::manual_noop_waker,
+  reason = "the waker is made for its drop, and is never woken"
+)]
 impl Wake for Commits {
   fn wake(self: Arc<Self>) {}
 }

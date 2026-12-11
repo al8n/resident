@@ -915,15 +915,19 @@ impl Claim for Declares {
   }
 }
 
+/// The sender of a team whose claims are `Declares`.
+type DeclaresTx = fairlane::Sender<Banded<Item, Declares, Priority>, Band<Priority>>;
+
+/// The receiver of a team whose claims are `Declares`.
+type DeclaresRx = fairlane::Receiver<Banded<Item, Declares, Priority>, Band<Priority>>;
+
 #[test]
 fn a_fatal_fault_whose_display_panics_is_lost_as_declared() {
   let log = Log::default();
   let below = Below::<u64>::new(8, &log);
   let resolved = fixtures::resolved(1, 4);
-  let (tx, rx): (
-    fairlane::Sender<Banded<Item, Declares, Priority>, Band<Priority>>,
-    fairlane::Receiver<Banded<Item, Declares, Priority>, Band<Priority>>,
-  ) = fairlane::channel(resolved.bands().clone()).expect("a resolved team's channel is made");
+  let (tx, rx): (DeclaresTx, DeclaresRx) =
+    fairlane::channel(resolved.bands().clone()).expect("a resolved team's channel is made");
   let settled = Settled::default();
   let permit = tx
     .try_reserve(Band::Work(Priority::Batch))
