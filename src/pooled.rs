@@ -5,7 +5,7 @@ use core::{
   panic::AssertUnwindSafe,
   time::Duration,
 };
-use std::panic::catch_unwind;
+use std::panic::{catch_unwind, resume_unwind};
 
 use fairlane::{
   Lane, LaneOptions, Malformed, OwnedPermit, PerLane, Permit, Policy, Quota, SendError, Sender,
@@ -407,8 +407,20 @@ pub(crate) struct Envelope<I, G: Claim> {
 impl<I, G: Claim> Envelope<I, G> {
   /// A fresh item's envelope, which guards its claim. The claim's `origin` is read once, here, on
   /// the sender's thread, and cloned once for the member that will take the item.
+  ///
+  /// Both calls are the sender's own, and are not caught: where either unwinds, the claim and what
+  /// was read of it are dropped as [`Guarded::with_copy`] says, the item is dropped under a catch
+  /// of its own, with nobody to tell, and only then does the panic go on, as it was.
   pub(crate) fn new(item: I, claim: G) -> Self {
-    let (claim, origin) = Guarded::with_copy(claim);
+    // The closure owns the claim, which its guard's door lets go on an unwind of its own, and
+    // writes nothing of the crate's.
+    let (claim, origin) = match catch_unwind(AssertUnwindSafe(move || Guarded::with_copy(claim))) {
+      Ok(guarded) => guarded,
+      Err(panic) => {
+        discard(item);
+        resume_unwind(panic)
+      }
+    };
     Self {
       item: Some(item),
       claim: Some(claim),

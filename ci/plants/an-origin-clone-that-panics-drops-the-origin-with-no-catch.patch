@@ -1,0 +1,13 @@
+diff --git a/src/claim.rs b/src/claim.rs
+index c8b5cb7..b7a900d 100644
+--- a/src/claim.rs
++++ b/src/claim.rs
+@@ -140,7 +140,7 @@ impl<G: Claim> Guarded<G> {
+     let copy = match catch_unwind(AssertUnwindSafe(|| origin.clone())) {
+       Ok(copy) => copy,
+       Err(panic) => {
+-        discard(origin);
++        drop(origin);
+         discard(claim);
+         resume_unwind(panic)
+       }

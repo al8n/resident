@@ -4,7 +4,10 @@ use core::{
   task::{Context, Poll, Waker},
   time::Duration,
 };
-use std::sync::Arc;
+use std::sync::{
+  Arc,
+  atomic::{AtomicUsize, Ordering},
+};
 
 use fairlane::{Lane, Moment};
 
@@ -337,6 +340,114 @@ fn a_flush_that_waits_keeps_its_emit_pending() {
   }
 }
 
+/// An output that counts its drops, and whose drop panics where its test says so, but never in a
+/// drop that an unwind runs.
+struct Fragile {
+  drops: Arc<AtomicUsize>,
+  panics: bool,
+}
+
+impl Drop for Fragile {
+  fn drop(&mut self) {
+    self.drops.fetch_add(1, Ordering::SeqCst);
+    if self.panics && !std::thread::panicking() {
+      panic!("an output whose drop panics");
+    }
+  }
+}
+
+/// What a door's poll unwound with, as text: a poll that returned fails the law.
+fn unwound<R>(poll: impl FnOnce() -> R) -> Utf8Bytes {
+  match catch_unwind(AssertUnwindSafe(poll)) {
+    Ok(_) => panic!("the downstream's own panic goes on to the body"),
+    Err(payload) => {
+      let said = message(&*payload);
+      dispose(payload);
+      said
+    }
+  }
+}
+
+#[test]
+fn a_poll_ready_that_panics_goes_on_once_its_output_is_let_go() {
+  let log = Log::default();
+  let below = Below::<Fragile>::new(8, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = DownstreamCell::new();
+  assert!(cell.fill(below.edge()).is_ok());
+  let drops = Arc::new(AtomicUsize::new(0));
+  let output = Fragile {
+    drops: Arc::clone(&drops),
+    panics: true,
+  };
+  let mut emit = Emit::new(0, output);
+  let mut doors = MemberDoors::new(
+    &mut turn.ledger,
+    &turn.claims,
+    &cell,
+    &turn.filed,
+    Waker::noop(),
+  );
+  let cx = &mut Context::from_waker(Waker::noop());
+  below.panic_next_ready();
+
+  let said = unwound(|| Doors::<Fragile, u64>::poll_emit(&mut doors, cx, &mut emit));
+  // The panic is the downstream's own: the output's drop, which panics too, was caught.
+  assert_eq!(said.as_str(), "a poll_ready that panics");
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
+  assert!(emit.output.is_none());
+  assert_eq!(calls(&doors.caught()), [CallbackKind::Drop]);
+  // The clone is back in its cell, as one that a wait may be pending in, and nothing was sent.
+  assert!(cell.is_parked());
+  assert_eq!(below.clones(), 1);
+  assert!(log.entries().is_empty());
+}
+
+#[test]
+fn a_downstream_clone_that_panics_goes_on_once_the_output_is_let_go() {
+  let log = Log::default();
+  let below = Below::<Fragile>::new(0, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = DownstreamCell::new();
+  assert!(cell.fill(below.edge()).is_ok());
+  let drops = Arc::new(AtomicUsize::new(0));
+  let mut doors = MemberDoors::new(
+    &mut turn.ledger,
+    &turn.claims,
+    &cell,
+    &turn.filed,
+    Waker::noop(),
+  );
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  // An earlier door, with no room below, leaves its wait in the clone.
+  let earlier = Fragile {
+    drops: Arc::clone(&drops),
+    panics: false,
+  };
+  let mut earlier = Emit::new(0, earlier);
+  assert!(Doors::<Fragile, u64>::poll_emit(&mut doors, cx, &mut earlier).is_pending());
+  assert!(cell.is_parked());
+
+  // The next door's first poll changes that clone for a fresh one, and the clone panics.
+  below.panic_next_clone();
+  let next = Fragile {
+    drops: Arc::clone(&drops),
+    panics: true,
+  };
+  let mut next = Emit::new(0, next);
+  let said = unwound(|| Doors::<Fragile, u64>::poll_emit(&mut doors, cx, &mut next));
+  // The panic is the downstream's own: the output's drop, which panics too, was caught.
+  assert_eq!(said.as_str(), "a clone of the downstream that panics");
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
+  assert!(next.output.is_none());
+  assert_eq!(calls(&doors.caught()), [CallbackKind::Drop]);
+  // The clone that holds the earlier wait is back in its cell, parked, and no other was made.
+  assert!(cell.is_parked());
+  assert_eq!(below.clones(), 1);
+  assert_eq!(below.permits(), 1);
+}
+
 /// Member 0's first state: whose hands the laws below hold.
 const fn member() -> Member {
   Member::new(MemberIndex::new(0), Generation::new(0))
@@ -474,7 +585,12 @@ impl Bench {
 
 /// Runs `hands` until its turn is done, or its member exits. Answers each run, by name, and the
 /// fact it sealed, where it sealed one.
-fn finish(hands: &mut BenchHands) -> (Vec<&'static str>, Option<Fact>) {
+fn finish<I, G: Claim, D: Downstream<G::Origin, O>, O>(
+  hands: &mut Hands<I, G, D, O>,
+) -> (Vec<&'static str>, Option<Fact>)
+where
+  G::Fault: fmt::Display,
+{
   let mut ran = Vec::new();
   let mut fact = None;
   loop {
@@ -715,6 +831,114 @@ fn a_members_own_loss_is_the_one_its_supervisor_tells() {
   assert_eq!(told, [lost]);
 }
 
+/// A fault whose `Display` panics.
+struct Unwritable;
+
+impl fmt::Display for Unwritable {
+  fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+    panic!("a fault whose `Display` panics")
+  }
+}
+
+/// Each outcome a `Declares` was settled with: its name, and the loss that displaced it.
+type Settled = Arc<std::sync::Mutex<Vec<(OutcomeKind, Option<Loss>)>>>;
+
+/// A claim whose fault is `Unwritable`, and which keeps each outcome it is settled with.
+struct Declares(Settled);
+
+impl Claim for Declares {
+  type Answer = u64;
+  type Fault = Unwritable;
+  type Origin = u64;
+
+  fn origin(&self) -> u64 {
+    1
+  }
+
+  fn settle(self, outcome: Outcome<u64, Unwritable>) {
+    let displaced = match &outcome {
+      Outcome::Unanswered(Unanswered::Displaced(Displacement::Lost(loss))) => Some(loss.clone()),
+      Outcome::Answered(_) | Outcome::Unanswered(_) => None,
+    };
+    self
+      .0
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .push((outcome.kind(), displaced));
+  }
+}
+
+#[test]
+fn a_fatal_fault_whose_display_panics_is_lost_as_declared() {
+  let log = Log::default();
+  let below = Below::<u64>::new(8, &log);
+  let resolved = fixtures::resolved(1, 4);
+  let (tx, rx): (
+    fairlane::Sender<Banded<Item, Declares, Priority>, Band<Priority>>,
+    fairlane::Receiver<Banded<Item, Declares, Priority>, Band<Priority>>,
+  ) = fairlane::channel(resolved.bands().clone()).expect("a resolved team's channel is made");
+  let settled = Settled::default();
+  let permit = tx
+    .try_reserve(Band::Work(Priority::Batch))
+    .expect("the batch lane has room");
+  let envelope = Envelope::new(Item::new(1), Declares(Arc::clone(&settled)));
+  assert!(pooled::send(permit, envelope).is_ok());
+  let mut batch = Vec::new();
+  assert_eq!(rx.try_recv_many(&mut batch, resolved.quota()), Ok(1));
+  // Closed once the item is taken: the item that the loss asks again is handed back.
+  assert!(tx.close());
+  let cell = Arc::new(DownstreamCell::new());
+  assert!(cell.fill(below.edge()).is_ok());
+  let shares = Shares {
+    claims: Arc::new(Claims::new()),
+    downstream: cell,
+    quarantine: Arc::new(Quarantine::new(8)),
+    suspects: Box::new(tx.clone()),
+    flusher: Waker::noop().clone(),
+    fingerprint,
+  };
+  let mut hands: Hands<Item, Declares, Edge<u64>, u64> =
+    Hands::new(member(), Utf8Bytes::from(LABEL), shares);
+  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  hands.begin();
+  assert!(matches!(hands.run(), Ran::Call));
+
+  let concluded = catch_unwind(AssertUnwindSafe(|| {
+    hands.conclude(Ended::Returned(Err(Fault::Fatal(Unwritable))));
+  }));
+  assert!(
+    concluded.is_ok(),
+    "a fault's `Display` that panics does not unwind the conclusion"
+  );
+  let caught = hands.caught();
+  assert_eq!(calls(&caught), [CallbackKind::Drop]);
+  assert_eq!(
+    message(&*caught[0].payload).as_str(),
+    "a fault whose `Display` panics"
+  );
+
+  // The declared loss goes on: the item is asked again, comes back, and is displaced by its
+  // member's own loss, which says what was said of the fault.
+  let (ran, fact) = finish(&mut hands);
+  assert_eq!(ran, ["More", "DropState", "Report", "Exit"]);
+  let lost = loss(LossKind::Declared, 1, FAULT_UNWRITTEN);
+  assert_eq!(
+    *settled
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner),
+    [(OutcomeKind::Displaced, Some(lost))]
+  );
+  match fact {
+    Some(Fact::Lost {
+      kind: LossKind::Declared,
+      left: 1,
+      reason,
+      ..
+    }) => assert_eq!(reason.as_str(), FAULT_UNWRITTEN),
+    fact => panic!("a declared loss is reported: {fact:?}"),
+  }
+}
+
 #[test]
 fn a_wake_token_is_let_go_at_the_lend() {
   let bench = Bench::new(None);
@@ -924,4 +1148,43 @@ fn a_lend_into_closed_claims_settles_by_the_closing_outcome() {
   }
   assert!(bench.marks().is_empty());
   assert!(hands.caught().is_empty());
+}
+
+/// A suspects lane that hands back what it is sent, counts its drops, and whose drop panics, but
+/// never in a drop that an unwind runs.
+struct Shaky(Arc<AtomicUsize>);
+
+impl Suspects<Item, Ticket> for Shaky {
+  fn resend(&self, envelope: Envelope<Item, Ticket>) -> Result<(), Unsent<Item, Ticket>> {
+    Err(Unsent {
+      envelope,
+      full: false,
+    })
+  }
+}
+
+impl Drop for Shaky {
+  fn drop(&mut self) {
+    self.0.fetch_add(1, Ordering::SeqCst);
+    if !std::thread::panicking() {
+      panic!("a sender whose drop panics");
+    }
+  }
+}
+
+#[test]
+fn hands_that_are_let_go_let_their_members_sender_go_under_a_catch() {
+  let bench = Bench::new(None);
+  let drops = Arc::new(AtomicUsize::new(0));
+  let shares = Shares {
+    claims: Arc::clone(&bench.claims),
+    downstream: Arc::clone(&bench.cell),
+    quarantine: Arc::clone(&bench.quarantine),
+    suspects: Box::new(Shaky(Arc::clone(&drops))),
+    flusher: bench.flusher.clone(),
+    fingerprint,
+  };
+  let hands: BenchHands = Hands::new(member(), Utf8Bytes::from(LABEL), shares);
+  assert!(catch_unwind(AssertUnwindSafe(move || drop(hands))).is_ok());
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
 }

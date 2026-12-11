@@ -311,6 +311,8 @@ struct Node<O> {
   flushes_held: bool,
   panic_next_flush: bool,
   panic_next_mark: bool,
+  panic_next_ready: bool,
+  panic_next_clone: bool,
 }
 
 impl<O> Node<O> {
@@ -361,6 +363,8 @@ impl<O> Below<O> {
       flushes_held: false,
       panic_next_flush: false,
       panic_next_mark: false,
+      panic_next_ready: false,
+      panic_next_clone: false,
     };
     Self {
       node: Arc::new(Mutex::new(node)),
@@ -443,6 +447,16 @@ impl<O> Below<O> {
   /// The next mark panics.
   pub(crate) fn panic_next_mark(&self) {
     lock(&self.node).panic_next_mark = true;
+  }
+
+  /// The next `poll_ready` panics, before it takes anything.
+  pub(crate) fn panic_next_ready(&self) {
+    lock(&self.node).panic_next_ready = true;
+  }
+
+  /// The next clone of an edge panics, before it is made.
+  pub(crate) fn panic_next_clone(&self) {
+    lock(&self.node).panic_next_clone = true;
   }
 
   /// How many edges live.
@@ -539,7 +553,11 @@ impl<O> Edge<O> {
 }
 
 impl<O> Clone for Edge<O> {
+  /// A new edge; or a panic, where its test said so, with the lock let go.
   fn clone(&self) -> Self {
+    if mem::take(&mut lock(&self.node).panic_next_clone) {
+      panic!("a clone of the downstream that panics");
+    }
     Self::new(&self.node, &self.log)
   }
 }
@@ -571,6 +589,9 @@ impl<O: Send + 'static> Downstream<u64, O> for Edge<O> {
     cx: &mut Context<'_>,
     _: Parent<'_, u64>,
   ) -> Poll<Result<(), fairlane::Closed>> {
+    if mem::take(&mut lock(&self.node).panic_next_ready) {
+      panic!("a poll_ready that panics");
+    }
     let mut guard = lock(&self.node);
     let node = &mut *guard;
     if node.closed {

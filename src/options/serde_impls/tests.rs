@@ -883,3 +883,63 @@ fn a_lane_whose_index_does_not_round_trip_is_read_and_resolve_refuses_it() {
   let read: pipelined::Options<Askew> = json(&text);
   assert_eq!(read.resolve(&machine).err(), refused);
 }
+
+/// Two lanes, written by hand, each with its own name and its own index, that compare equal: an
+/// `Eq` that `Lane`'s contract allows, and that `fairlane` does not refuse.
+#[derive(Debug, Clone, Copy)]
+enum Alike {
+  First,
+  Second,
+}
+
+impl PartialEq for Alike {
+  fn eq(&self, _: &Self) -> bool {
+    true
+  }
+}
+
+impl Eq for Alike {}
+
+impl Lane for Alike {
+  type N = typenum::U2;
+
+  fn index(self) -> usize {
+    match self {
+      Self::First => 0,
+      Self::Second => 1,
+    }
+  }
+
+  fn from_index(index: usize) -> Option<Self> {
+    match index {
+      0 => Some(Self::First),
+      1 => Some(Self::Second),
+      _ => None,
+    }
+  }
+
+  fn as_str(self) -> &'static str {
+    match self {
+      Self::First => "first",
+      Self::Second => "second",
+    }
+  }
+}
+
+/// Each value of a lane table stays at the position its name was matched at: two lanes that
+/// compare equal read back each its own, and `resolve` takes them.
+#[test]
+fn two_lanes_that_compare_equal_read_back_each_its_own_value() {
+  let read: pooled::Options<Alike> = json(&kind_doc(
+    r#","lanes":{"first":{"capacity":64},"second":{"capacity":64}},"pass_limit":{"first":2,"second":7}"#,
+  ));
+  assert_eq!(read.pass_limit(Alike::First), NonZeroU32::new(2));
+  assert_eq!(read.pass_limit(Alike::Second), NonZeroU32::new(7));
+  assert!(read.resolve(&Machine::with_cores(cap(8))).is_ok());
+
+  let read: keyed::Options<Alike> = json(&kind_doc(
+    r#","depth":{"first":8,"second":8},"pass_limit":{"first":2,"second":7}"#,
+  ));
+  assert_eq!(read.pass_limit(Alike::First), NonZeroU32::new(2));
+  assert_eq!(read.pass_limit(Alike::Second), NonZeroU32::new(7));
+}

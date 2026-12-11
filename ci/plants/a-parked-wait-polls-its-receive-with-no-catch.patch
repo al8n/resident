@@ -1,11 +1,12 @@
 diff --git a/src/cell.rs b/src/cell.rs
-index 821796c..8ddc878 100644
+index 65b9380..89d0998 100644
 --- a/src/cell.rs
 +++ b/src/cell.rs
-@@ -445,13 +445,10 @@ fn park<T: Send + 'static, L: Lane, Y: Policy<L>>(
-       let mut receive = receiver.recv_many(&mut batch, quota);
-       // The catch wraps one poll of the receive alone: an unwind out of it leaves the receive out
-       // of every line, and every item it took in `batch`.
+@@ -473,15 +473,11 @@ fn park<T: Send + 'static, L: Lane, Y: Policy<L>>(
+     let mut receive = receiver.recv_many(&mut batch, quota);
+     // The catch wraps one poll of the receive alone: every item the receive took stays in
+     // `batch`, whatever the poll raised.
+-    let ended =
 -      poll_fn(
 -        |cx| match catch_unwind(AssertUnwindSafe(|| Pin::new(&mut receive).poll(cx))) {
 -          Ok(Poll::Pending) => Poll::Pending,
@@ -13,10 +14,12 @@ index 821796c..8ddc878 100644
 -          Err(payload) => Poll::Ready(Err(payload)),
 -        },
 -      )
-+      poll_fn(|cx| match Pin::new(&mut receive).poll(cx) {
-+        Poll::Pending => Poll::Pending,
-+        Poll::Ready(answer) => Poll::Ready(Ok(answer)),
-+      })
-       .await
-     };
+-      .await;
++    let ended = poll_fn(|cx| match Pin::new(&mut receive).poll(cx) {
++      Poll::Pending => Poll::Pending,
++      Poll::Ready(answer) => Poll::Ready(Ok(answer)),
++    })
++    .await;
+     // The closure owns the receive alone, whose drop leaves the receiver and the batch whole.
+     let left = catch_unwind(AssertUnwindSafe(move || drop(receive))).err();
      Waited {

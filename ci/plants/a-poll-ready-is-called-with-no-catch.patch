@@ -1,0 +1,17 @@
+diff --git a/src/member.rs b/src/member.rs
+index 70c9e3a..7265455 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -420,11 +420,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+         // pending in.
+         out.parked = true;
+         // The closure holds the clone, which goes back on every path, and the door's context.
+-        let ready = catch_unwind(AssertUnwindSafe(|| out.downstream().poll_ready(cx, parent)));
+-        let ready = match ready {
+-          Ok(ready) => ready,
+-          Err(panic) => uncaught(panic, out, output, caught),
+-        };
++        let ready = out.downstream().poll_ready(cx, parent);
+         match ready {
+           Poll::Pending => {
+             emit.output = Some(output);

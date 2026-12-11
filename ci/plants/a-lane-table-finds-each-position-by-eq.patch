@@ -1,0 +1,29 @@
+diff --git a/src/options/serde_impls.rs b/src/options/serde_impls.rs
+index 3618e1b..538cf56 100644
+--- a/src/options/serde_impls.rs
++++ b/src/options/serde_impls.rs
+@@ -243,16 +243,14 @@ pub(crate) fn apply<T: Copy + PartialEq, V: Copy, L: Lane>(
+   let Some(&first) = values.first() else {
+     return Ok(());
+   };
+-  let mut handed = values.iter().copied();
+-  let built: PerLane<T, L> = PerLane::from_fn(|_| handed.next().unwrap_or(first));
+-  if built
+-    .iter()
+-    .map(|(_, &value)| value)
+-    .ne(values.iter().copied())
+-  {
+-    return Err(Unordered(named.option));
+-  }
+-  *table = built;
++  let lanes: Vec<L> = table.iter().map(|(lane, _)| lane).collect();
++  *table = PerLane::from_fn(|lane| {
++    lanes
++      .iter()
++      .zip(&values)
++      .find_map(|(&at, &value)| (at == lane).then_some(value))
++      .unwrap_or(first)
++  });
+   Ok(())
+ }
+ 

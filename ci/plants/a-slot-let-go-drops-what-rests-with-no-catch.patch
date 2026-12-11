@@ -1,0 +1,13 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 65b9380..49d0017 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -162,7 +162,7 @@ impl<T> Drop for Slot<T> {
+   fn drop(&mut self) {
+     let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+     if let State::Resting(thing) = mem::replace(state, State::Closed) {
+-      discard(thing);
++      drop(thing);
+     }
+   }
+ }

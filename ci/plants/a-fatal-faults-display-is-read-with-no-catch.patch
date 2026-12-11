@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index 70c9e3a..26ab4c0 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -859,7 +859,7 @@ where
+       Ended::Returned(Err(Fault::Fatal(fault))) => {
+         // The closure reads the fault, which stays the hands' to let go, and writes nothing of the
+         // crate's: a `Display` that panics costs the loss its text, and nothing else.
+-        self.reason = match catch_unwind(AssertUnwindSafe(|| fault.to_string())) {
++        self.reason = match Ok::<_, Box<dyn Any + Send>>(fault.to_string()) {
+           Ok(text) => Utf8Bytes::from(text),
+           Err(payload) => {
+             self.caught.push(Caught {

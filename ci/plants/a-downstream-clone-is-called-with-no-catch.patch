@@ -1,0 +1,16 @@
+diff --git a/src/member.rs b/src/member.rs
+index 70c9e3a..16f8db5 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -406,10 +406,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+         if !mem::replace(&mut emit.polled, true) && out.parked {
+           // An earlier door left its wait in this clone: this door polls a fresh one. The closure
+           // reads the clone, which goes back on every path.
+-          let fresh = match catch_unwind(AssertUnwindSafe(|| D::clone(out.downstream()))) {
+-            Ok(fresh) => fresh,
+-            Err(panic) => uncaught(panic, out, output, caught),
+-          };
++          let fresh = D::clone(out.downstream());
+           let left = mem::replace(out.downstream(), fresh);
+           out.parked = false;
+           let_go(left, CallbackKind::Drop, caught);
