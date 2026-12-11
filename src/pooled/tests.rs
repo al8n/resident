@@ -174,21 +174,26 @@ struct LetGo {
   items: AtomicUsize,
   claims: AtomicUsize,
   settled: AtomicUsize,
+  /// The drops, of the item or of the claim, that ran while the thread was unwinding.
+  dropped_unwinding: AtomicUsize,
 }
 
-/// An item whose drop panics, but never in a drop that an unwind runs.
+/// An item whose drop panics; a drop that an unwind runs never panics, and is counted.
 struct Heavy(std::sync::Arc<LetGo>);
 
 impl Drop for Heavy {
   fn drop(&mut self) {
     self.0.items.fetch_add(1, Ordering::SeqCst);
-    if !std::thread::panicking() {
+    if std::thread::panicking() {
+      self.0.dropped_unwinding.fetch_add(1, Ordering::SeqCst);
+    } else {
       panic!("an item whose drop panics");
     }
   }
 }
 
-/// A claim whose `origin` panics, and whose drop panics, but never in a drop that an unwind runs.
+/// A claim whose `origin` panics, and whose drop panics; a drop that an unwind runs never panics,
+/// and is counted.
 struct Unfiled(std::sync::Arc<LetGo>);
 
 impl Claim for Unfiled {
@@ -208,7 +213,9 @@ impl Claim for Unfiled {
 impl Drop for Unfiled {
   fn drop(&mut self) {
     self.0.claims.fetch_add(1, Ordering::SeqCst);
-    if !std::thread::panicking() {
+    if std::thread::panicking() {
+      self.0.dropped_unwinding.fetch_add(1, Ordering::SeqCst);
+    } else {
       panic!("a claim whose drop panics");
     }
   }
@@ -228,6 +235,8 @@ fn an_envelope_whose_origin_panics_goes_on_once_its_item_is_let_go() {
   assert_eq!(counts.items.load(Ordering::SeqCst), 1);
   assert_eq!(counts.claims.load(Ordering::SeqCst), 1);
   assert_eq!(counts.settled.load(Ordering::SeqCst), 0);
+  // Both were let go before the panic went on: the unwind dropped nothing.
+  assert_eq!(counts.dropped_unwinding.load(Ordering::SeqCst), 0);
 }
 
 /// Compiles where `C` can be shared between threads, and `E` sent to one.

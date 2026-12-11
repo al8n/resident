@@ -1,13 +1,30 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index 68dc247..d960e61 100644
+index 68dc247..49d46e7 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -417,7 +417,7 @@ impl<I, G: Claim> Envelope<I, G> {
-     let (claim, origin) = match catch_unwind(AssertUnwindSafe(move || Guarded::with_copy(claim))) {
-       Ok(guarded) => guarded,
-       Err(panic) => {
+@@ -5,7 +5,7 @@ use core::{
+   panic::AssertUnwindSafe,
+   time::Duration,
+ };
+-use std::panic::{catch_unwind, resume_unwind};
++use std::panic::catch_unwind;
+ 
+ use fairlane::{
+   Lane, LaneOptions, Malformed, OwnedPermit, PerLane, Permit, Policy, Quota, SendError, Sender,
+@@ -412,15 +412,7 @@ impl<I, G: Claim> Envelope<I, G> {
+   /// was read of it are dropped as [`Guarded::with_copy`] says, the item is dropped under a catch
+   /// of its own, with nobody to tell, and only then does the panic go on, as it was.
+   pub(crate) fn new(item: I, claim: G) -> Self {
+-    // The closure owns the claim, which its guard's door lets go on an unwind of its own, and
+-    // writes nothing of the crate's.
+-    let (claim, origin) = match catch_unwind(AssertUnwindSafe(move || Guarded::with_copy(claim))) {
+-      Ok(guarded) => guarded,
+-      Err(panic) => {
 -        discard(item);
-+        drop(item);
-         resume_unwind(panic)
-       }
-     };
+-        resume_unwind(panic)
+-      }
+-    };
++    let (claim, origin) = Guarded::with_copy(claim);
+     Self {
+       item: Some(item),
+       claim: Some(claim),

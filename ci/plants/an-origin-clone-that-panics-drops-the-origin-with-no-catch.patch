@@ -1,13 +1,21 @@
 diff --git a/src/claim.rs b/src/claim.rs
-index c8b5cb7..b7a900d 100644
+index c8b5cb7..9e4435e 100644
 --- a/src/claim.rs
 +++ b/src/claim.rs
-@@ -140,7 +140,7 @@ impl<G: Claim> Guarded<G> {
-     let copy = match catch_unwind(AssertUnwindSafe(|| origin.clone())) {
-       Ok(copy) => copy,
-       Err(panic) => {
+@@ -136,15 +136,7 @@ impl<G: Claim> Guarded<G> {
+   /// does its panic go on, as it was. So no drop of the caller's runs inside that unwind.
+   pub(crate) fn with_copy(claim: G) -> (Self, G::Origin) {
+     let (claim, origin) = origin_of(claim);
+-    // The closure reads the origin, which stays this door's to let go, and writes nothing.
+-    let copy = match catch_unwind(AssertUnwindSafe(|| origin.clone())) {
+-      Ok(copy) => copy,
+-      Err(panic) => {
 -        discard(origin);
-+        drop(origin);
-         discard(claim);
-         resume_unwind(panic)
-       }
+-        discard(claim);
+-        resume_unwind(panic)
+-      }
+-    };
++    let copy = origin.clone();
+     let guarded = Self {
+       claim: Some(claim),
+       origin: Some(origin),
