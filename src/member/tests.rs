@@ -549,6 +549,57 @@ fn a_downstream_clone_that_panics_goes_on_once_the_output_is_let_go() {
   assert_eq!(below.permits(), 1);
 }
 
+/// What the test of an emit let go while it waits counts of its output: the output's drops, and
+/// those that ran while the thread was unwinding.
+#[derive(Default)]
+struct Shards {
+  dropped: AtomicUsize,
+  dropped_unwinding: AtomicUsize,
+}
+
+/// An output whose drop panics, but never in a drop that an unwind runs.
+struct Shattering(Arc<Shards>);
+
+impl Drop for Shattering {
+  fn drop(&mut self) {
+    self.0.dropped.fetch_add(1, Ordering::SeqCst);
+    if std::thread::panicking() {
+      self.0.dropped_unwinding.fetch_add(1, Ordering::SeqCst);
+    } else {
+      panic!("an output whose drop panics");
+    }
+  }
+}
+
+#[test]
+fn an_emit_let_go_while_it_waits_lets_its_output_go_under_a_catch() {
+  let log = Log::default();
+  let below = Below::<Shattering>::new(0, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = DownstreamCell::new();
+  assert!(cell.fill(below.edge()).is_ok());
+  let shards = Arc::new(Shards::default());
+  let mut emit = Emit::new(0, Shattering(Arc::clone(&shards)));
+  let mut doors = MemberDoors::new(
+    &mut turn.ledger,
+    &turn.claims,
+    &cell,
+    &turn.filed,
+    Waker::noop(),
+  );
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  // No room below: the door waits, with its output back in the emit, unsent.
+  assert!(Doors::<Shattering, u64>::poll_emit(&mut doors, cx, &mut emit).is_pending());
+  assert!(emit.output.is_some());
+
+  // The body lets the door go. The output's drop panics, and the panic stays inside the emit's.
+  let dropped = catch_unwind(AssertUnwindSafe(move || drop(emit)));
+  assert!(dropped.is_ok());
+  assert_eq!(shards.dropped.load(Ordering::SeqCst), 1);
+  assert_eq!(shards.dropped_unwinding.load(Ordering::SeqCst), 0);
+}
+
 /// Member 0's first state: whose hands the laws below hold.
 const fn member() -> Member {
   Member::new(MemberIndex::new(0), Generation::new(0))
@@ -1178,6 +1229,84 @@ fn a_suspect_blamed_alone_explains_its_batch_once() {
       Some(Err(Unanswered::Blamed(blamed.clone())))
     );
   }
+}
+
+/// The `Lost` fact of member 0's first state, at a panic in a suspect's turn.
+fn suspects_loss(blamed: bool, explains: Option<Member>) -> Fact {
+  Fact::Lost {
+    member: member(),
+    kind: LossKind::Panicked,
+    turn: TurnKind::Suspect,
+    left: 1,
+    blamed,
+    explains,
+    reason: Utf8Bytes::new(),
+  }
+}
+
+#[test]
+fn a_suspect_settled_first_by_its_supervisor_leaves_the_explanation_to_one_that_is_blamed() {
+  let bench = Bench::new(None);
+  let lost = Arc::new(LostBatch::new(Member::new(
+    MemberIndex::new(1),
+    Generation::new(0),
+  )));
+  let mut stubs = Vec::new();
+  for (ordinal, id) in (0..).zip([1, 2]) {
+    let (ticket, stub) = Ticket::new(id, &bench.log);
+    let (mut guard, origin) = Guarded::with_copy(ticket);
+    guard.receive(Priority::Batch, ordinal);
+    let suspect = Envelope::suspect(Item::new(id), guard, origin, Arc::clone(&lost));
+    assert!(pooled::resend(&bench.tx, suspect).is_ok());
+    stubs.push(stub);
+  }
+
+  // The first suspect's state panics. Before its member settles the item `Blamed`, the reclaim at
+  // an abort's grace settles the claim `Stopped`.
+  let mut batch = bench.take();
+  let mut hands = bench.hands();
+  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  hands.begin();
+  assert!(matches!(hands.run(), Ran::Call));
+  hands.conclude(silent());
+  // The first action reads the item's fingerprint, with its claim at rest.
+  assert!(matches!(hands.run(), Ran::More));
+  let aborting: Unanswered<Infallible> = Unanswered::Stopped(Stopping::Aborting);
+  for claim in bench.claims.close(aborting.clone()) {
+    claim.settle(Outcome::Unanswered(aborting.cast()), &mut Vec::new());
+  }
+  let (ran, first) = finish(&mut hands);
+  assert_eq!(ran, ["More", "DropState", "More", "Report", "Exit"]);
+  // That member blamed nothing, and its fact explains nothing.
+  assert_eq!(first, Some(suspects_loss(false, None)));
+  assert_eq!(
+    stubs[0].outcome(),
+    Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+  );
+
+  // The second suspect's member, a state with claims of its own, blames its item, and its fact
+  // explains the batch's loss.
+  let shares = Shares {
+    claims: Arc::new(Claims::new()),
+    downstream: Arc::clone(&bench.cell),
+    quarantine: Arc::clone(&bench.quarantine),
+    suspects: Box::new(bench.suspects.clone()),
+    flusher: bench.flusher.clone(),
+    fingerprint,
+  };
+  let mut hands: BenchHands = Hands::new(member(), Utf8Bytes::from(LABEL), shares);
+  let mut batch = bench.take();
+  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  hands.begin();
+  assert!(matches!(hands.run(), Ran::Call));
+  hands.conclude(silent());
+  let (ran, second) = finish(&mut hands);
+  assert_eq!(ran, ["More", "More", "DropState", "More", "Report", "Exit"]);
+  assert_eq!(second, Some(suspects_loss(true, Some(lost.member()))));
+  assert_eq!(
+    stubs[1].outcome(),
+    Some(Err(Unanswered::Blamed(loss(LossKind::Panicked, 1, ""))))
+  );
 }
 
 #[test]
