@@ -1,5 +1,5 @@
 diff --git a/src/pooled/serde_impls.rs b/src/pooled/serde_impls.rs
-index 2c7ca5a..b2cfc38 100644
+index 77c3a7d..e6262ea 100644
 --- a/src/pooled/serde_impls.rs
 +++ b/src/pooled/serde_impls.rs
 @@ -89,7 +89,9 @@ impl<'de, L: TeamLane> Visitor<'de> for OptionsVisitor<L> {
@@ -11,5 +11,5 @@ index 2c7ca5a..b2cfc38 100644
 +      fairlane::Options::from_fn(|_| fairlane::LaneOptions::new(NonZeroUsize::MIN))
 +    });
      let mut options = Options::new(team, lanes);
-     apply(&mut options.batch, batch.as_ref(), |cap| cap);
-     apply(&mut options.ceiling, batch_ceiling.as_ref(), Some);
+     apply(&mut options.batch, batch.as_ref(), |cap| cap)
+       .map_err(<A::Error as de::Error>::custom)?;

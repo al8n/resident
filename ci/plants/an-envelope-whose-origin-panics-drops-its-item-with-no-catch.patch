@@ -1,0 +1,13 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 68dc247..d960e61 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -417,7 +417,7 @@ impl<I, G: Claim> Envelope<I, G> {
+     let (claim, origin) = match catch_unwind(AssertUnwindSafe(move || Guarded::with_copy(claim))) {
+       Ok(guarded) => guarded,
+       Err(panic) => {
+-        discard(item);
++        drop(item);
+         resume_unwind(panic)
+       }
+     };

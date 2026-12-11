@@ -1,0 +1,13 @@
+diff --git a/src/claim.rs b/src/claim.rs
+index c8b5cb7..88d0f82 100644
+--- a/src/claim.rs
++++ b/src/claim.rs
+@@ -95,7 +95,7 @@ fn origin_of<G: Claim>(claim: G) -> (G, G::Origin) {
+   match catch_unwind(AssertUnwindSafe(|| claim.origin())) {
+     Ok(origin) => (claim, origin),
+     Err(panic) => {
+-      discard(claim);
++      drop(claim);
+       resume_unwind(panic)
+     }
+   }
