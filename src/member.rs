@@ -10,7 +10,10 @@ use core::{
   panic::AssertUnwindSafe,
   task::{Context, Poll, Waker},
 };
-use std::panic::{catch_unwind, resume_unwind};
+use std::{
+  collections::VecDeque,
+  panic::{catch_unwind, resume_unwind},
+};
 
 use smol_bytes::Utf8Bytes;
 
@@ -570,8 +573,10 @@ pub(crate) struct Hands<I, G: Claim, D, O> {
   /// What the call is lent: its items, and what each is filed under.
   items: Vec<I>,
   filed: Vec<Filed<G::Origin>>,
-  /// The loss that the quarantine held against each entry it refuses, by its place in the batch.
-  quarantined: Vec<(usize, Loss)>,
+  /// The loss that the quarantine held against each entry it refuses, by its place in the batch,
+  /// in the order of those places. The ledger refuses the entries in that order, so each refusal
+  /// takes the front once, and settling a batch costs one step for each entry refused.
+  quarantined: VecDeque<(usize, Loss)>,
   /// The blamed item's place, and its fingerprint, read with its claim at rest: the settle that
   /// blames it quarantines the fingerprint, once it has taken the claim and before it answers.
   blame: Option<(usize, Fingerprint)>,
@@ -735,7 +740,7 @@ where
       places: Vec::new(),
       items: Vec::new(),
       filed: Vec::new(),
-      quarantined: Vec::new(),
+      quarantined: VecDeque::new(),
       blame: None,
       blamed: false,
       marked: false,
@@ -805,8 +810,8 @@ where
   }
 
   /// Reads what stands against each entry: whether its caller let go; then, only where the
-  /// quarantine is not empty, its fingerprint, and the loss that blamed it. Then the ledger is told
-  /// that the turn began.
+  /// quarantine is not empty, its fingerprint, and the loss that blamed it, kept in the order of
+  /// the entries' places. Then the ledger is told that the turn began.
   pub(crate) fn begin(&mut self) {
     let watched = !self.shares.quarantine.is_empty();
     let mut entries = Vec::with_capacity(self.places.len());
@@ -814,7 +819,7 @@ where
       let against = if withdrawn(&self.shares.claims, at, &mut self.caught) {
         Some(OutcomeKind::Withdrawn)
       } else if watched && let Some(loss) = self.blamed(at) {
-        self.quarantined.push((at, loss));
+        self.quarantined.push_back((at, loss));
         Some(OutcomeKind::Quarantined)
       } else {
         None
@@ -1008,11 +1013,16 @@ where
     let place = self.places.get_mut(at).and_then(Option::take);
     let outcome = match why {
       OutcomeKind::Withdrawn => Some(Unanswered::Withdrawn),
-      OutcomeKind::Quarantined => self
-        .quarantined
-        .iter()
-        .find(|(refused, _)| *refused == at)
-        .map(|(_, loss)| Unanswered::Quarantined(loss.clone())),
+      OutcomeKind::Quarantined => {
+        let next = self.quarantined.pop_front();
+        debug_assert!(
+          next.as_ref().is_some_and(|(refused, _)| *refused == at),
+          "the ledger refuses the quarantined entries in the order of their places"
+        );
+        next
+          .filter(|(refused, _)| *refused == at)
+          .map(|(_, loss)| Unanswered::Quarantined(loss))
+      }
       OutcomeKind::Answered
       | OutcomeKind::Blamed
       | OutcomeKind::Displaced

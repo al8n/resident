@@ -27,8 +27,8 @@ use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions};
 /// and so is `depth`: `fairlane`'s map of each lane's depth under the lane's name, which names
 /// every lane. `max_streams` is a number above zero, or the word `unlimited`, its default.
 /// `pass_limit` and `max_wait` are lane tables, as a pooled team's are. A `null` is refused by
-/// name, and so is an unknown field: `window` among them, which is a pipelined team's. Every field
-/// is written, with every lane.
+/// name, and so is an unknown field: `window` among them, which is a pipelined team's; but inside
+/// `depth` each value is `fairlane`'s to read. Every field is written, with every lane.
 ///
 /// In TOML, `max_streams` stands above the first table header. Written below `[depth]`, it is that
 /// table's, and is refused there as an unknown lane.
