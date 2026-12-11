@@ -1,10 +1,10 @@
 diff --git a/src/cell.rs b/src/cell.rs
-index 821796c..c9397c3 100644
+index 3ffbdbe..e647154 100644
 --- a/src/cell.rs
 +++ b/src/cell.rs
-@@ -304,9 +304,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
-   /// goes to the next receive in line. Answers whether a wait was parked. Where a receiver rests,
-   /// or nothing does, `fresh` is let go, and nothing changes.
+@@ -322,9 +322,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
+   /// or nothing does, `fresh` is let go, and nothing changes. Where it answers `true`, its caller
+   /// wakes the member, which may have parked that wait after the reading that called for the pass.
    pub(crate) fn pass_on(&self, fresh: Receiver<T, L, Y>, caught: &mut Vec<Caught>) -> bool {
 -    let swapped = self.slot.swap_where(Resting::Receiver(fresh), |resting| {
 -      matches!(resting, Resting::Parked(_))

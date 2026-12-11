@@ -205,7 +205,8 @@ impl<D> DownstreamCell<D> {
 
   /// Where a clone rests with a wait parked in it: `fresh` rests in its place, with none, and the
   /// old one is answered. Otherwise `fresh` is handed back. Either way, what it answers is its
-  /// caller's to let go.
+  /// caller's to let go. Where it answers `Ok`, its caller wakes the member, which may have parked
+  /// that wait after the reading that called for the pass.
   ///
   /// Its caller makes `fresh` only where [`is_parked`](Self::is_parked) read `true`: so a pass that
   /// finds nothing clones nothing, and no code of the downstream's runs under the cell's lock.
@@ -318,7 +319,8 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
 
   /// Lets a parked wait go, and rests `fresh` in its place: the wait's notice, where it held one,
   /// goes to the next receive in line. Answers whether a wait was parked. Where a receiver rests,
-  /// or nothing does, `fresh` is let go, and nothing changes.
+  /// or nothing does, `fresh` is let go, and nothing changes. Where it answers `true`, its caller
+  /// wakes the member, which may have parked that wait after the reading that called for the pass.
   pub(crate) fn pass_on(&self, fresh: Receiver<T, L, Y>, caught: &mut Vec<Caught>) -> bool {
     let swapped = self.slot.swap_where(Resting::Receiver(fresh), |resting| {
       matches!(resting, Resting::Parked(_))

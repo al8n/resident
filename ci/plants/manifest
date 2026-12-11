@@ -212,6 +212,8 @@ the-hands-drop-their-members-sender-with-no-catch.patch member::tests::hands_tha
 a-lane-table-finds-each-position-by-eq.patch options::serde_impls::tests::two_lanes_that_compare_equal_read_back_each_its_own_value
 a-door-back-in-a-closed-cell-answers-pending.patch member::tests::a_door_whose_clone_meets_a_closed_cell_answers_stopping_with_its_output
 a-door-back-in-a-closed-cell-answers-pending.patch member::tests::a_flush_whose_clone_meets_a_closed_cell_answers_ok
+s9d-a-pass-wakes-nobody.patch sim::tests::s9d_a_pass_wakes_a_member_that_parked_again
+s9d-a-pass-wakes-nobody.patch sim::tests::s9d_a_pass_wakes_a_member_that_parked_its_door_again
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom

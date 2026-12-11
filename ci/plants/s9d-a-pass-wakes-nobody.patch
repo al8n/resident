@@ -1,0 +1,25 @@
+diff --git a/src/sim.rs b/src/sim.rs
+index 09052c9..b326f04 100644
+--- a/src/sim.rs
++++ b/src/sim.rs
+@@ -859,9 +859,8 @@ impl Sim {
+     };
+     let mut caught = Vec::new();
+     let woken = standing == Standing::Woken;
+-    let mut parked = false;
+     if woken && let Some(rx) = &self.rx {
+-      parked = self.gens[g].receiver.pass_on(rx.clone(), &mut caught);
++      self.gens[g].receiver.pass_on(rx.clone(), &mut caught);
+     }
+     let mut changed = false;
+     if self.gens[g].downstream.is_parked()
+@@ -875,9 +874,6 @@ impl Sim {
+         Err(fresh) => self.letting.clones.push(fresh),
+       }
+     }
+-    if parked || changed {
+-      self.gens[g].wake();
+-    }
+     if woken || changed {
+       self.flusher.flag.raise();
+     }
