@@ -1,10 +1,17 @@
 use core::{cell::Cell, task::Waker};
-use std::{panic::resume_unwind, sync::Arc, task::Wake};
+use std::{
+  panic::resume_unwind,
+  sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  },
+  task::Wake,
+};
 
 use fairlane::{DefaultPolicy, LaneOptions, Sender};
 
 use super::*;
-use crate::{Priority, fixtures::Counter};
+use crate::{Priority, claim::message, fixtures::Counter};
 
 /// What a `take` found: the thing it holds, or the word for the state it met.
 fn took<T>(taken: Taken<T>) -> Result<T, &'static str> {
@@ -170,6 +177,27 @@ fn pass_on_changes_a_parked_clone_and_no_other() {
   assert_eq!(cell.pass_on(2), Err(2));
 }
 
+/// A thing that counts its drops, and whose drop panics, but never in a drop that an unwind runs.
+struct Shatters(Arc<AtomicUsize>);
+
+impl Drop for Shatters {
+  fn drop(&mut self) {
+    self.0.fetch_add(1, Ordering::SeqCst);
+    if !std::thread::panicking() {
+      panic!("a thing whose drop panics");
+    }
+  }
+}
+
+#[test]
+fn a_cell_let_go_unclosed_lets_what_rests_there_go_under_a_catch() {
+  let drops = Arc::new(AtomicUsize::new(0));
+  let cell = DownstreamCell::new();
+  assert!(cell.fill(Shatters(Arc::clone(&drops))).is_ok());
+  assert!(catch_unwind(AssertUnwindSafe(move || drop(cell))).is_ok());
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
 /// Compiles where `T` can be shared between threads.
 fn shared<T: Send + Sync>() {}
 
@@ -307,6 +335,85 @@ fn a_waker_that_panics_inside_a_take_leaves_the_batch_whole() {
     Pin::new(&mut reserve).poll(&mut Context::from_waker(Waker::noop())),
     Poll::Ready(Ok(_))
   ));
+}
+
+/// A waker whose last clone, where it is dropped, sends one item with the sender it holds, and then
+/// panics, but never in a drop that an unwind runs.
+struct Commits(std::sync::Mutex<Option<Sender<u32, Priority>>>);
+
+impl Wake for Commits {
+  fn wake(self: Arc<Self>) {}
+}
+
+impl Drop for Commits {
+  fn drop(&mut self) {
+    let sender = self
+      .0
+      .get_mut()
+      .unwrap_or_else(PoisonError::into_inner)
+      .take();
+    if let Some(sender) = sender {
+      let _ = sender.try_send(Priority::Batch, 1);
+    }
+    if !std::thread::panicking() {
+      panic!("a waker whose drop panics");
+    }
+  }
+}
+
+#[test]
+fn a_parked_receive_whose_drop_panics_gives_its_receiver_back() {
+  let (tx, rx) = channel(4);
+  let first = filled(rx.clone());
+  let second = filled(rx);
+  let mut batch = Vec::new();
+  let mut caught = Vec::new();
+
+  // The first cell's wait parks with a waker whose last clone sends an item where it is dropped,
+  // and then panics. The second's parks behind it, with a waker that panics where it is woken.
+  let commits = Commits(std::sync::Mutex::new(Some(tx.clone())));
+  let commits = Waker::from(Arc::new(commits));
+  assert_eq!(
+    poll(&first, &commits, &mut batch, &mut caught),
+    Poll::Pending
+  );
+  drop(commits);
+  let panics = Waker::from(Arc::new(Panics));
+  assert_eq!(
+    poll(&second, &panics, &mut batch, &mut caught),
+    Poll::Pending
+  );
+
+  // Polled with another waker, the first wait lets the clones it held go. The last sends the
+  // item, whose notice goes to that same receive, and panics once the receive is back in its
+  // lines. So the receive's drop gives that notice again, to the second wait, whose waker panics.
+  let (wakes, waker) = Counter::waker();
+  let polled = catch_unwind(AssertUnwindSafe(|| {
+    poll(&first, &waker, &mut batch, &mut caught)
+  }));
+  assert_eq!(polled.ok(), Some(Poll::Ready(Took::Work)));
+  assert!(batch.is_empty());
+  assert_eq!(wakes.wakes(), 1);
+  assert_eq!(caught.len(), 2);
+  assert!(
+    caught
+      .iter()
+      .all(|caught| caught.call == CallbackKind::Waker)
+  );
+  assert_eq!(
+    message(&*caught[0].payload).as_str(),
+    "a waker whose drop panics"
+  );
+  assert_eq!(message(&*caught[1].payload).as_str(), "a waker that panics");
+
+  // The cell is whole: its receiver rests in it again, and takes the item.
+  caught.clear();
+  assert_eq!(
+    poll(&first, Waker::noop(), &mut batch, &mut caught),
+    Poll::Ready(Took::Work)
+  );
+  assert_eq!(items(&batch), [1]);
+  assert!(caught.is_empty());
 }
 
 #[test]

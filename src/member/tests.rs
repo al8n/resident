@@ -1149,3 +1149,42 @@ fn a_lend_into_closed_claims_settles_by_the_closing_outcome() {
   assert!(bench.marks().is_empty());
   assert!(hands.caught().is_empty());
 }
+
+/// A suspects lane that hands back what it is sent, counts its drops, and whose drop panics, but
+/// never in a drop that an unwind runs.
+struct Shaky(Arc<AtomicUsize>);
+
+impl Suspects<Item, Ticket> for Shaky {
+  fn resend(&self, envelope: Envelope<Item, Ticket>) -> Result<(), Unsent<Item, Ticket>> {
+    Err(Unsent {
+      envelope,
+      full: false,
+    })
+  }
+}
+
+impl Drop for Shaky {
+  fn drop(&mut self) {
+    self.0.fetch_add(1, Ordering::SeqCst);
+    if !std::thread::panicking() {
+      panic!("a sender whose drop panics");
+    }
+  }
+}
+
+#[test]
+fn hands_that_are_let_go_let_their_members_sender_go_under_a_catch() {
+  let bench = Bench::new(None);
+  let drops = Arc::new(AtomicUsize::new(0));
+  let shares = Shares {
+    claims: Arc::clone(&bench.claims),
+    downstream: Arc::clone(&bench.cell),
+    quarantine: Arc::clone(&bench.quarantine),
+    suspects: Box::new(Shaky(Arc::clone(&drops))),
+    flusher: bench.flusher.clone(),
+    fingerprint,
+  };
+  let hands: BenchHands = Hands::new(member(), Utf8Bytes::from(LABEL), shares);
+  assert!(catch_unwind(AssertUnwindSafe(move || drop(hands))).is_ok());
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
+}

@@ -1188,7 +1188,8 @@ where
 
 impl<I, G: Claim, D, O> Drop for Hands<I, G, D, O> {
   /// Never unwinds: what the hands still hold of a caller's is let go, each under a catch, with
-  /// nobody to tell.
+  /// nobody to tell; and so is their member's own sender, the last of which closes the team's
+  /// channel, which runs the wakers of whoever waits on it.
   fn drop(&mut self) {
     for Place { item, filed } in self.places.drain(..).flatten() {
       discard(item);
@@ -1204,9 +1205,24 @@ impl<I, G: Claim, D, O> Drop for Hands<I, G, D, O> {
     if let Some(payload) = self.panic.take() {
       dispose(payload);
     }
+    discard(mem::replace(&mut self.shares.suspects, Box::new(Nowhere)));
     for caught in self.caught.drain(..) {
       dispose(caught.payload);
     }
+  }
+}
+
+/// What the hands hold in the place of their member's sender once they let it go: it sends
+/// nothing, and hands each suspect back as a closed channel does.
+#[allow(dead_code, reason = "driven from step 2")]
+struct Nowhere;
+
+impl<I, G: Claim> Suspects<I, G> for Nowhere {
+  fn resend(&self, envelope: Envelope<I, G>) -> Result<(), Unsent<I, G>> {
+    Err(Unsent {
+      envelope,
+      full: false,
+    })
   }
 }
 
