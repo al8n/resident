@@ -829,10 +829,10 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       }
     }
     for line in self.lines.iter_mut() {
-      let (forgotten, kept): (Vec<C>, Vec<C>) =
-        mem::take(&mut line.seen).into_iter().partition(covers);
-      line.seen = kept;
-      deferred.removed.scopes.extend(forgotten);
+      deferred
+        .removed
+        .scopes
+        .extend(line.seen.extract_if(.., |scope| covers(scope)));
       if line.latest.as_ref().is_some_and(covers) {
         line.released = true;
       }
