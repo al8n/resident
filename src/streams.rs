@@ -887,12 +887,16 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     }
     // `covered` is a part of what `scopes` answered, in its order, so it is searched by halves.
     let covers = |scope: &C| covered.0.binary_search(scope).is_ok();
-    // Each covered entry, and whether it was first in its line when the door began: the walk's own
-    // removals bring the entries behind them to the front.
+    // Each covered stream and tombstone, and whether it was first in its line when the door began:
+    // the walk's own removals bring the entries behind them to the front. An ended entry is left
+    // out: no step changes it, and it is not looked up again.
     let hit: Vec<(StreamId, bool)> = self
       .entries
       .iter()
-      .filter(|(_, record)| record.scope.as_ref().is_some_and(covers))
+      .filter(|(_, record)| {
+        matches!(record.kind, Kind::Stream { .. } | Kind::Tombstone { .. })
+          && record.scope.as_ref().is_some_and(covers)
+      })
       .map(|(&id, record)| (id, record.prev.is_none()))
       .collect();
     let mut ended = 0;
