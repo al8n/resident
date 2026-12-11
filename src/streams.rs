@@ -522,6 +522,12 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// is refused where a release has covered it; otherwise it joins the newest stream where that
   /// stream has no seal, it is refused for a tombstone's cause, and it opens the next stream behind
   /// any other entry.
+  ///
+  /// An item refused as released that does not end its stream changes nothing. One that ends it
+  /// is still its stream's own end, whatever it is answered: it ends the key's newest entry as
+  /// `end` of its address does, where that entry's own scope is the address's, or the address has
+  /// none. A stream with no seal is sealed `Closing`, and checked; a tombstone leaves, or stays as
+  /// an ended entry until its state is dropped.
   pub(crate) fn lookup<F: FnMut(Opening) -> Option<E>>(
     &mut self,
     key: &K,
@@ -564,6 +570,9 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         Lookup::Refused(Unanswered::Displaced(Displacement::Superseded))
       }
       Ordering::Equal if line.released => {
+        if ends {
+          self.end_newest(newest, scope, &mut deferred);
+        }
         Lookup::Refused(Unanswered::Displaced(Displacement::Released))
       }
       Ordering::Equal => match newest {
@@ -679,16 +688,8 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     let newest = self
       .lines
       .find(hash, |line| line.key == *key)
-      .and_then(|line| line.order.back().copied())
-      .filter(|id| {
-        scope.is_none_or(|scope| {
-          self
-            .entries
-            .get(id)
-            .is_some_and(|record| record.scope.as_ref() == Some(scope))
-        })
-      });
-    let found = newest.is_some_and(|id| self.end_entry(id, &mut deferred));
+      .and_then(|line| line.order.back().copied());
+    let found = self.end_newest(newest, scope, &mut deferred);
     (found, deferred)
   }
 
@@ -1212,6 +1213,26 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// Whether `member`'s generation stands at its place.
   fn stands(&self, member: Member) -> bool {
     stands_in(&self.roster, member)
+  }
+
+  /// What `end` does once its key's line is found, and what an ending item refused as released
+  /// does: the key's newest entry, `newest`, ends where its own scope is `scope`, or `scope` is
+  /// none. Whether it ended.
+  fn end_newest(
+    &mut self,
+    newest: Option<StreamId>,
+    scope: Option<&C>,
+    deferred: &mut Deferred<K, C, E>,
+  ) -> bool {
+    let newest = newest.filter(|id| {
+      scope.is_none_or(|scope| {
+        self
+          .entries
+          .get(id)
+          .is_some_and(|record| record.scope.as_ref() == Some(scope))
+      })
+    });
+    newest.is_some_and(|id| self.end_entry(id, deferred))
   }
 
   /// The key's newest entry, `id`, ends: where it is a stream with no seal, it is sealed `Closing`,
