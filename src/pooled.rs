@@ -558,14 +558,18 @@ pub(crate) fn resend<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
 }
 
 /// An item, through the permit it was reserved with: its band is the permit's own lane, one of the
-/// caller's. A permit of another band is a defect of the crate's own, and hands the envelope back;
-/// so does a lane that closed after its permit was granted.
+/// caller's. A permit of another band is a defect of the crate's own, and hands the envelope back,
+/// once the permit is let go under a catch; so does a lane that closed after its permit was
+/// granted.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) fn send<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
   permit: Permit<'_, Banded<I, G, L>, Band<L>, Y>,
   envelope: Envelope<I, G>,
 ) -> Result<(), Envelope<I, G>> {
   let Band::Work(lane) = permit.lane() else {
+    // A permit's drop gives its room back, and wakes the reserve that room is granted to: let go
+    // first, so that no waker's unwind drops the envelope on its way back.
+    discard(permit);
     return Err(envelope);
   };
   permit
@@ -580,6 +584,8 @@ pub(crate) fn send_owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
   envelope: Envelope<I, G>,
 ) -> Result<(), Envelope<I, G>> {
   let Band::Work(lane) = permit.lane() else {
+    // As in `send`: the permit is let go first, under a catch.
+    discard(permit);
     return Err(envelope);
   };
   permit

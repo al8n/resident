@@ -1253,7 +1253,8 @@ where
 impl<I, G: Claim, D, O> Drop for Hands<I, G, D, O> {
   /// Never unwinds: what the hands still hold of a caller's is let go, each under a catch, with
   /// nobody to tell; and so is their member's own sender, the last of which closes the team's
-  /// channel, which runs the wakers of whoever waits on it.
+  /// channel, which runs the wakers of whoever waits on it, and the flusher's waker, whose drop is
+  /// another party's code.
   fn drop(&mut self) {
     for Place { item, filed } in self.places.drain(..).flatten() {
       discard(item);
@@ -1270,6 +1271,10 @@ impl<I, G: Claim, D, O> Drop for Hands<I, G, D, O> {
       dispose(payload);
     }
     discard(mem::replace(&mut self.shares.suspects, Box::new(Nowhere)));
+    discard(mem::replace(
+      &mut self.shares.flusher,
+      Waker::noop().clone(),
+    ));
     for caught in self.caught.drain(..) {
       dispose(caught.payload);
     }
