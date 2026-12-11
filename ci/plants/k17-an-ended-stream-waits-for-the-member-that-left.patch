@@ -1,11 +1,11 @@
 diff --git a/src/streams.rs b/src/streams.rs
-index e5a111c..2e3e84e 100644
+index 92012b5..3777ae8 100644
 --- a/src/streams.rs
 +++ b/src/streams.rs
-@@ -1260,7 +1260,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+@@ -1507,7 +1507,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
        || (queue.is_drained(LOCKED) && !queue.has_started(LOCKED))
        || turn == Turn::NeverOpen
-       || !is_first(&self.lines, record.hash, id)
+       || record.prev.is_some()
 -      || holder_left
      {
        Dropper::Nobody

@@ -1,11 +1,11 @@
 diff --git a/src/streams.rs b/src/streams.rs
-index a199559..07d9630 100644
+index 92012b5..dbaca51 100644
 --- a/src/streams.rs
 +++ b/src/streams.rs
-@@ -1659,8 +1659,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+@@ -1718,8 +1718,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
        deferred.actions.push(Action::Promote(queue.clone()));
      }
-     if line.order.is_empty() && line.seen.is_empty() {
+     if line.first.is_none() && line.seen.is_empty() {
 -      let (line, _) = found.remove();
 -      deferred.removed.line(line);
 +      drop(found.remove());
