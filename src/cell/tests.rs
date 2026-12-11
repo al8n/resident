@@ -561,6 +561,42 @@ fn a_parked_wait_that_is_let_go_lets_its_receiver_go_outside_any_unwind() {
 }
 
 #[test]
+fn a_wait_parked_with_one_of_the_last_numbers_is_asked_to_end_when_let_go() {
+  // The number below the last a cell can give, and the last.
+  for number in [u64::MAX - 1, u64::MAX] {
+    for how in [LetGo::Close, LetGo::PassOn, LetGo::Drop] {
+      let (tx, rx) = channel(4);
+      let cell = filled(rx.clone());
+      // The cell's next wait is parked with `number`.
+      cell.asks.next.store(number, Ordering::SeqCst);
+      let mut batch = Vec::new();
+      let mut caught = Vec::new();
+      assert_eq!(
+        poll(&cell, Waker::noop(), &mut batch, &mut caught),
+        Poll::Pending,
+        "{number} {how:?}"
+      );
+      // An item comes while the wait is parked.
+      assert!(tx.try_send(Priority::Batch, 1).is_ok());
+      match how {
+        LetGo::Close => cell.close(&mut caught),
+        LetGo::PassOn => assert!(cell.pass_on(rx.clone(), &mut caught), "{number} {how:?}"),
+        LetGo::Drop => drop(cell),
+      }
+      // Asked to end, the wait polled its receive no more: the item is still queued, for the
+      // receive that comes next, and nothing was caught.
+      assert_eq!(
+        rx.try_recv_many(&mut batch, &Quota::up_to(4)).ok(),
+        Some(1),
+        "{number} {how:?}"
+      );
+      assert_eq!(items(&batch), [1], "{number} {how:?}");
+      assert!(caught.is_empty(), "{number} {how:?}");
+    }
+  }
+}
+
+#[test]
 fn a_take_that_finds_work_never_parks() {
   let (tx, rx) = channel(4);
   assert!(tx.try_send(Priority::Batch, 1).is_ok());
