@@ -382,9 +382,9 @@ struct Cut {
   hash: u64,
 }
 
-/// How much of a buffer that a line keeps may stand empty once what it holds has shrunk: a line's
-/// `seen` and its `order` are each compacted where they hold at most one part in this many of
-/// their capacity.
+/// How much of a buffer that the table keeps may stand empty once what it holds has shrunk: a
+/// line's `seen` and its `order`, and the table of lines, are each compacted where they hold at
+/// most one part in this many of their capacity.
 const SLACK: usize = 4;
 
 /// One key's line: its entries, first to newest, and the scopes it has seen. Its first entry is
@@ -839,7 +839,8 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// The entries that leave a line from behind its first entry leave the line's order together, in
   /// one pass at the walk's end, as `cuts` says. The scopes leave a line in place, and a line that
   /// forgot none keeps its buffer and allocates nothing. A line that forgot scopes, and keeps the
-  /// rest, gives back its buffer where it is now mostly empty, as `Line::compact_seen` says.
+  /// rest, gives back its buffer where it is now mostly empty, as `Line::compact_seen` says. Where
+  /// lines leave, the table of lines does so too, as `compact_lines` says.
   pub(crate) fn release(&mut self, covered: &Covered<C>) -> (usize, Deferred<K, C, E>) {
     let mut deferred = Deferred::default();
     if self.swept.is_some() {
@@ -879,6 +880,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       }
     }
     self.cut_lines();
+    let tracked = self.lines.len();
     for line in self.lines.iter_mut() {
       let held = line.seen.len();
       deferred
@@ -897,6 +899,9 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       .extract_if(|line| line.order.is_empty() && line.seen.is_empty())
     {
       deferred.removed.line(line);
+    }
+    if self.lines.len() < tracked {
+      self.compact_lines();
     }
     (ended, deferred)
   }
@@ -1117,8 +1122,9 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// In the order of the ids: each stream's cells are closed, and its queue is collected with
   /// `outcome`; a state that rests is taken out, and dropped with what the sweep lets go. Each entry
   /// that waits for its state's drop is collected so too, with the handle it kept. Nothing is
-  /// promoted. Every entry and every line leaves the table, and is handed back. From then on a
-  /// lookup is refused with `outcome`, and no door changes anything.
+  /// promoted. Every entry and every line leaves the table, and is handed back, and the table of
+  /// lines gives back its buffer. From then on a lookup is refused with `outcome`, and no door
+  /// changes anything.
   pub(crate) fn swept(&mut self, outcome: Unanswered<Infallible>) -> Deferred<K, C, E> {
     let mut deferred = Deferred::default();
     if self.swept.is_some() {
@@ -1149,6 +1155,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     for line in self.lines.drain() {
       deferred.removed.line(line);
     }
+    self.compact_lines();
     self.swept = Some(outcome);
     deferred
   }
@@ -1654,6 +1661,17 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     if line.order.is_empty() && line.seen.is_empty() {
       let (line, _) = found.remove();
       deferred.removed.line(line);
+      self.compact_lines();
+    }
+  }
+
+  /// Gives back the buffer of the table of lines where it holds at most one part in `SLACK` of its
+  /// capacity, so that a burst of keys does not leave its buffer behind once their lines have left.
+  /// It is called only where a line left, and a table that is fuller is left as it is. Each line
+  /// moves under the hash it is stored with: no key is hashed.
+  fn compact_lines(&mut self) {
+    if self.lines.len() <= self.lines.capacity() / SLACK {
+      self.lines.shrink_to_fit(|line| line.hash);
     }
   }
 
