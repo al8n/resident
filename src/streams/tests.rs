@@ -1890,6 +1890,102 @@ fn p23_a_release_forgets_the_scopes_it_covers_and_no_others() {
   assert_eq!(table.streams.tracked_keys(), 0);
 }
 
+#[test]
+fn a_release_leaves_many_ended_entries_pending_and_forgets_their_scope() {
+  const KEYS: u64 = 8;
+  let mut table = Table::new();
+  for key in 0..KEYS {
+    let id = StreamId(key);
+    assert_eq!(table.look(key, Some(B1), false), opened(id));
+    table.commit(id);
+    assert!(table.assign(id, M0));
+    table.settle(id);
+    let (found, step) = table.end(key, Some(B1));
+    assert!(found);
+    assert_eq!(step.actions, [close(id, Ended, Anyone)]);
+  }
+  let (ended, step) = table.release(&[B1]);
+  assert_eq!(ended, 0);
+  quiet(step);
+  // Each ended entry stays, and waits for its dropper.
+  assert_eq!(table.streams.entries.len(), KEYS as usize);
+  assert_eq!(table.streams.tracked_keys(), KEYS as usize);
+  // Each line has forgotten the scope.
+  assert!(table.streams.scopes().0.is_empty());
+  for key in 0..KEYS {
+    let step = table.ended(StreamId(key), M1);
+    quiet(step);
+  }
+  assert_eq!(table.streams.entries.len(), 0);
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn a_release_in_one_pass_hands_back_what_left_and_marks_what_stays() {
+  let mut table = Table::new();
+  // K's line has seen B1 alone, and holds no entry: it leaves.
+  assert_eq!(table.look(K, Some(B1), true), opened(S0));
+  assert_eq!(
+    table.settled(S0, true, None).actions,
+    [close(S0, Ended, Nobody)]
+  );
+  // Q's line has seen B1 and B2, its latest is B2: it forgets B1, and stays.
+  assert_eq!(table.look(Q, Some(B1), true), opened(S1));
+  assert_eq!(
+    table.settled(S1, true, None).actions,
+    [close(S1, Ended, Nobody)]
+  );
+  assert_eq!(table.look(Q, Some(B2), true), opened(S2));
+  assert_eq!(
+    table.settled(S2, true, None).actions,
+    [close(S2, Ended, Nobody)]
+  );
+  // R's line has seen B2 and B3, its latest is B3: it forgets B3, and is released.
+  assert_eq!(table.look(R, Some(B2), true), opened(S3));
+  assert_eq!(
+    table.settled(S3, true, None).actions,
+    [close(S3, Ended, Nobody)]
+  );
+  assert_eq!(table.look(R, Some(B3), true), opened(S4));
+  assert_eq!(
+    table.settled(S4, true, None).actions,
+    [close(S4, Ended, Nobody)]
+  );
+  assert_eq!(table.streams.tracked_keys(), 3);
+
+  let (ended, step) = table.release(&[B1, B3]);
+  assert_eq!(ended, 0);
+  assert!(step.actions.is_empty());
+  // The one line that left hands back its key; the scopes it forgot, and the others forgot, come
+  // first, and its latest scope comes after them.
+  assert_eq!(step.removed.keys, [K]);
+  assert_eq!(step.removed.scopes.len(), 4);
+  let (forgotten, latest) = step.removed.scopes.split_at(3);
+  let mut forgotten = forgotten.to_vec();
+  forgotten.sort_unstable();
+  assert_eq!(forgotten, [B1, B1, B3]);
+  assert_eq!(latest, [B1]);
+  drop(step);
+
+  assert_eq!(table.streams.tracked_keys(), 2);
+  let lines: BTreeMap<u64, (BTreeSet<u64>, bool)> = table
+    .streams
+    .lines
+    .iter()
+    .map(|line| (line.key, (line.seen.clone(), line.released)))
+    .collect();
+  assert_eq!(
+    lines,
+    BTreeMap::from([
+      (Q, (BTreeSet::from([B2]), false)),
+      (R, (BTreeSet::from([B2]), true)),
+    ])
+  );
+  assert_eq!(table.look(R, Some(B3), false), refused(Released));
+  assert_eq!(table.look(Q, Some(B1), false), refused(Superseded));
+  assert_eq!(table.look(Q, Some(B2), false), opened(StreamId(5)));
+}
+
 /// The ids of `key`'s line, first to newest, as the walk from its first by each record's next
 /// meets them; none where the key has no line. The walk fails once it has taken more steps than
 /// the table has entries, as the audit's does.
