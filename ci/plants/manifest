@@ -180,6 +180,12 @@ k16-a-release-reads-first-in-line-live.patch streams::tests::k16_a_release_judge
 k17-a-departure-reads-first-in-line-live.patch streams::tests::k17_a_departure_judges_a_waiting_stream_as_it_stood_at_the_door
 k17-a-departure-lets-a-state-at-rest-go.patch streams::tests::k17_a_departure_leaves_a_state_at_rest_for_anyone_to_drop
 k17-a-state-left-for-anyone-is-not-listed.patch streams::tests::k17_a_departure_that_leaves_an_ended_state_for_anyone_lists_it_once
+a-removal-from-the-middle-leaves-its-neighbours-unlinked.patch streams::tests::cancelling_the_middle_of_a_long_line_keeps_both_ends_in_order
+a-removal-from-the-middle-leaves-its-neighbours-unlinked.patch streams::tests::a_promoted_stream_is_its_lines_first
+a-removal-leaves-its-predecessor-linked.patch streams::tests::an_entry_leaves_a_long_line_from_where_it_stands
+a-removal-of-the-last-keeps-it-as-the-newest.patch streams::tests::an_entry_leaves_a_long_line_from_where_it_stands
+a-front-removal-promotes-nothing.patch streams::tests::a_promoted_stream_is_its_lines_first
+a-scope-seen-again-is-inserted-anew.patch streams::tests::a_scope_seen_again_is_neither_cloned_nor_dropped_in_its_door
 a-missing-width-reads-as-one-member.patch options::serde_impls::tests::a_missing_width_is_refused_by_name
 a-missing-stall-timeout-reads-unlimited.patch options::serde_impls::tests::a_missing_timeout_is_refused_by_name
 a-missing-lanes-table-reads-one-item-each.patch options::serde_impls::tests::a_missing_capacity_or_depth_is_refused_by_name

@@ -1,0 +1,21 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 92012b5..ec3adee 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -1707,16 +1707,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+     if record.next.is_none() {
+       line.last = record.prev;
+     }
+-    // It was first: the entry behind it is first now, and runs where it is a stream.
+-    if record.prev.is_none()
+-      && let Some(after) = record.next
+-      && let Some(Record {
+-        kind: Kind::Stream { queue, .. },
+-        ..
+-      }) = self.entries.get(&after)
+-    {
+-      deferred.actions.push(Action::Promote(queue.clone()));
+-    }
+     if line.first.is_none() && line.seen.is_empty() {
+       let (line, _) = found.remove();
+       deferred.removed.line(line);

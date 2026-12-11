@@ -1,0 +1,15 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 92012b5..248a805 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -572,9 +572,7 @@ impl<K, C: Ord + Clone> Line<K, C> {
+   /// inserted again: an insert of a scope that is there would drop the clone, and no door drops a
+   /// scope. O(log s).
+   fn see(&mut self, scope: Option<&C>) {
+-    if let Some(scope) = scope
+-      && !self.seen.contains(scope)
+-    {
++    if let Some(scope) = scope {
+       self.seen.insert(scope.clone());
+     }
+   }
