@@ -382,10 +382,12 @@ struct Cut {
   hash: u64,
 }
 
-/// How much of a buffer that the table keeps may stand empty once what it holds has shrunk: a
-/// line's `seen` and its `order`, and the table of lines, are each compacted where their capacity
-/// is above their floor and they hold at most one part in this many of it. A buffer then shrinks
-/// to the larger of what it holds and its floor, never below.
+/// How much of a buffer that the table keeps may stand empty once what it holds has shrunk. A
+/// line's `seen` and its `order` are each compacted where their capacity is above their floor and
+/// they hold at most one part in this many of it: a buffer then shrinks to the larger of what it
+/// holds and its floor, never below. The table of lines is compacted by its buckets: wherever
+/// lines leave, it shrinks to the size class that holds the larger of its floor and this many
+/// times its lines, and it does so only where it has more buckets than that class.
 const SLACK: usize = 4;
 
 /// The ids that a line's `order` keeps room for however empty it stands. A line that empties and
@@ -397,9 +399,12 @@ const ORDER_FLOOR: usize = 8;
 /// so that a line which forgets its scopes and sees one again allocates no buffer to do so.
 const SEEN_FLOOR: usize = 4;
 
-/// The lines that the table of lines keeps room for however empty it stands. A lone key whose line
-/// comes and goes then allocates no table at its edge; and the room is a constant for the table.
-const LINES_FLOOR: usize = 16;
+/// The lines that the table of lines keeps room for however empty it stands: the room of the
+/// 16-bucket size class, which holds 14 lines. The table rounds what it is asked for up to a size
+/// class, so a floor that is not a class's own room would keep the room of the class above it. A
+/// lone key whose line comes and goes then allocates no table at its edge; and the room is a
+/// constant for the table.
+const LINES_FLOOR: usize = 14;
 
 /// One key's line: its entries, first to newest, and the scopes it has seen. Its first entry is
 /// the one that may run: a stream that is first is open, and every stream behind it waits.
@@ -1143,8 +1148,8 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// `outcome`; a state that rests is taken out, and dropped with what the sweep lets go. Each entry
   /// that waits for its state's drop is collected so too, with the handle it kept. Nothing is
   /// promoted. Every entry and every line leaves the table, and is handed back, and the table of
-  /// lines gives back its buffer. From then on a lookup is refused with `outcome`, and no door
-  /// changes anything.
+  /// lines gives its allocation back: a swept table holds nothing, and not the room of its floor.
+  /// From then on a lookup is refused with `outcome`, and no door changes anything.
   pub(crate) fn swept(&mut self, outcome: Unanswered<Infallible>) -> Deferred<K, C, E> {
     let mut deferred = Deferred::default();
     if self.swept.is_some() {
@@ -1175,7 +1180,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     for line in self.lines.drain() {
       deferred.removed.line(line);
     }
-    self.compact_lines();
+    self.lines.shrink_to(0, |line| line.hash);
     self.swept = Some(outcome);
     deferred
   }
@@ -1685,19 +1690,20 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     }
   }
 
-  /// Gives back the buffer of the table of lines where its capacity is above `LINES_FLOOR` and it
-  /// holds at most one part in `SLACK` of that capacity: it shrinks to the larger of what it holds
-  /// and `LINES_FLOOR`. So a burst of keys does not leave its buffer behind once their lines have
-  /// left, and a lone key whose line comes and goes allocates no table at its edge. It is called
-  /// only where a line left, and a table that is fuller is left as it is. Each line moves under the
-  /// hash it is stored with: no key is hashed.
+  /// Compacts the table of lines by its buckets: it shrinks to the size class that holds the larger
+  /// of `LINES_FLOOR` and `SLACK` times the lines it holds, and keeps its buckets where it has no
+  /// more than that class has. It is called wherever lines left, with no condition of its own: the
+  /// table's own comparison of bucket counts decides, and it costs nothing where nothing is
+  /// resized. The count of buckets is not the capacity the table reports, which is its lines plus
+  /// the growth it has left, and an erase that leaves a tombstone lowers that growth without
+  /// freeing a bucket; so the table is never judged by its capacity. Once its lines have fallen to
+  /// about a quarter of what its buckets hold, the table shrinks, and it grows again only when it
+  /// is full, so it does not shrink and grow in turn. Each line moves under the hash it is stored
+  /// with: no key is hashed.
   fn compact_lines(&mut self) {
-    let capacity = self.lines.capacity();
-    if capacity > LINES_FLOOR && self.lines.len() <= capacity / SLACK {
-      self
-        .lines
-        .shrink_to(self.lines.len().max(LINES_FLOOR), |line| line.hash);
-    }
+    self
+      .lines
+      .shrink_to(LINES_FLOOR.max(SLACK * self.lines.len()), |line| line.hash);
   }
 
   /// Ends a walk: each line that the walk took entries out of, from behind its first entry, loses
@@ -1807,9 +1813,20 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// - a line's ids stand in the order they were counted, and its order keeps room for at most
   ///   the larger of `ORDER_FLOOR` and `SLACK` times the ids it holds, and its `seen` for at most
   ///   the larger of `SEEN_FLOOR` and `SLACK` times the scopes it holds;
+  /// - the table of lines allocates at most what a table sized for the larger of `LINES_FLOOR` and
+  ///   `SLACK` times its lines does: lines leave only where `compact_lines` follows, and the table
+  ///   grows past what it holds only to the size class above the one it has, which is below what
+  ///   `SLACK` times its lines asks for;
   /// - no walk's cuts are left for a later door.
   fn audit(&self) {
     assert!(self.cuts.is_none(), "a walk left its cuts for a later door");
+    assert!(
+      self.lines_allocation() <= self.lines_allowance(),
+      "a table of {} lines allocates {} bytes, and its bound is {}",
+      self.lines.len(),
+      self.lines_allocation(),
+      self.lines_allowance()
+    );
     let mut held = BTreeMap::<StreamId, usize>::new();
     for line in &self.lines {
       assert_eq!(
@@ -1904,6 +1921,18 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         );
       }
     }
+  }
+
+  /// What the table of lines allocates, in bytes: what hashbrown reports of its buckets.
+  fn lines_allocation(&self) -> usize {
+    self.lines.allocation_size()
+  }
+
+  /// What a table of lines may allocate, in bytes: what hashbrown allocates for a table sized for
+  /// the larger of `LINES_FLOOR` and `SLACK` times the lines held.
+  fn lines_allowance(&self) -> usize {
+    HashTable::<Line<K, C>>::with_capacity(LINES_FLOOR.max(SLACK * self.lines.len()))
+      .allocation_size()
   }
 
   /// The id of each line's first entry, where that is a stream, in order.
