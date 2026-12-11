@@ -1,11 +1,11 @@
 diff --git a/src/streams.rs b/src/streams.rs
-index 92012b5..0dca6b3 100644
+index 834d333..bce2d79 100644
 --- a/src/streams.rs
 +++ b/src/streams.rs
-@@ -1734,11 +1734,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
-   /// about a quarter of what its buckets hold, the table shrinks, and it grows again only when it
-   /// is full, so it does not shrink and grow in turn. Each line moves under the hash it is stored
-   /// with: no key is hashed.
+@@ -1751,11 +1751,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+   /// otherwise. So a small table, whose capacity is below the target, is left as it is. The
+   /// table's laws exercise exactly that case at every door that takes a line out, so a `hashbrown`
+   /// that panicked there would turn them red.
 -  fn compact_lines(&mut self) {
 -    self
 -      .lines
