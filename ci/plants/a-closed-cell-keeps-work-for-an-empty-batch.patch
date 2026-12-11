@@ -1,0 +1,13 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 30e2cbb..e21347b 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -513,7 +513,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
+     };
+     self.let_go_of(resting, caught);
+     match answer {
+-      Poll::Ready(Took::Work) if !batch.is_empty() => Poll::Ready(Took::Work),
++      Poll::Ready(Took::Work) => Poll::Ready(Took::Work),
+       Poll::Ready(Took::Work | Took::Ended | Took::Closed | Took::Unfilled | Took::Defect)
+       | Poll::Pending => Poll::Ready(Took::Closed),
+     }

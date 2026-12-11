@@ -238,6 +238,7 @@ scopes-lets-its-scopes-go-whole.patch streams::tests::scopes_lets_each_scope_go_
 covered-lets-its-scopes-go-whole.patch streams::tests::covered_lets_each_scope_go_under_a_catch_of_its_own
 removed-lets-its-keys-and-scopes-go-whole.patch streams::tests::removed_lets_each_key_and_scope_go_under_a_catch_of_its_own
 a-table-lets-its-keys-and-scopes-go-whole.patch streams::tests::a_table_lets_each_key_and_scope_go_under_a_catch_of_its_own
+a-closed-cell-keeps-work-for-an-empty-batch.patch cell::tests::a_cell_closed_inside_a_take_that_brought_nothing_answers_closed
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom
