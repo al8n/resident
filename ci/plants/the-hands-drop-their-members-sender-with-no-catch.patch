@@ -1,13 +1,13 @@
 diff --git a/src/member.rs b/src/member.rs
-index 70c9e3a..ca001c7 100644
+index a571d40..1d500b8 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1205,7 +1205,7 @@ impl<I, G: Claim, D, O> Drop for Hands<I, G, D, O> {
+@@ -1270,7 +1270,7 @@ impl<I, G: Claim, D, O> Drop for Hands<I, G, D, O> {
      if let Some(payload) = self.panic.take() {
        dispose(payload);
      }
 -    discard(mem::replace(&mut self.shares.suspects, Box::new(Nowhere)));
 +    drop(mem::replace(&mut self.shares.suspects, Box::new(Nowhere)));
-     for caught in self.caught.drain(..) {
-       dispose(caught.payload);
-     }
+     discard(mem::replace(
+       &mut self.shares.flusher,
+       Waker::noop().clone(),

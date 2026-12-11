@@ -240,10 +240,12 @@ struct Shakes {
   settled: AtomicUsize,
   claims_dropped: AtomicUsize,
   origins_dropped: AtomicUsize,
+  /// The drops, of the claim or of its origin, that ran while the thread was unwinding.
+  dropped_unwinding: AtomicUsize,
 }
 
-/// An origin whose clone panics where its claim's test says so, and whose drop panics, but never
-/// in a drop that an unwind runs.
+/// An origin whose clone panics where its claim's test says so, and whose drop panics; a drop that
+/// an unwind runs never panics, and is counted.
 struct Shard(Arc<Shakes>);
 
 impl Clone for Shard {
@@ -258,14 +260,16 @@ impl Clone for Shard {
 impl Drop for Shard {
   fn drop(&mut self) {
     self.0.origins_dropped.fetch_add(1, Ordering::SeqCst);
-    if !thread::panicking() {
+    if thread::panicking() {
+      self.0.dropped_unwinding.fetch_add(1, Ordering::SeqCst);
+    } else {
       panic!("an origin whose drop panics");
     }
   }
 }
 
-/// A claim whose `origin` panics where its test says so, and whose drop panics, but never in a drop
-/// that an unwind runs.
+/// A claim whose `origin` panics where its test says so, and whose drop panics; a drop that an
+/// unwind runs never panics, and is counted.
 struct Shaken(Arc<Shakes>);
 
 impl Claim for Shaken {
@@ -288,7 +292,9 @@ impl Claim for Shaken {
 impl Drop for Shaken {
   fn drop(&mut self) {
     self.0.claims_dropped.fetch_add(1, Ordering::SeqCst);
-    if !thread::panicking() {
+    if thread::panicking() {
+      self.0.dropped_unwinding.fetch_add(1, Ordering::SeqCst);
+    } else {
       panic!("a claim whose drop panics");
     }
   }
@@ -322,6 +328,8 @@ fn an_origin_that_panics_goes_on_once_its_claim_is_let_go_unsettled() {
     assert_eq!(shakes.claims_dropped.load(Ordering::SeqCst), 1);
     assert_eq!(shakes.settled.load(Ordering::SeqCst), 0);
     assert_eq!(shakes.origins_dropped.load(Ordering::SeqCst), 0);
+    // The claim was let go before the panic went on: the unwind dropped nothing.
+    assert_eq!(shakes.dropped_unwinding.load(Ordering::SeqCst), 0);
   }
 }
 
@@ -337,6 +345,8 @@ fn an_origin_clone_that_panics_goes_on_once_the_origin_and_the_claim_are_let_go(
   assert_eq!(shakes.origins_dropped.load(Ordering::SeqCst), 1);
   assert_eq!(shakes.claims_dropped.load(Ordering::SeqCst), 1);
   assert_eq!(shakes.settled.load(Ordering::SeqCst), 0);
+  // Both were let go before the panic went on: the unwind dropped nothing.
+  assert_eq!(shakes.dropped_unwinding.load(Ordering::SeqCst), 0);
 }
 
 /// A payload whose drop panics with the next link, down to the last, whose drop does not. It never

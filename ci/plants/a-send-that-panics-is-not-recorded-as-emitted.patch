@@ -1,0 +1,12 @@
+diff --git a/src/member.rs b/src/member.rs
+index a571d40..60e2393 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -307,7 +307,6 @@ fn unwound_send<D>(
+   out: Out<'_, D>,
+   caught: &mut Vec<Caught>,
+ ) -> ! {
+-  emitted(ledger, at);
+   out.put(true, caught);
+   resume_unwind(panic)
+ }

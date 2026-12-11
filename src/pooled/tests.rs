@@ -174,21 +174,26 @@ struct LetGo {
   items: AtomicUsize,
   claims: AtomicUsize,
   settled: AtomicUsize,
+  /// The drops, of the item or of the claim, that ran while the thread was unwinding.
+  dropped_unwinding: AtomicUsize,
 }
 
-/// An item whose drop panics, but never in a drop that an unwind runs.
+/// An item whose drop panics; a drop that an unwind runs never panics, and is counted.
 struct Heavy(std::sync::Arc<LetGo>);
 
 impl Drop for Heavy {
   fn drop(&mut self) {
     self.0.items.fetch_add(1, Ordering::SeqCst);
-    if !std::thread::panicking() {
+    if std::thread::panicking() {
+      self.0.dropped_unwinding.fetch_add(1, Ordering::SeqCst);
+    } else {
       panic!("an item whose drop panics");
     }
   }
 }
 
-/// A claim whose `origin` panics, and whose drop panics, but never in a drop that an unwind runs.
+/// A claim whose `origin` panics, and whose drop panics; a drop that an unwind runs never panics,
+/// and is counted.
 struct Unfiled(std::sync::Arc<LetGo>);
 
 impl Claim for Unfiled {
@@ -208,7 +213,9 @@ impl Claim for Unfiled {
 impl Drop for Unfiled {
   fn drop(&mut self) {
     self.0.claims.fetch_add(1, Ordering::SeqCst);
-    if !std::thread::panicking() {
+    if std::thread::panicking() {
+      self.0.dropped_unwinding.fetch_add(1, Ordering::SeqCst);
+    } else {
       panic!("a claim whose drop panics");
     }
   }
@@ -228,6 +235,8 @@ fn an_envelope_whose_origin_panics_goes_on_once_its_item_is_let_go() {
   assert_eq!(counts.items.load(Ordering::SeqCst), 1);
   assert_eq!(counts.claims.load(Ordering::SeqCst), 1);
   assert_eq!(counts.settled.load(Ordering::SeqCst), 0);
+  // Both were let go before the panic went on: the unwind dropped nothing.
+  assert_eq!(counts.dropped_unwinding.load(Ordering::SeqCst), 0);
 }
 
 /// Compiles where `C` can be shared between threads, and `E` sent to one.
@@ -410,4 +419,69 @@ fn a_resend_says_whether_its_lane_was_full() {
   let closed = resend(&tx, suspect(3)).expect_err("the channel is closed");
   assert!(!closed.full);
   drop(rx);
+}
+
+/// A waker that panics where it is woken.
+struct WakePanics;
+
+impl std::task::Wake for WakePanics {
+  fn wake(self: std::sync::Arc<Self>) {
+    panic!("a waker that panics");
+  }
+}
+
+/// A permit of the suspects band, which `send`, or `send_owned`, refuses.
+enum Stray<'a> {
+  Borrowed(Permit<'a, Message, Bands, fairlane::DefaultPolicy<Bands>>),
+  Owned(OwnedPermit<Message, Bands, fairlane::DefaultPolicy<Bands>>),
+}
+
+#[test]
+fn a_permit_of_another_band_hands_its_envelope_back_whole() {
+  for owning in [false, true] {
+    // The suspects band holds four: a permit that no item is sent through holds one, and three
+    // more hold the rest.
+    let resolved = resolved(1, 4);
+    let (tx, _rx) = channel(&resolved);
+    let log = Log::default();
+    let claim = Counted {
+      log: Log::clone(&log),
+      panics: false,
+    };
+    let envelope = Envelope::new(1, claim);
+    let stray = if owning {
+      Stray::Owned(owned(&tx, Band::Suspect))
+    } else {
+      Stray::Borrowed(tx.try_reserve(Band::Suspect).expect("the band has room"))
+    };
+    let full: Vec<_> = (0..3)
+      .map(|_| tx.try_reserve(Band::Suspect).expect("the band has room"))
+      .collect();
+    // A reserve waits in the band's line with a waker that panics: the room that the stray
+    // permit's drop gives back is granted to it, and its waker is woken.
+    let mut waiting = tx.reserve(Band::Suspect);
+    let panics = core::task::Waker::from(std::sync::Arc::new(WakePanics));
+    let polled =
+      core::pin::Pin::new(&mut waiting).poll(&mut core::task::Context::from_waker(&panics));
+    assert!(polled.is_pending());
+
+    let sent = catch_unwind(AssertUnwindSafe(move || match stray {
+      Stray::Borrowed(permit) => send(permit, envelope),
+      Stray::Owned(permit) => send_owned(permit, envelope),
+    }));
+    // Nothing unwound, and the envelope came back whole, its claim unsettled.
+    let Ok(Err(envelope)) = sent else {
+      panic!("a permit of another band hands its envelope back, and does not unwind");
+    };
+    let (item, guard, ()) = envelope.open();
+    assert_eq!(item, 1);
+    let _ = guard.into_claim(&mut Vec::new());
+    assert!(names(&log).is_empty());
+    // The room went to the reserve in line.
+    let polled = core::pin::Pin::new(&mut waiting).poll(&mut core::task::Context::from_waker(
+      core::task::Waker::noop(),
+    ));
+    assert!(polled.is_ready());
+    drop(full);
+  }
 }

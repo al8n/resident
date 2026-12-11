@@ -1,0 +1,13 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 1e8cab4..46ddc66 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -584,8 +584,6 @@ pub(crate) fn send_owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
+   envelope: Envelope<I, G>,
+ ) -> Result<(), Envelope<I, G>> {
+   let Band::Work(lane) = permit.lane() else {
+-    // As in `send`: the permit is let go first, under a catch.
+-    discard(permit);
+     return Err(envelope);
+   };
+   permit

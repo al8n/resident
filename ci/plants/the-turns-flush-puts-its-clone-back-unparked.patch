@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index a571d40..b04b65d 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -959,7 +959,7 @@ where
+     match Out::of(&self.shares.downstream) {
+       Some(out) => {
+         let parked = out.parked;
+-        flush::<G::Origin, O, D>(out, cx, parked, &mut self.caught)
++        flush::<G::Origin, O, D>(out, cx, false, &mut self.caught)
+       }
+       None => Poll::Ready(()),
+     }

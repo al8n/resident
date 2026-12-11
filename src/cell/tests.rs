@@ -341,6 +341,10 @@ fn a_waker_that_panics_inside_a_take_leaves_the_batch_whole() {
 /// panics, but never in a drop that an unwind runs.
 struct Commits(std::sync::Mutex<Option<Sender<u32, Priority>>>);
 
+#[allow(
+  clippy::manual_noop_waker,
+  reason = "the waker is made for its drop, and is never woken"
+)]
 impl Wake for Commits {
   fn wake(self: Arc<Self>) {}
 }
@@ -414,6 +418,146 @@ fn a_parked_receive_whose_drop_panics_gives_its_receiver_back() {
   );
   assert_eq!(items(&batch), [1]);
   assert!(caught.is_empty());
+}
+
+/// What the law below counts of its `Tally` items: their drops, and those that ran while the
+/// thread was unwinding.
+#[derive(Default)]
+struct Tallies {
+  dropped: AtomicUsize,
+  dropped_unwinding: AtomicUsize,
+}
+
+/// An item that counts its drops.
+struct Tally(Arc<Tallies>);
+
+impl Drop for Tally {
+  fn drop(&mut self) {
+    self.0.dropped.fetch_add(1, Ordering::SeqCst);
+    if std::thread::panicking() {
+      self.0.dropped_unwinding.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+}
+
+/// A waker whose last clone, where it is dropped, sends the item it holds with the sender it holds,
+/// and then panics, but never in a drop that an unwind runs.
+struct Queues(std::sync::Mutex<Option<Queued>>);
+
+/// What a `Queues` waker sends where it is dropped: the item, and the sender it is sent with.
+type Queued = (Sender<Tally, Priority>, Tally);
+
+#[allow(
+  clippy::manual_noop_waker,
+  reason = "the waker is made for its drop, and is never woken"
+)]
+impl Wake for Queues {
+  fn wake(self: Arc<Self>) {}
+}
+
+impl Drop for Queues {
+  fn drop(&mut self) {
+    let held = self
+      .0
+      .get_mut()
+      .unwrap_or_else(PoisonError::into_inner)
+      .take();
+    if let Some((sender, item)) = held {
+      let _ = sender.try_send(Priority::Batch, item);
+    }
+    if !std::thread::panicking() {
+      panic!("a waker whose drop panics");
+    }
+  }
+}
+
+/// A channel of `Tally` items, of the crate's two lanes, each of which holds four.
+fn tallied() -> (Sender<Tally, Priority>, fairlane::Receiver<Tally, Priority>) {
+  let four = NonZeroUsize::new(4).expect("four is not zero");
+  fairlane::channel(fairlane::Options::from_fn(|_| LaneOptions::new(four)))
+    .expect("a channel of two lanes is made")
+}
+
+/// How a law lets a parked wait go before it completes.
+#[derive(Debug, Clone, Copy)]
+enum LetGo {
+  Close,
+  PassOn,
+  Drop,
+}
+
+#[test]
+fn a_parked_wait_that_is_let_go_lets_its_receiver_go_outside_any_unwind() {
+  for how in [LetGo::Close, LetGo::PassOn, LetGo::Drop] {
+    let tallies = Arc::new(Tallies::default());
+    let (tx, rx) = tallied();
+    // The cell holds the channel's one receiver, whose drop drops what is queued.
+    let cell = ReceiverCell::<Tally, Priority, DefaultPolicy<Priority>>::new();
+    assert!(cell.fill(rx).is_ok());
+    let mut batch = Vec::new();
+    let mut caught = Vec::new();
+
+    // The wait parks with a waker whose last clone, where it is dropped, queues an item and then
+    // panics: so the receive's drop, which lets that clone go, panics.
+    let queues = Queues(std::sync::Mutex::new(Some((
+      tx.clone(),
+      Tally(Arc::clone(&tallies)),
+    ))));
+    let queues = Waker::from(Arc::new(queues));
+    let polled = cell.poll_take(
+      &mut Context::from_waker(&queues),
+      &mut batch,
+      &Quota::up_to(4),
+      &mut caught,
+    );
+    assert_eq!(polled, Poll::Pending, "{how:?}");
+    drop(queues);
+    assert!(cell.is_parked(), "{how:?}");
+
+    // A receiver of another channel: the one that the wait owns is its own channel's last.
+    let (_other_tx, other_rx) = tallied();
+    let mut cell = Some(cell);
+    let let_go = catch_unwind(AssertUnwindSafe(|| match how {
+      LetGo::Close => {
+        if let Some(cell) = &cell {
+          cell.close(&mut caught);
+        }
+      }
+      LetGo::PassOn => {
+        if let Some(cell) = &cell {
+          assert!(cell.pass_on(other_rx, &mut caught));
+        }
+      }
+      LetGo::Drop => drop(cell.take()),
+    }));
+    assert!(let_go.is_ok(), "{how:?}");
+
+    // The receiver was let go, and with it the item queued by the receive's drop, outside any
+    // unwind; what that drop panicked with reached the caller as a `Waker`, where there is one.
+    assert_eq!(tallies.dropped.load(Ordering::SeqCst), 1, "{how:?}");
+    assert_eq!(
+      tallies.dropped_unwinding.load(Ordering::SeqCst),
+      0,
+      "{how:?}"
+    );
+    assert!(tx.is_closed(), "{how:?}");
+    match how {
+      LetGo::Close | LetGo::PassOn => {
+        assert_eq!(caught.len(), 1, "{how:?}");
+        assert_eq!(caught[0].call, CallbackKind::Waker, "{how:?}");
+        assert_eq!(
+          message(&*caught[0].payload).as_str(),
+          "a waker whose drop panics",
+          "{how:?}"
+        );
+      }
+      LetGo::Drop => assert!(caught.is_empty(), "{how:?}"),
+    }
+    assert!(
+      cell.as_ref().is_none_or(|cell| !cell.is_parked()),
+      "{how:?}"
+    );
+  }
 }
 
 #[test]
