@@ -362,11 +362,49 @@ pub(crate) struct Streams<K, C, E> {
   roster: BTreeMap<MemberIndex, Enlistment>,
   /// The sweep's outcome, once the table is swept: from then on no door changes anything.
   swept: Option<Unanswered<Infallible>>,
+  /// While a walk over the entries is under way, each entry that it took out from behind the first
+  /// entry of its line: the walk takes them out of their lines' orders together, at its end, so
+  /// that no line's order is moved once for each entry that leaves it. `None` between doors, and
+  /// in every door that takes out one entry, which leaves its line's order at once.
+  cuts: Option<Vec<Cut>>,
 }
 
-/// How much of a line's `seen` buffer a release may leave empty before the line gives it back: the
-/// buffer is compacted where it holds at most one part in this many of its capacity.
-const SEEN_SLACK: usize = 4;
+/// An entry that a walk took out from behind the first entry of its line. At the walk's end it
+/// leaves the line's order with every other such entry of that line, in one pass. Cuts sort by
+/// their line's first entry, and then by their own ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Cut {
+  /// The line's first entry, by which the line is found: it stays first until the walk's end.
+  front: StreamId,
+  /// The entry that left.
+  id: StreamId,
+  /// The line's hash.
+  hash: u64,
+}
+
+/// How much of a buffer that the table keeps may stand empty once what it holds has shrunk. A
+/// line's `seen` and its `order` are each compacted where their capacity is above their floor and
+/// they hold at most one part in this many of it: a buffer then shrinks to the larger of what it
+/// holds and its floor, never below. The table of lines is compacted by its buckets: wherever
+/// lines leave, it shrinks to the size class that holds the larger of its floor and this many
+/// times its lines, and it does so only where it has more buckets than that class.
+const SLACK: usize = 4;
+
+/// The ids that a line's `order` keeps room for however empty it stands. A line that empties and
+/// fills again, one stream after another under a scope that keeps it, then allocates no buffer at
+/// its edge; and the room is a constant per line.
+const ORDER_FLOOR: usize = 8;
+
+/// The scopes that a line's `seen` keeps room for however empty it stands: a constant per line,
+/// so that a line which forgets its scopes and sees one again allocates no buffer to do so.
+const SEEN_FLOOR: usize = 4;
+
+/// The lines that the table of lines keeps room for however empty it stands: the room of the
+/// 16-bucket size class, which holds 14 lines. The table rounds what it is asked for up to a size
+/// class, so a floor that is not a class's own room would keep the room of the class above it. A
+/// lone key whose line comes and goes then allocates no table at its edge; and the room is a
+/// constant for the table.
+const LINES_FLOOR: usize = 14;
 
 /// One key's line: its entries, first to newest, and the scopes it has seen. Its first entry is
 /// the one that may run: a stream that is first is open, and every stream behind it waits.
@@ -376,7 +414,9 @@ struct Line<K, C> {
   hash: u64,
   /// The key.
   key: K,
-  /// Its entries' ids, first to newest.
+  /// Its entries' ids, first to newest, which is the order of the ids: an entry's id is counted
+  /// as the entry is made, and the entry joins the back of its line. So an id is found in it by
+  /// halves.
   order: VecDeque<StreamId>,
   /// The latest scope it has seen: what an address's scope is compared with.
   latest: Option<C>,
@@ -504,14 +544,30 @@ impl<K, C: Ord + Clone> Line<K, C> {
     }
   }
 
-  /// Gives back the buffer of `seen` where a release left at most one part in `SEEN_SLACK` of it
-  /// holding a scope, so that a line which once saw many scopes does not hold their buffer for as
-  /// long as one scope keeps it alive. A buffer that is fuller is left as it is: the capacity a
-  /// line keeps stays within `SEEN_SLACK` times what it holds, and a buffer is moved only after a
-  /// release took most of what it held, which is paid for by the scopes that grew it.
+  /// Gives back the buffer of `seen` where its capacity is above `SEEN_FLOOR` and a release left
+  /// at most one part in `SLACK` of it holding a scope: it shrinks to the larger of what it holds
+  /// and `SEEN_FLOOR`. So a line which once saw many scopes does not hold their buffer for as long
+  /// as one scope keeps it alive. A buffer that is fuller is left as it is: the capacity a line
+  /// keeps stays within the larger of the floor and `SLACK` times what it holds, and a buffer is
+  /// moved only after a release took most of what it held, which is paid for by the scopes that
+  /// grew it.
   fn compact_seen(&mut self) {
-    if self.seen.len() <= self.seen.capacity() / SEEN_SLACK {
-      self.seen.shrink_to_fit();
+    let capacity = self.seen.capacity();
+    if capacity > SEEN_FLOOR && self.seen.len() <= capacity / SLACK {
+      self.seen.shrink_to(self.seen.len().max(SEEN_FLOOR));
+    }
+  }
+
+  /// Gives back the buffer of `order` where its capacity is above `ORDER_FLOOR` and it holds at
+  /// most one part in `SLACK` of that capacity: it shrinks to the larger of what it holds and
+  /// `ORDER_FLOOR`. So a line which once queued many entries does not hold their buffer for as
+  /// long as its scopes keep it alive, and a line that empties between streams keeps the room of
+  /// its floor and allocates none at its next stream. It is called only where an entry left the
+  /// order, and a buffer that is fuller is left as it is, as `seen`'s is.
+  fn compact_order(&mut self) {
+    let capacity = self.order.capacity();
+    if capacity > ORDER_FLOOR && self.order.len() <= capacity / SLACK {
+      self.order.shrink_to(self.order.len().max(ORDER_FLOOR));
     }
   }
 
@@ -546,6 +602,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       width,
       roster: BTreeMap::new(),
       swept: None,
+      cuts: None,
     }
   }
 
@@ -682,18 +739,15 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       }) = self.entries.get_mut(&id)
       && *seal == Some(Seal::Last)
     {
-      // Overtaken: a later scope came to the line since the stream opened, and its epoch is no
-      // longer the line's. A spent epoch matches none, so every stream of its line is overtaken.
-      // Released: a release covered the line's latest scope, and the line refuses the item sent
-      // again. Only a later scope lifts that, and it overtakes the stream.
+      // Only its key's newest stream reopens, so its line is found by its newest entry alone: an id
+      // stands in one line. Overtaken: a later scope came to the line since the stream opened, and
+      // its epoch is no longer the line's. A spent epoch matches none, so every stream of its line
+      // is overtaken. Released: a release covered the line's latest scope, and the line refuses the
+      // item sent again. Only a later scope lifts that, and it overtakes the stream.
       let reopens = self
         .lines
-        .find(*hash, |line| line.order.contains(&id))
-        .is_some_and(|line| {
-          line.order.back() == Some(&id)
-            && line.epoch.is_some_and(|now| *epoch == Some(now))
-            && !line.released
-        });
+        .find(*hash, |line| line.order.back() == Some(&id))
+        .is_some_and(|line| line.epoch.is_some_and(|now| *epoch == Some(now)) && !line.released);
       let then = if reopens { None } else { Some(Seal::Closing) };
       publish_seal(seal, queue, then);
     }
@@ -807,9 +861,11 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// covered refuses that scope from then on. A line that then holds no entry, and has seen no
   /// scope, leaves. What is forgotten, and what leaves, is handed back.
   ///
-  /// The scopes leave a line in place, and a line that forgot none keeps its buffer and allocates
-  /// nothing. A line that forgot scopes, and keeps the rest, gives back its buffer where it is now
-  /// mostly empty, as `Line::compact_seen` says.
+  /// The entries that leave a line from behind its first entry leave the line's order together, in
+  /// one pass at the walk's end, as `cuts` says. The scopes leave a line in place, and a line that
+  /// forgot none keeps its buffer and allocates nothing. A line that forgot scopes, and keeps the
+  /// rest, gives back its buffer where it is now mostly empty, as `Line::compact_seen` says. Where
+  /// lines leave, the table of lines does so too, as `compact_lines` says.
   pub(crate) fn release(&mut self, covered: &Covered<C>) -> (usize, Deferred<K, C, E>) {
     let mut deferred = Deferred::default();
     if self.swept.is_some() {
@@ -825,6 +881,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       .filter(|(_, record)| record.scope.as_ref().is_some_and(covers))
       .map(|(&id, record)| (id, is_first(&self.lines, record.hash, id)))
       .collect();
+    self.cuts = Some(Vec::new());
     let mut ended = 0;
     for (id, first) in hit {
       match self.entries.get(&id).map(|record| &record.kind) {
@@ -847,6 +904,8 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         Some(Kind::Ended { .. }) | None => {}
       }
     }
+    self.cut_lines();
+    let tracked = self.lines.len();
     for line in self.lines.iter_mut() {
       let held = line.seen.len();
       deferred
@@ -865,6 +924,9 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       .extract_if(|line| line.order.is_empty() && line.seen.is_empty())
     {
       deferred.removed.line(line);
+    }
+    if self.lines.len() < tracked {
+      self.compact_lines();
     }
     (ended, deferred)
   }
@@ -930,7 +992,9 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// free to drop it, and keeps no member; its cells are told, and its driver is told by one
   /// `ListEnded`, with no second `Close`. Nothing behind it is promoted until `ended` tells that
   /// drop. Each stream is judged as it stood when the door began: one that waited in its line was
-  /// never open, and nobody drops a state of it, though the walk brings it to the front.
+  /// never open, and nobody drops a state of it, though the walk brings it to the front. The
+  /// entries that leave a line from behind its first entry leave the line's order together, in one
+  /// pass at the walk's end, as `cuts` says.
   ///
   /// An interruption's cause is the outcome's displacement: the loss of a blamed item, or the
   /// displacement itself. Any other outcome is a stop's: a queue is closed with that outcome, and
@@ -987,6 +1051,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       .map(|(&id, record)| (id, is_first(&self.lines, record.hash, id)))
       .collect();
     let (mut handed_off, mut displaced) = (0, 0);
+    self.cuts = Some(Vec::new());
     for (id, first) in ids {
       let Some(record) = self.entries.get(&id) else {
         continue;
@@ -1027,6 +1092,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         }
       }
     }
+    self.cut_lines();
     (Reassignment::new(member, handed_off, displaced), deferred)
   }
 
@@ -1081,8 +1147,9 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// In the order of the ids: each stream's cells are closed, and its queue is collected with
   /// `outcome`; a state that rests is taken out, and dropped with what the sweep lets go. Each entry
   /// that waits for its state's drop is collected so too, with the handle it kept. Nothing is
-  /// promoted. Every entry and every line leaves the table, and is handed back. From then on a
-  /// lookup is refused with `outcome`, and no door changes anything.
+  /// promoted. Every entry and every line leaves the table, and is handed back, and the table of
+  /// lines gives its allocation back: a swept table holds nothing, and not the room of its floor.
+  /// From then on a lookup is refused with `outcome`, and no door changes anything.
   pub(crate) fn swept(&mut self, outcome: Unanswered<Infallible>) -> Deferred<K, C, E> {
     let mut deferred = Deferred::default();
     if self.swept.is_some() {
@@ -1113,6 +1180,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     for line in self.lines.drain() {
       deferred.removed.line(line);
     }
+    self.lines.shrink_to(0, |line| line.hash);
     self.swept = Some(outcome);
     deferred
   }
@@ -1544,6 +1612,9 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// its line's first, and the entry that is first now is a stream, that stream is promoted. Where
   /// the line then holds no entry, and has seen no scope that a release has not covered, the line
   /// leaves too, and is handed back. No entry leaves a line by another step.
+  ///
+  /// An entry behind its line's first leaves the line's order at once; inside a walk, at the
+  /// walk's end, as `cuts` says.
   fn remove(
     &mut self,
     id: StreamId,
@@ -1575,17 +1646,33 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
           .extend(awaits.map(|(_, cells)| cells));
       }
     }
-    // The line is found by the id it still holds.
+    // The line is found by the id it still holds: each line under the hash is searched by halves.
     let Ok(mut found) = self
       .lines
-      .find_entry(record.hash, |line| line.order.contains(&id))
+      .find_entry(record.hash, |line| line.order.binary_search(&id).is_ok())
     else {
       return;
     };
     let line = found.get_mut();
-    let first = line.order.front() == Some(&id);
-    if let Some(at) = line.order.iter().position(|held| *held == id) {
+    let Ok(at) = line.order.binary_search(&id) else {
+      return;
+    };
+    let first = at == 0;
+    if first {
+      line.order.pop_front();
+      line.compact_order();
+    } else if let Some(cuts) = &mut self.cuts {
+      // The walk takes entries out in the order of their ids, so the line's first stays first until
+      // the walk's end; and what a step reads of a line, its first entry and whether it holds any,
+      // reads the same meanwhile.
+      cuts.push(Cut {
+        front: line.order[0],
+        id,
+        hash: record.hash,
+      });
+    } else {
       line.order.remove(at);
+      line.compact_order();
     }
     if first
       && let Some(next) = line.order.front()
@@ -1599,6 +1686,49 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     if line.order.is_empty() && line.seen.is_empty() {
       let (line, _) = found.remove();
       deferred.removed.line(line);
+      self.compact_lines();
+    }
+  }
+
+  /// Compacts the table of lines by its buckets: it shrinks to the size class that holds the larger
+  /// of `LINES_FLOOR` and `SLACK` times the lines it holds, and keeps its buckets where it has no
+  /// more than that class has. It is called wherever lines left, with no condition of its own: the
+  /// table's own comparison of bucket counts decides, and it costs nothing where nothing is
+  /// resized. The count of buckets is not the capacity the table reports, which is its lines plus
+  /// the growth it has left, and an erase that leaves a tombstone lowers that growth without
+  /// freeing a bucket; so the table is never judged by its capacity. Once its lines have fallen to
+  /// about a quarter of what its buckets hold, the table shrinks, and it grows again only when it
+  /// is full, so it does not shrink and grow in turn. Each line moves under the hash it is stored
+  /// with: no key is hashed.
+  fn compact_lines(&mut self) {
+    self
+      .lines
+      .shrink_to(LINES_FLOOR.max(SLACK * self.lines.len()), |line| line.hash);
+  }
+
+  /// Ends a walk: each line that the walk took entries out of, from behind its first entry, loses
+  /// them from its order in one pass, and its buffer is compacted as `Line::compact_order` says.
+  /// Such a line keeps its first entry, so it stays.
+  fn cut_lines(&mut self) {
+    let Some(mut cuts) = self.cuts.take() else {
+      return;
+    };
+    cuts.sort_unstable();
+    for run in cuts.chunk_by(|one, other| one.front == other.front) {
+      let Some(&Cut { front, hash, .. }) = run.first() else {
+        continue;
+      };
+      let Some(line) = self
+        .lines
+        .find_mut(hash, |line| line.order.front() == Some(&front))
+      else {
+        continue;
+      };
+      // The line's ids and the run's are both in their order, so each id that left is met where it
+      // stands.
+      let mut gone = run.iter().map(|cut| cut.id).peekable();
+      line.order.retain(|id| gone.next_if_eq(id).is_none());
+      line.compact_order();
     }
   }
 }
@@ -1679,8 +1809,24 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// - a stream's member, and a member that an entry waits for, stands; and an entry that is no
   ///   stream keeps a member only where it waits for that member;
   /// - a line with no entry has seen a scope that no release has covered;
-  /// - an entry's scope, where it has one, is not later than its line's latest.
+  /// - an entry's scope, where it has one, is not later than its line's latest;
+  /// - a line's ids stand in the order they were counted, and its order keeps room for at most
+  ///   the larger of `ORDER_FLOOR` and `SLACK` times the ids it holds, and its `seen` for at most
+  ///   the larger of `SEEN_FLOOR` and `SLACK` times the scopes it holds;
+  /// - the table of lines allocates at most what a table sized for the larger of `LINES_FLOOR` and
+  ///   `SLACK` times its lines does: lines leave only where `compact_lines` follows, and the table
+  ///   grows past what it holds only to the size class above the one it has, which is below what
+  ///   `SLACK` times its lines asks for;
+  /// - no walk's cuts are left for a later door.
   fn audit(&self) {
+    assert!(self.cuts.is_none(), "a walk left its cuts for a later door");
+    assert!(
+      self.lines_allocation() <= self.lines_allowance(),
+      "a table of {} lines allocates {} bytes, and its bound is {}",
+      self.lines.len(),
+      self.lines_allocation(),
+      self.lines_allowance()
+    );
     let mut held = BTreeMap::<StreamId, usize>::new();
     for line in &self.lines {
       assert_eq!(
@@ -1691,6 +1837,22 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       assert!(
         !line.order.is_empty() || !line.seen.is_empty(),
         "a line with no entry remembers no scope"
+      );
+      assert!(
+        line.order.iter().is_sorted(),
+        "a line's ids stand in the order they were counted"
+      );
+      assert!(
+        line.order.capacity() <= ORDER_FLOOR.max(SLACK * line.order.len()),
+        "a line of {} entries keeps room for {}",
+        line.order.len(),
+        line.order.capacity()
+      );
+      assert!(
+        line.seen.capacity() <= SEEN_FLOOR.max(SLACK * line.seen.len()),
+        "a line of {} scopes keeps room for {}",
+        line.seen.len(),
+        line.seen.capacity()
       );
       let newest = line.order.len().saturating_sub(1);
       for (at, &id) in line.order.iter().enumerate() {
@@ -1759,6 +1921,18 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         );
       }
     }
+  }
+
+  /// What the table of lines allocates, in bytes: what hashbrown reports of its buckets.
+  fn lines_allocation(&self) -> usize {
+    self.lines.allocation_size()
+  }
+
+  /// What a table of lines may allocate, in bytes: what hashbrown allocates for a table sized for
+  /// the larger of `LINES_FLOOR` and `SLACK` times the lines held.
+  fn lines_allowance(&self) -> usize {
+    HashTable::<Line<K, C>>::with_capacity(LINES_FLOOR.max(SLACK * self.lines.len()))
+      .allocation_size()
   }
 
   /// The id of each line's first entry, where that is a stream, in order.
