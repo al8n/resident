@@ -8,14 +8,17 @@ use smol_bytes::Utf8Bytes;
 use super::{
   Sim,
   freeze::landings,
-  member::At,
+  member::{At, Gen},
   plan::{Act, DropAct, FAIL, Gate, PANIC, Plan},
   run::{Script, Timed},
 };
 use crate::{
   Displacement, Event, Generation, Loss, LossKind, LossReport, Member, MemberIndex, MemberState,
-  Priority, RetirementCause, ShutdownReport, Stall, Stopping, Unanswered, cell::Taken,
-  fixtures::LABEL, member::Mark, supervisor::MemberKind,
+  Priority, RetirementCause, ShutdownReport, Stall, Stopping, Unanswered,
+  cell::Taken,
+  fixtures::LABEL,
+  member::Mark,
+  supervisor::{Action, MemberKind, Timer},
 };
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -465,6 +468,130 @@ fn p32_c_a_unit_granted_to_a_door_left_unpolled_is_back() {
   assert_eq!(lost, loss(lost.member(), LossKind::Stalled, 1, ""));
   assert!(nobody_blamed(&sim, &[x, y]));
   end(&mut sim);
+}
+
+/// Fires the sample due at `sample`, the next armed timer, as `advance` does; then moves the driver
+/// alone, with the audit after each step, until the next action of its answer passes on member
+/// `index`'s waits.
+fn sample_to_the_pass(sim: &mut Sim, sample: Moment, index: MemberIndex) {
+  let (timer, due) = sim.next_timer(sample).expect("a timer is armed");
+  assert_eq!((timer, due), (Timer::Sample, sample));
+  sim.armed.retain(|&(armed, ..)| armed != timer);
+  let now = due.max(sim.now());
+  sim.set_now(now);
+  sim.due = Some(timer);
+  while !matches!(
+    sim.answer.front(),
+    Some(Action::PassOn { member, .. }) if member.index() == index
+  ) {
+    assert!(
+      sim.driver_step(),
+      "the sample passes member {index}'s waits on"
+    );
+    sim.audit("the driver");
+  }
+}
+
+/// Moves member `index` alone: one step, and then more until `until` holds of its generation, with
+/// the audit after each step.
+fn step_until(sim: &mut Sim, index: MemberIndex, until: impl Fn(&Gen) -> bool) {
+  let g = sim.current(index);
+  loop {
+    assert!(sim.can_move(g), "member {index} can move");
+    sim.member_step(g);
+    sim.audit("a member");
+    if until(&sim.gens[g]) {
+      return;
+    }
+  }
+}
+
+#[test]
+fn s9d_a_pass_wakes_a_member_that_parked_again() {
+  both(|kind| {
+    let (x, y) = (1, 2);
+    let mut sim = Sim::new(Plan::standing(kind, 1));
+    sim.launch();
+    sim.advance(millis(500));
+    sim.send(Priority::Batch, x);
+    let b = only(sim.woken());
+    sim.hold(b);
+    sim.advance(secs(1));
+
+    // The sample of 2 s proves `B` woken and not run for a whole period.
+    sample_to_the_pass(&mut sim, at(2), b);
+
+    // Between the proof and the pass, `B` runs: it takes `x`, answers it, flushes, finds nothing
+    // more, and parks a new wait.
+    sim.release(b);
+    step_until(&mut sim, b, Gen::waits_for_work);
+    assert_eq!(sim.outcome(x), Some(Ok(x)), "{kind:?}");
+    let g = sim.current(b);
+    assert!(sim.gens[g].receiver.is_parked(), "{kind:?}");
+
+    // The pass lets that new wait go, and wakes `B`.
+    assert!(sim.driver_step(), "{kind:?}");
+    sim.audit("the driver");
+    assert!(!sim.gens[g].receiver.is_parked(), "{kind:?}");
+    assert_eq!(sim.woken(), [b], "{kind:?}");
+
+    sim.send(Priority::Batch, y);
+    sim.settle();
+    assert_eq!(sim.outcome(y), Some(Ok(y)), "{kind:?}");
+    end(&mut sim);
+  });
+}
+
+#[test]
+fn s9d_a_pass_wakes_a_member_that_parked_its_door_again() {
+  both(|kind| {
+    let (x, y, z) = (1, 2, 3);
+    let plan = Plan::standing(kind, 1)
+      .batch(1)
+      .room(1)
+      .acts(x, &[Act::Emit])
+      .acts(y, &[Act::Emit])
+      .acts(z, &[Act::Emit]);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    for id in [x, y, z] {
+      sim.send(Priority::Batch, id);
+    }
+    sim.settle();
+    // `B` stands in `y`'s door: `x`'s output holds the one unit below.
+    let b = MemberIndex::new(0);
+    assert_eq!(sim.outcome(x), Some(Ok(x)), "{kind:?}");
+    assert!(sim.downstream(b).is_parked(), "{kind:?}");
+
+    sim.advance(millis(500));
+    sim.below().drain(1);
+    assert_eq!(sim.woken(), [b], "{kind:?}");
+    sim.hold(b);
+    sim.advance(secs(1));
+
+    // The sample of 2 s proves `B` woken and not run for a whole period.
+    sample_to_the_pass(&mut sim, at(2), b);
+
+    // Between the proof and the pass, `B` runs: it sends `y`'s output, answers `y`, takes `z`, and
+    // parks in `z`'s door.
+    sim.release(b);
+    step_until(&mut sim, b, Gen::is_parked);
+    assert_eq!(sim.outcome(y), Some(Ok(y)), "{kind:?}");
+    assert_eq!(sim.claims(b).in_hand(), 1, "{kind:?}");
+    assert!(sim.downstream(b).is_parked(), "{kind:?}");
+
+    // The pass lets go of the clone that `z`'s door parked its wait in, and wakes `B`.
+    assert!(sim.driver_step(), "{kind:?}");
+    sim.audit("the driver");
+    assert!(!sim.downstream(b).is_parked(), "{kind:?}");
+    assert_eq!(sim.woken(), [b], "{kind:?}");
+
+    sim.settle();
+    sim.below().drain(1);
+    sim.settle();
+    assert_eq!(sim.outcome(z), Some(Ok(z)), "{kind:?}");
+    end(&mut sim);
+  });
 }
 
 #[test]

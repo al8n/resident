@@ -617,6 +617,9 @@ pub enum CallbackKind {
   /// A body's fingerprint of an item: [`Work::fingerprint`](crate::Work::fingerprint), or
   /// [`AsyncWork::fingerprint`](crate::AsyncWork::fingerprint).
   Fingerprint,
+  /// A fault's [`Display`](core::fmt::Display), read where the team writes what a
+  /// [`Fatal`](crate::Fault::Fatal) fault said.
+  Display,
 }
 
 /// A defect of the crate's own, met where the design says that it cannot come.

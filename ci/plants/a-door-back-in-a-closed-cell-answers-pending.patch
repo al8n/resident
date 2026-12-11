@@ -1,0 +1,27 @@
+diff --git a/src/member.rs b/src/member.rs
+index a46f16a..a01c6e7 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -264,9 +264,8 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
+   let clone = out.downstream();
+   // The closure holds the clone alone, and the clone goes back whatever the poll did.
+   let polled = catch_unwind(AssertUnwindSafe(|| clone.poll_flush(cx)));
+-  let back = out.put(parked, caught);
++  out.put(parked, caught);
+   match polled {
+-    Ok(Poll::Pending) if !back => Poll::Ready(()),
+     Ok(poll) => poll,
+     Err(payload) => {
+       caught.push(Caught {
+@@ -435,10 +434,8 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+             // A clone that came back to a closed cell was let go with the wait its `poll_ready`
+             // parked, and nothing would wake this door: it hands its output back, as a door that
+             // finds its cell closed does.
+-            if !out.put(true, caught) {
+-              return Poll::Ready(Err(EmitError::Stopping(output)));
+-            }
+             emit.output = Some(output);
++            out.put(true, caught);
+             return Poll::Pending;
+           }
+           Poll::Ready(Err(fairlane::Closed)) => {

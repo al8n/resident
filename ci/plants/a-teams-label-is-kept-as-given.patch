@@ -1,0 +1,13 @@
+diff --git a/src/options.rs b/src/options.rs
+index 0894079..c65c64c 100644
+--- a/src/options.rs
++++ b/src/options.rs
+@@ -473,7 +473,7 @@ impl TeamOptions {
+     build_timeout: Limit,
+   ) -> Self {
+     Self {
+-      label: owned(label.into()),
++      label: label.into(),
+       width,
+       restart_limit: DEFAULT_RESTART_LIMIT,
+       backoff: DEFAULT_BACKOFF,

@@ -1,13 +1,21 @@
 diff --git a/src/claim.rs b/src/claim.rs
-index c8b5cb7..88d0f82 100644
+index c8b5cb7..5d5e69d 100644
 --- a/src/claim.rs
 +++ b/src/claim.rs
-@@ -95,7 +95,7 @@ fn origin_of<G: Claim>(claim: G) -> (G, G::Origin) {
-   match catch_unwind(AssertUnwindSafe(|| claim.origin())) {
-     Ok(origin) => (claim, origin),
-     Err(panic) => {
+@@ -91,14 +91,8 @@ pub(crate) fn message(payload: &(dyn Any + Send)) -> Utf8Bytes {
+ /// of the caller's runs inside that unwind, where a second panic would abort the process.
+ #[allow(dead_code, reason = "driven from step 2")]
+ fn origin_of<G: Claim>(claim: G) -> (G, G::Origin) {
+-  // The closure reads the claim, which stays this door's to let go, and writes nothing.
+-  match catch_unwind(AssertUnwindSafe(|| claim.origin())) {
+-    Ok(origin) => (claim, origin),
+-    Err(panic) => {
 -      discard(claim);
-+      drop(claim);
-       resume_unwind(panic)
-     }
-   }
+-      resume_unwind(panic)
+-    }
+-  }
++  let origin = claim.origin();
++  (claim, origin)
+ }
+ 
+ /// A claim that reads `Dropped` if it is let go: the backstop. Every claim the crate holds rests in

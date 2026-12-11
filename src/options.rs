@@ -9,6 +9,8 @@ use jiff::fmt::{
 use smol_bytes::Utf8Bytes;
 use typenum::{Sum, U2};
 
+use crate::claim::discard;
+
 /// A pooled team's batch cap for a lane, where none is written: one item.
 pub const DEFAULT_BATCH: NonZeroUsize = NonZeroUsize::MIN;
 
@@ -445,12 +447,25 @@ pub struct TeamOptions {
   stack_size: Option<NonZeroUsize>,
 }
 
+/// A copy of `label` that the crate owns. A `Utf8Bytes` may hold its bytes through an owner of the
+/// caller's, whose drop is the caller's code, and runs wherever its last handle goes. So the
+/// caller's handle is let go here, under a catch, with nobody to tell: every label that a team
+/// keeps, and hands its members and its reports, is the crate's own.
+fn owned(label: Utf8Bytes) -> Utf8Bytes {
+  let copy = Utf8Bytes::from(label.as_str());
+  discard(label);
+  copy
+}
+
 impl TeamOptions {
   /// The options of the team `label`, with its three required decisions: its `width`, and the
   /// team kind's own `stall_timeout` and `build_timeout`, each a time or [`Limit::Unlimited`] by
   /// name. The two timeouts are their first tier, [`Tier::Default`].
   ///
-  /// `label` names the team in its threads' names and in its events.
+  /// `label` names the team in its threads' names and in its events. The team keeps a copy of its
+  /// own: the label handed in is let go here, and a panic of its drop is let go with it. So no drop
+  /// of a label that the team, a member or a report holds runs the caller's code, whatever owns
+  /// the bytes of the one handed in.
   pub fn new(
     label: impl Into<Utf8Bytes>,
     width: Width,
@@ -458,7 +473,7 @@ impl TeamOptions {
     build_timeout: Limit,
   ) -> Self {
     Self {
-      label: label.into(),
+      label: owned(label.into()),
       width,
       restart_limit: DEFAULT_RESTART_LIMIT,
       backoff: DEFAULT_BACKOFF,

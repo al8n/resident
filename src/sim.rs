@@ -849,14 +849,19 @@ impl Sim {
 
   /// Passes on what one generation's waits had parked: its parked wait for work, for `Woken`; and,
   /// for every standing, a clone with a door's wait parked in it, for a fresh one.
+  ///
+  /// Where either cell let a wait go, the generation is woken once, after both: a member that
+  /// parked again since the sample polls once more, and finds its cell at rest. A wake before the
+  /// swaps could be spent on a poll that parks a wait anew, which the swaps would then let go.
   fn pass_on(&mut self, member: Member, standing: Standing) {
     let Some(g) = self.find(member) else {
       return;
     };
     let mut caught = Vec::new();
     let woken = standing == Standing::Woken;
+    let mut parked = false;
     if woken && let Some(rx) = &self.rx {
-      self.gens[g].receiver.pass_on(rx.clone(), &mut caught);
+      parked = self.gens[g].receiver.pass_on(rx.clone(), &mut caught);
     }
     let mut changed = false;
     if self.gens[g].downstream.is_parked()
@@ -869,6 +874,9 @@ impl Sim {
         }
         Err(fresh) => self.letting.clones.push(fresh),
       }
+    }
+    if parked || changed {
+      self.gens[g].wake();
     }
     if woken || changed {
       self.flusher.flag.raise();
