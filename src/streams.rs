@@ -9,15 +9,19 @@ use core::{
   hash::{BuildHasher, Hash},
   mem,
   num::NonZeroUsize,
+  panic::AssertUnwindSafe,
 };
 use std::{
   collections::{BTreeMap, BTreeSet, VecDeque},
   hash::RandomState,
+  panic::{catch_unwind, resume_unwind},
 };
 
 use hashbrown::HashTable;
 
-use crate::{Displacement, Generation, Member, MemberIndex, Reassignment, Unanswered};
+use crate::{
+  Displacement, Generation, Member, MemberIndex, Reassignment, Unanswered, claim::discard,
+};
 
 /// One stream's name: a count, never used again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -158,8 +162,37 @@ impl<C> Scopes<C> {
   }
 
   /// The scopes that `is_covered` answers `true` for, in their order: what `release` takes.
-  pub(crate) fn covered(self, is_covered: impl FnMut(&C) -> bool) -> Covered<C> {
-    Covered(self.0.into_iter().filter(is_covered).collect())
+  ///
+  /// `is_covered` is a caller's code, and a scope's drop may be one too: either may panic. So
+  /// `is_covered` reads each scope borrowed, under a catch, while the snapshot still holds every
+  /// clone; and each value that is let go here is let go under a catch of its own, outside any
+  /// unwind. Where `is_covered` panics, it is let go, and then every clone, and then its panic goes
+  /// on. Otherwise it is let go, and then each clone that it does not cover. What one of those
+  /// drops panics with is disposed of, with nobody to tell.
+  pub(crate) fn covered(self, mut is_covered: impl FnMut(&C) -> bool) -> Covered<C> {
+    let Self(scopes) = self;
+    let answers = catch_unwind(AssertUnwindSafe(|| {
+      scopes.iter().map(&mut is_covered).collect::<Vec<bool>>()
+    }));
+    discard(is_covered);
+    let answers = match answers {
+      Ok(answers) => answers,
+      Err(payload) => {
+        for scope in scopes {
+          discard(scope);
+        }
+        resume_unwind(payload)
+      }
+    };
+    let mut covered = Vec::new();
+    for (scope, covers) in scopes.into_iter().zip(answers) {
+      if covers {
+        covered.push(scope);
+      } else {
+        discard(scope);
+      }
+    }
+    Covered(covered)
   }
 }
 
