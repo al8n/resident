@@ -1,0 +1,18 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 934cf99..e44c3d7 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -559,12 +559,7 @@ impl<K, C: Ord + Clone> Line<K, C> {
+   /// long as its scopes keep it alive, and a line that empties between streams keeps the room of
+   /// its floor and allocates none at its next stream. It is called only where an entry left the
+   /// order, and a buffer that is fuller is left as it is, as `seen`'s is.
+-  fn compact_order(&mut self) {
+-    let capacity = self.order.capacity();
+-    if capacity > ORDER_FLOOR && self.order.len() <= capacity / SLACK {
+-      self.order.shrink_to(self.order.len().max(ORDER_FLOOR));
+-    }
+-  }
++  fn compact_order(&mut self) {}
+ 
+   /// The line has seen `scope`: a clone of it joins `seen`, in its order, where the line has not
+   /// seen it yet. No scope is nothing to see.
