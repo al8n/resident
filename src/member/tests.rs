@@ -281,9 +281,9 @@ fn a_mark_that_panics_is_caught_and_its_clone_comes_back() {
   assert_eq!(calls(&doors.caught()), [CallbackKind::Mark]);
   assert_eq!(stub.outcome(), Some(Ok(7)));
   assert!(below.marks().is_empty());
-  // The clone is back in its cell, with the word it came out with.
+  // The clone is back in its cell, with no waker, as it came out.
   assert_eq!(below.clones(), 1);
-  assert!(matches!(cell.take(), Taken::Held((_, false))));
+  assert!(matches!(cell.take(None), Taken::Held((_, None))));
 }
 
 #[test]
