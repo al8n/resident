@@ -7,7 +7,10 @@ use core::{convert::Infallible, mem, time::Duration};
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  Limit, LossKind, Member, Stopping, Unanswered, Unbuilt,
+  Claim, Limit, LossKind, Member, Stopping, Unanswered, Unbuilt,
+  cell::DownstreamCell,
+  claim::Claims,
+  heartbeat::{Heartbeat, RunWord, Sample},
   ledger::{Stage, TurnKind},
   supervisor::Change,
   sync::{Arc, AtomicBool, AtomicUsize, Mutex, Ordering, lock},
@@ -340,6 +343,49 @@ impl Drop for Counted {
         limit: None,
       });
     }
+  }
+}
+
+/// What one sample read of one member: what the supervisor is told, and whether its downstream
+/// cell read vacated, which the driver's sample fills again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Sampled {
+  /// What the supervisor is told.
+  pub(crate) sample: Sample,
+  /// The downstream cell read vacated.
+  pub(crate) vacated: bool,
+}
+
+/// A sample's one reading of `member`, whose count of turns is `turns`, in this order: its
+/// `heartbeat`; its `run` word; its cells' word, which is its `downstream` cell's, read with that
+/// cell's word "vacated" in one hold of its lock; its heartbeat again; and what its `claims` hold.
+/// It answers the second reading of the heartbeat, and a door's wait as parked only where the cells'
+/// word read set between two EQUAL readings of the heartbeat: a write between the two says that the
+/// member moved, and a wait it parked before that write may be gone.
+pub(crate) fn sample<D, Origin, G: Claim>(
+  member: Member,
+  heartbeat: &Heartbeat,
+  run: &RunWord,
+  downstream: &DownstreamCell<D, Origin>,
+  claims: &Claims<G>,
+  turns: u64,
+) -> Sampled {
+  let before = heartbeat.read();
+  let run = run.read();
+  #[cfg(all(test, not(loom)))]
+  tests::before_the_cells();
+  let word = downstream.word();
+  let after = heartbeat.read();
+  Sampled {
+    sample: Sample {
+      member,
+      heartbeat: after,
+      run,
+      parked: word.parked && before == after,
+      turns,
+      in_hand: claims.in_hand(),
+    },
+    vacated: word.vacated,
   }
 }
 

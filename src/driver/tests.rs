@@ -1,7 +1,26 @@
-use core::time::Duration;
+use core::{cell::RefCell, task::Waker, time::Duration};
 
 use super::*;
-use crate::{Limit, Stopping, supervisor::Change};
+use crate::{
+  Activity, Generation, Limit, MemberIndex, Stopping,
+  cell::Taken,
+  fixtures::Ticket,
+  heartbeat::{Beat, Reading},
+  supervisor::Change,
+};
+
+std::thread_local! {
+  /// A law's hook, which a sample runs once, just before it reads the cells' word.
+  static BEFORE_THE_CELLS: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+/// Runs the law's hook, where one was set on this thread.
+pub(super) fn before_the_cells() {
+  let hook = BEFORE_THE_CELLS.with(|hook| hook.borrow_mut().take());
+  if let Some(hook) = hook {
+    hook();
+  }
+}
 
 const fn graceful(deadline: Option<u64>) -> Raised {
   Raised {
@@ -122,4 +141,68 @@ fn a_count_of_panics_at_its_top_stays_there() {
   record.faults.store(usize::MAX, Ordering::SeqCst);
   record.faulted();
   assert_eq!(record.faults(), usize::MAX);
+}
+
+#[test]
+fn d125_a_sample_reports_parked_only_between_two_equal_heartbeats() {
+  let member = Member::new(MemberIndex::new(0), Generation::new(0));
+  let heartbeat = std::sync::Arc::new(Heartbeat::new());
+  let beat = std::sync::Arc::new(Beat::new());
+  let run = RunWord::new();
+  let claims = Claims::<Ticket>::new();
+  // A door's wait is parked in the clone: the member wrote `Emitting`, and parked it.
+  assert_eq!(
+    heartbeat.set(&beat, Activity::Emitting, None, true, true),
+    Ok(())
+  );
+  let cell = DownstreamCell::<u32, u32>::new();
+  assert_eq!(cell.fill(1, &mut Vec::new()), Ok(()));
+  let Taken::Held((clone, _)) = cell.take(None) else {
+    panic!("the clone rests in its cell");
+  };
+  assert!(cell.put(clone, Some(Waker::noop().clone())).is_ok());
+
+  // Two equal readings: the wait reads parked.
+  let sampled = sample(member, &heartbeat, &run, &cell, &claims, 3);
+  assert!(sampled.sample.parked);
+  assert!(!sampled.vacated);
+  assert_eq!(sampled.sample.heartbeat, heartbeat.read());
+  assert_eq!((sampled.sample.turns, sampled.sample.in_hand), (3, 0));
+
+  // A write between the two readings: the wait does not read parked, and the second reading is
+  // the one answered.
+  let writing = (
+    std::sync::Arc::clone(&heartbeat),
+    std::sync::Arc::clone(&beat),
+  );
+  BEFORE_THE_CELLS.with(|hook| {
+    *hook.borrow_mut() = Some(Box::new(move || {
+      let (heartbeat, beat) = writing;
+      assert_eq!(heartbeat.progress(&beat), Ok(()));
+    }));
+  });
+  let before: Reading = heartbeat.read();
+  let sampled = sample(member, &heartbeat, &run, &cell, &claims, 3);
+  assert!(!sampled.sample.parked);
+  assert_ne!(sampled.sample.heartbeat, before);
+  assert_eq!(sampled.sample.heartbeat, heartbeat.read());
+}
+
+#[test]
+fn a_sample_reads_a_vacated_cell() {
+  let member = Member::new(MemberIndex::new(0), Generation::new(0));
+  let heartbeat = Heartbeat::new();
+  let run = RunWord::new();
+  let claims = Claims::<Ticket>::new();
+  let cell = DownstreamCell::<u32, u32>::new();
+  // A cell that was never filled does not read vacated.
+  let sampled = sample(member, &heartbeat, &run, &cell, &claims, 0);
+  assert!(!sampled.vacated && !sampled.sample.parked);
+
+  assert_eq!(cell.fill(1, &mut Vec::new()), Ok(()));
+  assert!(matches!(cell.take(None), Taken::Held(_)));
+  assert!(cell.vacate().is_ok());
+  let sampled = sample(member, &heartbeat, &run, &cell, &claims, 0);
+  assert!(sampled.vacated);
+  assert!(!sampled.sample.parked);
 }

@@ -289,6 +289,15 @@ pub(crate) struct Closing<D> {
   pub(crate) in_flight: Option<(usize, u64)>,
 }
 
+/// A downstream cell's word, as one sample reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Word {
+  /// A door's wait is parked in the clone that rests there.
+  pub(crate) parked: bool,
+  /// The cell was vacated, and is not filled again yet.
+  pub(crate) vacated: bool,
+}
+
 /// What a look into a downstream cell found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Looked {
@@ -460,6 +469,17 @@ impl<D, Origin> DownstreamCell<D, Origin> {
   /// Whether a door's wait is parked in the clone that rests here: the word a sample reads.
   pub(crate) fn is_parked(&self) -> bool {
     matches!(&*lock(&self.state), Down::Resting(_, Some(_)))
+  }
+
+  /// The cell's word, as a sample reads it, in one hold of the lock: whether a door's wait is
+  /// parked in the clone that rests here, and whether the cell was vacated, and is not filled again
+  /// yet.
+  pub(crate) fn word(&self) -> Word {
+    let state = lock(&self.state);
+    Word {
+      parked: matches!(&*state, Down::Resting(_, Some(_))),
+      vacated: matches!(&*state, Down::Empty { vacated: true, .. }),
+    }
   }
 
   /// Leaves `owed`, the `settled` mark of the item that the act in flight names, in this closed
