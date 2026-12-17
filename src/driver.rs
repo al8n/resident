@@ -1,11 +1,16 @@
 #![allow(dead_code, reason = "driven from step 2")]
-//! What a member, or the flusher, tells its supervisor.
+//! What a member, or the flusher, tells its supervisor; and the team's record of words, which its
+//! handles write and the supervisor's driver reads.
+
+use core::time::Duration;
 
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  LossKind, Member, Stopping, Unbuilt,
+  Limit, LossKind, Member, Stopping, Unbuilt,
   ledger::{Stage, TurnKind},
+  supervisor::Change,
+  sync::{Arc, AtomicUsize, Mutex, Ordering, lock},
 };
 
 /// What a member, or the flusher, tells its supervisor: a fact, in the past tense.
@@ -59,3 +64,215 @@ pub(crate) enum Fact {
   /// The flusher's exit guard was dropped with no stated end: the flusher's generation.
   FlusherEnded(u64),
 }
+
+/// The team's record of words: what its handles write, and what the supervisor's driver reads when
+/// its sample timer fires. Nothing of it wakes the supervisor.
+pub(crate) struct Record {
+  /// The stop's flag.
+  pub(crate) stop: Stop,
+  /// The live changes.
+  pub(crate) changes: Changes,
+  /// The end of input: how many tokens of the team's input live.
+  inputs: AtomicUsize,
+}
+
+impl Record {
+  /// A record with no stop raised and no change written, and the team's first token of input,
+  /// which it answers with it. Every other token is a clone of a token that lives.
+  pub(crate) fn new() -> (Arc<Self>, Counted) {
+    let record = Arc::new(Self {
+      stop: Stop::new(),
+      changes: Changes::new(),
+      inputs: AtomicUsize::new(1),
+    });
+    let first = Counted {
+      record: Arc::clone(&record),
+    };
+    (record, first)
+  }
+}
+
+/// A stop that was raised: how the team stops, and its limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Raised {
+  /// How the team stops.
+  pub(crate) stopping: Stopping,
+  /// A graceful stop's deadline, or none; an aborting stop's grace, where `None` reads as no grace
+  /// at all.
+  pub(crate) limit: Option<Duration>,
+}
+
+impl Raised {
+  /// `self`, merged with `later`, which was raised after it. An aborting stop stands over a
+  /// graceful one, with the aborting stop's grace, whichever came first. Of two graceful stops,
+  /// the earlier deadline stands, where none is the latest; of two aborting stops, the shorter
+  /// grace, where none is the shortest.
+  fn merge(self, later: Self) -> Self {
+    match (self.stopping, later.stopping) {
+      (Stopping::Graceful, Stopping::Aborting) => later,
+      (Stopping::Aborting, Stopping::Graceful) => self,
+      (Stopping::Graceful, Stopping::Graceful) => Self {
+        stopping: Stopping::Graceful,
+        limit: match (self.limit, later.limit) {
+          (Some(one), Some(other)) => Some(one.min(other)),
+          (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+          (None, None) => None,
+        },
+      },
+      (Stopping::Aborting, Stopping::Aborting) => Self {
+        stopping: Stopping::Aborting,
+        limit: match (self.limit, later.limit) {
+          (Some(one), Some(other)) => Some(one.min(other)),
+          (Some(_), None) | (None, Some(_)) | (None, None) => None,
+        },
+      },
+    }
+  }
+}
+
+/// The stop's flag: one lock around the stop that was raised since the driver last took it.
+pub(crate) struct Stop {
+  raised: Mutex<Option<Raised>>,
+}
+
+impl Stop {
+  /// A flag with no stop raised.
+  pub(crate) fn new() -> Self {
+    Self {
+      raised: Mutex::new(None),
+    }
+  }
+
+  /// Raises `stop`: it is merged into what was raised, in one hold of the lock.
+  pub(crate) fn raise(&self, stop: Raised) {
+    let mut raised = lock(&self.raised);
+    let merged = match *raised {
+      Some(before) => before.merge(stop),
+      None => stop,
+    };
+    *raised = Some(merged);
+  }
+
+  /// The stop that was raised since the last take, if any: it is answered, and the flag emptied,
+  /// in ONE hold of the lock, so that no raise falls between the two.
+  pub(crate) fn take(&self) -> Option<Raised> {
+    lock(&self.raised).take()
+  }
+}
+
+impl Default for Stop {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+/// The live changes: one lock around the last value written of each of the six live numbers,
+/// since the driver last took them.
+pub(crate) struct Changes {
+  pending: Mutex<Pending>,
+}
+
+/// The last value written of each live number, where one was.
+#[derive(Default)]
+struct Pending {
+  restart_limit: Option<u32>,
+  backoff: Option<Duration>,
+  max_backoff: Option<Duration>,
+  stall_notice: Option<Option<Duration>>,
+  stall_timeout: Option<Option<Limit>>,
+  build_timeout: Option<Option<Limit>>,
+}
+
+impl Pending {
+  /// Each number that was written, as its change, in the order of `Change`'s variants.
+  fn into_changes(self) -> impl Iterator<Item = Change> {
+    [
+      self.restart_limit.map(Change::RestartLimit),
+      self.backoff.map(Change::Backoff),
+      self.max_backoff.map(Change::MaxBackoff),
+      self.stall_notice.map(Change::StallNotice),
+      self.stall_timeout.map(Change::StallTimeout),
+      self.build_timeout.map(Change::BuildTimeout),
+    ]
+    .into_iter()
+    .flatten()
+  }
+}
+
+impl Changes {
+  /// No change written.
+  pub(crate) fn new() -> Self {
+    Self {
+      pending: Mutex::new(Pending::default()),
+    }
+  }
+
+  /// Writes `change`: a later write of one number stands over an earlier one.
+  pub(crate) fn write(&self, change: Change) {
+    let mut pending = lock(&self.pending);
+    match change {
+      Change::RestartLimit(limit) => pending.restart_limit = Some(limit),
+      Change::Backoff(backoff) => pending.backoff = Some(backoff),
+      Change::MaxBackoff(backoff) => pending.max_backoff = Some(backoff),
+      Change::StallNotice(notice) => pending.stall_notice = Some(notice),
+      Change::StallTimeout(limit) => pending.stall_timeout = Some(limit),
+      Change::BuildTimeout(limit) => pending.build_timeout = Some(limit),
+    }
+  }
+
+  /// Each change written since the last take, which empties them in the same hold of the lock.
+  pub(crate) fn take(&self) -> impl Iterator<Item = Change> {
+    let pending = core::mem::take(&mut *lock(&self.pending));
+    pending.into_changes()
+  }
+}
+
+impl Default for Changes {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+/// A token of the team's input: each handle that can still send holds one. Made, or cloned, it
+/// adds one to its record's count; dropped, it takes one, and the drop that brings the count to
+/// zero raises a graceful stop, with no deadline. A token is made only from one that lives, so a
+/// count that reached zero stays there.
+pub(crate) struct Counted {
+  record: Arc<Record>,
+}
+
+impl Clone for Counted {
+  fn clone(&self) -> Self {
+    // A count at its top stays there, and its end of input is never raised.
+    self
+      .record
+      .inputs
+      .update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+        count.saturating_add(1)
+      });
+    Self {
+      record: Arc::clone(&self.record),
+    }
+  }
+}
+
+impl Drop for Counted {
+  /// The last token's drop raises the end of input.
+  fn drop(&mut self) {
+    let before = self
+      .record
+      .inputs
+      .update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+        count.saturating_sub(1)
+      });
+    if before == 1 {
+      self.record.stop.raise(Raised {
+        stopping: Stopping::Graceful,
+        limit: None,
+      });
+    }
+  }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests;

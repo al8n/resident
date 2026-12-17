@@ -46,7 +46,7 @@ use crate::{
   Parent, Priority, ShutdownReport, Stopping, Unanswered,
   cell::LateMarks,
   claim::{Claims, Guarded, let_go},
-  driver::Fact,
+  driver::{Fact, Raised, Stop},
   event::tell,
   fixtures::{Below, Edge, LABEL, Log, Stub, Ticket, fingerprint},
   heartbeat::Standing,
@@ -141,7 +141,7 @@ struct Sim {
   letting: Letting,
   armed: Vec<(Timer, Moment, u64)>,
   arming: u64,
-  stop: Option<(Stopping, Option<Duration>)>,
+  stop: Stop,
   refused: bool,
   staffed: bool,
   done: bool,
@@ -242,7 +242,7 @@ impl Sim {
       letting: Letting::default(),
       armed: Vec::new(),
       arming: 0,
-      stop: None,
+      stop: Stop::new(),
       refused: false,
       staffed: false,
       done: false,
@@ -466,24 +466,7 @@ impl Sim {
   /// Raises the stop's flag. Two stops raised before one sample merge in it: an abort over a
   /// graceful stop, the shortest grace, the earliest deadline.
   fn stop(&mut self, stopping: Stopping, limit: Option<Duration>) {
-    let merged = match (self.stop.take(), stopping) {
-      (None, _) => (stopping, limit),
-      (Some((Stopping::Graceful, _)), Stopping::Aborting) => (Stopping::Aborting, limit),
-      (Some((Stopping::Aborting, grace)), Stopping::Graceful) => (Stopping::Aborting, grace),
-      // No grace at all is the shortest.
-      (Some((Stopping::Aborting, grace)), Stopping::Aborting) => {
-        (Stopping::Aborting, grace.zip(limit).map(|(a, b)| a.min(b)))
-      }
-      // No deadline is the latest.
-      (Some((Stopping::Graceful, deadline)), Stopping::Graceful) => {
-        let earliest = match (deadline, limit) {
-          (Some(a), Some(b)) => Some(a.min(b)),
-          (a, b) => a.or(b),
-        };
-        (Stopping::Graceful, earliest)
-      }
-    };
-    self.stop = Some(merged);
+    self.stop.raise(Raised { stopping, limit });
     self.stop_at.get_or_insert(self.steps);
   }
 
@@ -644,7 +627,7 @@ impl Sim {
     while let Some(link) = self.chain.pop_front() {
       match link {
         Link::Stop => {
-          if let Some((stopping, limit)) = self.stop.take() {
+          if let Some(Raised { stopping, limit }) = self.stop.take() {
             self.stop_read_at.get_or_insert(self.now);
             return Some(Input::Stop { stopping, limit });
           }
