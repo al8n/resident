@@ -5,14 +5,16 @@ use core::{convert::Infallible, task::Waker};
 use loom::{
   sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
   },
   thread,
 };
+use smol_bytes::Utf8Bytes;
 
 use super::model;
 use crate::{
-  Claim, Generation, Member, MemberIndex, Outcome, Stopping, Unanswered,
+  Claim, Displacement, Generation, Loss, LossKind, Member, MemberIndex, Outcome, Stopping,
+  Unanswered,
   cell::{DownstreamCell, LateMarks},
   claim::{Claims, Guarded},
   driver::Record,
@@ -25,11 +27,13 @@ use crate::{
 const ANSWER: u8 = 7;
 
 /// How often a model's claims were settled; and how often one read `Answered`, the outcome that an
-/// aborting stop closes the claims with, and `Dropped`.
+/// aborting stop closes the claims with, `Displaced`, `Blamed`, and `Dropped`.
 struct Settlements {
   settled: AtomicUsize,
   answered: AtomicUsize,
   stopped: AtomicUsize,
+  displaced: AtomicUsize,
+  blamed: AtomicUsize,
   dropped: AtomicUsize,
 }
 
@@ -39,6 +43,8 @@ impl Settlements {
       settled: AtomicUsize::new(0),
       answered: AtomicUsize::new(0),
       stopped: AtomicUsize::new(0),
+      displaced: AtomicUsize::new(0),
+      blamed: AtomicUsize::new(0),
       dropped: AtomicUsize::new(0),
     }
   }
@@ -59,6 +65,8 @@ impl Claim for Counted {
     let count = match outcome {
       Outcome::Answered(_) => &self.0.answered,
       Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)) => &self.0.stopped,
+      Outcome::Unanswered(Unanswered::Displaced(_)) => &self.0.displaced,
+      Outcome::Unanswered(Unanswered::Blamed(_)) => &self.0.blamed,
       Outcome::Unanswered(Unanswered::Dropped) => &self.0.dropped,
       Outcome::Unanswered(_) => return,
     };
@@ -194,5 +202,119 @@ fn r19_a_lend_against_a_settlement_settles_each_claim_once() {
     drop(claims);
     assert_eq!(settlements.settled.load(Ordering::SeqCst), 2);
     assert_eq!(settlements.dropped.load(Ordering::SeqCst), 0);
+  });
+}
+
+/// A loss of the model's.
+fn lost() -> Loss {
+  Loss::new(
+    Utf8Bytes::from("model"),
+    Member::new(MemberIndex::new(0), Generation::new(0)),
+    LossKind::Panicked,
+    1,
+    Utf8Bytes::from("a loss"),
+  )
+}
+
+/// One claim, lent to `claims`, which counts its settlements in `settlements`.
+fn lent(settlements: &Arc<Settlements>) -> Arc<Claims<Counted>> {
+  let claims = Arc::new(Claims::new());
+  let mut lent = vec![Guarded::new(Counted(Arc::clone(settlements)))];
+  assert!(claims.lend(&mut lent).is_none());
+  claims
+}
+
+/// The driver's close of the claims with `Displaced`: it settles what comes back, and then writes
+/// `closed`, a word of the model's own.
+fn displace(claims: &Claims<Counted>, closed: &AtomicBool) {
+  let closing = Unanswered::Displaced(Displacement::Lost(lost()));
+  for claim in claims.close(closing.clone()) {
+    claim.settle(Outcome::Unanswered(closing.clone().cast()), &mut Vec::new());
+  }
+  closed.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn r19_a_late_answer_reads_the_closing_outcome() {
+  model(|| {
+    let settlements = Arc::new(Settlements::new());
+    let claims = lent(&settlements);
+    let closed = Arc::new(AtomicBool::new(false));
+
+    let member = {
+      let claims = Arc::clone(&claims);
+      let closed = Arc::clone(&closed);
+      thread::spawn(move || {
+        let claim = claims.take(0)?;
+        let read = closed.load(Ordering::SeqCst);
+        let settlement =
+          claims.settle_taken(claim, ANSWER, Outcome::Answered, |_| {}, &mut Vec::new());
+        Some((read, settlement.own))
+      })
+    };
+    let driver = {
+      let claims = Arc::clone(&claims);
+      let closed = Arc::clone(&closed);
+      thread::spawn(move || displace(&claims, &closed))
+    };
+
+    let settled = member.join().unwrap();
+    driver.join().unwrap();
+    drop(claims);
+    // The claim is settled once.
+    assert_eq!(settlements.settled.load(Ordering::SeqCst), 1);
+    let displaced = settlements.displaced.load(Ordering::SeqCst) == 1;
+    match settled {
+      // The close took the claim first.
+      None => assert!(displaced),
+      Some((read, own)) => {
+        // Where the member read the close as returned before its settle began, the claim reads
+        // the closing outcome; and the door's reply agrees with the claim in every run.
+        if read {
+          assert!(displaced);
+        }
+        assert_eq!(own, displaced.then_some(ANSWER));
+      }
+    }
+  });
+}
+
+#[test]
+fn r19_a_blame_stands_only_beside_its_outcome() {
+  model(|| {
+    let settlements = Arc::new(Settlements::new());
+    let claims = lent(&settlements);
+    let closed = Arc::new(AtomicBool::new(false));
+    let blamed = Arc::new(AtomicBool::new(false));
+
+    let member = {
+      let claims = Arc::clone(&claims);
+      let blamed = Arc::clone(&blamed);
+      thread::spawn(move || {
+        if let Some(claim) = claims.take(0) {
+          let _ = claims.settle_taken(
+            claim,
+            Unanswered::Blamed(lost()),
+            Outcome::Unanswered,
+            |_| blamed.store(true, Ordering::SeqCst),
+            &mut Vec::new(),
+          );
+        }
+      })
+    };
+    let driver = {
+      let claims = Arc::clone(&claims);
+      let closed = Arc::clone(&closed);
+      thread::spawn(move || displace(&claims, &closed))
+    };
+
+    member.join().unwrap();
+    driver.join().unwrap();
+    drop(claims);
+    assert_eq!(settlements.settled.load(Ordering::SeqCst), 1);
+    // The blame's word is written only beside a claim that reads `Blamed`.
+    if blamed.load(Ordering::SeqCst) {
+      assert_eq!(settlements.blamed.load(Ordering::SeqCst), 1);
+    }
   });
 }
