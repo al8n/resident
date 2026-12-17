@@ -1796,3 +1796,47 @@ fn a_claim_that_reads_its_siblings_withdrawal_through_the_same_doors_is_answered
     .unwrap_or_else(PoisonError::into_inner)
     .push(doors);
 }
+
+#[test]
+fn r7_an_exit_guard_sends_what_it_was_told() {
+  let member = Member::new(MemberIndex::new(0), Generation::new(0));
+  let (facts, mut heard) = futures_channel::mpsc::unbounded();
+  let heartbeat = Arc::new(crate::heartbeat::Heartbeat::new());
+  let guard = |kind| ExitGuard::new(facts.clone(), member, kind, Arc::clone(&heartbeat));
+
+  let mut stated = guard(MemberKind::Thread);
+  stated.stated(Fact::Late(member));
+  drop(stated);
+  let mut quiet = guard(MemberKind::Task);
+  quiet.quiet();
+  drop(quiet);
+  let mut crashed = guard(MemberKind::Task);
+  crashed.crashed();
+  drop(crashed);
+  // Untold, with no mark: a task's guard sends nothing, and a thread's sends `Crashed`.
+  drop(guard(MemberKind::Task));
+  drop(guard(MemberKind::Thread));
+  // Untold, with the mark: a task's guard sends `Crashed`.
+  assert!(heartbeat.fence(crate::heartbeat::Reading::BUILD));
+  drop(guard(MemberKind::Task));
+
+  let mut sent = Vec::new();
+  while let Ok(fact) = heard.try_recv() {
+    sent.push(fact);
+  }
+  assert_eq!(
+    sent,
+    [
+      Fact::Late(member),
+      Fact::Crashed(member),
+      Fact::Crashed(member),
+      Fact::Crashed(member),
+    ]
+  );
+
+  // A guard whose supervisor is gone lets its fact go.
+  drop(heard);
+  let mut late = guard(MemberKind::Thread);
+  late.stated(Fact::Late(member));
+  drop(late);
+}

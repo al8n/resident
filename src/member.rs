@@ -15,6 +15,7 @@ use std::{
   panic::{catch_unwind, resume_unwind},
 };
 
+use futures_channel::mpsc::UnboundedSender;
 use smol_bytes::Utf8Bytes;
 
 use crate::{
@@ -23,9 +24,11 @@ use crate::{
   cell::{DownstreamCell, Taken},
   claim::{Claims, Guarded, discard, dispose, let_go, message},
   driver::Fact,
+  heartbeat::Heartbeat,
   ledger::{Action, Input, Ledger, LostBatch, TurnKind},
   pooled::{Banded, Batch, Envelope, Suspects, Unsent},
   quarantine::Quarantine,
+  supervisor::MemberKind,
   sync::Arc,
   work::{Doors, Emit},
 };
@@ -112,6 +115,107 @@ pub(crate) struct Caught {
   pub(crate) call: CallbackKind,
   /// What it panicked with.
   pub(crate) payload: Box<dyn Any + Send>,
+}
+
+/// What tells the supervisor that a member is gone: the first value of a member's frame, so the
+/// last to drop. Its drop sends the member's end fact, where it has one, as its last act.
+///
+/// It is told one of three things, or nothing:
+/// - a stated end, [`stated`](Self::stated): the fact that the member's loop hands it, which it
+///   sends;
+/// - an end with nothing to say, [`quiet`](Self::quiet): the member's cells were closed under it at
+///   a stop, with no fence, and the supervisor has finished with it. It sends nothing;
+/// - a crash, [`crashed`](Self::crashed): the loop's catch caught one. It sends `Crashed`.
+///
+/// Untold, it was dropped with its member's future, from outside. It then reads its heartbeat's
+/// mark: with the mark, it sends `Crashed`; with none, nothing at all, since the runtime is
+/// stopping, or a stop's grace has let the task go. A thread is never dropped from outside, so a
+/// thread's untold guard sends `Crashed`, mark or none. A send that finds the supervisor gone is let
+/// go.
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+pub(crate) struct ExitGuard {
+  facts: UnboundedSender<Fact>,
+  member: Member,
+  kind: MemberKind,
+  heartbeat: Arc<Heartbeat>,
+  told: Option<Told>,
+}
+
+/// What an exit guard was told.
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+enum Told {
+  /// A stated end: the fact it sends.
+  Stated(Fact),
+  /// An end with nothing to say.
+  Quiet,
+  /// A crash.
+  Crash,
+}
+
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+impl ExitGuard {
+  /// The exit guard of `member`, a member of `kind`, whose end fact goes to `facts`, and whose
+  /// heartbeat is `heartbeat`. It is told nothing yet.
+  pub(crate) fn new(
+    facts: UnboundedSender<Fact>,
+    member: Member,
+    kind: MemberKind,
+    heartbeat: Arc<Heartbeat>,
+  ) -> Self {
+    Self {
+      facts,
+      member,
+      kind,
+      heartbeat,
+      told: None,
+    }
+  }
+
+  /// A stated end: `fact` is sent at the guard's drop. Every end fact is told so: `Lost`,
+  /// `Unbuilt`, `Exited`, `Late`, and the `Crashed` of a task that met the fence.
+  pub(crate) fn stated(&mut self, fact: Fact) {
+    self.told = Some(Told::Stated(fact));
+  }
+
+  /// An end with nothing to say: nothing is sent.
+  pub(crate) fn quiet(&mut self) {
+    self.told = Some(Told::Quiet);
+  }
+
+  /// A crash: `Crashed` is sent.
+  pub(crate) fn crashed(&mut self) {
+    self.told = Some(Told::Crash);
+  }
+}
+
+impl Drop for ExitGuard {
+  /// Never unwinds: the fact is the crate's own, and so is its send.
+  fn drop(&mut self) {
+    let crashed = Fact::Crashed(self.member);
+    let fact = match self.told.take() {
+      Some(Told::Stated(fact)) => Some(fact),
+      Some(Told::Quiet) => None,
+      Some(Told::Crash) => Some(crashed),
+      None => match self.kind {
+        MemberKind::Thread => Some(crashed),
+        MemberKind::Task => self.heartbeat.is_fenced().then_some(crashed),
+      },
+    };
+    if let Some(fact) = fact {
+      // A supervisor that is gone hands the fact back, and it is let go here: it holds nothing of
+      // a caller's.
+      let _ = self.facts.unbounded_send(fact);
+    }
+  }
 }
 
 /// One of the three marks a downstream is told of an item.
