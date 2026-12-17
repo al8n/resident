@@ -305,15 +305,17 @@ struct Out<'c, D, Origin> {
 #[allow(dead_code, reason = "driven from step 2")]
 impl<'c, D, Origin> Out<'c, D, Origin> {
   /// The clone, taken out of `way`'s cell with the waker it rested with, for an act that names the
-  /// item first received at `place`, where it names one. `None` where the cell is empty, or closed.
-  fn of(way: Downward<'c, D, Origin>, place: Option<(usize, u64)>) -> Option<Self> {
+  /// item first received at `place`, where it names one. Where no clone rests there, the cell's own
+  /// answer: it holds none, or it is closed.
+  fn of(way: Downward<'c, D, Origin>, place: Option<(usize, u64)>) -> Taken<Self> {
     match way.cell.take(place) {
-      Taken::Held((clone, parked)) => Some(Self {
+      Taken::Held((clone, parked)) => Taken::Held(Self {
         way,
         clone: Some(clone),
         parked,
       }),
-      Taken::Nothing | Taken::Closed => None,
+      Taken::Nothing => Taken::Nothing,
+      Taken::Closed => Taken::Closed,
     }
   }
 
@@ -402,15 +404,27 @@ impl<D, Origin> Drop for Out<'_, D, Origin> {
   }
 }
 
+/// What a mark found in its downstream cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Marked {
+  /// It was told, on the clone that rested there.
+  Told,
+  /// No clone rested there: none was put there yet, or its member let it go, and the cell was
+  /// vacated.
+  NoClone,
+  /// The cell is closed.
+  Closed,
+}
+
 /// Tells the downstream `mark` of the item that `parent` names: the clone is taken out of `way`'s
 /// cell, for an act that names the item first received at `place`, where it names one; the mark is
 /// called under a catch, and the clone goes back with the waker it came out with. A `begun` and a
-/// `requeued` name their item, and a member's own `settled` names none. A cell that is empty or
-/// closed tells no mark: a member whose cells were closed tells the downstream nothing more.
-/// Answers whether a mark was told.
+/// `requeued` name their item, and a member's own `settled` names none. A cell that holds no clone,
+/// or is closed, tells no mark: a member whose cells were closed tells the downstream nothing more.
+/// Answers what the mark found.
 ///
 /// `parent` is read once the clone is out, and only then. A mark that panics goes into `caught`,
-/// as a `Mark`.
+/// as a `Mark`, and moves the team's count of the downstream's panics.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) fn mark<'p, Origin: 'p, O, D: Downstream<Origin, O>>(
   way: Downward<'_, D, Origin>,
@@ -418,9 +432,11 @@ pub(crate) fn mark<'p, Origin: 'p, O, D: Downstream<Origin, O>>(
   place: Option<(usize, u64)>,
   parent: impl FnOnce() -> Parent<'p, Origin>,
   caught: &mut Vec<Caught>,
-) -> bool {
-  let Some(mut out) = Out::of(way, place) else {
-    return false;
+) -> Marked {
+  let mut out = match Out::of(way, place) {
+    Taken::Held(out) => out,
+    Taken::Nothing => return Marked::NoClone,
+    Taken::Closed => return Marked::Closed,
   };
   let parent = parent();
   let clone = out.downstream();
@@ -438,7 +454,7 @@ pub(crate) fn mark<'p, Origin: 'p, O, D: Downstream<Origin, O>>(
     });
   }
   out.put(caught);
-  true
+  Marked::Told
 }
 
 /// Tells the node below that the item whose claim was just settled emits nothing more: its
@@ -461,7 +477,7 @@ fn settled_mark<Origin, O, D: Downstream<Origin, O>>(
     None,
     || Parent::filed(&origin, first),
     caught,
-  );
+  ) == Marked::Told;
   if told {
     let_go(origin, CallbackKind::Drop, caught);
   } else {
@@ -486,7 +502,7 @@ pub(crate) fn flush_once<Origin, O, D: Downstream<Origin, O>>(
   way: Downward<'_, D, Origin>,
   caught: &mut Vec<Caught>,
 ) {
-  if let Some(out) = Out::of(way, None) {
+  if let Taken::Held(out) = Out::of(way, None) {
     let _ = flush::<Origin, O, D>(out, &mut Context::from_waker(way.flusher), caught);
   }
 }
@@ -706,8 +722,8 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
       // The output is sent: what its send made ready is flushed. A cell closed by now flushes
       // nothing.
       None => match Out::of(self.way, None) {
-        Some(out) => out,
-        None => return Poll::Ready(Ok(())),
+        Taken::Held(out) => out,
+        Taken::Nothing | Taken::Closed => return Poll::Ready(Ok(())),
       },
       Some(output) => {
         if !self.claims.holds(at) {
@@ -715,7 +731,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
         }
         // The clone is out for this item's emit: a reclaim that closes the cell meanwhile names it.
         let place = self.filed.get(at).map(|filed| filed.first);
-        let Some(mut out) = Out::of(self.way, place) else {
+        let Taken::Held(mut out) = Out::of(self.way, place) else {
           return Poll::Ready(Err(EmitError::Stopping(output)));
         };
         let caught = self.caught.get_mut();
@@ -1279,8 +1295,8 @@ where
   /// one that a wait may be pending in, and the next item's first door changes it for a fresh one.
   pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
     match Out::of(self.shares.way(), None) {
-      Some(out) => flush::<G::Origin, O, D>(out, cx, &mut self.caught),
-      None => Poll::Ready(()),
+      Taken::Held(out) => flush::<G::Origin, O, D>(out, cx, &mut self.caught),
+      Taken::Nothing | Taken::Closed => Poll::Ready(()),
     }
   }
 
@@ -1479,23 +1495,39 @@ where
       .map(|fingerprint| (at, fingerprint));
   }
 
-  /// The item at `at` is asked again, alone. Its `requeued` mark is told first, with the claim at
-  /// rest, so that a mark that never returns leaves the claim where the supervisor settles it.
-  /// Then the claim is taken, and sent again with its payload, the member's copy of its origin,
-  /// and the loss's one lost batch. A suspect that is handed back reads `Displaced`, with its
-  /// `settled` mark; where its lane was full, the hands keep a `Defect`.
+  /// The item at `at` is asked again, alone, and only where its `requeued` mark was told. The mark
+  /// is told first, with the claim at rest, so that a mark that never returns leaves the claim where
+  /// the supervisor settles it. Then the claim is taken, and sent again with its payload, the
+  /// member's copy of its origin, and the loss's one lost batch. A suspect that is handed back
+  /// reads `Displaced`, with its `settled` mark; where its lane was full, the hands keep a `Defect`.
+  ///
+  /// Where the mark found no clone, the suspect is not sent again: an item queued with no
+  /// `requeued` reads below as one in a member's hands for good. Where the cell is closed, the claim
+  /// stays at rest, and the reclaim that closed the cell settles it. Where the cell was vacated,
+  /// the claim is settled `Displaced`, as a suspect that was handed back is, and its `settled` mark
+  /// is owed to the team.
   fn isolate(&mut self, at: usize) {
     if !self.shares.claims.holds(at) {
       return;
     }
-    if let Some(Some(place)) = self.places.get(at) {
-      mark::<G::Origin, O, D>(
+    let marked = match self.places.get(at) {
+      Some(Some(place)) => mark::<G::Origin, O, D>(
         self.shares.way(),
         Mark::Requeued,
         Some(place.filed.first),
         || place.filed.parent(),
         &mut self.caught,
-      );
+      ),
+      // No payload rests at `at`: the take below reads it again, as the defect it is.
+      Some(None) | None => Marked::Told,
+    };
+    match marked {
+      Marked::Told => {}
+      Marked::Closed => return,
+      Marked::NoClone => {
+        self.settle(at, OutcomeKind::Displaced);
+        return;
+      }
     }
     let Some(claim) = self.shares.claims.take(at) else {
       return;

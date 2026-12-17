@@ -2059,3 +2059,54 @@ fn the_doors_count_the_downstreams_panics_in_a_row() {
   ));
   assert_eq!(record.faults(), 0);
 }
+
+#[test]
+fn an_item_is_asked_again_only_where_requeued_was_told() {
+  // A loss with two items left, and the cell closed: neither is sent again, and both claims rest.
+  let bench = Bench::new(None);
+  let (mut hands, stubs) = bench.turn(&[Item::new(1), Item::new(2)]);
+  assert!(bench.cell.close(&mut Vec::new()).rested.is_some());
+  hands.conclude(silent());
+  let _ = finish(&mut hands);
+  assert!(bench.suspects.take().is_empty());
+  assert!(bench.claims.holds(0) && bench.claims.holds(1));
+  assert!(stubs.iter().all(|stub| stub.outcome().is_none()));
+  assert!(bench.marks().iter().all(|(mark, _)| *mark == Mark::Begun));
+  // The test's own close settles them.
+  let stopped = Unanswered::Stopped(Stopping::Aborting);
+  let closed = bench.claims.close(stopped.clone());
+  assert_eq!(closed.len(), 2);
+  for claim in closed {
+    claim.settle(Outcome::Unanswered(stopped.clone().cast()), &mut Vec::new());
+  }
+  for stub in &stubs {
+    assert_eq!(stub.outcome(), Some(Err(stopped.clone().cast())));
+  }
+
+  // The same with the cell vacated: each reads `Displaced`, and its `settled` is owed.
+  let bench = Bench::new(None);
+  let (mut hands, stubs) = bench.turn(&[Item::new(1), Item::new(2)]);
+  let Taken::Held((clone, _)) = bench.cell.take(None) else {
+    panic!("the clone rests in its cell");
+  };
+  drop(clone);
+  assert!(bench.cell.vacate().is_ok());
+  hands.conclude(silent());
+  let _ = finish(&mut hands);
+  assert!(bench.suspects.take().is_empty());
+  for stub in &stubs {
+    assert!(matches!(
+      stub.outcome(),
+      Some(Err(Unanswered::Displaced(Displacement::Lost(_))))
+    ));
+  }
+  let displaced = Fate::GivenUp(OutcomeKind::Displaced);
+  assert_eq!(
+    owed(&bench.late),
+    [
+      (1, (batch_lane(), 0), displaced),
+      (2, (batch_lane(), 1), displaced)
+    ]
+  );
+  assert!(bench.marks().iter().all(|(mark, _)| *mark == Mark::Begun));
+}

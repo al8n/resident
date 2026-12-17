@@ -1084,3 +1084,73 @@ fn late_marks_are_owed_until_they_are_drained() {
   late.drain(&mut after);
   assert!(after.is_empty());
 }
+
+#[test]
+fn a_vacated_cell_waits_for_its_refill() {
+  let mut caught = Vec::new();
+  let cell = DownstreamCell::<u32, u32>::new();
+  assert!(!cell.is_vacated(), "a cell that was never filled");
+  assert_eq!(cell.fill(1, &mut caught), Ok(()));
+  assert_eq!(came_out(cell.take(Some((0, 1)))), Ok((1, false)));
+  // The member let its clone go, since its own code panicked.
+  assert!(cell.vacate().is_ok());
+  assert!(cell.is_vacated());
+
+  // Until its refill the cell holds no clone: a take finds none, a look waits, and no door's
+  // wait is parked.
+  assert!(matches!(cell.take(None), Taken::Nothing));
+  let (wakes, waker) = Counter::waker();
+  assert_eq!(cell.look(&waker, &mut caught), Looked::Empty);
+  assert!(!cell.is_parked());
+  assert_eq!(wakes.wakes(), 0);
+
+  // The refill clears the word, and wakes the member that waits.
+  assert_eq!(cell.fill(2, &mut caught), Ok(()));
+  assert_eq!(wakes.wakes(), 1);
+  assert!(!cell.is_vacated());
+  assert_eq!(came_out(cell.take(None)), Ok((2, false)));
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_vacated_cell_is_closed_as_an_empty_one_is() {
+  let mut caught = Vec::new();
+  let cell = DownstreamCell::<u32, u32>::new();
+  assert_eq!(cell.fill(1, &mut caught), Ok(()));
+  assert_eq!(came_out(cell.take(None)), Ok((1, false)));
+  assert!(cell.vacate().is_ok());
+  let (wakes, waker) = Counter::waker();
+  assert_eq!(cell.look(&waker, &mut caught), Looked::Empty);
+  // The close wakes the member that waits, and the cell stays closed.
+  assert!(cell.close(&mut caught).rested.is_none());
+  assert_eq!(wakes.wakes(), 1);
+  assert!(!cell.is_vacated());
+  assert!(matches!(cell.take(None), Taken::Closed));
+  assert_eq!(cell.fill(2, &mut caught), Err(2));
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_vacate_after_a_close_hands_back_the_withheld_mark() {
+  let mut caught = Vec::new();
+  let p = (1, 7);
+  let cell = DownstreamCell::<u32, u32>::new();
+  assert_eq!(cell.fill(1, &mut caught), Ok(()));
+  assert_eq!(came_out(cell.take(Some(p))), Ok((1, false)));
+  let closed = cell.close(&mut caught);
+  assert!(closed.rested.is_none());
+  assert_eq!(closed.in_flight, Some(p));
+  assert!(cell.withhold(owed(7, p)).is_ok());
+
+  // The clone was let go: the cell hands back the mark that the driver left for its act.
+  match cell.vacate() {
+    Err(Some(mark)) => assert_eq!(read(&mark), read(&owed(7, p))),
+    Err(None) => panic!("the withheld mark comes back"),
+    Ok(()) => panic!("a closed cell is not vacated"),
+  }
+  assert!(!cell.is_vacated());
+  // The cell reads closed, with nothing out: a second vacate finds no mark.
+  assert!(matches!(cell.vacate(), Err(None)));
+  assert!(matches!(cell.take(None), Taken::Closed));
+  assert!(caught.is_empty());
+}
