@@ -182,7 +182,7 @@ pub(super) struct Gen {
   pub(super) member: Member,
   kind: MemberKind,
   pub(super) claims: Arc<Claims<Ticket>>,
-  pub(super) downstream: Arc<DownstreamCell<Edge<Out>>>,
+  pub(super) downstream: Arc<DownstreamCell<Edge<Out>, u64>>,
   pub(super) receiver: SimReceiver,
   /// Whether the driver closed its cells.
   pub(super) closed: bool,
@@ -229,7 +229,7 @@ impl Gen {
     kind: MemberKind,
     hands: SimHands,
     claims: Arc<Claims<Ticket>>,
-    downstream: Arc<DownstreamCell<Edge<Out>>>,
+    downstream: Arc<DownstreamCell<Edge<Out>, u64>>,
   ) -> Self {
     let run = Arc::new(RunWord::default());
     let waker = MemberWaker::waker(&run);

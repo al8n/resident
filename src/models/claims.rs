@@ -96,7 +96,7 @@ fn r1_of_an_answer_and_a_settlement_one_settles() {
         );
         // An empty cell, and no item filed: the member's two looks into the cell, for the mark
         // and for the flush, find no clone, and tell nothing.
-        let below = DownstreamCell::<()>::new();
+        let below = DownstreamCell::<(), ()>::new();
         let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
         <MemberDoors<'_, _, ()> as Doors<Infallible, _>>::answer(&mut doors, 0, ()).is_ok()
       })

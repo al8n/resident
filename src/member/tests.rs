@@ -110,14 +110,14 @@ fn by_hand(ids: &[u64], log: &Log) -> ByHand {
 /// The doors of `turn`, over `cell`, raising `flusher`.
 fn doors_of<'t>(
   turn: &'t mut ByHand,
-  cell: &'t DownstreamCell<Edge<u64>>,
+  cell: &'t DownstreamCell<Edge<u64>, u64>,
   flusher: &'t Waker,
 ) -> MemberDoors<'t, Ticket, Edge<u64>> {
   MemberDoors::new(&mut turn.ledger, &turn.claims, cell, &turn.filed, flusher)
 }
 
 /// A downstream cell, filled with an edge of `below`.
-fn filled(below: &Below<u64>) -> DownstreamCell<Edge<u64>> {
+fn filled(below: &Below<u64>) -> DownstreamCell<Edge<u64>, u64> {
   let cell = DownstreamCell::new();
   assert!(cell.fill(below.edge(), &mut Vec::new()).is_ok());
   cell
@@ -146,7 +146,7 @@ fn p30_a_pending_emit_rests_its_clone_in_its_cell() {
   assert_eq!(below.permits(), 1);
   assert!(cell.is_parked());
 
-  let clone = cell.close(&mut Vec::new());
+  let clone = cell.close(&mut Vec::new()).rested;
   assert!(clone.is_some());
   drop(clone);
   assert_eq!(below.clones(), 0);
@@ -234,7 +234,7 @@ fn an_emit_is_refused_at_once_where_it_cannot_send() {
     Poll::Ready(Err(EmitError::Closed(70)))
   ));
   assert!(!cell.is_parked());
-  assert!(cell.close(&mut Vec::new()).is_some());
+  assert!(cell.close(&mut Vec::new()).rested.is_some());
 }
 
 #[test]
@@ -302,7 +302,7 @@ fn a_flush_that_panics_ends_its_poll() {
   assert_eq!(calls(&doors.caught()), [CallbackKind::PollFlush]);
   assert_eq!(below.sent(), [(filing(7, 0), 70)]);
   assert!(!cell.is_parked());
-  assert!(cell.close(&mut Vec::new()).is_some());
+  assert!(cell.close(&mut Vec::new()).rested.is_some());
 }
 
 #[test]
@@ -351,7 +351,12 @@ fn a_door_whose_clone_meets_a_closed_cell_answers_stopping_with_its_output() {
   let cell = Arc::new(filled(&below));
   // A reclaim closes the cell while the door's clone is out, inside its `poll_ready`.
   let closing = Arc::clone(&cell);
-  below.on_pending_ready(move || assert!(closing.close(&mut Vec::new()).is_none(), "the clone is out"));
+  below.on_pending_ready(move || {
+    assert!(
+      closing.close(&mut Vec::new()).rested.is_none(),
+      "the clone is out"
+    )
+  });
   let mut doors = doors_of(&mut turn, &cell, Waker::noop());
   let cx = &mut Context::from_waker(Waker::noop());
   assert_eq!(below.clones(), 1);
@@ -376,7 +381,12 @@ fn a_flush_whose_clone_meets_a_closed_cell_answers_ok() {
   below.hold_flushes();
   // A reclaim closes the cell while the door's clone is out, inside the flush after its send.
   let closing = Arc::clone(&cell);
-  below.on_pending_flush(move || assert!(closing.close(&mut Vec::new()).is_none(), "the clone is out"));
+  below.on_pending_flush(move || {
+    assert!(
+      closing.close(&mut Vec::new()).rested.is_none(),
+      "the clone is out"
+    )
+  });
   let mut doors = doors_of(&mut turn, &cell, Waker::noop());
   let cx = &mut Context::from_waker(Waker::noop());
 
@@ -425,7 +435,12 @@ fn a_cell_closed_inside_a_send_that_panics_lets_its_clone_go_outside_the_unwind(
   // A reclaim closes the cell while the door's clone is out, inside its `send`, which then takes
   // the output in and panics. The clone's drop panics too.
   let closing = Arc::clone(&cell);
-  below.on_send(move || assert!(closing.close(&mut Vec::new()).is_none(), "the clone is out"));
+  below.on_send(move || {
+    assert!(
+      closing.close(&mut Vec::new()).rested.is_none(),
+      "the clone is out"
+    )
+  });
   below.panic_next_send();
   below.shatter_edges();
   let mut doors = doors_of(&mut turn, &cell, Waker::noop());
@@ -633,7 +648,7 @@ struct Bench {
   tx: Tx,
   rx: Rx,
   claims: Arc<Claims<Ticket>>,
-  cell: Arc<DownstreamCell<Edge<u64>>>,
+  cell: Arc<DownstreamCell<Edge<u64>, u64>>,
   quarantine: Arc<Quarantine>,
   suspects: Resent<Item>,
   flusher: Waker,
@@ -1793,7 +1808,7 @@ fn a_claim_that_reads_its_siblings_withdrawal_through_the_same_doors_is_answered
   ];
   assert!(claims.lend(&mut guards).is_none());
   let ledger: &'static mut Ledger = Box::leak(Box::new(Ledger::new(member())));
-  let cell: &'static DownstreamCell<Edge<u64>> = Box::leak(Box::new(DownstreamCell::new()));
+  let cell: &'static DownstreamCell<Edge<u64>, u64> = Box::leak(Box::new(DownstreamCell::new()));
   let doors: NestedDoors = MemberDoors::new(ledger, claims, cell, &[], Waker::noop());
   NESTED.with(|slot| *slot.borrow_mut() = Some(doors));
 

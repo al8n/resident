@@ -91,7 +91,7 @@ impl Sim {
           supervisor.state(index),
           MemberState::Building | MemberState::Serving | MemberState::Leaving
         );
-      let full = match generation.downstream.take() {
+      let full = match generation.downstream.take(None) {
         Taken::Held((clone, parked)) => {
           let _ = generation.downstream.put(clone, parked);
           true
@@ -153,7 +153,7 @@ impl Sim {
     let mut counted =
       usize::from(self.driver.is_some()) + usize::from(self.flusher.clone.is_some());
     for generation in &self.gens {
-      if let Taken::Held((clone, parked)) = generation.downstream.take() {
+      if let Taken::Held((clone, parked)) = generation.downstream.take(None) {
         let _ = generation.downstream.put(clone, parked);
         counted += 1;
       }

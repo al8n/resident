@@ -455,7 +455,7 @@ impl Sim {
   }
 
   /// Member `index`'s generation's downstream cell.
-  fn downstream(&self, index: MemberIndex) -> &crate::cell::DownstreamCell<Edge<Out>> {
+  fn downstream(&self, index: MemberIndex) -> &crate::cell::DownstreamCell<Edge<Out>, u64> {
     &self.gens[self.current(index)].downstream
   }
 
@@ -840,7 +840,7 @@ impl Sim {
     }
     let generation = &mut self.gens[g];
     generation.receiver.close(&mut caught);
-    if let Some(clone) = generation.downstream.close(&mut caught) {
+    if let Some(clone) = generation.downstream.close(&mut caught).rested {
       self.letting.clones.push(clone);
     }
     generation.closed = true;

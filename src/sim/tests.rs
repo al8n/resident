@@ -932,7 +932,7 @@ fn p32_a_clone_out_in_its_own_poll_is_the_one_end_left_out() {
   let m = holder(&sim, 2);
   // The law holds `M`'s clone, as `M` would inside the node below's own door, until the run's
   // last readings are made.
-  let Taken::Held((clone, _)) = sim.downstream(m).take() else {
+  let Taken::Held((clone, _)) = sim.downstream(m).take(None) else {
     panic!("the member's clone rests in its cell");
   };
   sim.leave_out_a_clone();

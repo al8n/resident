@@ -153,7 +153,7 @@ fn an_answer_settles_at_once_and_the_end_forgets_the_rest() {
   let (mut ledger, claims) = lent(vec![first, second]);
   let items = [1_u32, 2];
   {
-    let below = DownstreamCell::<()>::new();
+    let below = DownstreamCell::<(), ()>::new();
     let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
     let mut turn = Turn::<Body>::new(&items, false, &mut doors);
     assert!(turn.answer(0, 10).is_ok());
@@ -171,7 +171,7 @@ fn a_second_answer_is_handed_back() {
   let (only, log) = kept(Kept::default());
   let (mut ledger, claims) = lent(vec![only]);
   let items = [1_u32];
-  let below = DownstreamCell::<()>::new();
+  let below = DownstreamCell::<(), ()>::new();
   let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
   let mut turn = Turn::<Body>::new(&items, false, &mut doors);
   assert!(turn.answer(0, 10).is_ok());
@@ -192,7 +192,7 @@ fn an_answer_after_a_settlement_by_the_supervisor_is_handed_back() {
     );
   }
   let items = [1_u32];
-  let below = DownstreamCell::<()>::new();
+  let below = DownstreamCell::<(), ()>::new();
   let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
   let mut turn = Turn::<Body>::new(&items, false, &mut doors);
   assert!(turn.is_answered(0));
@@ -209,7 +209,7 @@ fn a_settle_that_panics_at_an_answer_leaves_the_call_whole_and_is_caught() {
   });
   let (mut ledger, claims) = lent(vec![only]);
   let items = [1_u32];
-  let below = DownstreamCell::<()>::new();
+  let below = DownstreamCell::<(), ()>::new();
   let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
   {
     let mut turn = Turn::<Body>::new(&items, false, &mut doors);
@@ -232,7 +232,7 @@ fn an_is_withdrawn_that_panics_reads_false_and_is_caught() {
   });
   let (mut ledger, claims) = lent(vec![panics, withdrawn]);
   let items = [1_u32, 2];
-  let below = DownstreamCell::<()>::new();
+  let below = DownstreamCell::<(), ()>::new();
   let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
   {
     let turn = Turn::<Body>::new(&items, false, &mut doors);
@@ -249,7 +249,7 @@ fn a_position_past_the_end_panics() {
   let (only, _) = kept(Kept::default());
   let (mut ledger, claims) = lent(vec![only]);
   let items = [1_u32];
-  let below = DownstreamCell::<()>::new();
+  let below = DownstreamCell::<(), ()>::new();
   let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
   let mut turn = Turn::<Body>::new(&items, false, &mut doors);
   assert!(catch_unwind(AssertUnwindSafe(|| turn.is_answered(1))).is_err());
@@ -279,7 +279,7 @@ fn a_withdrawal_after_a_settlement_during_the_reading_reads_false() {
   assert!(claims.lend(&mut vec![claim]).is_none());
   claims.compact();
   let items = [1_u32];
-  let below = DownstreamCell::<()>::new();
+  let below = DownstreamCell::<(), ()>::new();
   let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
   {
     let turn = Turn::<Body>::new(&items, false, &mut doors);
@@ -304,7 +304,7 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
     ..Kept::default()
   });
   let (mut ledger, claims) = lent(vec![reading]);
-  let below = DownstreamCell::<()>::new();
+  let below = DownstreamCell::<(), ()>::new();
   let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
   assert!(!Turn::<Body>::new(&items, false, &mut doors).is_withdrawn(0));
   let caught = doors.caught();
@@ -319,7 +319,7 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
     ..Kept::default()
   });
   let (mut ledger, claims) = lent(vec![settling]);
-  let below = DownstreamCell::<()>::new();
+  let below = DownstreamCell::<(), ()>::new();
   let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
   assert!(
     Turn::<Body>::new(&items, false, &mut doors)
@@ -354,7 +354,7 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
   assert_eq!(began, [Action::Lend]);
   assert!(claims.lend(&mut vec![closing]).is_none());
   claims.compact();
-  let below = DownstreamCell::<()>::new();
+  let below = DownstreamCell::<(), ()>::new();
   let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
   {
     let turn = Turn::<Body>::new(&items, false, &mut doors);

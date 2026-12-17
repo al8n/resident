@@ -24,7 +24,7 @@ use std::{panic::catch_unwind, sync::PoisonError};
 use fairlane::{Lane, Policy, Quota, Received, Receiver, RecvManyError};
 
 use crate::{
-  CallbackKind,
+  CallbackKind, Fate,
   claim::{discard, dispose, let_go},
   member::Caught,
   sync::{Arc, AtomicU64, Mutex, Ordering, lock},
@@ -212,23 +212,74 @@ impl<T> Drop for Slot<T> {
 /// While the cell is empty, it keeps the waker of the member that waits for its clone: the member
 /// looks through [`look`](Self::look), and the enlistment's [`fill`](Self::fill) wakes it.
 ///
+/// A clone that is out names the item its act is for, by the item's first place: an emit's poll,
+/// a `begun` and a `requeued` name one; a flush and a member's own `settled` name none. A close
+/// answers the place that an act in flight names, and the driver may leave that one item's
+/// `settled` mark here, [`withhold`](Self::withhold): it comes back with the clone, after the act,
+/// to whoever brings the clone back. So the node below is told that item's `settled` after the act
+/// that was in flight.
+///
 /// It keeps `Slot`'s rules: a clone that comes back to a closed cell is handed back, and whoever
-/// brought it lets it go; a closed cell stays closed; no clone and no waker is dropped, and no code
-/// of a caller's runs, under its lock.
-pub(crate) struct DownstreamCell<D> {
-  state: Mutex<Down<D>>,
+/// brought it lets it go; a closed cell stays closed; no clone, no waker and no mark is dropped, and
+/// no code of a caller's runs, under its lock.
+pub(crate) struct DownstreamCell<D, Origin> {
+  state: Mutex<Down<D, Origin>>,
 }
 
 /// A downstream cell's states.
-enum Down<D> {
+enum Down<D, Origin> {
   /// No clone was put here yet: with the waker of the member that waits for one, where one does.
   Empty(Option<Waker>),
   /// The clone rests here: with the waker of a door's wait that is parked in it, where one is.
   Resting(D, Option<Waker>),
-  /// The clone is out, and has not come back.
-  Out,
-  /// Closed: no clone rests here again.
-  Closed,
+  /// The clone is out, for one act: with the first place of the item that act is for, where it
+  /// names one.
+  Out(Option<(usize, u64)>),
+  /// Closed: no clone rests here again. Where the clone was out for an act that names an item,
+  /// that act is still in flight.
+  Closed(InFlight<Origin>),
+}
+
+/// What a closed downstream cell holds of an act that was in flight at its close.
+enum InFlight<Origin> {
+  /// Nothing is out, or the clone is out for an act that names no item.
+  Nothing,
+  /// The clone is out for an act that names the item first received at this place.
+  Act((usize, u64)),
+  /// The same, with that item's `settled` mark, which the driver left here.
+  Withheld(Owed<Origin>),
+}
+
+/// A `settled` mark that is owed: what the item's outputs are filed under, its first place, and
+/// its fate. Whoever lets one go lets its origin go under a catch.
+pub(crate) struct Owed<Origin> {
+  /// What the item's outputs are filed under.
+  pub(crate) origin: Origin,
+  /// Where the item was first received: its lane's index, and its ordinal there.
+  pub(crate) first: (usize, u64),
+  /// What became of the item.
+  pub(crate) fate: Fate,
+}
+
+/// What a closed downstream cell hands back to whoever brought its clone: the clone, the waker it
+/// came back with, and the mark that the driver left for the act that was in flight, where it left
+/// one. Whoever is handed it lets the clone and the waker go, and tells the mark, or owes it.
+pub(crate) struct Back<D, Origin> {
+  /// The clone, which never rests in a closed cell.
+  pub(crate) clone: D,
+  /// The waker it came back with.
+  pub(crate) parked: Option<Waker>,
+  /// The mark left for the act it was out for.
+  pub(crate) owed: Option<Owed<Origin>>,
+}
+
+/// What a close of a downstream cell answers: the clone that rested there, and the first place of
+/// the item that an act in flight names, where one does.
+pub(crate) struct Closing<D> {
+  /// The clone that rested there: its caller's to let go.
+  pub(crate) rested: Option<D>,
+  /// The first place of the item that the act in flight names.
+  pub(crate) in_flight: Option<(usize, u64)>,
 }
 
 /// What a look into a downstream cell found.
@@ -242,7 +293,7 @@ pub(crate) enum Looked {
   Closed,
 }
 
-impl<D> DownstreamCell<D> {
+impl<D, Origin> DownstreamCell<D, Origin> {
   /// An empty cell.
   pub(crate) fn new() -> Self {
     Self {
@@ -278,8 +329,8 @@ impl<D> DownstreamCell<D> {
     {
       let state = lock(&self.state);
       match &*state {
-        Down::Resting(..) | Down::Out => return Looked::Filled,
-        Down::Closed => return Looked::Closed,
+        Down::Resting(..) | Down::Out(_) => return Looked::Filled,
+        Down::Closed(_) => return Looked::Closed,
         Down::Empty(Some(kept)) if kept.will_wake(waker) => return Looked::Empty,
         Down::Empty(_) => {}
       }
@@ -289,8 +340,8 @@ impl<D> DownstreamCell<D> {
       let mut state = lock(&self.state);
       match &mut *state {
         Down::Empty(waiting) => (Looked::Empty, waiting.replace(fresh)),
-        Down::Resting(..) | Down::Out => (Looked::Filled, Some(fresh)),
-        Down::Closed => (Looked::Closed, Some(fresh)),
+        Down::Resting(..) | Down::Out(_) => (Looked::Filled, Some(fresh)),
+        Down::Closed(_) => (Looked::Closed, Some(fresh)),
       }
     };
     if let Some(replaced) = replaced {
@@ -299,45 +350,86 @@ impl<D> DownstreamCell<D> {
     looked
   }
 
-  /// The clone, out for one poll of a door, or for one mark; with the waker of the door's wait that
-  /// is parked in it, where one is.
-  pub(crate) fn take(&self) -> Taken<(D, Option<Waker>)> {
+  /// The clone, out for one act: one poll of a door, or one mark. `place` is the first place of
+  /// the item that act is for, where it names one: an emit's poll, a `begun` and a `requeued` name
+  /// one, and a flush and a member's own `settled` name none. It answers the clone with the waker of
+  /// the door's wait that is parked in it, where one is.
+  pub(crate) fn take(&self, place: Option<(usize, u64)>) -> Taken<(D, Option<Waker>)> {
     let mut state = lock(&self.state);
-    match mem::replace(&mut *state, Down::Out) {
+    match mem::replace(&mut *state, Down::Out(place)) {
       Down::Resting(clone, parked) => Taken::Held((clone, parked)),
-      Down::Out => Taken::Nothing,
+      Down::Out(out) => {
+        *state = Down::Out(out);
+        Taken::Nothing
+      }
       Down::Empty(waiting) => {
         *state = Down::Empty(waiting);
         Taken::Nothing
       }
-      Down::Closed => {
-        *state = Down::Closed;
+      Down::Closed(in_flight) => {
+        *state = Down::Closed(in_flight);
         Taken::Closed
       }
     }
   }
 
-  /// The clone comes back, with the waker of a door's wait that is pending in it, where one is. A
-  /// closed cell hands both back: whoever brought them lets them go. A cell whose clone is not out
-  /// hands them back too: its caller's defect.
-  pub(crate) fn put(&self, clone: D, parked: Option<Waker>) -> Result<(), (D, Option<Waker>)> {
+  /// The clone comes back, with the waker of a door's wait that is pending in it, where one is.
+  ///
+  /// A closed cell hands both back, with the mark that the driver left there for the act the clone
+  /// was out for, where it left one: whoever brought them lets the clone and the waker go, and tells
+  /// the mark, or owes it. The cell then reads closed, with nothing out. A cell whose clone is not
+  /// out hands them back too: its caller's defect.
+  pub(crate) fn put(&self, clone: D, parked: Option<Waker>) -> Result<(), Back<D, Origin>> {
     let mut state = lock(&self.state);
-    if matches!(*state, Down::Out) {
+    if matches!(*state, Down::Out(_)) {
       *state = Down::Resting(clone, parked);
       return Ok(());
     }
-    let closed = matches!(*state, Down::Closed);
+    let owed = match &mut *state {
+      Down::Closed(in_flight) => match mem::replace(in_flight, InFlight::Nothing) {
+        InFlight::Withheld(owed) => Some(owed),
+        InFlight::Nothing | InFlight::Act(_) => None,
+      },
+      Down::Empty(_) | Down::Resting(..) | Down::Out(_) => None,
+    };
+    let closed = matches!(*state, Down::Closed(_));
     drop(state);
     debug_assert!(
       closed,
       "a clone comes back only to the cell it was taken out of"
     );
-    Err((clone, parked))
+    Err(Back {
+      clone,
+      parked,
+      owed,
+    })
   }
 
   /// Whether a door's wait is parked in the clone that rests here: the word a sample reads.
   pub(crate) fn is_parked(&self) -> bool {
     matches!(&*lock(&self.state), Down::Resting(_, Some(_)))
+  }
+
+  /// Leaves `owed`, the `settled` mark of the item that the act in flight names, in this closed
+  /// cell: the clone brings it back after that act, to be told then. Where the cell does not read
+  /// closed with an act in flight for that item's place, `owed` is handed back, and its caller tells
+  /// it at once.
+  pub(crate) fn withhold(&self, owed: Owed<Origin>) -> Result<(), Owed<Origin>> {
+    let mut state = lock(&self.state);
+    match &mut *state {
+      Down::Closed(in_flight @ InFlight::Act(_)) => {
+        if matches!(in_flight, InFlight::Act(place) if *place == owed.first) {
+          *in_flight = InFlight::Withheld(owed);
+          Ok(())
+        } else {
+          Err(owed)
+        }
+      }
+      Down::Closed(InFlight::Nothing | InFlight::Withheld(_))
+      | Down::Empty(_)
+      | Down::Resting(..)
+      | Down::Out(_) => Err(owed),
+    }
   }
 
   /// Where a clone rests with a door's wait parked in it: `fresh` rests in its place, with none,
@@ -363,36 +455,53 @@ impl<D> DownstreamCell<D> {
     Ok(old)
   }
 
-  /// Closes the cell, and answers the clone that rested here. Whatever waited here is woken,
-  /// outside the lock: a member that waits for its enlistment, or a door's wait that is parked in
-  /// the clone. What the wake, or the waker's drop, panicked with goes into `caught`, as a
-  /// `Waker`.
-  pub(crate) fn close(&self, caught: &mut Vec<Caught>) -> Option<D> {
-    let was = mem::replace(&mut *lock(&self.state), Down::Closed);
-    let (rested, waiting) = match was {
-      Down::Empty(waiting) => (None, waiting),
-      Down::Resting(clone, parked) => (Some(clone), parked),
-      Down::Out | Down::Closed => (None, None),
+  /// Closes the cell, and answers the clone that rested here, and the first place of the item that
+  /// an act in flight names, where the clone is out for one. Whatever waited here is woken, outside
+  /// the lock: a member that waits for its enlistment, or a door's wait that is parked in the clone.
+  /// What the wake, or the waker's drop, panicked with goes into `caught`, as a `Waker`. A cell that
+  /// is closed already stays as it is, and answers nothing.
+  pub(crate) fn close(&self, caught: &mut Vec<Caught>) -> Closing<D> {
+    let was = {
+      let mut state = lock(&self.state);
+      if matches!(*state, Down::Closed(_)) {
+        return Closing {
+          rested: None,
+          in_flight: None,
+        };
+      }
+      let place = match &*state {
+        Down::Out(place) => *place,
+        Down::Empty(_) | Down::Resting(..) | Down::Closed(_) => None,
+      };
+      let in_flight = place.map_or(InFlight::Nothing, InFlight::Act);
+      mem::replace(&mut *state, Down::Closed(in_flight))
+    };
+    let (rested, waiting, in_flight) = match was {
+      Down::Empty(waiting) => (None, waiting, None),
+      Down::Resting(clone, parked) => (Some(clone), parked, None),
+      Down::Out(place) => (None, None, place),
+      Down::Closed(_) => (None, None, None),
     };
     if let Some(waiting) = waiting {
       wake_parked(waiting, caught);
     }
-    rested
+    Closing { rested, in_flight }
   }
 }
 
-impl<D> Default for DownstreamCell<D> {
+impl<D, Origin> Default for DownstreamCell<D, Origin> {
   fn default() -> Self {
     Self::new()
   }
 }
 
-impl<D> Drop for DownstreamCell<D> {
-  /// Never unwinds: a clone that still rests here, and a waker that is kept here, are let go under
-  /// a catch, with nobody to tell. Nobody shares the cell by now, so its state is read with no lock.
+impl<D, Origin> Drop for DownstreamCell<D, Origin> {
+  /// Never unwinds: a clone that still rests here, a waker that is kept here, and a mark that was
+  /// left here, are let go under a catch, with nobody to tell. Nobody shares the cell by now, so its
+  /// state is read with no lock.
   fn drop(&mut self) {
     let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
-    match mem::replace(state, Down::Closed) {
+    match mem::replace(state, Down::Closed(InFlight::Nothing)) {
       Down::Resting(clone, parked) => {
         discard(clone);
         if let Some(parked) = parked {
@@ -400,7 +509,8 @@ impl<D> Drop for DownstreamCell<D> {
         }
       }
       Down::Empty(Some(waiting)) => discard(waiting),
-      Down::Empty(None) | Down::Out | Down::Closed => {}
+      Down::Closed(InFlight::Withheld(owed)) => discard(owed.origin),
+      Down::Empty(None) | Down::Out(_) | Down::Closed(InFlight::Nothing | InFlight::Act(_)) => {}
     }
   }
 }
