@@ -311,3 +311,6 @@ r29-a-round-drains-before-it-takes.patch models::flusher::r29_a_late_mark_agains
 r16-a-permit-lets-its-count-go-before-its-send.patch models::team::r16_the_last_owned_permit_against_the_end_of_input loom
 r6-the-close-closes-nothing.patch models::team::r6_an_abort_through_the_inlets_doors loom
 r23-an-enlistment-fills-the-downstream-cell-first.patch models::team::r23_an_enlistment_against_a_member_that_waits_for_it loom
+pass-on-leaves-a-parked-wait-for-work.patch models::cell::r26_a_starved_waiter_is_passed_on loom
+pass-on-leaves-a-clone-with-a-wait-parked.patch models::cell::r26_a_starved_reserve_is_passed_on loom
+s9d-a-pass-wakes-nobody.patch models::cell::r26_a_pass_wakes_the_member_it_passed_over loom
