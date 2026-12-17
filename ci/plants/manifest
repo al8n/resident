@@ -291,3 +291,13 @@ r31-a-raise-overwrites.patch models::team::r31_two_stops_raised_beside_two_takes
 a-cap-is-set-after-its-version.patch models::team::a_live_cap_against_a_take loom
 a-late-answer-settles-as-answered.patch models::claims::r19_a_late_answer_reads_the_closing_outcome loom
 a-settle-reads-the-flag-twice.patch models::claims::r19_a_blame_stands_only_beside_its_outcome loom
+r17-a-heartbeat-is-written-with-a-plain-store.patch models::words::r17_a_calls_return loom
+r17-a-heartbeat-is-written-with-a-plain-store.patch models::words::r17_the_last_write_before_a_report loom
+r17-a-heartbeat-is-written-with-a-plain-store.patch models::words::r17_a_builds_end loom
+r17-a-heartbeat-is-written-with-a-plain-store.patch models::words::r17_the_write_that_begins_a_poll_of_a_wait loom
+r25-a-polls-end-clears-the-woken-mark.patch models::words::r25_a_parked_thread_sees_the_news loom
+r25-a-polls-end-clears-the-woken-mark.patch models::words::r25_a_task_sees_the_news loom
+r25-a-park-reads-the-mark-before-it-registers.patch models::words::r25_a_door_moved_to_another_thread_sees_the_news loom
+r5-a-stop-wakes-before-it-raises.patch models::words::r5_a_stop_reaches_a_member_that_waits_for_its_enlistment loom
+r5-a-stop-wakes-before-it-raises.patch models::words::r5_a_stop_reaches_a_member_that_waits_for_room_below loom
+r7-an-exit-guard-reads-every-drop-by-the-mark.patch models::words::r7_a_crash_that_the_catch_tells_is_sent loom

@@ -1,0 +1,22 @@
+diff --git a/src/park.rs b/src/park.rs
+index 0aa831b..52a3733 100644
+--- a/src/park.rs
++++ b/src/park.rs
+@@ -188,6 +188,7 @@
+   member.run.leave();
+   match &member.target {
+     Target::Thread(place) => {
++      let woken = member.run.is_woken();
+       let me = thread::current();
+       let replaced = {
+         let mut place = lock(place);
+@@ -198,6 +199,9 @@
+         }
+       };
+       drop(replaced);
++      if !woken {
++        thread::park();
++      }
+       while !member.run.is_woken() {
+         thread::park();
+       }
