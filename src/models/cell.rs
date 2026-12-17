@@ -1,18 +1,27 @@
 //! A cell's protocol, between a member that takes its thing out for one poll and puts it back, and
 //! a driver that passes the thing on and closes the cell.
 
+use core::{
+  future::Future,
+  num::NonZeroUsize,
+  pin::Pin,
+  task::{Context, Poll, Waker},
+};
+
+use fairlane::{Closed, DefaultPolicy, OwnedPermit, Quota, ReserveOwned, Sender, Single};
 use loom::{
   sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
   },
   thread,
 };
 
 use super::model;
 use crate::{
-  Fate, OutcomeKind,
-  cell::{Back, DownstreamCell, Owed, Slot, Taken},
+  Downstream, DownstreamClosed, Fate, OutcomeKind, Parent,
+  cell::{Back, DownstreamCell, Owed, ReceiverCell, Slot, Taken},
+  park::{MemberWaker, park},
 };
 
 /// A thing that counts its own drop, in loom's atomics.
@@ -142,5 +151,288 @@ fn r22_a_mark_follows_the_act_in_flight() {
     // X's mark is logged once, and after the act, where an act was logged.
     let log = log.lock().unwrap().clone();
     assert!(log == ["mark"] || log == ["act", "mark"], "{log:?}");
+  });
+}
+
+/// A channel's receive cell of the models', and the wait for work that its member parks in it.
+type Receive = ReceiverCell<u8, Single, DefaultPolicy<Single>>;
+
+/// One poll of `cell`'s wait for work, with `member`'s waker: answers how many items it took.
+fn take(cell: &Receive, member: &std::sync::Arc<MemberWaker>) -> usize {
+  let waker = Waker::from(std::sync::Arc::clone(member));
+  let mut batch = Vec::new();
+  let _ = cell.poll_take(
+    &mut Context::from_waker(&waker),
+    &mut batch,
+    &Quota::up_to(1),
+    &mut Vec::new(),
+  );
+  batch.len()
+}
+
+/// A member's thread, which parks through `member`, and after each park takes once from `cell`,
+/// until `done`; it adds what it took to `taken`.
+fn sleeper(
+  member: &std::sync::Arc<MemberWaker>,
+  cell: &Arc<Receive>,
+  taken: &Arc<AtomicUsize>,
+  done: &Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+  let (member, cell, taken, done) = (
+    std::sync::Arc::clone(member),
+    Arc::clone(cell),
+    Arc::clone(taken),
+    Arc::clone(done),
+  );
+  thread::spawn(move || {
+    loop {
+      park(&member);
+      taken.fetch_add(take(&cell, &member), Ordering::SeqCst);
+      if done.load(Ordering::SeqCst) {
+        break;
+      }
+    }
+  })
+}
+
+/// A starved waiter, passed on: a commit notifies A's parked wait, and A does not poll; the
+/// driver's pass races A's late poll; B waits behind. The item is taken once: by A, where its late
+/// poll took its wait out before the pass did, and else by B, to whom the pass hands its notice.
+#[test]
+fn r26_a_starved_waiter_is_passed_on() {
+  model(|| {
+    let (tx, rx) = fairlane::bounded::<u8>(NonZeroUsize::MIN).unwrap();
+    let (a, b) = (MemberWaker::thread(), MemberWaker::thread());
+    let (a_cell, b_cell) = (Arc::new(Receive::new()), Arc::new(Receive::new()));
+    assert!(a_cell.fill(rx.clone()).is_ok());
+    assert!(b_cell.fill(rx.clone()).is_ok());
+    // A parks its wait first, and B behind it; then one commit notifies A's.
+    assert_eq!(take(&a_cell, &a), 0);
+    assert_eq!(take(&b_cell, &b), 0);
+    assert!(tx.try_send(Single, 7).is_ok());
+    let (taken, done, polling) = (
+      Arc::new(AtomicUsize::new(0)),
+      Arc::new(AtomicBool::new(false)),
+      Arc::new(AtomicBool::new(false)),
+    );
+
+    let driver = {
+      let a_cell = Arc::clone(&a_cell);
+      let rx = rx.clone();
+      thread::spawn(move || {
+        let _ = a_cell.pass_on(rx, &mut Vec::new());
+      })
+    };
+    let late = {
+      let (a, a_cell) = (std::sync::Arc::clone(&a), Arc::clone(&a_cell));
+      let (taken, polling) = (Arc::clone(&taken), Arc::clone(&polling));
+      thread::spawn(move || {
+        polling.store(true, Ordering::SeqCst);
+        taken.fetch_add(take(&a_cell, &a), Ordering::SeqCst);
+        polling.store(false, Ordering::SeqCst);
+      })
+    };
+    let behind = sleeper(&b, &b_cell, &taken, &done);
+
+    driver.join().unwrap();
+    // The item is taken, or A's late poll stands inside its take, or B is woken or inside a poll.
+    let run = b.run().read();
+    assert!(
+      taken.load(Ordering::SeqCst) > 0
+        || polling.load(Ordering::SeqCst)
+        || run.woken
+        || run.in_poll,
+      "the item is queued, and no member is woken or inside a poll"
+    );
+    late.join().unwrap();
+    done.store(true, Ordering::SeqCst);
+    Waker::from(std::sync::Arc::clone(&b)).wake();
+    behind.join().unwrap();
+    assert_eq!(taken.load(Ordering::SeqCst), 1, "the item is taken once");
+  });
+}
+
+/// A clone of a node below whose lane holds one item: its door's wait is an owned reserve of
+/// that lane, and the unit it is granted rests in it as a permit.
+struct Unit {
+  tx: Sender<u8>,
+  reserve: Option<ReserveOwned<u8, Single, DefaultPolicy<Single>>>,
+  permit: Option<OwnedPermit<u8, Single, DefaultPolicy<Single>>>,
+}
+
+impl Unit {
+  fn new(tx: &Sender<u8>) -> Self {
+    Self {
+      tx: tx.clone(),
+      reserve: None,
+      permit: None,
+    }
+  }
+}
+
+impl Clone for Unit {
+  fn clone(&self) -> Self {
+    Self::new(&self.tx)
+  }
+}
+
+impl Downstream<(), ()> for Unit {
+  fn poll_ready(&mut self, cx: &mut Context<'_>, _: Parent<'_, ()>) -> Poll<Result<(), Closed>> {
+    if self.permit.is_some() {
+      return Poll::Ready(Ok(()));
+    }
+    let tx = &self.tx;
+    let reserve = self.reserve.get_or_insert_with(|| tx.reserve_owned(Single));
+    match Pin::new(reserve).poll(cx) {
+      Poll::Ready(granted) => {
+        self.reserve = None;
+        Poll::Ready(granted.map(|permit| self.permit = Some(permit)))
+      }
+      Poll::Pending => Poll::Pending,
+    }
+  }
+
+  fn send(&mut self, _: Parent<'_, ()>, (): ()) -> Result<(), DownstreamClosed<()>> {
+    Ok(())
+  }
+
+  fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<()> {
+    Poll::Ready(())
+  }
+}
+
+/// A door's poll of the reserve in the clone that rests in `cell`, with `member`'s waker: the
+/// clone goes back with the waker where the reserve waits. Answers whether the clone holds a unit.
+fn ready(cell: &DownstreamCell<Unit, ()>, member: &std::sync::Arc<MemberWaker>) -> bool {
+  let Taken::Held((mut clone, _)) = cell.take(None) else {
+    return false;
+  };
+  let waker = Waker::from(std::sync::Arc::clone(member));
+  let parent = Parent::filed(&(), (0, 0));
+  let polled = clone.poll_ready(&mut Context::from_waker(&waker), parent);
+  let parked = polled.is_pending().then_some(waker);
+  let _ = cell.put(clone, parked);
+  matches!(polled, Poll::Ready(Ok(())))
+}
+
+/// The same for a reserve of a lane of capacity one: a release grants A's parked reserve, and A
+/// does not poll; the driver changes A's clone for a fresh one while A's late poll races it. The
+/// unit reaches one reserve, once: A's, where its late poll came first, and else B's.
+#[test]
+fn r26_a_starved_reserve_is_passed_on() {
+  model(|| {
+    let (tx, rx) = fairlane::bounded::<u8>(NonZeroUsize::MIN).unwrap();
+    assert!(tx.try_send(Single, 0).is_ok());
+    let (a, b) = (MemberWaker::thread(), MemberWaker::thread());
+    let (a_cell, b_cell) = (
+      Arc::new(DownstreamCell::<Unit, ()>::new()),
+      Arc::new(DownstreamCell::<Unit, ()>::new()),
+    );
+    assert!(a_cell.fill(Unit::new(&tx), &mut Vec::new()).is_ok());
+    assert!(b_cell.fill(Unit::new(&tx), &mut Vec::new()).is_ok());
+    // A's reserve waits first, and B's behind it; then one release grants A's.
+    assert!(!ready(&a_cell, &a));
+    assert!(!ready(&b_cell, &b));
+    assert!(matches!(rx.try_recv(), Ok(Some(_))));
+    let (granted, done, polling) = (
+      Arc::new(AtomicUsize::new(0)),
+      Arc::new(AtomicBool::new(false)),
+      Arc::new(AtomicBool::new(false)),
+    );
+
+    let driver = {
+      let (a_cell, tx) = (Arc::clone(&a_cell), tx.clone());
+      thread::spawn(move || {
+        // The old clone, with what it holds, is let go: its unit goes on to the next reserve.
+        drop(a_cell.pass_on(Unit::new(&tx), &mut Vec::new()));
+      })
+    };
+    let late = {
+      let (a, a_cell) = (std::sync::Arc::clone(&a), Arc::clone(&a_cell));
+      let (granted, polling) = (Arc::clone(&granted), Arc::clone(&polling));
+      thread::spawn(move || {
+        polling.store(true, Ordering::SeqCst);
+        if ready(&a_cell, &a) {
+          granted.fetch_add(1, Ordering::SeqCst);
+        }
+        polling.store(false, Ordering::SeqCst);
+      })
+    };
+    let behind = {
+      let (b, b_cell) = (std::sync::Arc::clone(&b), Arc::clone(&b_cell));
+      let (granted, done) = (Arc::clone(&granted), Arc::clone(&done));
+      thread::spawn(move || {
+        let mut held = false;
+        loop {
+          park(&b);
+          if !held && ready(&b_cell, &b) {
+            held = true;
+            granted.fetch_add(1, Ordering::SeqCst);
+          }
+          if done.load(Ordering::SeqCst) {
+            break;
+          }
+        }
+      })
+    };
+
+    driver.join().unwrap();
+    let run = b.run().read();
+    assert!(
+      granted.load(Ordering::SeqCst) > 0
+        || polling.load(Ordering::SeqCst)
+        || run.woken
+        || run.in_poll,
+      "the unit is granted to a reserve that nobody polls"
+    );
+    late.join().unwrap();
+    done.store(true, Ordering::SeqCst);
+    Waker::from(std::sync::Arc::clone(&b)).wake();
+    behind.join().unwrap();
+    assert_eq!(
+      granted.load(Ordering::SeqCst),
+      1,
+      "the unit reaches one reserve, once"
+    );
+  });
+}
+
+/// A pass wakes the member it passed over. A's late poll takes nothing, and parks a new wait,
+/// which the driver's pass, read from an older sample, lets go; then one commit comes. A is woken
+/// by the pass, and takes it. A second member is left out: one that waited behind A would take
+/// that commit itself, and no reading would show the pass's wake.
+#[test]
+fn r26_a_pass_wakes_the_member_it_passed_over() {
+  model(|| {
+    let (tx, rx) = fairlane::bounded::<u8>(NonZeroUsize::MIN).unwrap();
+    let a = MemberWaker::thread();
+    a.run().wake();
+    let a_cell = Arc::new(Receive::new());
+    assert!(a_cell.fill(rx.clone()).is_ok());
+    let (taken, done) = (
+      Arc::new(AtomicUsize::new(0)),
+      Arc::new(AtomicBool::new(false)),
+    );
+
+    let member = sleeper(&a, &a_cell, &taken, &done);
+    let driver = {
+      let a_cell = Arc::clone(&a_cell);
+      let rx = rx.clone();
+      thread::spawn(move || {
+        let _ = a_cell.pass_on(rx, &mut Vec::new());
+      })
+    };
+    let producer = thread::spawn(move || assert!(tx.try_send(Single, 7).is_ok()));
+
+    driver.join().unwrap();
+    producer.join().unwrap();
+    let run = a.run().read();
+    assert!(
+      taken.load(Ordering::SeqCst) > 0 || run.woken || run.in_poll,
+      "the item is queued, and no member is woken or inside a poll"
+    );
+    done.store(true, Ordering::SeqCst);
+    Waker::from(std::sync::Arc::clone(&a)).wake();
+    member.join().unwrap();
   });
 }
