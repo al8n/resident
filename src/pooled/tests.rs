@@ -569,3 +569,238 @@ fn a_cap_is_read_by_the_take_after_its_set() {
   // A quota made after the set has that cap.
   assert_eq!(*LiveQuota::new(&caps).take(&caps), expected);
 }
+
+/// What a test's observer heard.
+#[derive(Default)]
+struct Hears(std::sync::Mutex<Vec<Event>>);
+
+impl Hears {
+  /// The calls that each `CallbackPanicked` it heard names.
+  fn panicked(&self) -> Vec<CallbackKind> {
+    self
+      .0
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .iter()
+      .filter_map(|event| match event {
+        Event::CallbackPanicked(panicked) => Some(panicked.call()),
+        _ => None,
+      })
+      .collect()
+  }
+}
+
+impl Observer for Hears {
+  fn observe(&self, event: &Event) {
+    self
+      .0
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .push(event.clone());
+  }
+}
+
+type Tested = Inlet<
+  crate::fixtures::Item,
+  crate::fixtures::Ticket,
+  Priority,
+  fairlane::DefaultPolicy<Band<Priority>>,
+>;
+
+/// A team's inlet over a channel of the tests', with its receiver; its record, and the team's first
+/// token of input; its quarantine, which keeps eight fingerprints; and what its observer heard.
+struct Inleted {
+  inlet: Tested,
+  rx: crate::fixtures::Rx,
+  record: Arc<Record>,
+  input: crate::driver::Counted,
+  quarantine: Arc<Quarantine>,
+  hears: std::sync::Arc<Hears>,
+}
+
+fn inleted() -> Inleted {
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (tx, rx) = crate::fixtures::channel(&resolved);
+  let (record, input) = Record::new();
+  let quarantine = Arc::new(Quarantine::new(8));
+  let hears = std::sync::Arc::new(Hears::default());
+  let observer: std::sync::Arc<dyn Observer> = hears.clone();
+  let inlet = Inlet::new(
+    tx,
+    Arc::clone(&record),
+    Arc::clone(&quarantine),
+    crate::fixtures::fingerprint,
+    observer,
+  );
+  Inleted {
+    inlet,
+    rx,
+    record,
+    input,
+    quarantine,
+    hears,
+  }
+}
+
+/// How many messages wait in the channel of `rx`, taken out.
+fn queued(rx: &crate::fixtures::Rx) -> usize {
+  let mut batch = Vec::new();
+  let taken = rx.try_recv_many(&mut batch, Quota::up_to(16)).unwrap_or(0);
+  assert_eq!(taken, batch.len());
+  taken
+}
+
+/// A loss of the tests'.
+fn blamed() -> Loss {
+  Loss::new(
+    smol_bytes::Utf8Bytes::from(crate::fixtures::LABEL),
+    crate::Member::new(crate::MemberIndex::new(0), crate::Generation::new(0)),
+    crate::LossKind::Panicked,
+    1,
+    smol_bytes::Utf8Bytes::from("a loss"),
+  )
+}
+
+#[test]
+fn a_send_into_a_refusing_team_hands_back_the_item_and_the_claim() {
+  let Inleted { inlet, rx, .. } = inleted();
+  let log = crate::fixtures::Log::default();
+  let (ticket, stub) = crate::fixtures::Ticket::new(7, &log);
+  let permit = inlet
+    .try_reserve(Priority::Batch)
+    .expect("the lane has room");
+  inlet.refuse(Unanswered::Stopped(Stopping::Graceful));
+  inlet.close();
+
+  match inlet.send(permit, crate::fixtures::Item::new(7), ticket) {
+    Err(Returned {
+      item,
+      claim,
+      refused: Refused::Stopped(Stopping::Graceful),
+    }) => {
+      assert_eq!(item.id, 7);
+      drop(claim);
+    }
+    other => panic!("the item and its claim come back with the refusal: {other:?}"),
+  }
+  // The claim came back unsettled, and nothing was queued.
+  assert_eq!(stub.outcome(), None);
+  assert_eq!(queued(&rx), 0);
+  // A reserve after the refusal is refused at once.
+  assert!(matches!(
+    inlet.try_reserve(Priority::Batch),
+    Err(TryRefused::Refused(Refused::Stopped(Stopping::Graceful)))
+  ));
+}
+
+#[test]
+fn a_quarantined_item_is_refused_at_the_send() {
+  let Inleted {
+    inlet,
+    rx,
+    quarantine,
+    ..
+  } = inleted();
+  let log = crate::fixtures::Log::default();
+  quarantine.add(Fingerprint::new([3; 32]), blamed());
+
+  let (ticket, stub) = crate::fixtures::Ticket::new(1, &log);
+  let permit = inlet
+    .try_reserve(Priority::Batch)
+    .expect("the lane has room");
+  let item = crate::fixtures::Item::new(1).with_fingerprint(3);
+  match inlet.send(permit, item, ticket) {
+    Err(Returned {
+      refused: Refused::Quarantined(loss),
+      ..
+    }) => assert_eq!(loss, blamed()),
+    other => panic!("a quarantined item is refused: {other:?}"),
+  }
+  assert_eq!(stub.outcome(), None);
+  assert_eq!(queued(&rx), 0);
+
+  // An item of another fingerprint goes in.
+  let (ticket, _stub) = crate::fixtures::Ticket::new(2, &log);
+  let permit = inlet
+    .try_reserve(Priority::Batch)
+    .expect("the room was given back");
+  let item = crate::fixtures::Item::new(2).with_fingerprint(4);
+  assert!(inlet.send(permit, item, ticket).is_ok());
+  assert_eq!(queued(&rx), 1);
+}
+
+#[test]
+fn a_fingerprint_that_panics_at_a_send_refuses_nothing() {
+  let Inleted {
+    inlet,
+    rx,
+    quarantine,
+    hears,
+    ..
+  } = inleted();
+  let log = crate::fixtures::Log::default();
+  quarantine.add(Fingerprint::new([3; 32]), blamed());
+
+  let (ticket, _stub) = crate::fixtures::Ticket::new(1, &log);
+  let permit = inlet
+    .try_reserve(Priority::Batch)
+    .expect("the lane has room");
+  let item = crate::fixtures::Item::new(1).whose_fingerprint_panics();
+  assert!(inlet.send(permit, item, ticket).is_ok());
+  assert_eq!(queued(&rx), 1);
+  assert_eq!(hears.panicked(), [CallbackKind::Fingerprint]);
+}
+
+#[test]
+fn a_close_records_a_refusal_where_none_stands() {
+  let Inleted { inlet, record, .. } = inleted();
+  assert!(!record.is_refusing());
+  inlet.close();
+  assert!(record.is_refusing());
+  assert_eq!(
+    record.refusal(),
+    Some(Unanswered::Stopped(Stopping::Aborting))
+  );
+  assert!(matches!(
+    inlet.try_reserve(Priority::Batch),
+    Err(TryRefused::Refused(Refused::Stopped(Stopping::Aborting)))
+  ));
+
+  // A refusal recorded before the close stands.
+  let Inleted { inlet, record, .. } = inleted();
+  inlet.refuse(Unanswered::Stopped(Stopping::Graceful));
+  inlet.close();
+  assert_eq!(
+    record.refusal(),
+    Some(Unanswered::Stopped(Stopping::Graceful))
+  );
+}
+
+#[test]
+fn an_owned_permit_sends_and_then_lets_its_token_go() {
+  let Inleted {
+    inlet,
+    rx,
+    record,
+    input,
+    ..
+  } = inleted();
+  let inlet = Arc::new(inlet);
+  let log = crate::fixtures::Log::default();
+  // The owned permit carries the team's last token of input.
+  let reserve = Inlet::reserve_owned(&inlet, Priority::Batch, input);
+  let owned = crate::park::park_on(reserve).expect("the lane has room");
+  assert_eq!(record.stop.take(), None, "the token still lives");
+
+  let (ticket, _stub) = crate::fixtures::Ticket::new(1, &log);
+  assert!(owned.send(crate::fixtures::Item::new(1), ticket).is_ok());
+  assert_eq!(queued(&rx), 1);
+  // Its send has returned: the token was let go, and the input ended.
+  assert_eq!(
+    record.stop.take(),
+    Some(crate::driver::Raised {
+      stopping: Stopping::Graceful,
+      limit: None,
+    })
+  );
+}

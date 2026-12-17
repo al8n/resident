@@ -2,15 +2,15 @@
 //! What a member, or the flusher, tells its supervisor; and the team's record of words, which its
 //! handles write and the supervisor's driver reads.
 
-use core::time::Duration;
+use core::{convert::Infallible, mem, time::Duration};
 
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  Limit, LossKind, Member, Stopping, Unbuilt,
+  Limit, LossKind, Member, Stopping, Unanswered, Unbuilt,
   ledger::{Stage, TurnKind},
   supervisor::Change,
-  sync::{Arc, AtomicUsize, Mutex, Ordering, lock},
+  sync::{Arc, AtomicBool, AtomicUsize, Mutex, Ordering, lock},
 };
 
 /// What a member, or the flusher, tells its supervisor: a fact, in the past tense.
@@ -76,6 +76,10 @@ pub(crate) struct Record {
   inputs: AtomicUsize,
   /// The count of the downstream's panics in a row, on any of its clones.
   faults: AtomicUsize,
+  /// Whether a refusal is recorded: what a producer reads first.
+  refusing: AtomicBool,
+  /// The outcome that every producer answers from the refusal on.
+  refusal: Mutex<Option<Unanswered<Infallible>>>,
   /// How often `sent` wrote the count: what a law reads of it.
   #[cfg(test)]
   clears: AtomicUsize,
@@ -90,6 +94,8 @@ impl Record {
       changes: Changes::new(),
       inputs: AtomicUsize::new(1),
       faults: AtomicUsize::new(0),
+      refusing: AtomicBool::new(false),
+      refusal: Mutex::new(None),
       #[cfg(test)]
       clears: AtomicUsize::new(0),
     });
@@ -128,6 +134,30 @@ impl Record {
   /// The count of the downstream's panics in a row: the driver's reading, once for each sample.
   pub(crate) fn faults(&self) -> usize {
     self.faults.load(Ordering::SeqCst)
+  }
+
+  /// The driver's `Refuse`: every producer answers `outcome` from now on. The outcome is written
+  /// FIRST, and then the flag is set: so a producer that reads the flag set finds its outcome.
+  pub(crate) fn refuse(&self, outcome: Unanswered<Infallible>) {
+    let replaced = mem::replace(&mut *lock(&self.refusal), Some(outcome));
+    drop(replaced);
+    self.refusing.store(true, Ordering::SeqCst);
+  }
+
+  /// A refusal of `outcome`, where none is recorded; one that is recorded stands.
+  pub(crate) fn refuse_where_none(&self, outcome: Unanswered<Infallible>) {
+    lock(&self.refusal).get_or_insert(outcome);
+    self.refusing.store(true, Ordering::SeqCst);
+  }
+
+  /// Whether a refusal is recorded: what a producer reads first, with one load.
+  pub(crate) fn is_refusing(&self) -> bool {
+    self.refusing.load(Ordering::SeqCst)
+  }
+
+  /// The recorded refusal, where one is.
+  pub(crate) fn refusal(&self) -> Option<Unanswered<Infallible>> {
+    lock(&self.refusal).clone()
   }
 }
 
