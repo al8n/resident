@@ -1,10 +1,10 @@
 diff --git a/src/member.rs b/src/member.rs
-index a46f16a..3bc6846 100644
+index d245d1e..137de92 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -425,11 +425,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
-         // pending in.
-         out.parked = true;
+@@ -725,11 +725,7 @@
+         // may be pending in.
+         out.attend(cx.waker(), caught);
          // The closure holds the clone, which goes back on every path, and the door's context.
 -        let ready = catch_unwind(AssertUnwindSafe(|| out.downstream().poll_ready(cx, parent)));
 -        let ready = match ready {

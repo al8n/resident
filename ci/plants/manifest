@@ -224,6 +224,7 @@ a-door-back-in-a-closed-cell-answers-pending.patch member::tests::a_door_whose_c
 a-door-back-in-a-closed-cell-answers-pending.patch member::tests::a_flush_whose_clone_meets_a_closed_cell_answers_ok
 s9d-a-pass-wakes-nobody.patch sim::tests::s9d_a_pass_wakes_a_member_that_parked_again
 s9d-a-pass-wakes-nobody.patch sim::tests::s9d_a_pass_wakes_a_member_that_parked_its_door_again
+s9d-a-pass-wakes-nobody.patch cell::tests::s9d_a_pass_wakes_the_waker_its_wait_was_parked_with
 a-send-that-panics-is-not-recorded-as-emitted.patch member::tests::a_send_that_takes_its_output_in_and_panics_counts_it_as_sent
 the-turns-flush-puts-its-clone-back-unparked.patch member::tests::a_clone_parked_at_the_turns_flush_is_changed_at_the_next_items_first_door
 a-sent-doors-flush-puts-its-clone-back-unparked.patch member::tests::a_doors_flush_after_its_send_keeps_the_word_its_clone_came_out_with

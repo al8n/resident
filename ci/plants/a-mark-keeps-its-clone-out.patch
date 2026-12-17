@@ -1,13 +1,12 @@
 diff --git a/src/member.rs b/src/member.rs
-index e5c5b9c..b1e445d 100644
+index d245d1e..68f1c58 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -227,8 +227,7 @@ pub(crate) fn mark<'p, Origin: 'p, O, D: Downstream<Origin, O>>(
+@@ -433,7 +433,7 @@
        payload,
      });
    }
--  let parked = out.parked;
--  out.put(parked, caught);
+-  out.put(caught);
 +  mem::forget(out);
    true
  }

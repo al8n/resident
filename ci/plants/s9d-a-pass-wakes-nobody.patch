@@ -1,25 +1,22 @@
-diff --git a/src/sim.rs b/src/sim.rs
-index 09052c9..b326f04 100644
---- a/src/sim.rs
-+++ b/src/sim.rs
-@@ -859,9 +859,8 @@ impl Sim {
+diff --git a/src/cell.rs b/src/cell.rs
+index 7890aae..3e34374 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -451,7 +451,7 @@
+       };
+       (mem::replace(clone, fresh), parked)
      };
-     let mut caught = Vec::new();
-     let woken = standing == Standing::Woken;
--    let mut parked = false;
-     if woken && let Some(rx) = &self.rx {
--      parked = self.gens[g].receiver.pass_on(rx.clone(), &mut caught);
-+      self.gens[g].receiver.pass_on(rx.clone(), &mut caught);
-     }
-     let mut changed = false;
-     if self.gens[g].downstream.is_parked()
-@@ -875,9 +874,6 @@ impl Sim {
-         Err(fresh) => self.letting.clones.push(fresh),
+-    wake_parked(parked, caught);
++    let_go(parked, CallbackKind::Waker, caught);
+     Ok(old)
+   }
+ 
+@@ -737,7 +737,7 @@
+     });
+     match swapped {
+       Ok(wait) => {
+-        self.let_go_waking(wait, caught);
++        self.let_go_of(wait, caught);
+         true
        }
-     }
--    if parked || changed {
--      self.gens[g].wake();
--    }
-     if woken || changed {
-       self.flusher.flag.raise();
-     }
+       Err(fresh) => {

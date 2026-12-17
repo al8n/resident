@@ -1,13 +1,28 @@
 diff --git a/src/cell.rs b/src/cell.rs
-index b74b504..dfc2d39 100644
+index 7890aae..52cb3a4 100644
 --- a/src/cell.rs
 +++ b/src/cell.rs
-@@ -510,7 +510,7 @@ impl<T, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
+@@ -912,9 +912,9 @@
    fn let_go_of(&self, resting: Resting<T, L, Y>, caught: &mut Vec<Caught>) {
      match resting {
        Resting::Receiver(receiver) => let_go(receiver, CallbackKind::Waker, caught),
--      Resting::Parked(wait, number) => self.finish(wait, number, caught),
-+      Resting::Parked(wait, _) => let_go(wait, CallbackKind::Waker, caught),
+-      Resting::Parked(wait, number, kept) => {
++      Resting::Parked(wait, _, kept) => {
+         let_go(kept, CallbackKind::Waker, caught);
+-        self.finish(wait, number, caught);
++        let_go(wait, CallbackKind::Waker, caught);
+       }
      }
    }
- 
+@@ -925,9 +925,9 @@
+   fn let_go_waking(&self, resting: Resting<T, L, Y>, caught: &mut Vec<Caught>) {
+     match resting {
+       Resting::Receiver(receiver) => let_go(receiver, CallbackKind::Waker, caught),
+-      Resting::Parked(wait, number, kept) => {
++      Resting::Parked(wait, _, kept) => {
+         wake_parked(kept, caught);
+-        self.finish(wait, number, caught);
++        let_go(wait, CallbackKind::Waker, caught);
+       }
+     }
+   }

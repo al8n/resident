@@ -1,13 +1,16 @@
 diff --git a/src/member.rs b/src/member.rs
-index a571d40..b04b65d 100644
+index d245d1e..604238d 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -959,7 +959,7 @@ where
-     match Out::of(&self.shares.downstream) {
-       Some(out) => {
-         let parked = out.parked;
--        flush::<G::Origin, O, D>(out, cx, parked, &mut self.caught)
-+        flush::<G::Origin, O, D>(out, cx, false, &mut self.caught)
-       }
+@@ -1263,7 +1263,10 @@
+   /// one that a wait may be pending in, and the next item's first door changes it for a fresh one.
+   pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+     match Out::of(self.shares.way(), None) {
+-      Some(out) => flush::<G::Origin, O, D>(out, cx, &mut self.caught),
++      Some(mut out) => {
++        out.spent(&mut self.caught);
++        flush::<G::Origin, O, D>(out, cx, &mut self.caught)
++      }
        None => Poll::Ready(()),
      }
+   }
