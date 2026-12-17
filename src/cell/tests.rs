@@ -138,7 +138,7 @@ fn a_downstream_cell_reads_the_word_of_the_clone_that_rests() {
   let (_, waker) = Counter::waker();
   assert_eq!(came_out(cell.take(None)), Ok((1, false)));
   assert!(!cell.is_parked());
-  assert!(cell.put(1, Some(waker.clone())).is_ok());
+  assert!(cell.put(1, Some(waker.clone()), &LateMarks::new()).is_ok());
   assert!(cell.is_parked());
 
   // The waker comes out with its clone, and goes back with it.
@@ -149,7 +149,7 @@ fn a_downstream_cell_reads_the_word_of_the_clone_that_rests() {
   #[cfg(not(miri))]
   assert!(parked.as_ref().is_some_and(|kept| kept.will_wake(&waker)));
   assert!(!cell.is_parked());
-  assert!(cell.put(clone, parked).is_ok());
+  assert!(cell.put(clone, parked, &LateMarks::new()).is_ok());
   assert_eq!(cell.close(&mut caught).rested, Some(1));
   assert!(!cell.is_parked());
   assert!(caught.is_empty());
@@ -160,7 +160,7 @@ fn parked(waker: &Waker) -> DownstreamCell<u32, u32> {
   let cell = DownstreamCell::new();
   assert_eq!(cell.fill(1, &mut Vec::new()), Ok(()));
   assert_eq!(came_out(cell.take(None)), Ok((1, false)));
-  assert!(cell.put(1, Some(waker.clone())).is_ok());
+  assert!(cell.put(1, Some(waker.clone()), &LateMarks::new()).is_ok());
   cell
 }
 
@@ -186,7 +186,7 @@ fn pass_on_changes_a_parked_clone_and_no_other() {
     panic!("the clone rests in its cell");
   };
   assert_eq!(cell.pass_on(2, &mut caught), Err(2));
-  assert!(cell.put(clone, kept).is_ok());
+  assert!(cell.put(clone, kept, &LateMarks::new()).is_ok());
   assert!(cell.is_parked());
 
   // Closed.
@@ -913,7 +913,7 @@ fn a_close_wakes_whatever_is_parked() {
   let (sees, waker) = Sees::waker(downstream_closed(&cell));
   assert_eq!(cell.fill(1, &mut caught), Ok(()));
   assert_eq!(came_out(cell.take(None)), Ok((1, false)));
-  assert!(cell.put(1, Some(waker)).is_ok());
+  assert!(cell.put(1, Some(waker), &LateMarks::new()).is_ok());
   assert_eq!(cell.close(&mut caught).rested, Some(1));
   assert_eq!(sees.read(), (1, true));
 
@@ -962,12 +962,20 @@ fn a_reclaim_withholds_the_mark_of_the_act_in_flight() {
   );
   assert!(cell.withhold(owed(7, p)).is_ok());
 
-  // The clone comes back, with P's mark: the cell then reads closed, with nothing out.
-  let Err(back) = cell.put(1, None) else {
+  // The clone comes back, and P's mark joins the late marks inside that door: the cell then reads
+  // closed, with nothing out.
+  let late = LateMarks::new();
+  let Err(back) = cell.put(1, None, &late) else {
     panic!("a closed cell hands the clone back");
   };
   assert_eq!(back.clone, 1);
-  assert_eq!(back.owed.as_ref().map(read), Some(read(&owed(7, p))));
+  assert!(matches!(back.mark, Moved::Late));
+  let mut drained = Vec::new();
+  late.drain(&mut drained);
+  assert_eq!(
+    drained.iter().map(read).collect::<Vec<_>>(),
+    [read(&owed(7, p))]
+  );
   assert!(cell.withhold(owed(7, p)).is_err());
   assert_eq!(cell.close(&mut caught).in_flight, None);
   assert!(caught.is_empty());
@@ -982,11 +990,13 @@ fn r22_a_clone_brought_back_to_a_closed_downstream_cell_is_handed_back() {
   let closing = cell.close(&mut caught);
   assert_eq!((closing.rested, closing.in_flight), (None, None));
 
-  let Err(back) = cell.put(7, None) else {
+  let late = LateMarks::new();
+  let Err(back) = cell.put(7, None, &late) else {
     panic!("a closed cell hands the clone back");
   };
   assert_eq!(back.clone, 7);
-  assert!(back.owed.is_none());
+  assert!(matches!(back.mark, Moved::Nothing));
+  assert!(late.close().is_empty());
   assert_eq!(came_out(cell.take(None)), Err("closed"));
   assert_eq!(cell.fill(8, &mut caught), Err(8));
   assert_eq!(cell.close(&mut caught).rested, None);
@@ -1038,7 +1048,7 @@ fn a_downstream_cell_moves_between_its_states() {
   assert_eq!(out(None).pass_on(2, &mut caught), Err(2));
   assert!(out(Some((0, 0))).withhold(owed(1, (0, 0))).is_err());
   let cell = out(None);
-  assert!(cell.put(1, None).is_ok());
+  assert!(cell.put(1, None, &LateMarks::new()).is_ok());
   assert_eq!(came_out(cell.take(None)), Ok((1, false)));
   let closing = out(Some((0, 3))).close(&mut caught);
   assert_eq!((closing.rested, closing.in_flight), (None, Some((0, 3))));
@@ -1048,7 +1058,7 @@ fn a_downstream_cell_moves_between_its_states() {
   assert_eq!(closed().look(Waker::noop(), &mut caught), Looked::Closed);
   assert_eq!(closed().pass_on(1, &mut caught), Err(1));
   assert!(closed().withhold(owed(1, (0, 0))).is_err());
-  assert!(closed().put(1, None).is_err());
+  assert!(closed().put(1, None, &LateMarks::new()).is_err());
   let cell = closed();
   let closing = cell.close(&mut caught);
   assert_eq!((closing.rested, closing.in_flight), (None, None));
@@ -1093,7 +1103,7 @@ fn a_vacated_cell_waits_for_its_refill() {
   assert_eq!(cell.fill(1, &mut caught), Ok(()));
   assert_eq!(came_out(cell.take(Some((0, 1)))), Ok((1, false)));
   // The member let its clone go, since its own code panicked.
-  assert!(cell.vacate().is_ok());
+  assert!(cell.vacate(&LateMarks::new()).is_ok());
   assert!(cell.is_vacated());
 
   // Until its refill the cell holds no clone: a take finds none, a look waits, and no door's
@@ -1118,7 +1128,7 @@ fn a_vacated_cell_is_closed_as_an_empty_one_is() {
   let cell = DownstreamCell::<u32, u32>::new();
   assert_eq!(cell.fill(1, &mut caught), Ok(()));
   assert_eq!(came_out(cell.take(None)), Ok((1, false)));
-  assert!(cell.vacate().is_ok());
+  assert!(cell.vacate(&LateMarks::new()).is_ok());
   let (wakes, waker) = Counter::waker();
   assert_eq!(cell.look(&waker, &mut caught), Looked::Empty);
   // The close wakes the member that waits, and the cell stays closed.
@@ -1142,15 +1152,23 @@ fn a_vacate_after_a_close_hands_back_the_withheld_mark() {
   assert_eq!(closed.in_flight, Some(p));
   assert!(cell.withhold(owed(7, p)).is_ok());
 
-  // The clone was let go: the cell hands back the mark that the driver left for its act.
-  match cell.vacate() {
-    Err(Some(mark)) => assert_eq!(read(&mark), read(&owed(7, p))),
-    Err(None) => panic!("the withheld mark comes back"),
+  // The clone was let go: the mark that the driver left for its act joins the late marks inside
+  // that door.
+  let late = LateMarks::new();
+  match cell.vacate(&late) {
+    Err(Moved::Late) => {}
+    Err(Moved::Nothing | Moved::Finished(_)) => panic!("the withheld mark joins the late marks"),
     Ok(()) => panic!("a closed cell is not vacated"),
   }
+  let mut drained = Vec::new();
+  late.drain(&mut drained);
+  assert_eq!(
+    drained.iter().map(read).collect::<Vec<_>>(),
+    [read(&owed(7, p))]
+  );
   assert!(!cell.is_vacated());
   // The cell reads closed, with nothing out: a second vacate finds no mark.
-  assert!(matches!(cell.vacate(), Err(None)));
+  assert!(matches!(cell.vacate(&late), Err(Moved::Nothing)));
   assert!(matches!(cell.take(None), Taken::Closed));
   assert!(caught.is_empty());
 }

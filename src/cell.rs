@@ -220,9 +220,16 @@ impl<T> Drop for Slot<T> {
 /// to whoever brings the clone back. So the node below is told that item's `settled` after the act
 /// that was in flight.
 ///
+/// An act ends where its clone comes back, or is let go: where the cell was closed meanwhile, and
+/// holds that act's mark, the mark joins the team's late marks inside that same door, under the
+/// cell's lock. So no instant lies between the act's end and the mark's place among the late marks,
+/// and the flusher's last drain finds the mark of every act that ended before it. The lock order is
+/// fixed: a downstream cell's lock, then the late marks'. No door takes a cell's lock while it holds
+/// the late marks'.
+///
 /// It keeps `Slot`'s rules: a clone that comes back to a closed cell is handed back, and whoever
-/// brought it lets it go; a closed cell stays closed; no clone, no waker and no mark is dropped, and
-/// no code of a caller's runs, under its lock.
+/// brought it lets it go, once the lock is let go; a closed cell stays closed; no clone, no waker
+/// and no mark is dropped, and no code of a caller's runs, under its lock.
 pub(crate) struct DownstreamCell<D, Origin> {
   state: Mutex<Down<D, Origin>>,
 }
@@ -269,15 +276,45 @@ pub(crate) struct Owed<Origin> {
 }
 
 /// What a closed downstream cell hands back to whoever brought its clone: the clone, the waker it
-/// came back with, and the mark that the driver left for the act that was in flight, where it left
-/// one. Whoever is handed it lets the clone and the waker go, and tells the mark, or owes it.
+/// came back with, and what became of the mark that the driver left for the act that was in
+/// flight. Whoever is handed it lets the clone and the waker go, and then does what the mark calls
+/// for.
 pub(crate) struct Back<D, Origin> {
   /// The clone, which never rests in a closed cell.
   pub(crate) clone: D,
   /// The waker it came back with.
   pub(crate) parked: Option<Waker>,
-  /// The mark left for the act it was out for.
-  pub(crate) owed: Option<Owed<Origin>>,
+  /// What became of the mark left for the act it was out for.
+  pub(crate) mark: Moved<Origin>,
+}
+
+/// What became of the mark that a closed downstream cell held for the act in flight, once that act
+/// ended.
+pub(crate) enum Moved<Origin> {
+  /// The cell held none.
+  Nothing,
+  /// It joined the team's late marks, under the cell's lock: whoever ended the act calls the
+  /// flusher's waker after it.
+  Late,
+  /// The late marks were closed: the team has finished, and whoever ended the act lets the mark's
+  /// origin go, under a catch.
+  Finished(Owed<Origin>),
+}
+
+/// Ends the act in flight of a cell whose lock its caller holds: where the cell is closed, and
+/// holds the mark that the driver left for that act, the mark joins `late`, whose lock is taken
+/// inside the cell's. The cell then reads closed, with nothing out.
+fn end_act<D, Origin>(state: &mut Down<D, Origin>, late: &LateMarks<Origin>) -> Moved<Origin> {
+  let Down::Closed(in_flight) = state else {
+    return Moved::Nothing;
+  };
+  match mem::replace(in_flight, InFlight::Nothing) {
+    InFlight::Withheld(owed) => match late.push(owed) {
+      Ok(()) => Moved::Late,
+      Err(owed) => Moved::Finished(owed),
+    },
+    InFlight::Nothing | InFlight::Act(_) => Moved::Nothing,
+  }
 }
 
 /// What a close of a downstream cell answers: the clone that rested there, and the first place of
@@ -400,23 +437,23 @@ impl<D, Origin> DownstreamCell<D, Origin> {
 
   /// The clone comes back, with the waker of a door's wait that is pending in it, where one is.
   ///
-  /// A closed cell hands both back, with the mark that the driver left there for the act the clone
-  /// was out for, where it left one: whoever brought them lets the clone and the waker go, and tells
-  /// the mark, or owes it. The cell then reads closed, with nothing out. A cell whose clone is not
-  /// out hands them back too: its caller's defect.
-  pub(crate) fn put(&self, clone: D, parked: Option<Waker>) -> Result<(), Back<D, Origin>> {
+  /// A closed cell hands both back: whoever brought them lets the clone and the waker go. The mark
+  /// that the driver left there for the act the clone was out for, where it left one, joins `late`
+  /// in this door, under the cell's lock, before the clone is handed back. The cell then reads
+  /// closed, with nothing out. A cell whose clone is not out hands them back too: its caller's
+  /// defect.
+  pub(crate) fn put(
+    &self,
+    clone: D,
+    parked: Option<Waker>,
+    late: &LateMarks<Origin>,
+  ) -> Result<(), Back<D, Origin>> {
     let mut state = lock(&self.state);
     if matches!(*state, Down::Out(_)) {
       *state = Down::Resting(clone, parked);
       return Ok(());
     }
-    let owed = match &mut *state {
-      Down::Closed(in_flight) => match mem::replace(in_flight, InFlight::Nothing) {
-        InFlight::Withheld(owed) => Some(owed),
-        InFlight::Nothing | InFlight::Act(_) => None,
-      },
-      Down::Empty { .. } | Down::Resting(..) | Down::Out(_) => None,
-    };
+    let mark = end_act(&mut state, late);
     let closed = matches!(*state, Down::Closed(_));
     drop(state);
     debug_assert!(
@@ -426,39 +463,33 @@ impl<D, Origin> DownstreamCell<D, Origin> {
     Err(Back {
       clone,
       parked,
-      owed,
+      mark,
     })
   }
 
   /// The member's clone, out for an act, was let go, since its own code panicked: it does not come
   /// back. From out, the cell reads empty again, with the word "vacated", until the driver's sample
   /// fills it with a fresh clone. A cell that was closed meanwhile answers as [`put`](Self::put)
-  /// does: it reads closed, with nothing out, and hands back the mark that the driver left there
-  /// for the act the clone was out for, where it left one. A cell whose clone is not out answers
-  /// so too: its caller's defect.
-  pub(crate) fn vacate(&self) -> Result<(), Option<Owed<Origin>>> {
+  /// does: it reads closed, with nothing out, and the mark that the driver left there for the act
+  /// the clone was out for, where it left one, joins `late` under the cell's lock. A cell whose
+  /// clone is not out answers so too: its caller's defect.
+  pub(crate) fn vacate(&self, late: &LateMarks<Origin>) -> Result<(), Moved<Origin>> {
     let mut state = lock(&self.state);
-    let owed = match &mut *state {
-      Down::Out(_) => {
-        *state = Down::Empty {
-          waiting: None,
-          vacated: true,
-        };
-        return Ok(());
-      }
-      Down::Closed(in_flight) => match mem::replace(in_flight, InFlight::Nothing) {
-        InFlight::Withheld(owed) => Some(owed),
-        InFlight::Nothing | InFlight::Act(_) => None,
-      },
-      Down::Empty { .. } | Down::Resting(..) => None,
-    };
+    if matches!(*state, Down::Out(_)) {
+      *state = Down::Empty {
+        waiting: None,
+        vacated: true,
+      };
+      return Ok(());
+    }
+    let mark = end_act(&mut state, late);
     let closed = matches!(*state, Down::Closed(_));
     drop(state);
     debug_assert!(
       closed,
       "a cell is vacated only by the member whose clone was out"
     );
-    Err(owed)
+    Err(mark)
   }
 
   /// Whether the cell was vacated, and is not filled again yet: the word a sample reads.
@@ -594,6 +625,10 @@ impl<D, Origin> Drop for DownstreamCell<D, Origin> {
 
 /// The team's late marks: each `settled` mark that a generation owes once its downstream cell
 /// holds no clone to tell it on. One lock around a list that is open, or closed.
+///
+/// Its lock is the last that any door takes: a downstream cell's door, and the claims' door, may
+/// push a mark while they hold their own lock, and no door takes another lock while it holds this
+/// one.
 ///
 /// Whoever pushes a mark calls the team's flusher's waker after it, and the flusher tells each mark
 /// in its next round that has its clone, on that clone, with the fate it was pushed with. So once a

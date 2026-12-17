@@ -93,7 +93,9 @@ impl Sim {
         );
       let full = match generation.downstream.take(None) {
         Taken::Held((clone, parked)) => {
-          let _ = generation.downstream.put(clone, parked);
+          let _ = generation
+            .downstream
+            .put(clone, parked, &crate::cell::LateMarks::new());
           true
         }
         Taken::Nothing | Taken::Closed => false,
@@ -154,7 +156,9 @@ impl Sim {
       usize::from(self.driver.is_some()) + usize::from(self.flusher.clone.is_some());
     for generation in &self.gens {
       if let Taken::Held((clone, parked)) = generation.downstream.take(None) {
-        let _ = generation.downstream.put(clone, parked);
+        let _ = generation
+          .downstream
+          .put(clone, parked, &crate::cell::LateMarks::new());
         counted += 1;
       }
     }

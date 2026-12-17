@@ -3,7 +3,7 @@ use core::{cell::RefCell, task::Waker, time::Duration};
 use super::*;
 use crate::{
   Activity, Generation, Limit, MemberIndex, Stopping,
-  cell::Taken,
+  cell::{LateMarks, Taken},
   fixtures::Ticket,
   heartbeat::{Beat, Reading},
   supervisor::Change,
@@ -160,7 +160,11 @@ fn d125_a_sample_reports_parked_only_between_two_equal_heartbeats() {
   let Taken::Held((clone, _)) = cell.take(None) else {
     panic!("the clone rests in its cell");
   };
-  assert!(cell.put(clone, Some(Waker::noop().clone())).is_ok());
+  assert!(
+    cell
+      .put(clone, Some(Waker::noop().clone()), &LateMarks::new())
+      .is_ok()
+  );
 
   // Two equal readings: the wait reads parked.
   let sampled = sample(member, &heartbeat, &run, &cell, &claims, 3);
@@ -201,7 +205,7 @@ fn a_sample_reads_a_vacated_cell() {
 
   assert_eq!(cell.fill(1, &mut Vec::new()), Ok(()));
   assert!(matches!(cell.take(None), Taken::Held(_)));
-  assert!(cell.vacate().is_ok());
+  assert!(cell.vacate(&LateMarks::new()).is_ok());
   let sampled = sample(member, &heartbeat, &run, &cell, &claims, 0);
   assert!(sampled.vacated);
   assert!(!sampled.sample.parked);
@@ -485,7 +489,7 @@ fn a_pass_that_finds_nothing_clones_nothing() {
   assert!(
     reach
       .downstream()
-      .put(clone, Some(Waker::noop().clone()))
+      .put(clone, Some(Waker::noop().clone()), &LateMarks::new())
       .is_ok()
   );
   reach.pass_on(
@@ -525,7 +529,7 @@ fn a_sample_refills_a_vacated_cell() {
     panic!("the clone rests in its cell");
   };
   drop(clone);
-  assert!(reach.downstream().vacate().is_ok());
+  assert!(reach.downstream().vacate(&LateMarks::new()).is_ok());
   let (wakes, waker) = crate::fixtures::Counter::waker();
   assert_eq!(
     reach.downstream().look(&waker, &mut caught),
@@ -545,7 +549,7 @@ fn a_sample_refills_a_vacated_cell() {
     panic!("the clone rests in its cell");
   };
   drop(clone);
-  assert!(reach.downstream().vacate().is_ok());
+  assert!(reach.downstream().vacate(&LateMarks::new()).is_ok());
   let _ = reach.sample(
     0,
     || -> crate::fixtures::Edge<u64> { panic!("a clone that panics") },

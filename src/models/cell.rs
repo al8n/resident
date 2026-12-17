@@ -20,7 +20,7 @@ use loom::{
 use super::model;
 use crate::{
   Downstream, DownstreamClosed, Fate, OutcomeKind, Parent,
-  cell::{Back, DownstreamCell, Owed, ReceiverCell, Slot, Taken},
+  cell::{Back, DownstreamCell, LateMarks, Moved, Owed, ReceiverCell, Slot, Taken},
   park::{MemberWaker, park},
 };
 
@@ -84,7 +84,7 @@ fn r22_a_clone_against_the_close_of_its_downstream_cell() {
       thread::spawn(move || {
         if let Taken::Held((clone, parked)) = cell.take(None) {
           // A cell that was closed meanwhile hands the clone back, and this thread lets it go.
-          let _ = cell.put(clone, parked);
+          let _ = cell.put(clone, parked, &LateMarks::new());
         }
       })
     };
@@ -114,6 +114,7 @@ fn r22_a_mark_follows_the_act_in_flight() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let cell = Arc::new(DownstreamCell::<u8, u8>::new());
     assert!(cell.fill(1, &mut Vec::new()).is_ok());
+    let late = LateMarks::new();
 
     let member = {
       let cell = Arc::clone(&cell);
@@ -121,8 +122,11 @@ fn r22_a_mark_follows_the_act_in_flight() {
       thread::spawn(move || {
         if let Taken::Held((clone, parked)) = cell.take(Some(x)) {
           log.lock().unwrap().push("act");
-          // A mark that the driver left for this act comes back with the clone.
-          if let Err(Back { owed: Some(_), .. }) = cell.put(clone, parked) {
+          // A mark that the driver left for this act joins the late marks as the clone comes back.
+          if let Err(Back {
+            mark: Moved::Late, ..
+          }) = cell.put(clone, parked, &late)
+          {
             log.lock().unwrap().push("mark");
           }
         }
@@ -311,7 +315,7 @@ fn ready(cell: &DownstreamCell<Unit, ()>, member: &std::sync::Arc<MemberWaker>) 
   let parent = Parent::filed(&(), (0, 0));
   let polled = clone.poll_ready(&mut Context::from_waker(&waker), parent);
   let parked = polled.is_pending().then_some(waker);
-  let _ = cell.put(clone, parked);
+  let _ = cell.put(clone, parked, &LateMarks::new());
   matches!(polled, Poll::Ready(Ok(())))
 }
 

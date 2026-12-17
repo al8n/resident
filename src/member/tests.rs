@@ -2090,7 +2090,7 @@ fn an_item_is_asked_again_only_where_requeued_was_told() {
     panic!("the clone rests in its cell");
   };
   drop(clone);
-  assert!(bench.cell.vacate().is_ok());
+  assert!(bench.cell.vacate(&LateMarks::new()).is_ok());
   hands.conclude(silent());
   let _ = finish(&mut hands);
   assert!(bench.suspects.take().is_empty());
@@ -2109,4 +2109,59 @@ fn an_item_is_asked_again_only_where_requeued_was_told() {
     ]
   );
   assert!(bench.marks().iter().all(|(mark, _)| *mark == Mark::Begun));
+}
+
+/// A clone whose drop is the team's last drain: it drains the late marks, keeps what it found, and
+/// closes them.
+struct LastDrain {
+  late: Arc<LateMarks<u64>>,
+  found: Arc<Mutex<Vec<u64>>>,
+}
+
+impl Drop for LastDrain {
+  fn drop(&mut self) {
+    let mut drained = Vec::new();
+    self.late.drain(&mut drained);
+    let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+    found.extend(drained.iter().map(|owed| owed.origin));
+    found.extend(self.late.close().iter().map(|owed| owed.origin));
+  }
+}
+
+#[test]
+fn a_withheld_mark_is_late_before_its_clone_is_let_go() {
+  let late = Arc::new(LateMarks::new());
+  let found = Arc::new(Mutex::new(Vec::new()));
+  let cell = DownstreamCell::<LastDrain, u64>::new();
+  let clone = LastDrain {
+    late: Arc::clone(&late),
+    found: Arc::clone(&found),
+  };
+  assert!(cell.fill(clone, &mut Vec::new()).is_ok());
+  let record = record();
+  let way = Downward {
+    cell: &cell,
+    late: &late,
+    flusher: Waker::noop(),
+    record: &record,
+  };
+  let x = (batch_lane(), 7);
+  let Taken::Held(out) = Out::of(way, Some(x)) else {
+    panic!("the clone rests in its cell");
+  };
+  // The reclaim lands while the act is in flight: X's mark waits in the closed cell.
+  let mut caught = Vec::new();
+  assert_eq!(cell.close(&mut caught).in_flight, Some(x));
+  let owed = Owed {
+    origin: 70,
+    first: x,
+    fate: Fate::GivenUp(OutcomeKind::Stopped),
+  };
+  assert!(cell.withhold(owed).is_ok());
+
+  // The act ends: the mark joins the late marks before the clone is let go, and so the last drain,
+  // which the clone's own drop runs, finds it.
+  assert!(!out.put(&mut caught));
+  assert_eq!(*found.lock().unwrap_or_else(PoisonError::into_inner), [70]);
+  assert!(caught.is_empty());
 }

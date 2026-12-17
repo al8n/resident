@@ -326,7 +326,7 @@ fn r5_a_stop_reaches_a_member_that_waits_for_room_below() {
     // The cell is filled once; then each wait parks a door's wait in its clone.
     let _ = cell.fill(1, &mut Vec::new());
     if let Taken::Held((clone, _)) = cell.take(None) {
-      let _ = cell.put(clone, Some(waker.clone()));
+      let _ = cell.put(clone, Some(waker.clone()), &crate::cell::LateMarks::new());
     }
   });
 }
