@@ -1257,7 +1257,7 @@ where
   }
 
   /// One poll of the flush that follows a turn that returned: the clone is out for one poll of
-  /// `poll_flush`, under a catch, and goes back with the word it came out with, as `flush_once`
+  /// `poll_flush`, under a catch, and goes back with the waker it came out with, as `flush_once`
   /// puts it back. A flush lets no wait go: a clone that a door left its wait in, where the body
   /// dropped that door while it was pending or caught the panic of its `poll_ready`, comes back as
   /// one that a wait may be pending in, and the next item's first door changes it for a fresh one.
