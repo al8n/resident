@@ -169,6 +169,80 @@ impl Default for Beat {
   }
 }
 
+/// The woken mark of a run word: its highest bit.
+const WOKEN: u64 = 1 << 63;
+/// The in-a-poll mark of a run word.
+const IN_POLL: u64 = 1 << 62;
+/// The count of polls: a run word's 62 lowest bits.
+const POLLS: u64 = IN_POLL - 1;
+
+/// One generation's run word, beside its heartbeat and no part of it: the woken mark, the
+/// in-a-poll mark, and a count of polls.
+///
+/// It has two writers of its own. Whoever wakes the member sets the woken mark; the member alone
+/// writes the rest. A poll's first act, before any look, is [`enter`](Self::enter): one update that
+/// clears the woken mark, sets the in-a-poll mark and moves the count. Its last is
+/// [`leave`](Self::leave), which clears the in-a-poll mark and leaves the woken mark as it finds
+/// it: a wake that lands inside a poll asks for that member's next poll.
+///
+/// Every ordering of the word is `SeqCst`. The count goes round after 2^62 polls of one generation,
+/// which is beyond any run.
+pub(crate) struct RunWord {
+  word: AtomicU64,
+}
+
+impl RunWord {
+  /// A word that reads no wake, no poll, and a count of zero. It is no `const fn`: loom's atomics
+  /// have no `const` constructor.
+  pub(crate) fn new() -> Self {
+    Self {
+      word: AtomicU64::new(0),
+    }
+  }
+
+  /// The member is woken: one `fetch_or` of the woken mark.
+  pub(crate) fn wake(&self) {
+    self.word.fetch_or(WOKEN, Ordering::SeqCst);
+  }
+
+  /// A poll begins, as its first act and before any look: ONE update clears the woken mark, sets
+  /// the in-a-poll mark, and moves the count.
+  pub(crate) fn enter(&self) {
+    self
+      .word
+      .update(Ordering::SeqCst, Ordering::SeqCst, |word| {
+        IN_POLL | ((word & POLLS).wrapping_add(1) & POLLS)
+      });
+  }
+
+  /// The poll ends: one `fetch_and` clears the in-a-poll mark, and leaves the woken mark as it
+  /// finds it.
+  pub(crate) fn leave(&self) {
+    self.word.fetch_and(!IN_POLL, Ordering::SeqCst);
+  }
+
+  /// What the word reads.
+  pub(crate) fn read(&self) -> Run {
+    let word = self.word.load(Ordering::SeqCst);
+    Run {
+      woken: word & WOKEN != 0,
+      in_poll: word & IN_POLL != 0,
+      polls: word & POLLS,
+    }
+  }
+
+  /// Whether the woken mark is set: what a park reads before it sleeps.
+  pub(crate) fn is_woken(&self) -> bool {
+    self.word.load(Ordering::SeqCst) & WOKEN != 0
+  }
+}
+
+impl Default for RunWord {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
 /// The count after the one that `kept` holds: one more, in the 57 bits a word keeps. It goes round
 /// after 2^57 writes of one generation, which is beyond any run; a debug build asserts that it does
 /// not.

@@ -134,3 +134,20 @@ fn r17_a_write_that_meets_the_fence_writes_nothing() {
   assert!(!heartbeat.fence(Reading::BUILD));
   assert!(heartbeat.is_fenced());
 }
+
+#[test]
+fn r25_a_poll_clears_the_woken_mark_before_it_looks() {
+  let word = RunWord::new();
+  assert_eq!(word.read(), run(false, false, 0));
+  word.wake();
+  assert!(word.is_woken());
+  word.enter();
+  assert_eq!(word.read(), run(false, true, 1));
+  assert!(!word.is_woken());
+
+  // A wake that lands inside the poll asks for the member's next poll: its end leaves the mark.
+  word.wake();
+  word.leave();
+  assert_eq!(word.read(), run(true, false, 1));
+  assert!(word.is_woken());
+}
