@@ -21,7 +21,7 @@ use smol_bytes::Utf8Bytes;
 use crate::{
   AlreadySettled, CallbackKind, Claim, Defect, Displacement, Downstream, DownstreamClosed,
   EmitError, Fate, Fault, Fingerprint, Loss, Outcome, OutcomeKind, Parent, TeamLane, Unanswered,
-  cell::{Back, DownstreamCell, Taken, keep},
+  cell::{Back, DownstreamCell, LateMarks, Owed, Taken, keep},
   claim::{Claims, Guarded, Settlement, discard, dispose, let_go, message},
   driver::Fact,
   heartbeat::Heartbeat,
@@ -247,11 +247,52 @@ impl<Origin> Filed<Origin> {
   }
 }
 
+/// What a member reaches of the way below: its generation's downstream cell; the team's late
+/// marks, where a `settled` mark goes that finds no clone in that cell; and the team's flusher's
+/// waker, which is called after each mark that is owed so.
+pub(crate) struct Downward<'c, D, Origin> {
+  /// The generation's downstream cell.
+  pub(crate) cell: &'c DownstreamCell<D, Origin>,
+  /// The team's late marks.
+  pub(crate) late: &'c LateMarks<Origin>,
+  /// The team's flusher's waker.
+  pub(crate) flusher: &'c Waker,
+}
+
+// By hand: three references, which are `Copy` whatever the downstream and the origin are.
+impl<D, Origin> Clone for Downward<'_, D, Origin> {
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<D, Origin> Copy for Downward<'_, D, Origin> {}
+
+/// Owes `owed` to the team: it is pushed to the late marks, and the flusher's waker is called after
+/// it, under a catch, and what that call panicked with goes into `caught`, as a `Waker`. A list
+/// that is closed hands it back: the team has finished, and its origin is let go under a catch, and
+/// what its drop panicked with goes into `caught`, as a `Drop`.
+#[allow(dead_code, reason = "driven from step 2")]
+fn owe<D, Origin>(way: Downward<'_, D, Origin>, owed: Owed<Origin>, caught: &mut Vec<Caught>) {
+  match way.late.push(owed) {
+    // The closure calls the flusher's waker alone, and touches nothing of the crate's.
+    Ok(()) => {
+      if let Err(payload) = catch_unwind(AssertUnwindSafe(|| way.flusher.wake_by_ref())) {
+        caught.push(Caught {
+          call: CallbackKind::Waker,
+          payload,
+        });
+      }
+    }
+    Err(owed) => let_go(owed.origin, CallbackKind::Drop, caught),
+  }
+}
+
 /// A generation's clone of the downstream, out of its cell for one poll or one mark. It goes back
 /// on every path: an unwind's too, through its drop.
 #[allow(dead_code, reason = "driven from step 2")]
 struct Out<'c, D, Origin> {
-  cell: &'c DownstreamCell<D, Origin>,
+  way: Downward<'c, D, Origin>,
   clone: Option<D>,
   /// The waker it goes back with: that of a door's wait that may be pending in it, where one may
   /// be.
@@ -260,12 +301,12 @@ struct Out<'c, D, Origin> {
 
 #[allow(dead_code, reason = "driven from step 2")]
 impl<'c, D, Origin> Out<'c, D, Origin> {
-  /// The clone, taken out of `cell` with the waker it rested with, for an act that names the item
-  /// first received at `place`, where it names one. `None` where the cell is empty, or closed.
-  fn of(cell: &'c DownstreamCell<D, Origin>, place: Option<(usize, u64)>) -> Option<Self> {
-    match cell.take(place) {
+  /// The clone, taken out of `way`'s cell with the waker it rested with, for an act that names the
+  /// item first received at `place`, where it names one. `None` where the cell is empty, or closed.
+  fn of(way: Downward<'c, D, Origin>, place: Option<(usize, u64)>) -> Option<Self> {
+    match way.cell.take(place) {
       Taken::Held((clone, parked)) => Some(Self {
-        cell,
+        way,
         clone: Some(clone),
         parked,
       }),
@@ -302,7 +343,7 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
   /// was closed meanwhile hands both back: the clone is let go under a catch, with any wait parked
   /// in it, and so is the waker, what their drops panicked with goes into `caught`, as a `Drop` and
   /// as a `Waker`, and the answer is `false`. A mark that the driver left in the closed cell for the
-  /// act the clone was out for comes back with it: its origin is let go under a catch.
+  /// act the clone was out for comes back with it, after that act: it is owed to the team.
   fn put(mut self, caught: &mut Vec<Caught>) -> bool {
     if let Some(clone) = self.clone.take() {
       let parked = self.parked.take();
@@ -310,14 +351,14 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
         clone,
         parked,
         owed,
-      }) = self.cell.put(clone, parked)
+      }) = self.way.cell.put(clone, parked)
       {
         let_go(clone, CallbackKind::Drop, caught);
         if let Some(parked) = parked {
           let_go(parked, CallbackKind::Waker, caught);
         }
         if let Some(owed) = owed {
-          let_go(owed.origin, CallbackKind::Drop, caught);
+          owe(self.way, owed, caught);
         }
         return false;
       }
@@ -328,8 +369,9 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
 
 impl<D, Origin> Drop for Out<'_, D, Origin> {
   /// An unwind out of the downstream's own code: the clone goes back with the waker it holds, or,
-  /// where its cell was closed meanwhile, both are let go under a catch, with nobody to tell, and so
-  /// is the origin of a mark that the driver left there.
+  /// where its cell was closed meanwhile, both are let go under a catch, with nobody to tell. A mark
+  /// that the driver left there is owed to the team, or its origin let go under a catch where the
+  /// team has finished.
   fn drop(&mut self) {
     if let Some(clone) = self.clone.take() {
       let parked = self.parked.take();
@@ -337,22 +379,28 @@ impl<D, Origin> Drop for Out<'_, D, Origin> {
         clone,
         parked,
         owed,
-      }) = self.cell.put(clone, parked)
+      }) = self.way.cell.put(clone, parked)
       {
         discard(clone);
         if let Some(parked) = parked {
           discard(parked);
         }
         if let Some(owed) = owed {
-          discard(owed.origin);
+          // An unwind runs this drop: what the waker's call panicked with is disposed of, as a
+          // second panic here would abort the process.
+          let mut caught = Vec::new();
+          owe(self.way, owed, &mut caught);
+          for caught in caught {
+            dispose(caught.payload);
+          }
         }
       }
     }
   }
 }
 
-/// Tells the downstream `mark` of the item that `parent` names: the clone is taken out of `cell`,
-/// for an act that names the item first received at `place`, where it names one; the mark is
+/// Tells the downstream `mark` of the item that `parent` names: the clone is taken out of `way`'s
+/// cell, for an act that names the item first received at `place`, where it names one; the mark is
 /// called under a catch, and the clone goes back with the waker it came out with. A `begun` and a
 /// `requeued` name their item, and a member's own `settled` names none. A cell that is empty or
 /// closed tells no mark: a member whose cells were closed tells the downstream nothing more.
@@ -362,13 +410,13 @@ impl<D, Origin> Drop for Out<'_, D, Origin> {
 /// as a `Mark`.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) fn mark<'p, Origin: 'p, O, D: Downstream<Origin, O>>(
-  cell: &DownstreamCell<D, Origin>,
+  way: Downward<'_, D, Origin>,
   mark: Mark,
   place: Option<(usize, u64)>,
   parent: impl FnOnce() -> Parent<'p, Origin>,
   caught: &mut Vec<Caught>,
 ) -> bool {
-  let Some(mut out) = Out::of(cell, place) else {
+  let Some(mut out) = Out::of(way, place) else {
     return false;
   };
   let parent = parent();
@@ -390,25 +438,39 @@ pub(crate) fn mark<'p, Origin: 'p, O, D: Downstream<Origin, O>>(
 }
 
 /// Tells the node below that the item whose claim was just settled emits nothing more: its
-/// `settled` mark, with `fate`, on the clone that rests in `cell`, filed under the claim's own copy
-/// of its origin and its first place. The origin is let go after, under a catch. Answers whether
-/// the mark was told.
+/// `settled` mark, with `fate`, on the clone that rests in `way`'s cell, filed under the claim's own
+/// copy of its origin and its first place; the origin is let go after, under a catch. Where the cell
+/// holds no clone, the mark is owed to the team, with that origin, and nothing is cloned. Answers
+/// whether the mark was told on the clone.
 #[allow(dead_code, reason = "driven from step 2")]
 fn settled_mark<Origin, O, D: Downstream<Origin, O>>(
-  cell: &DownstreamCell<D, Origin>,
+  way: Downward<'_, D, Origin>,
   origin: Origin,
   first: Option<(usize, u64)>,
   fate: Fate,
   caught: &mut Vec<Caught>,
 ) -> bool {
+  let first = first.unwrap_or_default();
   let told = mark::<Origin, O, D>(
-    cell,
+    way,
     Mark::Settled(fate),
     None,
-    || Parent::filed(&origin, first.unwrap_or_default()),
+    || Parent::filed(&origin, first),
     caught,
   );
-  let_go(origin, CallbackKind::Drop, caught);
+  if told {
+    let_go(origin, CallbackKind::Drop, caught);
+  } else {
+    owe(
+      way,
+      Owed {
+        origin,
+        first,
+        fate,
+      },
+      caught,
+    );
+  }
   told
 }
 
@@ -417,12 +479,11 @@ fn settled_mark<Origin, O, D: Downstream<Origin, O>>(
 /// with the waker it came out with. A cell that is empty or closed polls nothing.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) fn flush_once<Origin, O, D: Downstream<Origin, O>>(
-  cell: &DownstreamCell<D, Origin>,
-  flusher: &Waker,
+  way: Downward<'_, D, Origin>,
   caught: &mut Vec<Caught>,
 ) {
-  if let Some(out) = Out::of(cell, None) {
-    let _ = flush::<Origin, O, D>(out, &mut Context::from_waker(flusher), caught);
+  if let Some(out) = Out::of(way, None) {
+    let _ = flush::<Origin, O, D>(out, &mut Context::from_waker(way.flusher), caught);
   }
 }
 
@@ -500,18 +561,16 @@ fn emitted(ledger: &mut Ledger, at: usize) {
   );
 }
 
-/// A member's side of a turn's doors: its ledger, its claims, the generation's downstream cell,
-/// what each item is filed under, the flusher's waker, and what a caller's code panicked with at
-/// those doors.
+/// A member's side of a turn's doors: its ledger, its claims, the way below, what each item is
+/// filed under, and what a caller's code panicked with at those doors.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct MemberDoors<'t, G: Claim, D> {
   ledger: &'t mut Ledger,
   claims: &'t Claims<G>,
-  downstream: &'t DownstreamCell<D, G::Origin>,
+  /// The generation's downstream cell, the team's late marks, and its flusher's waker.
+  way: Downward<'t, D, G::Origin>,
   /// What each item lent to the turn is filed under, at its place.
   filed: &'t [Filed<G::Origin>],
-  /// Raises the team's flusher.
-  flusher: &'t Waker,
   /// What a caller's code panicked with, at these doors, each under the name of its call. It is
   /// the member's own, and shared with nobody: `is_withdrawn` has `&self`, and borrows it only to
   /// append what a reading caught, once the claim's code has returned.
@@ -521,20 +580,25 @@ pub(crate) struct MemberDoors<'t, G: Claim, D> {
 #[allow(dead_code, reason = "driven from step 2")]
 impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
   /// The doors of one turn of `ledger`'s, over `claims`; its outputs go downstream through the
-  /// clone that rests in `downstream`, each filed under its item's place in `filed`.
+  /// clone that rests in `downstream`, each filed under its item's place in `filed`. A `settled`
+  /// mark that finds no clone there is owed to `late`, and `flusher` is called after it.
   pub(crate) fn new(
     ledger: &'t mut Ledger,
     claims: &'t Claims<G>,
     downstream: &'t DownstreamCell<D, G::Origin>,
     filed: &'t [Filed<G::Origin>],
     flusher: &'t Waker,
+    late: &'t LateMarks<G::Origin>,
   ) -> Self {
     Self {
       ledger,
       claims,
-      downstream,
+      way: Downward {
+        cell: downstream,
+        late,
+        flusher,
+      },
       filed,
-      flusher,
       caught: RefCell::new(Vec::new()),
     }
   }
@@ -563,7 +627,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
   fn is_withdrawn(&self, at: usize) -> bool {
     // Empty, and so with nothing allocated, unless a call of the caller's panicked.
     let mut caught = Vec::new();
-    let answer = withdrawn(self.claims, at, &mut caught);
+    let answer = withdrawn(self.claims, self.way, at, &mut caught);
     if !caught.is_empty() {
       self.caught.borrow_mut().append(&mut caught);
     }
@@ -573,8 +637,8 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
   /// ONE take: looking first and taking afterwards would leave room for the supervisor to settle
   /// the claim in between, and both would then say that they settled it. The claim is settled
   /// through the claims' own door, which reads once whether they were closed since the take; then
-  /// its `settled` mark is told; then one poll of the flush follows, so that what the mark made
-  /// ready below does not wait for the turn's end.
+  /// its `settled` mark is told, or owed to the team where the cell holds no clone; then one poll
+  /// of the flush follows, so that what the mark made ready below does not wait for the turn's end.
   ///
   /// Where the claims were closed, the claim reads the outcome that closed them: the answer is
   /// handed back, and the ledger is told that the team gave the item up, and not that it was
@@ -592,8 +656,8 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
     } = self
       .claims
       .settle_taken(claim, answer, Outcome::Answered, |_| {}, caught);
-    settled_mark::<G::Origin, O, D>(self.downstream, origin, first, fate, caught);
-    flush_once::<G::Origin, O, D>(self.downstream, self.flusher, caught);
+    settled_mark::<G::Origin, O, D>(self.way, origin, first, fate, caught);
+    flush_once::<G::Origin, O, D>(self.way, caught);
     // Empty, and so with nothing allocated: an answer, and an item given up, call for nothing.
     let mut recorded = Vec::new();
     let reply = match own {
@@ -630,7 +694,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
     let out = match emit.output.take() {
       // The output is sent: what its send made ready is flushed. A cell closed by now flushes
       // nothing.
-      None => match Out::of(self.downstream, None) {
+      None => match Out::of(self.way, None) {
         Some(out) => out,
         None => return Poll::Ready(Ok(())),
       },
@@ -640,7 +704,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
         }
         // The clone is out for this item's emit: a reclaim that closes the cell meanwhile names it.
         let place = self.filed.get(at).map(|filed| filed.first);
-        let Some(mut out) = Out::of(self.downstream, place) else {
+        let Some(mut out) = Out::of(self.way, place) else {
           return Poll::Ready(Err(EmitError::Stopping(output)));
         };
         let caught = self.caught.get_mut();
@@ -730,8 +794,24 @@ pub(crate) struct Shares<I, G: Claim, D> {
   pub(crate) suspects: Box<dyn Suspects<I, G> + Send>,
   /// Raises the team's flusher.
   pub(crate) flusher: Waker,
+  /// The team's late marks: where a `settled` mark goes that finds no clone in the downstream
+  /// cell.
+  pub(crate) late: Arc<LateMarks<G::Origin>>,
   /// The body's `fingerprint`.
   pub(crate) fingerprint: fn(&I) -> Option<Fingerprint>,
+}
+
+#[allow(dead_code, reason = "driven from step 2")]
+impl<I, G: Claim, D> Shares<I, G, D> {
+  /// The way below: the generation's downstream cell, the team's late marks, and its flusher's
+  /// waker.
+  fn way(&self) -> Downward<'_, D, G::Origin> {
+    Downward {
+      cell: &self.downstream,
+      late: &self.late,
+      flusher: &self.flusher,
+    }
+  }
 }
 
 /// One payload of a turn, with what it is filed under.
@@ -804,7 +884,8 @@ pub(crate) enum Lent {
   Turn,
   /// Nothing came to lend: a take of nothing, or of a wake token alone.
   Nothing,
-  /// The claims were closed: each was settled by the outcome that closed them, with no mark.
+  /// The claims were closed: each was settled by the outcome that closed them, and its `settled`
+  /// mark is owed to the team.
   Closed,
 }
 
@@ -872,12 +953,23 @@ impl fmt::Debug for Unsealed {
 /// the claims' lock, and `true` only where the claim is still unsettled after the reading, since a
 /// settlement by the supervisor during the reading comes first. An `is_withdrawn` that panics
 /// reads `false`; what it panicked with goes into `caught`, as does what a `settle` panicked with
-/// where the reading made one, each under its call's name.
+/// where the reading made one, each under its call's name. A claim that the reading settled, since
+/// it came back to closed claims, owes its `settled` mark to the team, through `way`.
 #[allow(dead_code, reason = "driven from step 2")]
-fn withdrawn<G: Claim>(claims: &Claims<G>, at: usize, caught: &mut Vec<Caught>) -> bool {
+fn withdrawn<G: Claim, D>(
+  claims: &Claims<G>,
+  way: Downward<'_, D, G::Origin>,
+  at: usize,
+  caught: &mut Vec<Caught>,
+) -> bool {
   // The closure reads through the claims' own door, which brings the claim back on an unwind.
   let read = catch_unwind(AssertUnwindSafe(|| {
-    claims.read(at, caught, G::is_withdrawn)
+    claims.read(
+      at,
+      caught,
+      |owed, caught| owe(way, owed, caught),
+      G::is_withdrawn,
+    )
   }));
   match read {
     Ok(withdrawn) => withdrawn == Some(true) && claims.holds(at),
@@ -949,8 +1041,8 @@ where
 
   /// The lend: opens what a take brought, and rests its claims in the member's claims. It runs the
   /// crate's own lines alone, with no code of a caller's, but where the claims were closed: each
-  /// claim is then settled by the outcome that closed them, with no mark, and each payload is let
-  /// go under a catch.
+  /// claim is then settled by the outcome that closed them, its `settled` mark is owed to the team,
+  /// with the guard's own copy of its origin, and each payload is let go under a catch.
   ///
   /// A suspect's turn keeps its lost batch; a work item's guard is told its first place, in the
   /// caller's lane it was reserved in. A wake token carries nothing, and is let go.
@@ -993,8 +1085,17 @@ where
     let Some(outcome) = self.shares.claims.lend(&mut self.guards) else {
       return Lent::Turn;
     };
+    let fate = Fate::of(outcome.kind());
+    let way = self.shares.way();
     for guard in self.guards.drain(..) {
-      guard.settle(Outcome::Unanswered(outcome.cast()), &mut self.caught);
+      let (origin, first) =
+        guard.settle_for_mark(Outcome::Unanswered(outcome.cast()), &mut self.caught);
+      let owed = Owed {
+        origin,
+        first: first.unwrap_or_default(),
+        fate,
+      };
+      owe(way, owed, &mut self.caught);
     }
     self.let_go_of_places();
     Lent::Closed
@@ -1007,7 +1108,7 @@ where
     let watched = !self.shares.quarantine.is_empty();
     let mut entries = Vec::with_capacity(self.places.len());
     for at in 0..self.places.len() {
-      let against = if withdrawn(&self.shares.claims, at, &mut self.caught) {
+      let against = if withdrawn(&self.shares.claims, self.shares.way(), at, &mut self.caught) {
         Some(OutcomeKind::Withdrawn)
       } else if watched && let Some(loss) = self.blamed(at) {
         self.quarantined.push_back((at, loss));
@@ -1090,6 +1191,7 @@ where
         &self.shares.downstream,
         &self.filed,
         &self.shares.flusher,
+        &self.shares.late,
       ),
       into: &mut self.caught,
     };
@@ -1160,7 +1262,7 @@ where
   /// dropped that door while it was pending or caught the panic of its `poll_ready`, comes back as
   /// one that a wait may be pending in, and the next item's first door changes it for a fresh one.
   pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-    match Out::of(&self.shares.downstream, None) {
+    match Out::of(self.shares.way(), None) {
       Some(out) => flush::<G::Origin, O, D>(out, cx, &mut self.caught),
       None => Poll::Ready(()),
     }
@@ -1196,7 +1298,8 @@ where
   }
 
   /// A refusal: the claim at `at`, where it is still there, is settled so, and then its `settled`
-  /// mark is told; its payload is let go under a catch.
+  /// mark is told, or owed to the team where the cell holds no clone; its payload is let go under a
+  /// catch.
   fn refuse(&mut self, at: usize, why: OutcomeKind) {
     let place = self.places.get_mut(at).and_then(Option::take);
     let outcome = match why {
@@ -1239,13 +1342,8 @@ where
         |_| {},
         &mut self.caught,
       );
-      self.marked |= settled_mark::<G::Origin, O, D>(
-        &self.shares.downstream,
-        origin,
-        first,
-        fate,
-        &mut self.caught,
-      );
+      self.marked |=
+        settled_mark::<G::Origin, O, D>(self.shares.way(), origin, first, fate, &mut self.caught);
       if let Some(own) = own {
         let_go(own, CallbackKind::Drop, &mut self.caught);
       }
@@ -1260,11 +1358,7 @@ where
   /// `begun` mark for each item lent, in order.
   fn lend_to_the_call(&mut self) {
     if mem::take(&mut self.marked) {
-      flush_once::<G::Origin, O, D>(
-        &self.shares.downstream,
-        &self.shares.flusher,
-        &mut self.caught,
-      );
+      flush_once::<G::Origin, O, D>(self.shares.way(), &mut self.caught);
     }
     self.shares.claims.compact();
     for place in self.places.drain(..).flatten() {
@@ -1273,7 +1367,7 @@ where
     }
     for filed in &self.filed {
       mark::<G::Origin, O, D>(
-        &self.shares.downstream,
+        self.shares.way(),
         Mark::Begun,
         Some(filed.first),
         || filed.parent(),
@@ -1311,7 +1405,8 @@ where
   }
 
   /// The claim at `at`, where it is still there, is settled so, and then its `settled` mark is
-  /// told. One that the claims no longer hold was settled by the supervisor: nothing is told.
+  /// told, or owed to the team where the cell holds no clone. One that the claims no longer hold
+  /// was settled by the supervisor: nothing is told.
   ///
   /// A blame rests on the take, and on the one reading that decides the claim's outcome. A settle
   /// that blames its item, finds its claim, and reads the claims open, records that this member
@@ -1352,13 +1447,7 @@ where
       },
       &mut self.caught,
     );
-    settled_mark::<G::Origin, O, D>(
-      &self.shares.downstream,
-      origin,
-      first,
-      fate,
-      &mut self.caught,
-    );
+    settled_mark::<G::Origin, O, D>(self.shares.way(), origin, first, fate, &mut self.caught);
     if let Some(own) = own {
       let_go(own, CallbackKind::Drop, &mut self.caught);
     }
@@ -1385,7 +1474,7 @@ where
     }
     if let Some(Some(place)) = self.places.get(at) {
       mark::<G::Origin, O, D>(
-        &self.shares.downstream,
+        self.shares.way(),
         Mark::Requeued,
         Some(place.filed.first),
         || place.filed.parent(),
@@ -1437,13 +1526,7 @@ where
         |_| {},
         &mut self.caught,
       );
-      settled_mark::<G::Origin, O, D>(
-        &self.shares.downstream,
-        filed,
-        first,
-        fate,
-        &mut self.caught,
-      );
+      settled_mark::<G::Origin, O, D>(self.shares.way(), filed, first, fate, &mut self.caught);
       if let Some(own) = own {
         let_go(own, CallbackKind::Drop, &mut self.caught);
       }
@@ -1477,11 +1560,7 @@ where
   /// is polled now; every payload left is let go, and so is a fault that no claim took.
   fn done(&mut self) -> Ran {
     if mem::take(&mut self.marked) {
-      flush_once::<G::Origin, O, D>(
-        &self.shares.downstream,
-        &self.shares.flusher,
-        &mut self.caught,
-      );
+      flush_once::<G::Origin, O, D>(self.shares.way(), &mut self.caught);
     }
     self.let_go_of_places();
     if let Some(fault) = self.fault.take() {

@@ -13,7 +13,7 @@ use loom::{
 use super::model;
 use crate::{
   Claim, Generation, Member, MemberIndex, Outcome, Stopping, Unanswered,
-  cell::DownstreamCell,
+  cell::{DownstreamCell, LateMarks},
   claim::{Claims, Guarded},
   ledger::{Action, Input, Ledger, TurnKind},
   member::MemberDoors,
@@ -95,9 +95,10 @@ fn r1_of_an_answer_and_a_settlement_one_settles() {
           },
         );
         // An empty cell, and no item filed: the member's two looks into the cell, for the mark
-        // and for the flush, find no clone, and tell nothing.
+        // and for the flush, find no clone, and tell nothing. The mark is owed to the late marks.
         let below = DownstreamCell::<(), ()>::new();
-        let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
+        let late = LateMarks::new();
+        let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop(), &late);
         <MemberDoors<'_, _, ()> as Doors<Infallible, _>>::answer(&mut doors, 0, ()).is_ok()
       })
     };

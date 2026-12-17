@@ -44,6 +44,7 @@ use self::{
 use crate::{
   CallbackKind, CallbackPanic, Downstream, Event, Fate, Member, MemberIndex, MemberState, Outcome,
   Parent, Priority, ShutdownReport, Stopping, Unanswered,
+  cell::LateMarks,
   claim::{Claims, Guarded, let_go},
   driver::Fact,
   event::tell,
@@ -126,6 +127,8 @@ struct Sim {
   /// The driver's own clone of the downstream.
   driver: Option<Edge<Out>>,
   quarantine: Arc<Quarantine>,
+  /// The team's late marks.
+  late: Arc<LateMarks<u64>>,
   heard: Heard,
   events: Vec<(Moment, Event)>,
   // The driver.
@@ -227,6 +230,7 @@ impl Sim {
       rx: Some(rx),
       driver: Some(driver),
       quarantine,
+      late: Arc::new(LateMarks::new()),
       heard: Heard::default(),
       events: Vec::new(),
       answer: VecDeque::new(),
@@ -785,6 +789,7 @@ impl Sim {
       quarantine: Arc::clone(&self.quarantine),
       suspects: Box::new(tx.clone()),
       flusher: self.flusher.waker.clone(),
+      late: Arc::clone(&self.late),
       fingerprint,
     };
     let hands = Hands::new(member, Utf8Bytes::from_static(LABEL), shares);

@@ -515,6 +515,77 @@ impl<D, Origin> Drop for DownstreamCell<D, Origin> {
   }
 }
 
+/// The team's late marks: each `settled` mark that a generation owes once its downstream cell
+/// holds no clone to tell it on. One lock around a list that is open, or closed.
+///
+/// Whoever pushes a mark calls the team's flusher's waker after it, and the flusher tells each mark
+/// in its next round that has its clone, on that clone, with the fate it was pushed with. So once a
+/// generation's downstream cell is closed, that generation calls the downstream no more: every
+/// `settled` it still owes is the team's to tell. A push that finds the list closed is handed back:
+/// the team has finished, and the pusher lets the mark's origin go under a catch.
+pub(crate) struct LateMarks<Origin> {
+  /// `None` once closed.
+  list: Mutex<Option<Vec<Owed<Origin>>>>,
+}
+
+impl<Origin> LateMarks<Origin> {
+  /// An open list, with no mark in it.
+  pub(crate) fn new() -> Self {
+    Self {
+      list: Mutex::new(Some(Vec::new())),
+    }
+  }
+
+  /// Owes `owed`: it waits in the list until a round of the flusher drains it. A closed list hands
+  /// it back.
+  pub(crate) fn push(&self, owed: Owed<Origin>) -> Result<(), Owed<Origin>> {
+    let mut list = lock(&self.list);
+    match list.as_mut() {
+      Some(list) => {
+        list.push(owed);
+        Ok(())
+      }
+      None => Err(owed),
+    }
+  }
+
+  /// Swaps the list with `into`, which is empty: `into` takes every mark that is owed, and the list
+  /// keeps `into`'s room, so that both keep their room. A closed list leaves `into` as it is.
+  pub(crate) fn drain(&self, into: &mut Vec<Owed<Origin>>) {
+    debug_assert!(
+      into.is_empty(),
+      "the late marks are drained into an empty list"
+    );
+    if let Some(list) = lock(&self.list).as_mut() {
+      mem::swap(list, into);
+    }
+  }
+
+  /// Closes the list, and answers the marks that are left in it: they are told by nobody. A list
+  /// that is closed already answers none.
+  pub(crate) fn close(&self) -> Vec<Owed<Origin>> {
+    let left = lock(&self.list).take();
+    left.unwrap_or_default()
+  }
+}
+
+impl<Origin> Default for LateMarks<Origin> {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl<Origin> Drop for LateMarks<Origin> {
+  /// Never unwinds: the origin of each mark that is left is let go under a catch, with nobody to
+  /// tell. Nobody shares the list by now, so it is read with no lock.
+  fn drop(&mut self) {
+    let list = self.list.get_mut().unwrap_or_else(PoisonError::into_inner);
+    for owed in list.take().into_iter().flatten() {
+      discard(owed.origin);
+    }
+  }
+}
+
 /// Where a pooled generation's receiver rests, with its place in each lane's line while it waits.
 /// It is generic over the channel, and knows nothing of what the channel carries.
 ///

@@ -71,6 +71,9 @@ fn names(log: &Log) -> Vec<OutcomeKind> {
   log.lock().unwrap().clone()
 }
 
+/// Where a law has no use for the mark that a reading owes: it is let go.
+fn unowed(_: Owed<()>, _: &mut Vec<Caught>) {}
+
 /// Settles `claim` with `outcome`, and answers the names of the calls that panicked there.
 fn settled(claim: Guarded<Kept>, outcome: Outcome<(), ()>) -> Vec<CallbackKind> {
   let mut caught = Vec::new();
@@ -462,7 +465,9 @@ fn a_reading_runs_outside_the_lock() {
   let (claim, log) = kept(false);
   assert!(claims.lend(&mut vec![claim]).is_none());
   let mut caught = Vec::new();
-  let in_hand = claims.read(0, &mut caught, |_| elsewhere(&claims, Claims::in_hand));
+  let in_hand = claims.read(0, &mut caught, unowed, |_| {
+    elsewhere(&claims, Claims::in_hand)
+  });
   assert_eq!(in_hand, Some(Ok(1)));
   assert!(caught.is_empty());
   assert!(claims.holds(0));
@@ -475,9 +480,17 @@ fn a_claim_read_across_a_settlement_is_settled_by_its_outcome() {
   let (claim, log) = kept(false);
   assert!(claims.lend(&mut vec![claim]).is_none());
   let mut caught = Vec::new();
-  let closed = claims.read(0, &mut caught, |_| elsewhere(&claims, close));
+  let mut owed = None;
+  let closed = claims.read(
+    0,
+    &mut caught,
+    |mark, _| owed = Some((mark.first, mark.fate)),
+    |_| elsewhere(&claims, close),
+  );
   assert_eq!(closed, Some(Ok(0)));
   assert_eq!(names(&log), [OutcomeKind::Stopped]);
+  // Its `settled` mark is owed, with the fate it was settled with.
+  assert_eq!(owed, Some(((0, 0), Fate::GivenUp(OutcomeKind::Stopped))));
   assert!(!claims.holds(0));
   assert_eq!(claims.in_hand(), 0);
   assert!(caught.is_empty());
@@ -490,7 +503,7 @@ fn a_reading_that_panics_raises_its_panic_again_with_the_claim_back() {
   assert!(claims.lend(&mut vec![claim]).is_none());
   let mut caught = Vec::new();
   let raised = catch_unwind(AssertUnwindSafe(|| {
-    claims.read(0, &mut caught, |_| -> bool {
+    claims.read(0, &mut caught, unowed, |_| -> bool {
       panic!("a reading that panics")
     })
   }));
@@ -507,7 +520,7 @@ fn a_settle_that_panics_at_a_claims_return_to_a_closed_cell_is_caught() {
   let (claim, log) = kept(true);
   assert!(claims.lend(&mut vec![claim]).is_none());
   let mut caught = Vec::new();
-  let closed = claims.read(0, &mut caught, |_| elsewhere(&claims, close));
+  let closed = claims.read(0, &mut caught, unowed, |_| elsewhere(&claims, close));
   assert_eq!(closed, Some(Ok(0)));
   assert_eq!(caught.len(), 1);
   assert_eq!(caught[0].call, CallbackKind::Settle);
@@ -542,7 +555,7 @@ fn a_claim_that_a_reading_settles_reads_its_cell_with_the_lock_let_go() {
   let (claim, log) = reading_its_cell(&claims);
   assert!(claims.lend(&mut vec![claim]).is_none());
   let mut caught = Vec::new();
-  let closed = claims.read(0, &mut caught, |_| elsewhere(&claims, close));
+  let closed = claims.read(0, &mut caught, unowed, |_| elsewhere(&claims, close));
   assert_eq!(closed, Some(Ok(0)));
   assert!(caught.is_empty());
   assert_eq!(names(&log), [OutcomeKind::Stopped]);
@@ -562,7 +575,9 @@ fn compact_leaves_every_place_as_it_is_while_a_claim_is_out() {
   assert!(claims.lend(&mut vec![first, second]).is_none());
   let first = claims.take(0).expect("the first claim rests");
   let mut caught = Vec::new();
-  let refused = claims.read(1, &mut caught, |_| elsewhere(&claims, compact_or_refuse));
+  let refused = claims.read(1, &mut caught, unowed, |_| {
+    elsewhere(&claims, compact_or_refuse)
+  });
   assert_eq!(refused, Some(Ok(cfg!(debug_assertions))));
   assert!(caught.is_empty());
   assert!(!claims.holds(0));

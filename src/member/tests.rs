@@ -69,6 +69,8 @@ struct ByHand {
   claims: Claims<Ticket>,
   filed: Vec<Filed<u64>>,
   stubs: Vec<Arc<Stub>>,
+  /// The team's late marks.
+  late: LateMarks<u64>,
 }
 
 fn by_hand(ids: &[u64], log: &Log) -> ByHand {
@@ -104,6 +106,7 @@ fn by_hand(ids: &[u64], log: &Log) -> ByHand {
     claims,
     filed,
     stubs,
+    late: LateMarks::new(),
   }
 }
 
@@ -113,7 +116,14 @@ fn doors_of<'t>(
   cell: &'t DownstreamCell<Edge<u64>, u64>,
   flusher: &'t Waker,
 ) -> MemberDoors<'t, Ticket, Edge<u64>> {
-  MemberDoors::new(&mut turn.ledger, &turn.claims, cell, &turn.filed, flusher)
+  MemberDoors::new(
+    &mut turn.ledger,
+    &turn.claims,
+    cell,
+    &turn.filed,
+    flusher,
+    &turn.late,
+  )
 }
 
 /// A downstream cell, filled with an edge of `below`.
@@ -503,6 +513,7 @@ fn a_poll_ready_that_panics_goes_on_once_its_output_is_let_go() {
     &cell,
     &turn.filed,
     Waker::noop(),
+    &turn.late,
   );
   let cx = &mut Context::from_waker(Waker::noop());
   below.panic_next_ready();
@@ -533,6 +544,7 @@ fn a_downstream_clone_that_panics_goes_on_once_the_output_is_let_go() {
     &cell,
     &turn.filed,
     Waker::noop(),
+    &turn.late,
   );
   let cx = &mut Context::from_waker(Waker::noop());
 
@@ -601,6 +613,7 @@ fn an_emit_let_go_while_it_waits_lets_its_output_go_under_a_catch() {
     &cell,
     &turn.filed,
     Waker::noop(),
+    &turn.late,
   );
   let cx = &mut Context::from_waker(Waker::noop());
 
@@ -653,6 +666,8 @@ struct Bench {
   suspects: Resent<Item>,
   flusher: Waker,
   raised: Arc<Counter>,
+  /// The team's late marks.
+  late: Arc<LateMarks<u64>>,
 }
 
 impl Bench {
@@ -687,6 +702,7 @@ impl Bench {
       suspects,
       flusher,
       raised,
+      late: Arc::new(LateMarks::new()),
     }
   }
 
@@ -726,6 +742,7 @@ impl Bench {
       quarantine: Arc::clone(&self.quarantine),
       suspects: Box::new(self.suspects.clone()),
       flusher: self.flusher.clone(),
+      late: Arc::clone(&self.late),
       fingerprint,
     };
     Hands::new(member(), Utf8Bytes::from(LABEL), shares)
@@ -1082,6 +1099,7 @@ fn a_fatal_fault_whose_display_panics_is_lost_as_declared() {
     quarantine: Arc::new(Quarantine::new(8)),
     suspects: Box::new(tx.clone()),
     flusher: Waker::noop().clone(),
+    late: Arc::new(LateMarks::new()),
     fingerprint,
   };
   let mut hands: Hands<Item, Declares, Edge<u64>, u64> =
@@ -1387,6 +1405,7 @@ fn a_suspect_settled_first_by_its_supervisor_leaves_the_explanation_to_one_that_
     quarantine: Arc::clone(&bench.quarantine),
     suspects: Box::new(bench.suspects.clone()),
     flusher: bench.flusher.clone(),
+    late: Arc::new(LateMarks::new()),
     fingerprint,
   };
   let mut hands: BenchHands = Hands::new(member(), Utf8Bytes::from(LABEL), shares);
@@ -1516,6 +1535,7 @@ fn hands_that_are_let_go_let_their_members_sender_go_under_a_catch() {
     quarantine: Arc::clone(&bench.quarantine),
     suspects: Box::new(Shaky(Arc::clone(&drops))),
     flusher: bench.flusher.clone(),
+    late: Arc::new(LateMarks::new()),
     fingerprint,
   };
   let hands: BenchHands = Hands::new(member(), Utf8Bytes::from(LABEL), shares);
@@ -1654,6 +1674,7 @@ fn a_label_held_through_a_callers_owner_is_let_go_where_the_team_takes_it() {
     quarantine: Arc::clone(&bench.quarantine),
     suspects: Box::new(bench.suspects.clone()),
     flusher: bench.flusher.clone(),
+    late: Arc::new(LateMarks::new()),
     fingerprint,
   };
   let hands: BenchHands = Hands::new(member(), team.label().clone(), shares);
@@ -1722,6 +1743,7 @@ fn hands_that_are_let_go_let_their_flushers_waker_go_under_a_catch() {
     quarantine: Arc::clone(&bench.quarantine),
     suspects: Box::new(bench.suspects.clone()),
     flusher: Waker::from(Arc::new(Fraying(Arc::clone(&frays)))),
+    late: Arc::new(LateMarks::new()),
     fingerprint,
   };
   let hands: BenchHands = Hands::new(member(), Utf8Bytes::from(LABEL), shares);
@@ -1809,7 +1831,8 @@ fn a_claim_that_reads_its_siblings_withdrawal_through_the_same_doors_is_answered
   assert!(claims.lend(&mut guards).is_none());
   let ledger: &'static mut Ledger = Box::leak(Box::new(Ledger::new(member())));
   let cell: &'static DownstreamCell<Edge<u64>, u64> = Box::leak(Box::new(DownstreamCell::new()));
-  let doors: NestedDoors = MemberDoors::new(ledger, claims, cell, &[], Waker::noop());
+  let late: &'static LateMarks<u64> = Box::leak(Box::new(LateMarks::new()));
+  let doors: NestedDoors = MemberDoors::new(ledger, claims, cell, &[], Waker::noop(), late);
   NESTED.with(|slot| *slot.borrow_mut() = Some(doors));
 
   // The first claim's reading reads the second's, through the same doors, from inside its own.
@@ -1876,4 +1899,108 @@ fn r7_an_exit_guard_sends_what_it_was_told() {
   let mut late = guard(MemberKind::Thread);
   late.stated(Fact::Late(member));
   drop(late);
+}
+
+/// What each owed mark names: its origin, its first place, and its fate.
+fn owed(late: &LateMarks<u64>) -> Vec<(u64, (usize, u64), Fate)> {
+  let mut owed = Vec::new();
+  late.drain(&mut owed);
+  owed
+    .iter()
+    .map(|owed| (owed.origin, owed.first, owed.fate))
+    .collect()
+}
+
+#[test]
+fn a_settled_mark_that_finds_no_clone_is_owed_to_the_team() {
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let mut turn = by_hand(&[7], &log);
+  let stub = Arc::clone(&turn.stubs[0]);
+  let cell = filled(&below);
+  // A reclaim's first close: the claims are still open.
+  assert!(cell.close(&mut Vec::new()).rested.is_some());
+  let (raised, flusher) = Counter::waker();
+  let mut doors = doors_of(&mut turn, &cell, &flusher);
+
+  assert!(Doors::<u64, u64>::answer(&mut doors, 0, 7).is_ok());
+  drop(doors);
+  assert_eq!(stub.outcome(), Some(Ok(7)));
+  assert!(below.marks().is_empty());
+  assert_eq!(raised.wakes(), 1);
+  assert_eq!(owed(&turn.late), [(7, (batch_lane(), 0), Fate::Whole)]);
+}
+
+#[test]
+fn a_mark_left_for_the_act_in_flight_comes_back_with_its_clone_and_is_owed() {
+  let log = Log::default();
+  let below = Below::new(0, &log);
+  let mut turn = by_hand(&[7], &log);
+  let first = turn.filed[0].first;
+  let cell = Arc::new(filled(&below));
+  // A reclaim closes the cell while the door's clone is out, inside its `poll_ready`, and leaves
+  // that item's mark for the act in flight.
+  let closing = Arc::clone(&cell);
+  below.on_pending_ready(move || {
+    let closed = closing.close(&mut Vec::new());
+    assert_eq!(
+      closed.in_flight,
+      Some(first),
+      "the close names the door's item"
+    );
+    let owed = Owed {
+      origin: 7,
+      first,
+      fate: Fate::GivenUp(OutcomeKind::Stopped),
+    };
+    assert!(closing.withhold(owed).is_ok());
+  });
+  let (raised, flusher) = Counter::waker();
+  let mut doors = doors_of(&mut turn, &cell, &flusher);
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  match doors.poll_emit(cx, &mut Emit::new(0, 70)) {
+    Poll::Ready(Err(EmitError::Stopping(70))) => {}
+    other => panic!("a door whose clone met a closed cell hands its output back: {other:?}"),
+  }
+  drop(doors);
+  // The mark came back with the clone, after the act, and is owed to the team.
+  assert_eq!(raised.wakes(), 1);
+  assert_eq!(
+    owed(&turn.late),
+    [(7, first, Fate::GivenUp(OutcomeKind::Stopped))]
+  );
+  assert_eq!(below.clones(), 0);
+}
+
+#[test]
+fn a_lend_into_closed_claims_owes_each_mark() {
+  let bench = Bench::new(None);
+  let stubs = bench.send(&[Item::new(1), Item::new(2)]);
+  let mut batch = bench.take();
+  let mut hands = bench.hands();
+  // A reclaim closed the cell, and then the claims, before the take was lent.
+  assert!(bench.cell.close(&mut Vec::new()).rested.is_some());
+  assert!(
+    bench
+      .claims
+      .close(Unanswered::Stopped(Stopping::Aborting))
+      .is_empty()
+  );
+
+  assert_eq!(hands.lend(&mut batch), Lent::Closed);
+  let aborted = Some(Err(Unanswered::Stopped(Stopping::Aborting)));
+  for stub in &stubs {
+    assert_eq!(stub.outcome(), aborted);
+  }
+  assert!(bench.marks().is_empty());
+  assert_eq!(bench.raised.wakes(), 2);
+  let stopped = Fate::GivenUp(OutcomeKind::Stopped);
+  assert_eq!(
+    owed(&bench.late),
+    [
+      (1, (batch_lane(), 0), stopped),
+      (2, (batch_lane(), 1), stopped)
+    ]
+  );
 }

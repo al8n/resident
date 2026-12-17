@@ -7,6 +7,7 @@ use smol_bytes::Utf8Bytes;
 
 use crate::{
   CallbackKind, Fate, Outcome, Unanswered,
+  cell::Owed,
   member::Caught,
   sync::{AtomicBool, Mutex, Ordering, lock},
 };
@@ -392,13 +393,15 @@ impl<G: Claim> Claims<G> {
   /// and its place is marked so. `None` where no claim rests at `at`.
   ///
   /// The claim comes back whatever `reading` does. A claim that comes back to a closed cell is
-  /// settled at once, by the outcome that closed it, and what that `settle`, or its origin's drop,
-  /// panicked with goes into `caught`, under the name of its call. A panic of `reading` is raised
-  /// again once the claim is back.
+  /// settled at once, by the outcome that closed it, and what that `settle` panicked with goes into
+  /// `caught`, under the name of its call; its `settled` mark is owed, and is handed to `owe`, with
+  /// its origin. A panic of `reading` is raised again once the claim is back, and its mark handed
+  /// on.
   pub(crate) fn read<R>(
     &self,
     at: usize,
     caught: &mut Vec<Caught>,
+    owe: impl FnOnce(Owed<G::Origin>, &mut Vec<Caught>),
     reading: impl FnOnce(&G) -> R,
   ) -> Option<R> {
     let claim = {
@@ -439,7 +442,16 @@ impl<G: Claim> Claims<G> {
       drop(displaced);
     }
     if let Some((claim, outcome)) = closed {
-      claim.settle(Outcome::Unanswered(outcome.cast()), caught);
+      let fate = Fate::of(outcome.kind());
+      let (origin, first) = claim.settle_for_mark(Outcome::Unanswered(outcome.cast()), caught);
+      owe(
+        Owed {
+          origin,
+          first: first.unwrap_or_default(),
+          fate,
+        },
+        caught,
+      );
     }
     match answer {
       Ok(answer) => Some(answer),

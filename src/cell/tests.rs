@@ -1055,3 +1055,32 @@ fn a_downstream_cell_moves_between_its_states() {
   assert_eq!(came_out(cell.take(None)), Err("closed"));
   assert!(caught.is_empty());
 }
+
+#[test]
+fn late_marks_are_owed_until_they_are_drained() {
+  let late = LateMarks::<u32>::new();
+  assert!(late.push(owed(1, (0, 1))).is_ok());
+  assert!(late.push(owed(2, (0, 2))).is_ok());
+  let mut drained = Vec::new();
+  late.drain(&mut drained);
+  assert_eq!(
+    drained.iter().map(read).collect::<Vec<_>>(),
+    [read(&owed(1, (0, 1))), read(&owed(2, (0, 2)))]
+  );
+  // The list kept the room of the empty list it was swapped with, and owes nothing more.
+  let mut again = Vec::new();
+  late.drain(&mut again);
+  assert!(again.is_empty());
+
+  // A closed list answers what was left, and hands each later mark back.
+  assert!(late.push(owed(3, (0, 3))).is_ok());
+  assert_eq!(
+    late.close().iter().map(read).collect::<Vec<_>>(),
+    [read(&owed(3, (0, 3)))]
+  );
+  assert!(late.push(owed(4, (0, 4))).is_err());
+  assert!(late.close().is_empty());
+  let mut after = Vec::new();
+  late.drain(&mut after);
+  assert!(after.is_empty());
+}
