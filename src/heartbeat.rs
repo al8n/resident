@@ -1,10 +1,224 @@
 #![allow(dead_code, reason = "driven from step 2")]
-//! What one sample reads of a member: its heartbeat, its run word, and where it stood. The cells
-//! that publish them are a later part's.
+//! A member's heartbeat, which it writes and its supervisor's driver fences; and what one sample
+//! reads of a member: its heartbeat, its run word, and where it stood.
 
 use fairlane::Moment;
 
-use crate::{Activity, Generation, Member, ledger::Stage};
+use crate::{
+  Activity, Generation, Member,
+  ledger::Stage,
+  sync::{AtomicU64, Ordering},
+};
+
+/// The count of a heartbeat's word: its 57 lowest bits.
+const COUNT: u64 = (1 << 57) - 1;
+/// The fence's mark, which only the supervisor's driver sets.
+const MARK: u64 = 1 << 57;
+/// Whether a door is open.
+const DOOR: u64 = 1 << 58;
+/// Whether a call into the body is running.
+const CALL: u64 = 1 << 59;
+/// Where the stage begins: two bits, for none, `work`, `prepare` and `advance`.
+const STAGE: u32 = 60;
+/// Where the activity begins: the two highest bits.
+const ACTIVITY: u32 = 62;
+
+/// A member's write met the fence's mark, and wrote nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Fenced;
+
+/// One generation's heartbeat: the word its member writes, and its supervisor's driver reads and
+/// fences.
+///
+/// The member writes through its [`Beat`], which keeps the word it last wrote: each write is ONE
+/// compare-and-swap from that word to the next, with the count one more, so the member reads the
+/// shared word at no other time. Only the fence can make such a swap fail: the driver's
+/// [`fence`](Self::fence) swaps the mark into the word that two samples read, and the mark is never
+/// cleared. So no word of a generation is written twice, and a fence that wins is final: from the
+/// member's next write, every write answers [`Fenced`] and writes nothing.
+///
+/// Every ordering of the shared word is `SeqCst`.
+pub(crate) struct Heartbeat {
+  word: AtomicU64,
+}
+
+impl Heartbeat {
+  /// A build's word, [`Reading::BUILD`], with no mark. It is no `const fn`: loom's atomics have no
+  /// `const` constructor.
+  pub(crate) fn new() -> Self {
+    Self {
+      word: AtomicU64::new(word(Reading::BUILD)),
+    }
+  }
+
+  /// Writes what the member is doing: `activity`, in `stage`, with its call bit and its door bit,
+  /// and the count one more than `beat`'s.
+  ///
+  /// # Errors
+  ///
+  /// [`Fenced`]: the word holds the fence's mark. Nothing is written, and `beat` keeps its word.
+  pub(crate) fn set(
+    &self,
+    beat: &Beat,
+    activity: Activity,
+    stage: Option<Stage>,
+    call: bool,
+    door: bool,
+  ) -> Result<(), Fenced> {
+    let kept = beat.kept.load(Ordering::Relaxed);
+    let next = Reading {
+      activity,
+      stage,
+      call,
+      door,
+      count: next_count(kept),
+    };
+    self.write(beat, kept, word(next))
+  }
+
+  /// Moves the count: `beat`'s word, with the count one more.
+  ///
+  /// # Errors
+  ///
+  /// [`Fenced`], as [`set`](Self::set) answers it.
+  pub(crate) fn progress(&self, beat: &Beat) -> Result<(), Fenced> {
+    let kept = beat.kept.load(Ordering::Relaxed);
+    self.write(beat, kept, (kept & !COUNT) | next_count(kept))
+  }
+
+  /// Swaps `next` in from `kept`, the word that `beat` keeps, and keeps `next` there where the swap
+  /// won. A swap that fails met the fence: the member is the word's one other writer.
+  fn write(&self, beat: &Beat, kept: u64, next: u64) -> Result<(), Fenced> {
+    match self
+      .word
+      .compare_exchange(kept, next, Ordering::SeqCst, Ordering::SeqCst)
+    {
+      Ok(_) => {
+        beat.kept.store(next, Ordering::Relaxed);
+        Ok(())
+      }
+      Err(found) => {
+        debug_assert_eq!(
+          found,
+          kept | MARK,
+          "only the fence makes a member's write fail"
+        );
+        Err(Fenced)
+      }
+    }
+  }
+
+  /// What the word reads. A reading never holds the mark: [`is_fenced`](Self::is_fenced) answers
+  /// it.
+  pub(crate) fn read(&self) -> Reading {
+    reading(self.word.load(Ordering::SeqCst))
+  }
+
+  /// Whether the word holds the fence's mark.
+  pub(crate) fn is_fenced(&self) -> bool {
+    self.word.load(Ordering::SeqCst) & MARK != 0
+  }
+
+  /// Swaps the mark in where the word reads `from` and holds no mark. Answers whether the swap won:
+  /// where it did, the member's next write is refused, and so is every write after it.
+  pub(crate) fn fence(&self, from: Reading) -> bool {
+    let from = word(from);
+    self
+      .word
+      .compare_exchange(from, from | MARK, Ordering::SeqCst, Ordering::SeqCst)
+      .is_ok()
+  }
+}
+
+impl Default for Heartbeat {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+/// The word a member last wrote into its heartbeat, which the member keeps: every write swaps from
+/// it, and it answers the member's own readings with no load of the shared word.
+///
+/// It is not `Clone`: a generation has one. One thread at a time uses it, the one that polls the
+/// member, so it is read and written `Relaxed`; a later poll on another thread reads what the
+/// runtime's own hand-over ordered. It is an atomic, and not a plain word, because a task has two
+/// writers on that one thread: its machine with its doors, and the write that begins a poll inside
+/// a call, which is made while the body's future holds those doors.
+pub(crate) struct Beat {
+  kept: AtomicU64,
+}
+
+impl Beat {
+  /// The word a heartbeat starts with: [`Reading::BUILD`].
+  pub(crate) fn new() -> Self {
+    Self {
+      kept: AtomicU64::new(word(Reading::BUILD)),
+    }
+  }
+
+  /// The word the member last wrote: its activity, its stage, its call bit, its door bit and its
+  /// count.
+  pub(crate) fn reading(&self) -> Reading {
+    reading(self.kept.load(Ordering::Relaxed))
+  }
+}
+
+impl Default for Beat {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+/// The count after the one that `kept` holds: one more, in the 57 bits a word keeps. It goes round
+/// after 2^57 writes of one generation, which is beyond any run; a debug build asserts that it does
+/// not.
+fn next_count(kept: u64) -> u64 {
+  let count = kept & COUNT;
+  debug_assert!(count < COUNT, "a generation's heartbeat went round");
+  count.wrapping_add(1) & COUNT
+}
+
+/// `reading`'s word, with no mark. A count past 57 bits is cut to them.
+const fn word(reading: Reading) -> u64 {
+  let activity: u64 = match reading.activity {
+    Activity::Idle => 0,
+    Activity::Working => 1,
+    Activity::Emitting => 2,
+    Activity::Requesting => 3,
+  };
+  let stage: u64 = match reading.stage {
+    None => 0,
+    Some(Stage::Work) => 1,
+    Some(Stage::Prepare) => 2,
+    Some(Stage::Advance) => 3,
+  };
+  let call = if reading.call { CALL } else { 0 };
+  let door = if reading.door { DOOR } else { 0 };
+  (activity << ACTIVITY) | (stage << STAGE) | call | door | (reading.count & COUNT)
+}
+
+/// What `word` reads, its mark left out.
+const fn reading(word: u64) -> Reading {
+  let activity = match (word >> ACTIVITY) & 0b11 {
+    0 => Activity::Idle,
+    1 => Activity::Working,
+    2 => Activity::Emitting,
+    _ => Activity::Requesting,
+  };
+  let stage = match (word >> STAGE) & 0b11 {
+    0 => None,
+    1 => Some(Stage::Work),
+    2 => Some(Stage::Prepare),
+    _ => Some(Stage::Advance),
+  };
+  Reading {
+    activity,
+    stage,
+    call: word & CALL != 0,
+    door: word & DOOR != 0,
+    count: word & COUNT,
+  }
+}
 
 /// What one reading of a member's heartbeat says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
