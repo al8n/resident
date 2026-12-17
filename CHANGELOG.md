@@ -8,3 +8,7 @@ opens a new, empty `## Unreleased` above it. `ci/changelog.sh` checks this struc
 request, and `release.yml` publishes the released section as the GitHub Release notes.
 
 ## Unreleased
+
+- `Downstream::settled` takes a second parameter, the item's `Fate`: `Whole`, or `GivenUp` with
+  the name of the outcome its claim read. It is told once for an item, after its claim was settled,
+  and after every output and every other mark of that item.

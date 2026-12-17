@@ -241,7 +241,7 @@ impl Sim {
           );
           marked.begun = false;
         }
-        Mark::Settled => {
+        Mark::Settled(_) => {
           assert!(
             !marked.settled,
             "item {} is told settled once, {here}",

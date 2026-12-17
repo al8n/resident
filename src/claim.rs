@@ -35,6 +35,10 @@ pub trait Claim: Send + 'static {
   }
 
   /// Reports the item's one outcome. It must not block.
+  ///
+  /// A claim is settled before the node below is told [`settled`](crate::Downstream::settled) for
+  /// its item. At a loss or a stop it may be settled while an output of its item is still on its
+  /// way below: what the item sent is complete only at its `settled`.
   fn settle(self, outcome: Outcome<Self::Answer, Self::Fault>);
 }
 

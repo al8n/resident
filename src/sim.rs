@@ -42,7 +42,7 @@ use self::{
   stand::{FlusherFlag, FlusherWaker, Heard, SimClock},
 };
 use crate::{
-  CallbackKind, CallbackPanic, Downstream, Event, Member, MemberIndex, MemberState, Outcome,
+  CallbackKind, CallbackPanic, Downstream, Event, Fate, Member, MemberIndex, MemberState, Outcome,
   Parent, Priority, ShutdownReport, Stopping, Unanswered,
   claim::{Claims, Guarded, let_go},
   driver::Fact,
@@ -927,10 +927,11 @@ impl Sim {
     outcome: Outcome<u64, &'static str>,
     caught: &mut Vec<Caught>,
   ) {
+    let fate = Fate::of(outcome.kind());
     let (origin, first) = claim.settle_for_mark(outcome, caught);
     if let Some(clone) = self.driver.as_mut() {
       let parent = Parent::filed(&origin, first.unwrap_or_default());
-      if let Err(payload) = catch_unwind(AssertUnwindSafe(|| clone.settled(parent))) {
+      if let Err(payload) = catch_unwind(AssertUnwindSafe(|| clone.settled(parent, fate))) {
         caught.push(Caught {
           call: CallbackKind::Mark,
           payload,

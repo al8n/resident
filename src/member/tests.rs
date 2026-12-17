@@ -172,7 +172,7 @@ fn an_answer_tells_settled_and_polls_the_flush_once() {
 
   assert!(doors.answer(0, 7).is_ok());
   assert_eq!(stub.outcome(), Some(Ok(7)));
-  let settled = (Mark::Settled, filing(7, 0));
+  let settled = (Mark::Settled(Fate::Whole), filing(7, 0));
   assert_eq!(below.marks().last(), Some(&settled));
   let flushes = below.flushes();
   assert_eq!(flushes.len(), 1);
@@ -792,7 +792,12 @@ fn p12_an_item_that_emitted_is_displaced_at_a_loss() {
 
   let lost = loss(LossKind::Panicked, 2, "");
   assert_eq!(stubs[0].outcome(), displaced(&lost));
-  assert!(bench.marks().contains(&(Mark::Settled, filing(1, 0))));
+  let displaced_fate = Fate::GivenUp(OutcomeKind::Displaced);
+  assert!(
+    bench
+      .marks()
+      .contains(&(Mark::Settled(displaced_fate), filing(1, 0)))
+  );
   let resent = bench.suspects.take();
   assert_eq!(resent.len(), 1);
   assert_eq!(stubs[1].outcome(), None);
@@ -920,9 +925,15 @@ fn an_isolate_into_a_closed_channel_reads_displaced() {
         (Mark::Begun, filing(1, 0)),
         (Mark::Begun, filing(2, 1)),
         (Mark::Requeued, filing(1, 0)),
-        (Mark::Settled, filing(1, 0)),
+        (
+          Mark::Settled(Fate::GivenUp(OutcomeKind::Displaced)),
+          filing(1, 0)
+        ),
         (Mark::Requeued, filing(2, 1)),
-        (Mark::Settled, filing(2, 1)),
+        (
+          Mark::Settled(Fate::GivenUp(OutcomeKind::Displaced)),
+          filing(2, 1)
+        ),
       ]
     );
     let defects = hands.defects();
@@ -1130,7 +1141,10 @@ fn a_withdrawn_entry_is_refused_before_the_lend() {
   assert_eq!(
     bench.log.entries()[1..],
     [
-      Entry::Mark(Mark::Settled, filing(1, 0)),
+      Entry::Mark(
+        Mark::Settled(Fate::GivenUp(OutcomeKind::Withdrawn)),
+        filing(1, 0)
+      ),
       Entry::Flush,
       Entry::Mark(Mark::Begun, filing(2, 1)),
     ]
@@ -1154,7 +1168,13 @@ fn a_withdrawn_entry_is_refused_before_the_lend() {
   assert!(matches!(hands.run(), Ran::More));
   assert!(matches!(hands.run(), Ran::Done));
   assert_eq!(stubs[0].outcome(), Some(Err(Unanswered::Withdrawn)));
-  assert_eq!(bench.marks(), [(Mark::Settled, filing(1, 0))]);
+  assert_eq!(
+    bench.marks(),
+    [(
+      Mark::Settled(Fate::GivenUp(OutcomeKind::Withdrawn)),
+      filing(1, 0)
+    )]
+  );
   assert_eq!(bench.below.flushes().len(), 1);
 }
 
@@ -1229,15 +1249,17 @@ fn a_batch_of_withdrawn_and_quarantined_entries_settles_each_with_its_own_outcom
   let settled: Vec<_> = bench
     .marks()
     .into_iter()
-    .filter(|(mark, _)| *mark == Mark::Settled)
+    .filter(|(mark, _)| matches!(mark, Mark::Settled(_)))
     .collect();
+  let quarantined = Mark::Settled(Fate::GivenUp(OutcomeKind::Quarantined));
+  let withdrawn = Mark::Settled(Fate::GivenUp(OutcomeKind::Withdrawn));
   assert_eq!(
     settled,
     [
-      (Mark::Settled, filing(1, 0)),
-      (Mark::Settled, filing(2, 1)),
-      (Mark::Settled, filing(3, 2)),
-      (Mark::Settled, filing(4, 3)),
+      (quarantined, filing(1, 0)),
+      (withdrawn, filing(2, 1)),
+      (quarantined, filing(3, 2)),
+      (quarantined, filing(4, 3)),
     ]
   );
 }

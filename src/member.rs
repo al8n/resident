@@ -20,7 +20,7 @@ use smol_bytes::Utf8Bytes;
 
 use crate::{
   AlreadySettled, CallbackKind, Claim, Defect, Displacement, Downstream, DownstreamClosed,
-  EmitError, Fault, Fingerprint, Loss, Outcome, OutcomeKind, Parent, TeamLane, Unanswered,
+  EmitError, Fate, Fault, Fingerprint, Loss, Outcome, OutcomeKind, Parent, TeamLane, Unanswered,
   cell::{DownstreamCell, Taken},
   claim::{Claims, Guarded, discard, dispose, let_go, message},
   driver::Fact,
@@ -226,8 +226,8 @@ pub(crate) enum Mark {
   Begun,
   /// The item left those hands unsettled, and waits to be taken again.
   Requeued,
-  /// The item emits nothing more.
-  Settled,
+  /// The item emits nothing more, and this is what became of it.
+  Settled(Fate),
 }
 
 /// What an item lent to a turn is filed under: the member's own copy of its claim's origin, made
@@ -329,7 +329,7 @@ pub(crate) fn mark<'p, Origin: 'p, O, D: Downstream<Origin, O>>(
   let told = catch_unwind(AssertUnwindSafe(|| match mark {
     Mark::Begun => clone.begun(parent),
     Mark::Requeued => clone.requeued(parent),
-    Mark::Settled => clone.settled(parent),
+    Mark::Settled(fate) => clone.settled(parent, fate),
   }));
   if let Err(payload) = told {
     caught.push(Caught {
@@ -514,7 +514,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
     let filed = self.filed;
     mark::<G::Origin, O, D>(
       self.downstream,
-      Mark::Settled,
+      Mark::Settled(Fate::Whole),
       || filed[at].parent(),
       caught,
     );
@@ -1143,11 +1143,12 @@ where
     if let Some(outcome) = outcome
       && let Some(claim) = self.shares.claims.take(at)
     {
+      let fate = Fate::of(outcome.kind());
       claim.settle(Outcome::Unanswered(outcome), &mut self.caught);
       if let Some(place) = &place {
         self.marked |= mark::<G::Origin, O, D>(
           &self.shares.downstream,
-          Mark::Settled,
+          Mark::Settled(fate),
           || place.filed.parent(),
           &mut self.caught,
         );
@@ -1236,11 +1237,12 @@ where
         self.shares.quarantine.add(fingerprint, loss.clone());
       }
     }
+    let fate = Fate::of(outcome.kind());
     claim.settle(Outcome::Unanswered(outcome), &mut self.caught);
     if let Some(Some(place)) = self.places.get(at) {
       mark::<G::Origin, O, D>(
         &self.shares.downstream,
-        Mark::Settled,
+        Mark::Settled(fate),
         || place.filed.parent(),
         &mut self.caught,
       );
@@ -1307,10 +1309,11 @@ where
     let (item, claim, origin) = envelope.open();
     if let Some(loss) = self.loss.clone() {
       let displaced = Unanswered::Displaced(Displacement::Lost(loss));
+      let fate = Fate::of(displaced.kind());
       claim.settle(Outcome::Unanswered(displaced), &mut self.caught);
       mark::<G::Origin, O, D>(
         &self.shares.downstream,
-        Mark::Settled,
+        Mark::Settled(fate),
         || Parent::filed(&origin, first),
         &mut self.caught,
       );

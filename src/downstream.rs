@@ -6,6 +6,8 @@ use core::{
   task::{Context, Poll},
 };
 
+use crate::OutcomeKind;
+
 /// Where a member's outputs go: one clone for each generation that serves.
 ///
 /// No door blocks, and neither does `clone` or a clone's drop. A clone starts with nothing
@@ -53,11 +55,15 @@ pub trait Downstream<Origin, O>: Clone + Send + 'static {
     let _ = parent;
   }
 
-  /// The item emits nothing more.
+  /// The item emits nothing more, and `fate` says what became of it: [`Fate::Whole`], or
+  /// [`Fate::GivenUp`] with the name of the outcome its claim read.
+  ///
+  /// It is told once for an item, after its claim was settled, and after every output and every
+  /// other mark of that item.
   ///
   /// A panic here is caught, and told to the observer; the member goes on.
-  fn settled(&mut self, parent: Parent<'_, Origin>) {
-    let _ = parent;
+  fn settled(&mut self, parent: Parent<'_, Origin>, fate: Fate) {
+    let _ = (parent, fate);
   }
 
   /// Moves on whatever is ready to go.
@@ -86,6 +92,47 @@ impl<Origin> Downstream<Origin, Infallible> for () {
     output: Infallible,
   ) -> Result<(), DownstreamClosed<Infallible>> {
     match output {}
+  }
+}
+
+/// What became of an item, as the node below is told it with the item's
+/// [`settled`](Downstream::settled) mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Fate {
+  /// The body answered the item, and every output it made of the item went below.
+  Whole,
+  /// The item was given up. This is the name of the outcome its claim read, which is never
+  /// [`OutcomeKind::Answered`].
+  GivenUp(OutcomeKind),
+}
+
+impl Fate {
+  /// Whether the item is whole.
+  pub const fn is_whole(self) -> bool {
+    matches!(self, Self::Whole)
+  }
+
+  /// Whether the item was given up.
+  pub const fn is_given_up(self) -> bool {
+    matches!(self, Self::GivenUp(_))
+  }
+
+  /// The fate of an item whose claim reads `kind`: `Answered` is whole, and every other name is
+  /// given up.
+  #[allow(dead_code, reason = "driven from step 2")]
+  pub(crate) const fn of(kind: OutcomeKind) -> Self {
+    match kind {
+      OutcomeKind::Answered => Self::Whole,
+      OutcomeKind::Blamed
+      | OutcomeKind::Quarantined
+      | OutcomeKind::Displaced
+      | OutcomeKind::Faulted
+      | OutcomeKind::Forgotten
+      | OutcomeKind::Withdrawn
+      | OutcomeKind::Stranded
+      | OutcomeKind::Stopped
+      | OutcomeKind::Dropped => Self::GivenUp(kind),
+    }
   }
 }
 

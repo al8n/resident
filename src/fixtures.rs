@@ -23,8 +23,8 @@ use std::{
 use fairlane::{LaneOptions, Receiver, Sender};
 
 use crate::{
-  Claim, Downstream, DownstreamClosed, Fingerprint, Limit, Machine, Outcome, OutcomeKind, Parent,
-  Priority, TeamOptions, Unanswered, Width,
+  Claim, Downstream, DownstreamClosed, Fate, Fingerprint, Limit, Machine, Outcome, OutcomeKind,
+  Parent, Priority, TeamOptions, Unanswered, Width,
   member::Mark,
   pooled::{self, Band, Banded, Envelope, Resolved, Suspects, Unsent},
 };
@@ -752,8 +752,8 @@ impl<O: Send + 'static> Downstream<u64, O> for Edge<O> {
     self.mark(Mark::Requeued, parent);
   }
 
-  fn settled(&mut self, parent: Parent<'_, u64>) {
-    self.mark(Mark::Settled, parent);
+  fn settled(&mut self, parent: Parent<'_, u64>, fate: Fate) {
+    self.mark(Mark::Settled(fate), parent);
   }
 
   fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
