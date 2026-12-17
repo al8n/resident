@@ -51,6 +51,7 @@ mod ledger;
 mod member;
 mod options;
 mod outcome;
+mod park;
 mod permit;
 mod quarantine;
 mod requests;

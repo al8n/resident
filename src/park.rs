@@ -1,0 +1,381 @@
+#![allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+//! What runs a member: its generation's waker, which marks each wake in the run word and then
+//! wakes what stands behind it; a thread's park, the one door that enters and leaves a thread's
+//! polls; a task's two wrappers and its park; and two small drivers of futures, `race` and
+//! `park_on`.
+//!
+//! No lock of the crate's own is held while a waker is woken, cloned or dropped.
+
+use core::{
+  any::Any,
+  future::{Future, poll_fn},
+  mem,
+  panic::AssertUnwindSafe,
+  pin::{Pin, pin},
+  task::{Context, Poll, Waker},
+};
+use std::{panic::catch_unwind, task::Wake};
+
+use crate::{
+  Activity,
+  claim::dispose,
+  heartbeat::{Beat, Heartbeat, RunWord},
+  sync::{
+    Mutex, lock,
+    thread::{self, Thread},
+  },
+};
+
+/// What runs a member: one generation's waker, with which every poll of that member is made.
+///
+/// Called, it sets the generation's woken mark FIRST, and then wakes what stands behind it: the
+/// thread that last parked through it, or the runtime's waker of its task's last poll. Its one
+/// allocation holds the run word and what it wakes, and nothing else: no cell, no claim, no clone
+/// of the downstream, no receiver. So its last drop drops nothing of the team's, wherever it runs.
+pub(crate) struct MemberWaker {
+  run: RunWord,
+  target: Target,
+}
+
+/// What a generation's waker wakes, once it has set the woken mark.
+enum Target {
+  /// A thread: the handle of the thread that last parked through this waker, which that thread's
+  /// park put there. A wake clones it under the lock, and unparks after it.
+  Thread(Mutex<Option<Thread>>),
+  /// A task: the runtime's waker of its last poll, which its wrapper put there. A wake takes it
+  /// out under the lock, and wakes it by value after it.
+  Task(Mutex<Option<Waker>>),
+  /// A resident thread under the `Stepper`: its seam, and the resident it names.
+  #[cfg(all(feature = "test-util", not(loom)))]
+  Stepped {
+    stepper: std::sync::Arc<dyn Stepping>,
+    resident: crate::Member,
+  },
+}
+
+impl MemberWaker {
+  /// The waker of a generation that a thread runs, with no thread in place yet. Its run word reads
+  /// no wake.
+  pub(crate) fn thread() -> std::sync::Arc<Self> {
+    Self::over(Target::Thread(Mutex::new(None)))
+  }
+
+  /// The waker of a generation that a task runs, with no runtime's waker in place yet. Its run word
+  /// reads no wake.
+  pub(crate) fn task() -> std::sync::Arc<Self> {
+    Self::over(Target::Task(Mutex::new(None)))
+  }
+
+  /// The waker of a generation that a thread runs under the `Stepper`: a wake marks `resident` as
+  /// able to run, and a park waits until `stepper` lets it run. Its run word reads no wake.
+  #[cfg(all(feature = "test-util", not(loom)))]
+  pub(crate) fn stepped(
+    stepper: std::sync::Arc<dyn Stepping>,
+    resident: crate::Member,
+  ) -> std::sync::Arc<Self> {
+    Self::over(Target::Stepped { stepper, resident })
+  }
+
+  fn over(target: Target) -> std::sync::Arc<Self> {
+    std::sync::Arc::new(Self {
+      run: RunWord::new(),
+      target,
+    })
+  }
+
+  /// The generation's run word.
+  pub(crate) const fn run(&self) -> &RunWord {
+    &self.run
+  }
+
+  /// The generation has ended. Under the `Stepper` its resident is never chosen again; anywhere
+  /// else this does nothing.
+  pub(crate) fn ended(&self) {
+    #[cfg(all(feature = "test-util", not(loom)))]
+    if let Target::Stepped { stepper, resident } = &self.target {
+      stepper.ended(*resident);
+    }
+  }
+
+  /// One wake: the woken mark first, then what stands behind it, with no lock held.
+  fn wake_member(&self) {
+    self.run.wake();
+    match &self.target {
+      Target::Thread(place) => {
+        let thread = lock(place).clone();
+        if let Some(thread) = thread {
+          thread.unpark();
+        }
+      }
+      Target::Task(place) => {
+        let waker = lock(place).take();
+        if let Some(waker) = waker {
+          waker.wake();
+        }
+      }
+      #[cfg(all(feature = "test-util", not(loom)))]
+      Target::Stepped { stepper, resident } => stepper.runnable(*resident),
+    }
+  }
+
+  /// A task's poll begins: `runtime`, the waker its runtime polled it with, stands in the task's
+  /// place. It is cloned with no lock held, and only where the place is empty or holds one that
+  /// `will_wake` reads as another; what it replaced is dropped once the lock is let go. A waker of
+  /// a thread, or under the `Stepper`, has no such place.
+  fn attend(&self, runtime: &Waker) {
+    let Target::Task(place) = &self.target else {
+      return;
+    };
+    let stands = lock(place)
+      .as_ref()
+      .is_some_and(|kept| kept.will_wake(runtime));
+    if !stands {
+      let fresh = runtime.clone();
+      let replaced = lock(place).replace(fresh);
+      drop(replaced);
+    }
+  }
+}
+
+impl Wake for MemberWaker {
+  fn wake(self: std::sync::Arc<Self>) {
+    self.wake_member();
+  }
+
+  fn wake_by_ref(self: &std::sync::Arc<Self>) {
+    self.wake_member();
+  }
+}
+
+/// The `Stepper`'s seam, under `test-util` alone: the three doors through which a resident thread
+/// is scheduled one at a time.
+#[cfg(all(feature = "test-util", not(loom)))]
+pub(crate) trait Stepping: Send + Sync {
+  /// `resident` was woken: it reads able to run. It never waits.
+  fn runnable(&self, resident: crate::Member);
+
+  /// `resident` parks: this returns once the `Stepper` lets it run.
+  fn parked(&self, resident: crate::Member);
+
+  /// `resident`'s generation has ended: it is never chosen again.
+  fn ended(&self, resident: crate::Member);
+}
+
+/// A thread's park through its generation's waker: the one door that leaves and enters a poll for
+/// a thread. In order:
+/// 1. the poll ends: [`RunWord::leave`];
+/// 2. the thread that parks puts its own handle in the waker's place, where the place is empty or
+///    holds another thread's; what it replaced is dropped once the lock is let go;
+/// 3. only then, while the woken mark reads clear, it parks, and a spurious return parks again;
+/// 4. the next poll begins: [`RunWord::enter`].
+///
+/// A wake sets the mark and then reads the place, and a park writes the place and then reads the
+/// mark: one of the two sees the other. So a thread that parks returns at the next wake, whichever
+/// thread it is: a body may move its door to another thread, which then parks there. A
+/// generation's words are born with the woken mark set, so a member's thread begins by this door:
+/// its first park returns at once, with its handle in place and its first poll entered.
+///
+/// Under the `Stepper` a park waits for the resident's turn, once on every park and again while
+/// the woken mark reads clear. A task never parks here: its wrapper ends and begins its polls.
+pub(crate) fn park(member: &MemberWaker) {
+  debug_assert!(
+    !matches!(member.target, Target::Task(_)),
+    "a task parks through its wrapper, and not through a thread's park"
+  );
+  member.run.leave();
+  match &member.target {
+    Target::Thread(place) => {
+      let me = thread::current();
+      let replaced = {
+        let mut place = lock(place);
+        if place.as_ref().is_some_and(|thread| thread.id() == me.id()) {
+          Some(me)
+        } else {
+          place.replace(me)
+        }
+      };
+      drop(replaced);
+      while !member.run.is_woken() {
+        thread::park();
+      }
+    }
+    Target::Task(_) => {}
+    #[cfg(all(feature = "test-util", not(loom)))]
+    Target::Stepped { stepper, resident } => {
+      stepper.parked(*resident);
+      while !member.run.is_woken() {
+        stepper.parked(*resident);
+      }
+    }
+  }
+  member.run.enter();
+}
+
+/// The wrapper around a task member's whole future, and its catch.
+///
+/// At each poll: the runtime's waker goes in the generation's place, as a wake finds it there;
+/// then the poll begins, [`RunWord::enter`]; then `inner` is polled with the generation's own
+/// waker, under a catch; then the poll ends, [`RunWord::leave`], on every path. It answers what
+/// `inner` answered, or what a poll of it panicked with. A future that panicked is let go in its
+/// place, under a catch of its own, and what its drop panicked with is disposed of.
+pub(crate) async fn attended<F: Future>(
+  member: std::sync::Arc<MemberWaker>,
+  inner: F,
+) -> Result<F::Output, Box<dyn Any + Send>> {
+  let waker = Waker::from(std::sync::Arc::clone(&member));
+  let mut inner = pin!(Some(inner));
+  poll_fn(|cx| {
+    member.attend(cx.waker());
+    member.run.enter();
+    // The closure polls the pinned future alone: one that unwinds is let go below, whole or not.
+    let polled = catch_unwind(AssertUnwindSafe(|| match inner.as_mut().as_pin_mut() {
+      Some(future) => future.poll(&mut Context::from_waker(&waker)),
+      None => Poll::Pending,
+    }));
+    member.run.leave();
+    match polled {
+      Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
+      Ok(Poll::Pending) => Poll::Pending,
+      Err(payload) => {
+        let_go_in_place(inner.as_mut());
+        Poll::Ready(Err(payload))
+      }
+    }
+  })
+  .await
+}
+
+/// How a body's call ended, inside its wrapper.
+pub(crate) enum Called<T> {
+  /// It returned this.
+  Returned(T),
+  /// A poll of it panicked, with this.
+  Panicked(Box<dyn Any + Send>),
+  /// A write that begins a poll met the fence: the call's future was polled no more, and was let
+  /// go.
+  Fenced,
+}
+
+/// The wrapper around the future of a body's call, inside a task member's own future.
+///
+/// Inside a call a poll begins as the body's. Where the word the member last wrote, in `beat`, has
+/// the call bit and a wait's activity, the first act of each poll is one write of `Working`, with
+/// the call bit, and with the stage and the door bit as that word has them: a door that the body
+/// polls then writes its wait's word again. A write that meets the fence ends the call: its future
+/// is polled no more, it is let go in its place under a catch, and the wrapper answers
+/// [`Called::Fenced`]. Otherwise the future is polled under a catch, and the wrapper answers how
+/// the call ended. The call bit is the word that tells it a call is alive: no flag is added.
+pub(crate) async fn in_call<F: Future>(
+  heartbeat: &Heartbeat,
+  beat: &Beat,
+  call: F,
+) -> Called<F::Output> {
+  let mut call = pin!(Some(call));
+  poll_fn(|cx| {
+    let kept = beat.reading();
+    if kept.call
+      && kept.activity != Activity::Working
+      && heartbeat
+        .set(beat, Activity::Working, kept.stage, true, kept.door)
+        .is_err()
+    {
+      let_go_in_place(call.as_mut());
+      return Poll::Ready(Called::Fenced);
+    }
+    // The closure polls the pinned future alone: one that unwinds is let go below, whole or not.
+    let polled = catch_unwind(AssertUnwindSafe(|| match call.as_mut().as_pin_mut() {
+      Some(future) => future.poll(cx),
+      None => Poll::Pending,
+    }));
+    match polled {
+      Ok(Poll::Ready(output)) => Poll::Ready(Called::Returned(output)),
+      Ok(Poll::Pending) => Poll::Pending,
+      Err(payload) => {
+        let_go_in_place(call.as_mut());
+        Poll::Ready(Called::Panicked(payload))
+      }
+    }
+  })
+  .await
+}
+
+/// Lets the future in `slot` go in its place, under a catch: what its drop panicked with is
+/// disposed of, and the slot reads empty either way.
+fn let_go_in_place<F>(mut slot: Pin<&mut Option<F>>) {
+  // The closure holds the slot alone, which an assignment leaves holding `None` even where the
+  // future's drop unwinds.
+  if let Err(payload) = catch_unwind(AssertUnwindSafe(|| slot.set(None))) {
+    dispose(payload);
+  }
+}
+
+/// A task's park: a future that answers `Pending` once, and `Ready` at its next poll. The wrapper
+/// ends the poll around that `Pending`, and the generation's waker brings the next one.
+pub(crate) async fn rest() {
+  let mut rested = false;
+  poll_fn(|_| {
+    if mem::replace(&mut rested, true) {
+      Poll::Ready(())
+    } else {
+      Poll::Pending
+    }
+  })
+  .await;
+}
+
+/// Which of two futures answered first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Raced<A, B> {
+  /// The first answered this.
+  First(A),
+  /// The second answered this, while the first had not answered.
+  Second(B),
+}
+
+/// Waits for the first of two futures to answer. It is biased to `first`: each poll polls `first`
+/// before `second`, so where both are ready, `first` answers, and `second` is not polled.
+pub(crate) async fn race<A: Future, B: Future>(first: A, second: B) -> Raced<A::Output, B::Output> {
+  let mut first = pin!(first);
+  let mut second = pin!(second);
+  poll_fn(|cx| {
+    if let Poll::Ready(output) = first.as_mut().poll(cx) {
+      return Poll::Ready(Raced::First(output));
+    }
+    second.as_mut().poll(cx).map(Raced::Second)
+  })
+  .await
+}
+
+/// Drives `future` to its end on this thread, which is no member's, parking between its polls. A
+/// member never calls it: its waits rest in its cells, and its thread parks through
+/// [`park`].
+pub(crate) fn park_on<F: Future>(future: F) -> F::Output {
+  let mut future = pin!(future);
+  let waker = Waker::from(std::sync::Arc::new(Unparker(thread::current())));
+  let mut cx = Context::from_waker(&waker);
+  loop {
+    if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+      return output;
+    }
+    thread::park();
+  }
+}
+
+/// `park_on`'s waker: it unparks the thread that drives the future.
+struct Unparker(Thread);
+
+impl Wake for Unparker {
+  fn wake(self: std::sync::Arc<Self>) {
+    self.0.unpark();
+  }
+
+  fn wake_by_ref(self: &std::sync::Arc<Self>) {
+    self.0.unpark();
+  }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests;

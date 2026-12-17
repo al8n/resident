@@ -1,0 +1,234 @@
+use core::{cell::RefCell, future::pending, time::Duration};
+use std::{
+  sync::{Arc, mpsc},
+  thread,
+};
+
+use super::*;
+use crate::{
+  fixtures::Counter,
+  heartbeat::{Reading, Run},
+  ledger::Stage,
+};
+
+/// How long a law waits for a park that must return.
+const LIMIT: Duration = Duration::from_secs(10);
+
+/// How long a law lets a thread that it started reach its park, before it wakes that thread.
+const SETTLE: Duration = Duration::from_millis(100);
+
+/// Starts a thread that parks through `member` once, and answers the receiver that hears when its
+/// park has returned.
+fn parks_once(member: &Arc<MemberWaker>) -> mpsc::Receiver<()> {
+  let member = Arc::clone(member);
+  let (returned, heard) = mpsc::channel();
+  thread::spawn(move || {
+    park(&member);
+    let _ = returned.send(());
+  });
+  heard
+}
+
+/// Waits, up to `LIMIT`, until a thread has left its poll and stands in its park, and a little
+/// longer, so that it parks.
+fn until_parked(member: &MemberWaker) {
+  let start = std::time::Instant::now();
+  while member.run().read().in_poll && start.elapsed() < LIMIT {
+    thread::yield_now();
+  }
+  thread::sleep(SETTLE);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_wake_before_the_thread_attends_is_kept() {
+  let member = MemberWaker::thread();
+  // No thread is in place yet: the wake sets the mark alone.
+  Waker::from(Arc::clone(&member)).wake();
+  let returned = parks_once(&member);
+  assert_eq!(
+    returned.recv_timeout(LIMIT),
+    Ok(()),
+    "a thread that parks after the wake returns at once"
+  );
+  assert_eq!(
+    member.run().read(),
+    Run {
+      woken: false,
+      in_poll: true,
+      polls: 1
+    }
+  );
+}
+
+#[test]
+fn a_task_is_woken_by_the_waker_of_its_last_poll() {
+  let member = MemberWaker::task();
+  let mut task = pin!(attended(Arc::clone(&member), pending::<()>()));
+  let (first, first_waker) = Counter::waker();
+  let (second, second_waker) = Counter::waker();
+  assert!(
+    task
+      .as_mut()
+      .poll(&mut Context::from_waker(&first_waker))
+      .is_pending()
+  );
+  assert!(
+    task
+      .as_mut()
+      .poll(&mut Context::from_waker(&second_waker))
+      .is_pending()
+  );
+  Waker::from(Arc::clone(&member)).wake_by_ref();
+  assert_eq!(first.wakes(), 0);
+  assert_eq!(second.wakes(), 1);
+  assert_eq!(
+    member.run().read(),
+    Run {
+      woken: true,
+      in_poll: false,
+      polls: 2
+    }
+  );
+  // The wake took the runtime's waker out: a second finds none, and sets the mark alone.
+  Waker::from(Arc::clone(&member)).wake_by_ref();
+  assert_eq!(second.wakes(), 1);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_door_moved_to_another_thread_parks_that_thread() {
+  let member = MemberWaker::thread();
+  // A generation's words are born woken.
+  member.run().wake();
+  let waker = Waker::from(Arc::clone(&member));
+
+  // The member's own thread: its first park returns at once, with its handle in place. It then
+  // waits for the law's word before it parks again.
+  let (go, told) = mpsc::channel::<()>();
+  let (returned, heard) = mpsc::channel();
+  let own = {
+    let member = Arc::clone(&member);
+    thread::spawn(move || {
+      park(&member);
+      let _ = returned.send(());
+      if told.recv().is_ok() {
+        park(&member);
+        let _ = returned.send(());
+      }
+    })
+  };
+  assert_eq!(heard.recv_timeout(LIMIT), Ok(()));
+
+  // The body moved its door to a second thread, which parks there through the same waker.
+  let moved = parks_once(&member);
+  until_parked(&member);
+  waker.wake_by_ref();
+  assert_eq!(
+    moved.recv_timeout(LIMIT),
+    Ok(()),
+    "the thread that parked last returns at the next wake"
+  );
+
+  // The member's own thread parks again, and returns at the wake after it.
+  assert_eq!(go.send(()), Ok(()));
+  until_parked(&member);
+  waker.wake_by_ref();
+  assert_eq!(heard.recv_timeout(LIMIT), Ok(()));
+  assert!(own.join().is_ok());
+}
+
+#[test]
+fn inside_a_call_a_poll_begins_as_the_bodys() {
+  let heartbeat = Heartbeat::new();
+  let beat = Beat::new();
+  // The write that begins a call.
+  assert_eq!(
+    heartbeat.set(&beat, Activity::Working, Some(Stage::Work), true, false),
+    Ok(())
+  );
+  // A body whose every poll reads the word its member last wrote, and then waits behind a door,
+  // whose poll writes that door's wait.
+  let seen = RefCell::new(Vec::<Reading>::new());
+  let body = poll_fn(|_| {
+    seen.borrow_mut().push(beat.reading());
+    let _ = heartbeat.set(&beat, Activity::Emitting, Some(Stage::Work), true, true);
+    Poll::<()>::Pending
+  });
+  let mut call = pin!(in_call(&heartbeat, &beat, body));
+  let mut cx = Context::from_waker(Waker::noop());
+  assert!(call.as_mut().poll(&mut cx).is_pending());
+  assert_eq!(beat.reading().activity, Activity::Emitting);
+
+  assert!(call.as_mut().poll(&mut cx).is_pending());
+  let second = seen.borrow()[1];
+  assert_eq!(second.activity, Activity::Working);
+  assert_eq!(second.stage, Some(Stage::Work));
+  assert!(second.call, "the call bit stays");
+  assert!(second.door, "the door bit stays as it stood");
+
+  // With the mark set between two polls, the body's future is polled no more.
+  assert!(heartbeat.fence(heartbeat.read()));
+  assert!(matches!(
+    call.as_mut().poll(&mut cx),
+    Poll::Ready(Called::Fenced)
+  ));
+  assert_eq!(seen.borrow().len(), 2);
+}
+
+#[test]
+fn a_call_that_panics_is_answered_with_its_payload() {
+  let heartbeat = Heartbeat::new();
+  let beat = Beat::new();
+  let body = poll_fn(|_| -> Poll<()> { panic!("a body that panics") });
+  let mut call = pin!(in_call(&heartbeat, &beat, body));
+  let mut cx = Context::from_waker(Waker::noop());
+  match call.as_mut().poll(&mut cx) {
+    Poll::Ready(Called::Panicked(payload)) => {
+      assert_eq!(
+        crate::claim::message(&*payload).as_str(),
+        "a body that panics"
+      );
+    }
+    _ => panic!("the call answers its panic"),
+  }
+}
+
+#[test]
+fn a_race_is_biased_to_its_first_future() {
+  let mut cx = Context::from_waker(Waker::noop());
+  let mut both = pin!(race(async { 1_u8 }, async { 2_u8 }));
+  assert_eq!(both.as_mut().poll(&mut cx), Poll::Ready(Raced::First(1)));
+  let mut second = pin!(race(pending::<u8>(), async { 2_u8 }));
+  assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(Raced::Second(2)));
+}
+
+#[test]
+fn a_rest_answers_pending_once() {
+  let mut cx = Context::from_waker(Waker::noop());
+  let mut rested = pin!(rest());
+  assert!(rested.as_mut().poll(&mut cx).is_pending());
+  assert!(rested.as_mut().poll(&mut cx).is_ready());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn park_on_drives_a_future_that_another_thread_wakes() {
+  let (sent, heard) = mpsc::channel::<Waker>();
+  let waking = thread::spawn(move || {
+    if let Ok(waker) = heard.recv_timeout(LIMIT) {
+      waker.wake();
+    }
+  });
+  let mut asked = false;
+  let answer = park_on(poll_fn(move |cx| {
+    if asked {
+      return Poll::Ready(7_u8);
+    }
+    asked = true;
+    let _ = sent.send(cx.waker().clone());
+    Poll::Pending
+  }));
+  assert_eq!(answer, 7);
+  assert!(waking.join().is_ok());
+}
