@@ -1,0 +1,21 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index ca3db70..daaeeb5 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -459,7 +459,7 @@
+   if flusher.cell.standing() != Some(generation) {
+     return Round::Ended;
+   }
+-  if !flusher.words.take_flag() {
++  if !flusher.words.is_raised() {
+     return Round::Rest;
+   }
+   let last = flusher.words.last.load(Ordering::SeqCst);
+@@ -499,6 +499,7 @@
+   let polled = catch_unwind(AssertUnwindSafe(|| {
+     clone.poll_flush(&mut Context::from_waker(&flusher.waker))
+   }));
++  flusher.words.take_flag();
+   let ready = match polled {
+     Ok(poll) => poll.is_ready(),
+     Err(payload) => {

@@ -1,0 +1,15 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index fa7c7be..52ef223 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -540,9 +540,7 @@
+     letting: &mut Letting<T, L, Y, G, D>,
+     caught: &mut Vec<Caught>,
+   ) -> Enlisted<T, L, Y, D> {
+-    if flusher.is_never_filled() {
+-      return Enlisted::NotYet { clone, receiver };
+-    }
++    let _ = flusher;
+     if let Err(receiver) = self.receiver.fill(receiver) {
+       letting.receivers.push(receiver);
+     }

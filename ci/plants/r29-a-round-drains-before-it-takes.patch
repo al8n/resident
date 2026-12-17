@@ -1,0 +1,20 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index ca3db70..df86a05 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -464,6 +464,7 @@
+   }
+   let last = flusher.words.last.load(Ordering::SeqCst);
+   flusher.run_before_take();
++  late.drain(told);
+   let mut clone = match flusher.cell.take(generation) {
+     FlusherTaken::Held(clone) => clone,
+     FlusherTaken::Out => return Round::Rest,
+@@ -474,7 +475,6 @@
+     FlusherTaken::Closed => return Round::Ended,
+     FlusherTaken::Never => return if last { Round::Flushed } else { Round::Rest },
+   };
+-  late.drain(told);
+   for Owed {
+     origin,
+     first,

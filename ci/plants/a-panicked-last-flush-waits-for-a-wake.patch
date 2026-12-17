@@ -1,0 +1,13 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index ca3db70..3bea1e5 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -507,7 +507,7 @@
+         call: CallbackKind::PollFlush,
+         payload,
+       });
+-      true
++      false
+     }
+   };
+   match flusher.cell.put(generation, clone) {

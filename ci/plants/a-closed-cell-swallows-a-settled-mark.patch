@@ -1,0 +1,26 @@
+diff --git a/src/member.rs b/src/member.rs
+index 7647c8a..b8eabdc 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -478,19 +478,8 @@
+     || Parent::filed(&origin, first),
+     caught,
+   ) == Marked::Told;
+-  if told {
+-    let_go(origin, CallbackKind::Drop, caught);
+-  } else {
+-    owe(
+-      way,
+-      Owed {
+-        origin,
+-        first,
+-        fate,
+-      },
+-      caught,
+-    );
+-  }
++  let _ = fate;
++  let_go(origin, CallbackKind::Drop, caught);
+   told
+ }
+ 

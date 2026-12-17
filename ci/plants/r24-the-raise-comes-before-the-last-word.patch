@@ -1,0 +1,16 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index ca3db70..ba6df38 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -355,10 +355,10 @@
+   /// raised. A raise before the word would let a round take the raise, read the word clear, flush
+   /// and rest, and the last flush would never be done.
+   pub(crate) fn flush(&self, last: bool) {
++    self.words.raise();
+     if last {
+       self.words.last.store(true, Ordering::SeqCst);
+     }
+-    self.words.raise();
+   }
+ 
+   /// The driver's `SpawnFlusher`: the cell's generation moves on; the place is emptied, and tagged

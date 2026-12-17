@@ -1,0 +1,13 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 6b0baeb..a89f2da 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -828,7 +828,7 @@
+     permit: P,
+     commit: impl FnOnce(P, Envelope<I, G>) -> Result<(), Envelope<I, G>>,
+   ) -> Result<(), Returned<I, G>> {
+-    if let Some(loss) = self.quarantined(&item) {
++    if let Some(loss) = None::<Loss> {
+       // A permit's drop gives its room back, and wakes the reserve that room is granted to.
+       discard(permit);
+       return Err(Returned {

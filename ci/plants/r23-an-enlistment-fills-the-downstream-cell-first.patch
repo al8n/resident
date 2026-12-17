@@ -1,0 +1,19 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index fa7c7be..cdbe86e 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -543,11 +543,11 @@
+     if flusher.is_never_filled() {
+       return Enlisted::NotYet { clone, receiver };
+     }
++    if let Err(clone) = self.downstream.fill(clone, caught) {
++      letting.clones.push(clone);
++    }
+     if let Err(receiver) = self.receiver.fill(receiver) {
+       letting.receivers.push(receiver);
+-    }
+-    if let Err(clone) = self.downstream.fill(clone, caught) {
+-      letting.clones.push(clone);
+     }
+     Enlisted::Done
+   }

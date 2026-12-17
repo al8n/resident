@@ -262,6 +262,25 @@ a-close-wakes-nobody.patch cell::tests::a_close_wakes_whatever_is_parked
 a-close-names-no-act-in-flight.patch cell::tests::a_reclaim_withholds_the_mark_of_the_act_in_flight
 r22-a-clone-comes-back-to-rest-in-a-closed-downstream-cell.patch cell::tests::r22_a_clone_brought_back_to_a_closed_downstream_cell_is_handed_back
 a-sample-reads-the-cells-after-both-heartbeats.patch driver::tests::d125_a_sample_reports_parked_only_between_two_equal_heartbeats
+r24-the-flag-is-cleared-after-the-flush.patch flusher::tests::a_round_clears_its_flag_before_it_flushes
+a-panicked-last-flush-waits-for-a-wake.patch flusher::tests::a_last_flush_is_done_whatever_it_returns
+r29-a-cell-keeps-no-generation.patch flusher::tests::a_replaced_flusher_gives_back_the_raise_it_spent
+r29-a-round-drains-before-it-takes.patch flusher::tests::a_round_takes_its_clone_before_it_drains
+a-replaced-flusher-keeps-the-raise-it-spent.patch flusher::tests::a_replaced_flusher_gives_back_the_raise_it_spent
+a-replaced-flusher-enters-its-poll.patch flusher::tests::a_replaced_flushers_poll_leaves_the_run_word_as_it_was
+r31-a-raise-overwrites.patch driver::tests::two_stops_merge
+a-refused-send-drops-its-claim.patch pooled::tests::a_send_into_a_refusing_team_hands_back_the_item_and_the_claim
+a-send-reads-no-quarantine.patch pooled::tests::a_quarantined_item_is_refused_at_the_send
+a-close-records-nothing.patch pooled::tests::a_close_records_a_refusal_where_none_stands
+r23-an-enlistment-fills-the-downstream-cell-first.patch driver::tests::an_enlistment_fills_the_receiver_cell_first
+a-reclaim-leaves-the-downstream-cell-open.patch driver::tests::a_reclaim_closes_the_downstream_cell_first
+a-pass-clones-before-it-reads-the-word.patch driver::tests::a_pass_that_finds_nothing_clones_nothing
+an-enlistment-waits-for-nothing.patch driver::tests::an_enlistment_waits_for_the_flushers_first_clone
+a-late-answer-settles-as-answered.patch claim::tests::a_claim_taken_before_its_close_reads_the_closing_outcome
+a-settle-reads-the-flag-twice.patch claim::tests::one_reading_decides_the_blame_and_the_outcome
+a-returned-send-clears-nothing.patch driver::tests::a_downstreams_panics_are_counted_in_a_row
+an-isolate-ignores-its-requeued.patch member::tests::an_item_is_asked_again_only_where_requeued_was_told
+a-closed-cell-swallows-a-settled-mark.patch member::tests::a_settled_mark_that_finds_no_clone_is_owed_to_the_team
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom

@@ -1,0 +1,15 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 6b0baeb..3f7e4ba 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -941,9 +941,8 @@
+       inlet,
+       token,
+     } = self;
+-    let sent = inlet.send_with(item, claim, permit, send_owned);
+     drop(token);
+-    sent
++    inlet.send_with(item, claim, permit, send_owned)
+   }
+ }
+ 
