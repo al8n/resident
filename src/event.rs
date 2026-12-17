@@ -620,6 +620,13 @@ pub enum CallbackKind {
   /// A fault's [`Display`](core::fmt::Display), read where the team writes what a
   /// [`Fatal`](crate::Fault::Fatal) fault said.
   Display,
+  /// [`Downstream::poll_ready`](crate::Downstream::poll_ready), inside a turn's `emit`.
+  PollReady,
+  /// [`Downstream::send`](crate::Downstream::send), inside a turn's `emit`.
+  Send,
+  /// A downstream's [`clone`](core::clone::Clone::clone): where the team makes a clone of its
+  /// downstream, for a member or for its flusher, and where a turn's `emit` makes a fresh one.
+  Clone,
 }
 
 /// A defect of the crate's own, met where the design says that it cannot come.
