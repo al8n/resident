@@ -11,32 +11,44 @@ use crate::{
   ledger::Stage,
 };
 
-/// How long a law waits for a park that must return.
+/// How long a law waits for a park that must return, or for a thread that must stand in its
+/// waker's place.
 const LIMIT: Duration = Duration::from_secs(10);
 
-/// How long a law lets a thread that it started reach its park, before it wakes that thread.
-const SETTLE: Duration = Duration::from_millis(100);
-
 /// Starts a thread that parks through `member` once, and answers the receiver that hears when its
-/// park has returned.
-fn parks_once(member: &Arc<MemberWaker>) -> mpsc::Receiver<()> {
+/// park has returned, and the thread's id.
+fn parks_once(member: &Arc<MemberWaker>) -> (mpsc::Receiver<()>, thread::ThreadId) {
   let member = Arc::clone(member);
   let (returned, heard) = mpsc::channel();
-  thread::spawn(move || {
+  let parking = thread::spawn(move || {
     park(&member);
     let _ = returned.send(());
   });
-  heard
+  (heard, parking.thread().id())
 }
 
-/// Waits, up to `LIMIT`, until a thread has left its poll and stands in its park, and a little
-/// longer, so that it parks.
-fn until_parked(member: &MemberWaker) {
+/// The id of the thread whose handle stands in `member`'s place, where one does.
+fn standing(member: &MemberWaker) -> Option<thread::ThreadId> {
+  match &member.target {
+    Target::Thread(place) => lock(place).as_ref().map(Thread::id),
+    Target::Task(_) => None,
+    #[cfg(all(feature = "test-util", not(loom)))]
+    Target::Stepped { .. } => None,
+  }
+}
+
+/// Waits, up to `LIMIT`, until the thread `id` stands in `member`'s place, and answers whether it
+/// came to stand there. A park puts its thread there before it reads the woken mark: so a wake
+/// made once it stands there unparks that thread, or is read by it, whichever comes first.
+fn until_standing(member: &MemberWaker, id: thread::ThreadId) -> bool {
   let start = std::time::Instant::now();
-  while member.run().read().in_poll && start.elapsed() < LIMIT {
+  while start.elapsed() < LIMIT {
+    if standing(member) == Some(id) {
+      return true;
+    }
     thread::yield_now();
   }
-  thread::sleep(SETTLE);
+  false
 }
 
 #[test]
@@ -45,7 +57,7 @@ fn a_wake_before_the_thread_attends_is_kept() {
   let member = MemberWaker::thread();
   // No thread is in place yet: the wake sets the mark alone.
   Waker::from(Arc::clone(&member)).wake();
-  let returned = parks_once(&member);
+  let (returned, _) = parks_once(&member);
   assert_eq!(
     returned.recv_timeout(LIMIT),
     Ok(()),
@@ -118,11 +130,17 @@ fn a_door_moved_to_another_thread_parks_that_thread() {
       }
     })
   };
+  let own_id = own.thread().id();
   assert_eq!(heard.recv_timeout(LIMIT), Ok(()));
+  assert_eq!(standing(&member), Some(own_id));
 
-  // The body moved its door to a second thread, which parks there through the same waker.
-  let moved = parks_once(&member);
-  until_parked(&member);
+  // The body moved its door to a second thread, which parks there through the same waker. The
+  // wake comes once that thread stands in the waker's place.
+  let (moved, moved_id) = parks_once(&member);
+  assert!(
+    until_standing(&member, moved_id),
+    "the thread that parks puts its handle in the waker's place"
+  );
   waker.wake_by_ref();
   assert_eq!(
     moved.recv_timeout(LIMIT),
@@ -132,7 +150,7 @@ fn a_door_moved_to_another_thread_parks_that_thread() {
 
   // The member's own thread parks again, and returns at the wake after it.
   assert_eq!(go.send(()), Ok(()));
-  until_parked(&member);
+  assert!(until_standing(&member, own_id));
   waker.wake_by_ref();
   assert_eq!(heard.recv_timeout(LIMIT), Ok(()));
   assert!(own.join().is_ok());
