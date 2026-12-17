@@ -206,3 +206,355 @@ fn a_sample_reads_a_vacated_cell() {
   assert!(sampled.vacated);
   assert!(!sampled.sample.parked);
 }
+
+/// What one test's generation is made of: a channel of the tests' items, and a downstream that
+/// logs.
+type Gen = Reach<
+  crate::fixtures::Message,
+  crate::pooled::Band<crate::Priority>,
+  fairlane::DefaultPolicy<crate::pooled::Band<crate::Priority>>,
+  Ticket,
+  crate::fixtures::Edge<u64>,
+>;
+
+/// A generation of a thread member, with its two cells empty.
+fn generation() -> Gen {
+  Reach::new(
+    Member::new(MemberIndex::new(0), Generation::new(0)),
+    crate::park::MemberWaker::thread(),
+  )
+}
+
+/// A flusher whose cell holds its first clone, of `below`'s.
+fn flusher_of(
+  below: &crate::fixtures::Below<u64>,
+) -> crate::flusher::Flusher<crate::fixtures::Edge<u64>> {
+  let flusher = crate::flusher::Flusher::new();
+  assert!(flusher.cell().fill(below.edge()).is_ok());
+  flusher
+}
+
+#[test]
+fn a_generations_words_are_born_woken() {
+  let reach = generation();
+  assert!(reach.waker().run().read().woken);
+  assert!(!reach.stop().is_raised());
+  assert_eq!(reach.heartbeat().read(), Reading::BUILD);
+}
+
+/// A waker that, woken, takes once from a receiver cell, as the member that it wakes would, and
+/// keeps what that take answered.
+struct Takes {
+  cell: std::sync::Arc<
+    crate::cell::ReceiverCell<
+      crate::fixtures::Message,
+      crate::pooled::Band<crate::Priority>,
+      fairlane::DefaultPolicy<crate::pooled::Band<crate::Priority>>,
+    >,
+  >,
+  took: std::sync::Mutex<Option<crate::cell::Took>>,
+}
+
+impl std::task::Wake for Takes {
+  fn wake(self: std::sync::Arc<Self>) {
+    self.wake_by_ref();
+  }
+
+  fn wake_by_ref(self: &std::sync::Arc<Self>) {
+    let mut batch = Vec::new();
+    let polled = self.cell.poll_take(
+      &mut core::task::Context::from_waker(Waker::noop()),
+      &mut batch,
+      &fairlane::Quota::up_to(4),
+      &mut Vec::new(),
+    );
+    if let core::task::Poll::Ready(took) = polled {
+      *self
+        .took
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(took);
+    }
+  }
+}
+
+#[test]
+fn an_enlistment_fills_the_receiver_cell_first() {
+  let log = crate::fixtures::Log::default();
+  let below = crate::fixtures::Below::new(8, &log);
+  let flusher = flusher_of(&below);
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (tx, rx) = crate::fixtures::channel(&resolved);
+  // An item waits in the channel: a take that finds the receiver cell filled takes it at once.
+  let (ticket, _stub) = Ticket::new(1, &log);
+  let permit = tx
+    .try_reserve(crate::pooled::Band::Work(crate::Priority::Batch))
+    .expect("the lane has room");
+  let envelope = crate::pooled::Envelope::new(crate::fixtures::Item::new(1), ticket);
+  assert!(crate::pooled::send(permit, envelope).is_ok());
+  let reach = generation();
+  // The member waits for its enlistment in its downstream cell; the fill there wakes it, and it
+  // takes from its receiver cell at once.
+  let takes = std::sync::Arc::new(Takes {
+    cell: std::sync::Arc::clone(reach.receiver()),
+    took: std::sync::Mutex::new(None),
+  });
+  let waker = Waker::from(std::sync::Arc::clone(&takes));
+  let mut caught = Vec::new();
+  assert_eq!(
+    reach.downstream().look(&waker, &mut caught),
+    crate::cell::Looked::Empty
+  );
+  let mut letting = Letting::default();
+
+  assert!(matches!(
+    reach.enlist(flusher.cell(), below.edge(), rx, &mut letting, &mut caught),
+    Enlisted::Done
+  ));
+  // The receiver cell was filled first: the woken member's take found work.
+  assert_eq!(
+    *takes
+      .took
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner),
+    Some(crate::cell::Took::Work)
+  );
+  assert_eq!(
+    reach.downstream().look(&waker, &mut caught),
+    crate::cell::Looked::Filled
+  );
+  assert!(letting.is_empty());
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn an_enlistment_waits_for_the_flushers_first_clone() {
+  let log = crate::fixtures::Log::default();
+  let below = crate::fixtures::Below::new(8, &log);
+  let flusher = crate::flusher::Flusher::<crate::fixtures::Edge<u64>>::new();
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (_tx, rx) = crate::fixtures::channel(&resolved);
+  let reach = generation();
+  let (record, _input) = Record::new();
+  let mut letting = Letting::default();
+  let mut caught = Vec::new();
+
+  // The flusher's first clone panics at the first sample: no member is enlisted, and nothing of
+  // the generation changes; the clone and the receiver are handed back.
+  let made = crate::flusher::first_clone(
+    &flusher,
+    &record,
+    || -> crate::fixtures::Edge<u64> { panic!("a clone that panics") },
+    &mut caught,
+  );
+  assert!(!made);
+  let Enlisted::NotYet { clone, receiver } =
+    reach.enlist(flusher.cell(), below.edge(), rx, &mut letting, &mut caught)
+  else {
+    panic!("an enlistment waits for the flusher's first clone");
+  };
+  assert_eq!(
+    reach.downstream().look(Waker::noop(), &mut caught),
+    crate::cell::Looked::Empty
+  );
+  assert!(letting.is_empty());
+
+  // The next sample makes the flusher's clone: the enlistment goes in.
+  assert!(crate::flusher::first_clone(
+    &flusher,
+    &record,
+    || below.edge(),
+    &mut caught
+  ));
+  assert!(matches!(
+    reach.enlist(flusher.cell(), clone, receiver, &mut letting, &mut caught),
+    Enlisted::Done
+  ));
+  assert_eq!(
+    reach.downstream().look(Waker::noop(), &mut caught),
+    crate::cell::Looked::Filled
+  );
+  assert_eq!(
+    caught.iter().map(|caught| caught.call).collect::<Vec<_>>(),
+    [crate::CallbackKind::Clone]
+  );
+}
+
+#[test]
+fn a_reclaim_closes_the_downstream_cell_first() {
+  let log = crate::fixtures::Log::default();
+  let below = crate::fixtures::Below::new(8, &log);
+  let flusher = flusher_of(&below);
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (_tx, rx) = crate::fixtures::channel(&resolved);
+  let reach = generation();
+  let (record, _input) = Record::new();
+  let mut letting = Letting::default();
+  let mut caught = Vec::new();
+  assert!(matches!(
+    reach.enlist(flusher.cell(), below.edge(), rx, &mut letting, &mut caught),
+    Enlisted::Done
+  ));
+  // A claim of the generation's rests, and a claim's settle reads the downstream cell: it finds
+  // the cell closed already.
+  let (ticket, stub) = Ticket::new(7, &log);
+  let (mut guard, _origin) = crate::claim::Guarded::with_copy(ticket);
+  guard.receive(crate::Priority::Batch, 0);
+  assert!(reach.claims().lend(&mut vec![guard]).is_none());
+  let mut driver = below.edge();
+
+  let team = TeamWords {
+    flusher: flusher.waker(),
+    record: &record,
+  };
+  assert_eq!(
+    reach.reclaim(
+      Some(Unanswered::Stopped(Stopping::Aborting)),
+      &mut driver,
+      team,
+      &mut letting,
+      &mut caught,
+    ),
+    None
+  );
+  assert_eq!(
+    reach.downstream().look(Waker::noop(), &mut caught),
+    crate::cell::Looked::Closed
+  );
+  assert_eq!(
+    stub.outcome(),
+    Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+  );
+  // The member's clone rested: it goes to the lists. The mark was told on the driver's own clone.
+  assert_eq!(letting.clones.len(), 1);
+  assert_eq!(letting.origins, [7]);
+  assert_eq!(below.marks().len(), 1);
+  assert!(flusher.words().is_raised());
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_pass_that_finds_nothing_clones_nothing() {
+  let log = crate::fixtures::Log::default();
+  let below = crate::fixtures::Below::new(8, &log);
+  let flusher = flusher_of(&below);
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (_tx, rx) = crate::fixtures::channel(&resolved);
+  let reach = generation();
+  let (record, _input) = Record::new();
+  let mut letting = Letting::default();
+  let mut caught = Vec::new();
+  assert!(matches!(
+    reach.enlist(
+      flusher.cell(),
+      below.edge(),
+      rx.clone(),
+      &mut letting,
+      &mut caught
+    ),
+    Enlisted::Done
+  ));
+  let clones = below.clones();
+  assert!(!flusher.words().is_raised());
+
+  // No wait is parked: the pass calls no `clone`, and raises no flusher.
+  reach.pass_on(
+    crate::heartbeat::Standing::Parked,
+    || rx.clone(),
+    || below.edge(),
+    TeamWords {
+      flusher: flusher.waker(),
+      record: &record,
+    },
+    &mut letting,
+    &mut caught,
+  );
+  assert_eq!(below.clones(), clones);
+  assert!(!flusher.words().is_raised());
+  assert!(letting.is_empty());
+
+  // A door's wait parked in the clone: the pass changes it for a fresh one, and raises the
+  // flusher; the old clone goes to the lists.
+  let crate::cell::Taken::Held((clone, _)) = reach.downstream().take(None) else {
+    panic!("the clone rests in its cell");
+  };
+  assert!(
+    reach
+      .downstream()
+      .put(clone, Some(Waker::noop().clone()))
+      .is_ok()
+  );
+  reach.pass_on(
+    crate::heartbeat::Standing::Parked,
+    || rx.clone(),
+    || below.edge(),
+    TeamWords {
+      flusher: flusher.waker(),
+      record: &record,
+    },
+    &mut letting,
+    &mut caught,
+  );
+  assert!(!reach.downstream().is_parked());
+  assert!(flusher.words().is_raised());
+  assert_eq!(letting.clones.len(), 1);
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_sample_refills_a_vacated_cell() {
+  let log = crate::fixtures::Log::default();
+  let below = crate::fixtures::Below::new(8, &log);
+  let flusher = flusher_of(&below);
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (_tx, rx) = crate::fixtures::channel(&resolved);
+  let reach = generation();
+  let (record, _input) = Record::new();
+  let mut letting = Letting::default();
+  let mut caught = Vec::new();
+  assert!(matches!(
+    reach.enlist(flusher.cell(), below.edge(), rx, &mut letting, &mut caught),
+    Enlisted::Done
+  ));
+  // The member let its clone go, and waits for a fresh one.
+  let crate::cell::Taken::Held((clone, _)) = reach.downstream().take(None) else {
+    panic!("the clone rests in its cell");
+  };
+  drop(clone);
+  assert!(reach.downstream().vacate().is_ok());
+  let (wakes, waker) = crate::fixtures::Counter::waker();
+  assert_eq!(
+    reach.downstream().look(&waker, &mut caught),
+    crate::cell::Looked::Empty
+  );
+
+  // The sample refills it, and the fill wakes the member.
+  let sample = reach.sample(0, || below.edge(), &record, &mut letting, &mut caught);
+  assert!(!sample.parked);
+  assert_eq!(wakes.wakes(), 1);
+  assert!(!reach.downstream().is_vacated());
+  assert_eq!(record.faults(), 0);
+
+  // A refill whose clone panics: the count moves once, and both cells are closed, which wakes the
+  // member; no claim is closed.
+  let crate::cell::Taken::Held((clone, _)) = reach.downstream().take(None) else {
+    panic!("the clone rests in its cell");
+  };
+  drop(clone);
+  assert!(reach.downstream().vacate().is_ok());
+  let _ = reach.sample(
+    0,
+    || -> crate::fixtures::Edge<u64> { panic!("a clone that panics") },
+    &record,
+    &mut letting,
+    &mut caught,
+  );
+  assert_eq!(record.faults(), 1);
+  assert_eq!(
+    reach.downstream().look(Waker::noop(), &mut caught),
+    crate::cell::Looked::Closed
+  );
+  assert_eq!(
+    caught.iter().map(|caught| caught.call).collect::<Vec<_>>(),
+    [crate::CallbackKind::Clone]
+  );
+}

@@ -2,16 +2,23 @@
 //! What a member, or the flusher, tells its supervisor; and the team's record of words, which its
 //! handles write and the supervisor's driver reads.
 
-use core::{convert::Infallible, mem, time::Duration};
+use core::{convert::Infallible, mem, panic::AssertUnwindSafe, task::Waker, time::Duration};
+use std::panic::catch_unwind;
 
+use fairlane::{Lane, Policy, Receiver};
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  Claim, Limit, LossKind, Member, Stopping, Unanswered, Unbuilt,
-  cell::DownstreamCell,
-  claim::Claims,
-  heartbeat::{Heartbeat, RunWord, Sample},
+  CallbackKind, Claim, Downstream, Fate, Limit, LossKind, Member, Outcome, Parent, Stopping,
+  Unanswered, Unbuilt,
+  cell::{DownstreamCell, Owed, ReceiverCell},
+  claim::{Claims, Guarded},
+  flusher::FlusherCell,
+  heartbeat::{Heartbeat, Reading, RunWord, Sample, Standing},
   ledger::{Stage, TurnKind},
+  member::Caught,
+  park::MemberWaker,
+  stop::StopSignal,
   supervisor::Change,
   sync::{Arc, AtomicBool, AtomicUsize, Mutex, Ordering, lock},
 };
@@ -387,6 +394,404 @@ pub(crate) fn sample<D, Origin, G: Claim>(
     },
     vacated: word.vacated,
   }
+}
+
+/// What the supervisor's driver reaches of one generation: its heartbeat; its waker, which holds
+/// its run word; its stop signal; its claims; and its two cells. Each act of the driver's on that
+/// generation is one door of it, which the `Sim`'s driver, the models and the team's driver all
+/// call: so no order between the driver and a member is written twice.
+///
+/// No act awaits; none holds a lock of the crate's own while it calls a caller's code; and none
+/// drops a caller's value: what an act lets go, it puts in the [`Letting`] lists that its caller
+/// hands it.
+pub(crate) struct Reach<T, L: Lane, Y: Policy<L>, G: Claim, D> {
+  member: Member,
+  heartbeat: Arc<Heartbeat>,
+  waker: std::sync::Arc<MemberWaker>,
+  stop: Arc<StopSignal>,
+  claims: Arc<Claims<G>>,
+  receiver: Arc<ReceiverCell<T, L, Y>>,
+  downstream: Arc<DownstreamCell<D, G::Origin>>,
+}
+
+/// What the driver's acts let go of, each kind in a list of its own, for its caller's guard to drop,
+/// each under a catch: no act drops a caller's value.
+pub(crate) struct Letting<T, L: Lane, Y: Policy<L>, G: Claim, D> {
+  /// Clones of the downstream.
+  pub(crate) clones: Vec<D>,
+  /// Receivers that a cell handed back.
+  pub(crate) receivers: Vec<Receiver<T, L, Y>>,
+  /// The origins of items whose `settled` mark was told.
+  pub(crate) origins: Vec<G::Origin>,
+  /// The claims of a generation that never served, which a reclaim with no outcome found.
+  pub(crate) claims: Vec<Guarded<G>>,
+}
+
+impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Letting<T, L, Y, G, D> {
+  /// Whether no list holds anything.
+  pub(crate) fn is_empty(&self) -> bool {
+    self.clones.is_empty()
+      && self.receivers.is_empty()
+      && self.origins.is_empty()
+      && self.claims.is_empty()
+  }
+}
+
+impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Default for Letting<T, L, Y, G, D> {
+  fn default() -> Self {
+    Self {
+      clones: Vec::new(),
+      receivers: Vec::new(),
+      origins: Vec::new(),
+      claims: Vec::new(),
+    }
+  }
+}
+
+/// What an act of the driver's reaches of the whole team: its flusher's waker, and its record.
+#[derive(Clone, Copy)]
+pub(crate) struct TeamWords<'a> {
+  /// The team's flusher waker.
+  pub(crate) flusher: &'a Waker,
+  /// The team's record.
+  pub(crate) record: &'a Record,
+}
+
+/// What an enlistment answers.
+pub(crate) enum Enlisted<T, L: Lane, Y: Policy<L>, D> {
+  /// Both cells are filled, the receiver cell first.
+  Done,
+  /// Not yet: the flusher's cell holds no clone yet. Nothing changed, and the clone and the
+  /// receiver are handed back.
+  NotYet {
+    /// The clone, handed back.
+    clone: D,
+    /// The receiver, handed back.
+    receiver: Receiver<T, L, Y>,
+  },
+}
+
+impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D> {
+  /// A generation of `member`'s, which `waker` wakes: its words, its claims and its two cells, all
+  /// new, and its cells empty. The words are born with the woken mark set, here and nowhere else:
+  /// so a thread's first park returns at once, whoever starts the thread.
+  pub(crate) fn new(member: Member, waker: std::sync::Arc<MemberWaker>) -> Self {
+    waker.run().wake();
+    let stop = Arc::new(StopSignal::new(Waker::from(std::sync::Arc::clone(&waker))));
+    Self {
+      member,
+      heartbeat: Arc::new(Heartbeat::new()),
+      waker,
+      stop,
+      claims: Arc::new(Claims::new()),
+      receiver: Arc::new(ReceiverCell::new()),
+      downstream: Arc::new(DownstreamCell::new()),
+    }
+  }
+
+  /// The generation.
+  pub(crate) const fn member(&self) -> Member {
+    self.member
+  }
+
+  /// Its heartbeat.
+  pub(crate) const fn heartbeat(&self) -> &Arc<Heartbeat> {
+    &self.heartbeat
+  }
+
+  /// Its waker, with its run word.
+  pub(crate) const fn waker(&self) -> &std::sync::Arc<MemberWaker> {
+    &self.waker
+  }
+
+  /// Its stop signal.
+  pub(crate) const fn stop(&self) -> &Arc<StopSignal> {
+    &self.stop
+  }
+
+  /// Its claims.
+  pub(crate) const fn claims(&self) -> &Arc<Claims<G>> {
+    &self.claims
+  }
+
+  /// Its receiver cell.
+  pub(crate) const fn receiver(&self) -> &Arc<ReceiverCell<T, L, Y>> {
+    &self.receiver
+  }
+
+  /// Its downstream cell.
+  pub(crate) const fn downstream(&self) -> &Arc<DownstreamCell<D, G::Origin>> {
+    &self.downstream
+  }
+
+  /// The enlistment of `clone` and `receiver`: the receiver cell is filled FIRST, and the
+  /// downstream cell LAST, whose fill wakes the member that waits on it; that member then finds
+  /// both cells filled. A cell that hands its thing back puts it in the lists.
+  ///
+  /// No member is enlisted before the flusher's cell holds its first clone: until then the answer
+  /// is [`Enlisted::NotYet`], nothing changes, and the clone and the receiver are handed back. So
+  /// no member pushes a late mark while no clone exists to tell it on, and no driver has to
+  /// remember to wait.
+  pub(crate) fn enlist(
+    &self,
+    flusher: &FlusherCell<D>,
+    clone: D,
+    receiver: Receiver<T, L, Y>,
+    letting: &mut Letting<T, L, Y, G, D>,
+    caught: &mut Vec<Caught>,
+  ) -> Enlisted<T, L, Y, D> {
+    if flusher.is_never_filled() {
+      return Enlisted::NotYet { clone, receiver };
+    }
+    if let Err(receiver) = self.receiver.fill(receiver) {
+      letting.receivers.push(receiver);
+    }
+    if let Err(clone) = self.downstream.fill(clone, caught) {
+      letting.clones.push(clone);
+    }
+    Enlisted::Done
+  }
+
+  /// The driver could make no clone for the enlistment, or for a vacated cell's refill: the
+  /// team's count of the downstream's panics in `record` moves, once, and both cells are closed
+  /// empty, which wakes the member: it ends as at a crash. No claim is closed.
+  pub(crate) fn enlist_failed(
+    &self,
+    record: &Record,
+    letting: &mut Letting<T, L, Y, G, D>,
+    caught: &mut Vec<Caught>,
+  ) {
+    record.faulted();
+    self.receiver.close(caught);
+    if let Some(clone) = self.downstream.close(caught).rested {
+      letting.clones.push(clone);
+    }
+  }
+
+  /// A pass: for `Woken`, the receiver cell's parked wait is let go, and a fresh receiver from
+  /// `fresh_receiver` rests in its place. For every standing, and only where the downstream cell
+  /// reads a door's wait parked, a fresh clone, which `make_clone` makes from the driver's own,
+  /// under a catch, takes the old one's place; whichever clone is not kept goes to the lists. Then
+  /// the team's flusher waker is called: always for `Woken`, and else only where a clone was
+  /// changed. It wakes no member itself: the cells do. A clone that panics moves the team's count
+  /// in its record, and goes into `caught`, as a `Clone`: that step does nothing more.
+  pub(crate) fn pass_on(
+    &self,
+    standing: Standing,
+    fresh_receiver: impl FnOnce() -> Receiver<T, L, Y>,
+    make_clone: impl FnOnce() -> D,
+    team: TeamWords<'_>,
+    letting: &mut Letting<T, L, Y, G, D>,
+    caught: &mut Vec<Caught>,
+  ) {
+    let woken = standing == Standing::Woken;
+    if woken {
+      self.receiver.pass_on(fresh_receiver(), caught);
+    }
+    let mut changed = false;
+    if self.downstream.is_parked() {
+      // The closure runs the caller's clone alone, and touches nothing of the crate's.
+      match catch_unwind(AssertUnwindSafe(make_clone)) {
+        Ok(fresh) => match self.downstream.pass_on(fresh, caught) {
+          Ok(old) => {
+            letting.clones.push(old);
+            changed = true;
+          }
+          Err(fresh) => letting.clones.push(fresh),
+        },
+        Err(payload) => {
+          team.record.faulted();
+          caught.push(Caught {
+            call: CallbackKind::Clone,
+            payload,
+          });
+        }
+      }
+    }
+    if woken || changed {
+      team.flusher.wake_by_ref();
+    }
+  }
+
+  /// The generation's reclaim, whole. The downstream cell is closed FIRST, and the clone that
+  /// rested there goes to the lists. Then the claims are closed with `outcome`: each that comes
+  /// back is settled so, and its `settled` mark carries that outcome's fate; where its first place
+  /// is the one that the close named for an act in flight, the mark waits in the cell for that act,
+  /// and every other is told at once, on `driver`, the driver's own clone. Then the receiver cell
+  /// is closed. Then the team's flusher waker is called.
+  ///
+  /// With no outcome, the claims are closed with `Dropped`, which answers no claim of a generation
+  /// that never served; a claim that it does answer goes to the lists, and the answer is a
+  /// `Defect`'s text, for the caller to tell.
+  pub(crate) fn reclaim<O>(
+    &self,
+    outcome: Option<Unanswered<Infallible>>,
+    driver: &mut D,
+    team: TeamWords<'_>,
+    letting: &mut Letting<T, L, Y, G, D>,
+    caught: &mut Vec<Caught>,
+  ) -> Option<&'static str>
+  where
+    D: Downstream<G::Origin, O>,
+  {
+    let closing = self.downstream.close(caught);
+    if let Some(clone) = closing.rested {
+      letting.clones.push(clone);
+    }
+    let mut defect = None;
+    match outcome {
+      Some(outcome) => {
+        let fate = Fate::of(outcome.kind());
+        for claim in self.claims.close(outcome.clone()) {
+          let (origin, first) =
+            claim.settle_for_mark(Outcome::Unanswered(outcome.clone().cast()), caught);
+          let first = first.unwrap_or_default();
+          if closing.in_flight == Some(first) {
+            match self.downstream.withhold(Owed {
+              origin,
+              first,
+              fate,
+            }) {
+              Ok(()) => continue,
+              Err(owed) => tell_settled(driver, owed, team.record, letting, caught),
+            }
+          } else {
+            tell_settled(
+              driver,
+              Owed {
+                origin,
+                first,
+                fate,
+              },
+              team.record,
+              letting,
+              caught,
+            );
+          }
+        }
+      }
+      None => {
+        let answered = self.claims.close(Unanswered::Dropped);
+        if !answered.is_empty() {
+          defect = Some(UNSERVED_CLAIMS);
+        }
+        letting.claims.extend(answered);
+      }
+    }
+    self.receiver.close(caught);
+    team.flusher.wake_by_ref();
+    defect
+  }
+
+  /// A sample of the generation: its one reading, [`sample`], with `turns` for its count of turns.
+  /// Where the downstream cell read vacated, the act refills it: `make_clone` makes a fresh clone
+  /// from the driver's own, under a catch, once the reading has let the cell's lock go; then the
+  /// cell's fill, which takes the lock again, clears the word, and wakes the member that waits.
+  /// Nothing changes the cell between the two: only the driver fills or closes it, and a member
+  /// that looks at a vacated cell only leaves its waker there. A clone that cannot be made is
+  /// [`enlist_failed`](Self::enlist_failed), which moves the count once and closes both cells.
+  pub(crate) fn sample(
+    &self,
+    turns: u64,
+    make_clone: impl FnOnce() -> D,
+    record: &Record,
+    letting: &mut Letting<T, L, Y, G, D>,
+    caught: &mut Vec<Caught>,
+  ) -> Sample {
+    let sampled = sample(
+      self.member,
+      &self.heartbeat,
+      self.waker.run(),
+      &self.downstream,
+      &self.claims,
+      turns,
+    );
+    if sampled.vacated {
+      // The closure runs the caller's clone alone, and touches nothing of the crate's.
+      match catch_unwind(AssertUnwindSafe(make_clone)) {
+        Ok(fresh) => {
+          if let Err(fresh) = self.downstream.fill(fresh, caught) {
+            letting.clones.push(fresh);
+          }
+        }
+        Err(payload) => {
+          caught.push(Caught {
+            call: CallbackKind::Clone,
+            payload,
+          });
+          self.enlist_failed(record, letting, caught);
+        }
+      }
+    }
+    sampled.sample
+  }
+
+  /// The driver's fence: its swap of the heartbeat, from `from`. Answers whether it won.
+  pub(crate) fn fence(&self, from: Reading) -> bool {
+    self.heartbeat.fence(from)
+  }
+
+  /// The driver's signal: the stop is raised, and then the member is woken.
+  pub(crate) fn signal(&self) {
+    self.stop.raise();
+  }
+}
+
+/// What the `Defect` of a reclaim with no outcome says, where it found claims.
+pub(crate) const UNSERVED_CLAIMS: &str =
+  "a reclaim with no outcome found claims in the hands of a generation that never served";
+
+/// One claim, settled with `outcome`, and then its `settled` mark told on `clone`, the driver's
+/// own, each under a catch: the reclaim's line for each claim, and a sweep's. The mark's fate is
+/// read from `outcome` before the settle; the origin goes to the lists.
+pub(crate) fn settle_and_mark<T, L: Lane, Y: Policy<L>, G: Claim, D, O>(
+  claim: Guarded<G>,
+  outcome: Outcome<G::Answer, G::Fault>,
+  clone: &mut D,
+  record: &Record,
+  letting: &mut Letting<T, L, Y, G, D>,
+  caught: &mut Vec<Caught>,
+) where
+  D: Downstream<G::Origin, O>,
+{
+  let fate = Fate::of(outcome.kind());
+  let (origin, first) = claim.settle_for_mark(outcome, caught);
+  let owed = Owed {
+    origin,
+    first: first.unwrap_or_default(),
+    fate,
+  };
+  tell_settled(clone, owed, record, letting, caught);
+}
+
+/// Tells `owed`'s `settled` mark on `clone`, under a catch: a mark that panics goes into `caught`,
+/// as a `Mark`, and moves the team's count in `record`. Its origin goes to the lists.
+fn tell_settled<T, L: Lane, Y: Policy<L>, G: Claim, D, O>(
+  clone: &mut D,
+  owed: Owed<G::Origin>,
+  record: &Record,
+  letting: &mut Letting<T, L, Y, G, D>,
+  caught: &mut Vec<Caught>,
+) where
+  D: Downstream<G::Origin, O>,
+{
+  let Owed {
+    origin,
+    first,
+    fate,
+  } = owed;
+  // The closure holds the clone, and reads the origin: neither is left half written by an unwind.
+  let told = catch_unwind(AssertUnwindSafe(|| {
+    clone.settled(Parent::filed(&origin, first), fate);
+  }));
+  if let Err(payload) = told {
+    record.faulted();
+    caught.push(Caught {
+      call: CallbackKind::Mark,
+      payload,
+    });
+  }
+  letting.origins.push(origin);
 }
 
 #[cfg(all(test, not(loom)))]

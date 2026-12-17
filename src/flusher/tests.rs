@@ -304,6 +304,59 @@ fn a_first_clone_that_panics_is_made_again_at_the_next_call() {
   assert_eq!(below.flushes().len(), 1);
 }
 
+#[test]
+fn a_last_flush_makes_the_clone_that_was_never_made() {
+  let log = Log::default();
+  let below = Node::new(8, &log);
+  let (late, record) = (LateMarks::new(), record());
+  let mut caught = Vec::new();
+
+  // The cell holds no clone: the last flush makes one, and flushes through it.
+  let flusher = Flusher::<Edge<u64>>::new();
+  let generation = flusher.advance().expect("a first generation");
+  last_flush(&flusher, &record, || below.edge(), &mut caught);
+  assert!(!flusher.cell().is_never_filled());
+  assert_eq!(
+    one_round(&flusher, generation, &late, &record),
+    (Round::Flushed, vec![])
+  );
+  assert_eq!(below.flushes().len(), 1);
+
+  // A cell that holds a clone keeps it: no clone is made.
+  let (flusher, generation) = standing(&below);
+  let clones = below.clones();
+  last_flush(
+    &flusher,
+    &record,
+    || -> Edge<u64> { panic!("no clone is made") },
+    &mut caught,
+  );
+  assert_eq!(below.clones(), clones);
+  assert_eq!(
+    one_round(&flusher, generation, &late, &record),
+    (Round::Flushed, vec![])
+  );
+
+  // A clone that panics there too: the count moves, and the last flush is done with no clone.
+  let flusher = Flusher::<Edge<u64>>::new();
+  let generation = flusher.advance().expect("a first generation");
+  last_flush(
+    &flusher,
+    &record,
+    || -> Edge<u64> { panic!("a clone that panics") },
+    &mut caught,
+  );
+  assert_eq!(
+    caught.iter().map(|caught| caught.call).collect::<Vec<_>>(),
+    [CallbackKind::Clone]
+  );
+  assert_eq!(record.faults(), 1);
+  assert_eq!(
+    one_round(&flusher, generation, &late, &record),
+    (Round::Flushed, vec![])
+  );
+}
+
 /// The `settled` mark of item `origin`, first received at `(0, origin)`, given up at a stop.
 fn owed(origin: u64) -> Owed<u64> {
   Owed {

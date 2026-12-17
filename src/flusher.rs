@@ -569,6 +569,25 @@ pub(crate) fn first_clone<D>(
   }
 }
 
+/// The driver's last flush, before the team's `Finish`: where the flusher's cell holds no clone,
+/// the flusher's first clone is made once more, by `make_clone`, as [`first_clone`] makes it; then
+/// the last word is set, and the flusher is raised, as [`Flusher::flush`] does.
+///
+/// The flusher's clone is never let go while the team runs, and no member is enlisted before the
+/// flusher's cell holds its first clone: so a cell that holds no clone here was never filled, no
+/// member was ever enlisted, and no late mark is owed. Where this clone panics too, the downstream
+/// itself is broken at the team's end, and a mark owed then would go untold: the one road of an
+/// untold mark that the flusher's cell adds.
+pub(crate) fn last_flush<D>(
+  flusher: &Flusher<D>,
+  record: &Record,
+  make_clone: impl FnOnce() -> D,
+  caught: &mut Vec<Caught>,
+) {
+  first_clone(flusher, record, make_clone, caught);
+  flusher.flush(true);
+}
+
 /// The wrapper around the task of the flusher of `generation`, over the team's flusher words.
 ///
 /// At each poll it first reads, under its place's lock, whether its generation stands. Where it
