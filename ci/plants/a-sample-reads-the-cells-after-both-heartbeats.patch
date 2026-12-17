@@ -1,0 +1,16 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index fa7c7be..7105d2f 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -379,10 +379,10 @@
+ ) -> Sampled {
+   let before = heartbeat.read();
+   let run = run.read();
++  let after = heartbeat.read();
+   #[cfg(all(test, not(loom)))]
+   tests::before_the_cells();
+   let word = downstream.word();
+-  let after = heartbeat.read();
+   Sampled {
+     sample: Sample {
+       member,

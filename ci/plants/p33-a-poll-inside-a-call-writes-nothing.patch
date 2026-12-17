@@ -1,0 +1,22 @@
+diff --git a/src/park.rs b/src/park.rs
+index 0aa831b..4f1f978 100644
+--- a/src/park.rs
++++ b/src/park.rs
+@@ -275,16 +275,7 @@
+ ) -> Called<F::Output> {
+   let mut call = pin!(Some(call));
+   poll_fn(|cx| {
+-    let kept = beat.reading();
+-    if kept.call
+-      && kept.activity != Activity::Working
+-      && heartbeat
+-        .set(beat, Activity::Working, kept.stage, true, kept.door)
+-        .is_err()
+-    {
+-      let_go_in_place(call.as_mut());
+-      return Poll::Ready(Called::Fenced);
+-    }
++    let _ = (heartbeat, beat);
+     // The closure polls the pinned future alone: one that unwinds is let go below, whole or not.
+     let polled = catch_unwind(AssertUnwindSafe(|| match call.as_mut().as_pin_mut() {
+       Some(future) => future.poll(cx),

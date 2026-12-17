@@ -1,0 +1,32 @@
+diff --git a/src/heartbeat.rs b/src/heartbeat.rs
+index bf02bfc..9330519 100644
+--- a/src/heartbeat.rs
++++ b/src/heartbeat.rs
+@@ -89,23 +89,10 @@
+   /// Swaps `next` in from `kept`, the word that `beat` keeps, and keeps `next` there where the swap
+   /// won. A swap that fails met the fence: the member is the word's one other writer.
+   fn write(&self, beat: &Beat, kept: u64, next: u64) -> Result<(), Fenced> {
+-    match self
+-      .word
+-      .compare_exchange(kept, next, Ordering::SeqCst, Ordering::SeqCst)
+-    {
+-      Ok(_) => {
+-        beat.kept.store(next, Ordering::Relaxed);
+-        Ok(())
+-      }
+-      Err(found) => {
+-        debug_assert_eq!(
+-          found,
+-          kept | MARK,
+-          "only the fence makes a member's write fail"
+-        );
+-        Err(Fenced)
+-      }
+-    }
++    let _ = kept;
++    self.word.store(next, Ordering::SeqCst);
++    beat.kept.store(next, Ordering::Relaxed);
++    Ok(())
+   }
+ 
+   /// What the word reads. A reading never holds the mark: [`is_fenced`](Self::is_fenced) answers

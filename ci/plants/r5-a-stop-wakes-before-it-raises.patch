@@ -1,0 +1,14 @@
+diff --git a/src/stop.rs b/src/stop.rs
+index 5bbfe45..9b5b9a8 100644
+--- a/src/stop.rs
++++ b/src/stop.rs
+@@ -32,8 +32,8 @@
+ 
+   /// Raises the flag, and then wakes the member.
+   pub(crate) fn raise(&self) {
++    self.member.wake_by_ref();
+     self.raised.store(true, Ordering::SeqCst);
+-    self.member.wake_by_ref();
+   }
+ 
+   /// Whether the flag is raised.

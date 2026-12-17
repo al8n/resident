@@ -1,0 +1,14 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 35c330c..31ca3c2 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -542,8 +542,7 @@
+         };
+       }
+       let place = match &*state {
+-        Down::Out(place) => *place,
+-        Down::Empty { .. } | Down::Resting(..) | Down::Closed(_) => None,
++        Down::Out(_) | Down::Empty { .. } | Down::Resting(..) | Down::Closed(_) => None,
+       };
+       let in_flight = place.map_or(InFlight::Nothing, InFlight::Act);
+       mem::replace(&mut *state, Down::Closed(in_flight))

@@ -1,0 +1,13 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 35c330c..00a1dc3 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -406,7 +406,7 @@
+   /// out hands them back too: its caller's defect.
+   pub(crate) fn put(&self, clone: D, parked: Option<Waker>) -> Result<(), Back<D, Origin>> {
+     let mut state = lock(&self.state);
+-    if matches!(*state, Down::Out(_)) {
++    if matches!(*state, Down::Out(_) | Down::Closed(_)) {
+       *state = Down::Resting(clone, parked);
+       return Ok(());
+     }

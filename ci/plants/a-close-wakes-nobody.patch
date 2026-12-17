@@ -1,0 +1,22 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 35c330c..e3f6ee6 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -555,7 +555,7 @@
+       Down::Closed(_) => (None, None, None),
+     };
+     if let Some(waiting) = waiting {
+-      wake_parked(waiting, caught);
++      let_go(waiting, CallbackKind::Waker, caught);
+     }
+     Closing { rested, in_flight }
+   }
+@@ -835,7 +835,7 @@
+   /// drop panicked with, as a `Drop`.
+   pub(crate) fn close(&self, caught: &mut Vec<Caught>) {
+     if let Some(resting) = self.slot.close() {
+-      self.let_go_waking(resting, caught);
++      self.let_go_of(resting, caught);
+     }
+   }
+ 

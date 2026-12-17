@@ -1,0 +1,13 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 35c330c..0fe12cb 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -336,7 +336,7 @@
+       waiting
+     };
+     if let Some(waiting) = waiting {
+-      wake_parked(waiting, caught);
++      let_go(waiting, CallbackKind::Waker, caught);
+     }
+     Ok(())
+   }

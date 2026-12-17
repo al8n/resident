@@ -1,0 +1,13 @@
+diff --git a/src/heartbeat.rs b/src/heartbeat.rs
+index bf02bfc..17d2894 100644
+--- a/src/heartbeat.rs
++++ b/src/heartbeat.rs
+@@ -218,7 +218,7 @@
+   /// The poll ends: one `fetch_and` clears the in-a-poll mark, and leaves the woken mark as it
+   /// finds it.
+   pub(crate) fn leave(&self) {
+-    self.word.fetch_and(!IN_POLL, Ordering::SeqCst);
++    self.word.fetch_and(!(IN_POLL | WOKEN), Ordering::SeqCst);
+   }
+ 
+   /// What the word reads.

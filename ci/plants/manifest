@@ -250,6 +250,18 @@ covered-lets-its-scopes-go-whole.patch streams::tests::covered_lets_each_scope_g
 removed-lets-its-keys-and-scopes-go-whole.patch streams::tests::removed_lets_each_key_and_scope_go_under_a_catch_of_its_own
 a-table-lets-its-keys-and-scopes-go-whole.patch streams::tests::a_table_lets_each_key_and_scope_go_under_a_catch_of_its_own
 a-closed-cell-keeps-work-for-an-empty-batch.patch cell::tests::a_cell_closed_inside_a_take_that_brought_nothing_answers_closed
+r17-a-heartbeat-is-written-with-a-plain-store.patch heartbeat::tests::r17_a_write_that_meets_the_fence_writes_nothing
+r25-a-polls-end-clears-the-woken-mark.patch heartbeat::tests::r25_a_poll_clears_the_woken_mark_before_it_looks
+a-wake-with-no-target-sets-no-mark.patch park::tests::a_wake_before_the_thread_attends_is_kept
+a-park-registers-no-thread.patch park::tests::a_door_moved_to_another_thread_parks_that_thread
+p33-a-poll-inside-a-call-writes-nothing.patch park::tests::inside_a_call_a_poll_begins_as_the_bodys
+r5-a-stop-wakes-before-it-raises.patch stop::tests::r5_a_raise_is_read_by_the_wake_it_makes
+r7-an-exit-guard-reads-every-drop-by-the-mark.patch member::tests::r7_an_exit_guard_sends_what_it_was_told
+a-fill-wakes-nobody.patch cell::tests::a_fill_wakes_the_member_that_waits_for_it
+a-close-wakes-nobody.patch cell::tests::a_close_wakes_whatever_is_parked
+a-close-names-no-act-in-flight.patch cell::tests::a_reclaim_withholds_the_mark_of_the_act_in_flight
+r22-a-clone-comes-back-to-rest-in-a-closed-downstream-cell.patch cell::tests::r22_a_clone_brought_back_to_a_closed_downstream_cell_is_handed_back
+a-sample-reads-the-cells-after-both-heartbeats.patch driver::tests::d125_a_sample_reports_parked_only_between_two_equal_heartbeats
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom

@@ -1,0 +1,23 @@
+diff --git a/src/park.rs b/src/park.rs
+index 0aa831b..fd391e2 100644
+--- a/src/park.rs
++++ b/src/park.rs
+@@ -187,17 +187,7 @@
+   );
+   member.run.leave();
+   match &member.target {
+-    Target::Thread(place) => {
+-      let me = thread::current();
+-      let replaced = {
+-        let mut place = lock(place);
+-        if place.as_ref().is_some_and(|thread| thread.id() == me.id()) {
+-          Some(me)
+-        } else {
+-          place.replace(me)
+-        }
+-      };
+-      drop(replaced);
++    Target::Thread(_) => {
+       while !member.run.is_woken() {
+         thread::park();
+       }
