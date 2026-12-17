@@ -301,3 +301,9 @@ r25-a-park-reads-the-mark-before-it-registers.patch models::words::r25_a_door_mo
 r5-a-stop-wakes-before-it-raises.patch models::words::r5_a_stop_reaches_a_member_that_waits_for_its_enlistment loom
 r5-a-stop-wakes-before-it-raises.patch models::words::r5_a_stop_reaches_a_member_that_waits_for_room_below loom
 r7-an-exit-guard-reads-every-drop-by-the-mark.patch models::words::r7_a_crash_that_the_catch_tells_is_sent loom
+r22-a-clone-comes-back-to-rest-in-a-closed-downstream-cell.patch models::cell::r22_a_clone_against_the_close_of_its_downstream_cell loom
+a-close-names-no-act-in-flight.patch models::cell::r22_a_mark_follows_the_act_in_flight loom
+r24-the-flag-is-cleared-after-the-flush.patch models::flusher::r24_the_last_flush_follows_a_late_mark loom
+r24-the-raise-comes-before-the-last-word.patch models::flusher::r24_the_last_flush_follows_a_late_mark loom
+r29-an-old-flusher-ends-without-a-wake.patch models::flusher::r29_a_second_flusher_against_the_first loom
+r29-a-round-drains-before-it-takes.patch models::flusher::r29_a_late_mark_against_a_second_flusher loom
