@@ -286,3 +286,8 @@ r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_ans
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom
 r22-a-thing-comes-back-to-rest-in-a-closed-cell.patch models::cell::r22_a_poll_of_a_door_against_the_close_of_its_cell loom
+r31-a-take-empties-in-a-second-hold.patch models::team::r31_two_stops_raised_beside_two_takes loom
+r31-a-raise-overwrites.patch models::team::r31_two_stops_raised_beside_two_takes loom
+a-cap-is-set-after-its-version.patch models::team::a_live_cap_against_a_take loom
+a-late-answer-settles-as-answered.patch models::claims::r19_a_late_answer_reads_the_closing_outcome loom
+a-settle-reads-the-flag-twice.patch models::claims::r19_a_blame_stands_only_beside_its_outcome loom
