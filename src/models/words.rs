@@ -46,7 +46,7 @@ impl Claim for Tally {
   }
 }
 
-/// R17: the member's `write` against the driver's fence from the word before it. Two claims are
+/// The member's `write` against the driver's fence from the word before it. Two claims are
 /// lent: where the member's write passed, it takes one, and settles it; where the driver's fence
 /// won, it closes the claims and settles what comes back. Exactly one of the two swaps wins, and
 /// every claim is settled once: one that rests at the end is settled by the claims' own drop.
@@ -266,7 +266,7 @@ fn r25_a_door_moved_to_another_thread_sees_the_news() {
   });
 }
 
-/// R5: the driver raises a stop while the member stands in a wait that answered `Pending`, which
+/// The driver raises a stop while the member stands in a wait that answered `Pending`, which
 /// `wait` makes again after each of its parks. The member leaves the wait.
 fn r5(wait: fn(&DownstreamCell<u8, ()>, &Waker)) {
   model(move || {
@@ -331,7 +331,7 @@ fn r5_a_stop_reaches_a_member_that_waits_for_room_below() {
   });
 }
 
-/// R7: the member's exit guard, of a task's, told by `tell`, is dropped while the driver's fence
+/// The member's exit guard, of a task's, told by `tell`, is dropped while the driver's fence
 /// races it. Answers whether the fence won, and the facts that the guard sent.
 fn r7(tell: fn(&mut ExitGuard)) -> (bool, Vec<Fact>) {
   let member = Member::new(MemberIndex::new(0), Generation::new(0));

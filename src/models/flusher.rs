@@ -140,7 +140,7 @@ fn r24_the_last_flush_follows_a_late_mark() {
   });
 }
 
-/// R29: the driver advances while the first flusher runs one round, and the second flusher runs one
+/// The driver advances while the first flusher runs one round, and the second flusher runs one
 /// round after the advance, on the driver's thread; `owed` marks were pushed before either began.
 /// The second flusher's round runs with the clone, or its flag ends raised for the next one; and
 /// each owed mark is told once, or is still owed.
