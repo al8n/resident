@@ -6,6 +6,7 @@ mod cell;
 mod claims;
 mod lost_batch;
 mod team;
+mod words;
 
 /// Checks `f` under loom. The preemption bound is `LOOM_MAX_PREEMPTIONS` where it is set, else 3.
 ///
