@@ -10,7 +10,9 @@ use std::{
 };
 
 use super::*;
-use crate::{OutcomeKind, Priority, Stopping};
+use crate::{
+  Displacement, Generation, Loss, LossKind, Member, MemberIndex, OutcomeKind, Priority, Stopping,
+};
 
 /// The name of each outcome a claim was settled with, in order.
 type Log = Arc<std::sync::Mutex<Vec<OutcomeKind>>>;
@@ -572,4 +574,90 @@ fn compact_leaves_every_place_as_it_is_while_a_claim_is_out() {
   assert!(!claims.holds(1));
   assert!(settled(first, Outcome::Answered(())).is_empty());
   assert_eq!(names(&first_log), [OutcomeKind::Answered]);
+}
+
+/// A loss of member 0's first state: what a stall's close settles the claims with.
+fn lost() -> Loss {
+  Loss::new(
+    Utf8Bytes::from("decode"),
+    Member::new(MemberIndex::new(0), Generation::new(0)),
+    LossKind::Stalled,
+    1,
+    Utf8Bytes::new(),
+  )
+}
+
+/// Claims that lent `claim`, with the claim taken back out by its member.
+fn taken(claim: Guarded<Kept>) -> (Claims<Kept>, Guarded<Kept>) {
+  let claims = Claims::new();
+  assert!(claims.lend(&mut vec![claim]).is_none());
+  let taken = claims.take(0).expect("the claim rests at its place");
+  (claims, taken)
+}
+
+#[test]
+fn a_claim_taken_before_its_close_reads_the_closing_outcome() {
+  let closing: Unanswered<Infallible> = Unanswered::Displaced(Displacement::Lost(lost()));
+
+  // Taken, and then the claims are closed: the member's own answer is handed back.
+  let (claim, log) = kept(false);
+  let (claims, claim) = taken(claim);
+  assert!(claims.close(closing.clone()).is_empty());
+  let mut caught = Vec::new();
+  let settlement = claims.settle_taken(claim, (), Outcome::Answered, |_| {}, &mut caught);
+  assert_eq!(names(&log), [OutcomeKind::Displaced]);
+  assert_eq!(settlement.fate, Fate::GivenUp(OutcomeKind::Displaced));
+  assert_eq!(settlement.own, Some(()));
+  assert!(caught.is_empty());
+
+  // Taken, with no close: the member's own outcome, and nothing comes back.
+  let (claim, log) = kept(false);
+  let (claims, claim) = taken(claim);
+  let settlement = claims.settle_taken(claim, (), Outcome::Answered, |_| {}, &mut caught);
+  assert_eq!(names(&log), [OutcomeKind::Answered]);
+  assert_eq!(settlement.fate, Fate::Whole);
+  assert_eq!(settlement.own, None);
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn one_reading_decides_the_blame_and_the_outcome() {
+  let closing: Unanswered<Infallible> = Unanswered::Displaced(Displacement::Lost(lost()));
+  let blamed: Unanswered<()> = Unanswered::Blamed(lost());
+
+  // After a close: the blame step is not run, and the claim reads the outcome that closed it.
+  let (claim, log) = kept(false);
+  let (claims, claim) = taken(claim);
+  assert!(claims.close(closing.clone()).is_empty());
+  let mut ran = 0;
+  let settlement = claims.settle_taken(
+    claim,
+    blamed.clone(),
+    Outcome::Unanswered,
+    |_| ran += 1,
+    &mut Vec::new(),
+  );
+  assert_eq!(ran, 0);
+  assert_eq!(names(&log), [OutcomeKind::Displaced]);
+  assert_eq!(settlement.own, Some(blamed.clone()));
+
+  // With no close before it, and a blame step that itself closes the claims: the step runs once,
+  // and the claim reads its blame, since the one reading came before the step.
+  let (claim, log) = kept(false);
+  let (claims, claim) = taken(claim);
+  let mut ran = 0;
+  let settlement = claims.settle_taken(
+    claim,
+    blamed,
+    Outcome::Unanswered,
+    |_| {
+      ran += 1;
+      assert!(claims.close(closing.clone()).is_empty());
+    },
+    &mut Vec::new(),
+  );
+  assert_eq!(ran, 1);
+  assert_eq!(names(&log), [OutcomeKind::Blamed]);
+  assert_eq!(settlement.fate, Fate::GivenUp(OutcomeKind::Blamed));
+  assert!(settlement.own.is_none());
 }

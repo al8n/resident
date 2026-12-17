@@ -6,9 +6,9 @@ use std::panic::{catch_unwind, resume_unwind};
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  CallbackKind, Outcome, Unanswered,
+  CallbackKind, Fate, Outcome, Unanswered,
   member::Caught,
-  sync::{Mutex, lock},
+  sync::{AtomicBool, Mutex, Ordering, lock},
 };
 
 /// One item's obligation, which the caller implements: it is consumed by the item's one outcome.
@@ -249,6 +249,10 @@ impl<G: Claim> Drop for Guarded<G> {
 
 /// One turn's claims, one place for each item, shared by a member and its supervisor's driver.
 ///
+/// Beside the lock, one flag says whether the claims were closed: [`close`](Self::close) sets it
+/// under the lock, and a member that settles a claim it took reads it, `SeqCst`, just before its
+/// settle (see [`settle_taken`](Self::settle_taken)).
+///
 /// No code of a caller's runs under its lock, where a door unwinds too. A caller's code is a
 /// claim's `settle`, `origin`, `is_withdrawn` and destructor, an origin's clone and destructor, a
 /// payload's destructor, and a body's: here, a claim's four, and its origin's destructor. So under
@@ -261,6 +265,23 @@ impl<G: Claim> Drop for Guarded<G> {
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Claims<G: Claim> {
   book: Mutex<Book<G>>,
+  /// Whether the claims were closed: set under the lock, by the close.
+  closed: AtomicBool,
+}
+
+/// What a member's settle of a claim it took answers: what the claim's `settled` mark is told
+/// under, and the member's own word, where the claims' close stood in its place.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) struct Settlement<Origin, T> {
+  /// What the item's outputs are filed under: the claim's own copy, for whoever tells its mark.
+  pub(crate) origin: Origin,
+  /// Where the item was first received.
+  pub(crate) first: Option<(usize, u64)>,
+  /// The fate of the outcome the claim was settled with.
+  pub(crate) fate: Fate,
+  /// The member's own word, handed back: the claims were closed by the time it was read, and the
+  /// claim was settled with the outcome that closed them.
+  pub(crate) own: Option<T>,
 }
 
 /// The claims' two states: open, with a place for each item of the turn; or closed by a
@@ -288,6 +309,7 @@ impl<G: Claim> Claims<G> {
   pub(crate) fn new() -> Self {
     Self {
       book: Mutex::new(Book::Open(Vec::new())),
+      closed: AtomicBool::new(false),
     }
   }
 
@@ -449,8 +471,8 @@ impl<G: Claim> Claims<G> {
   }
 
   /// Takes every claim that rests, and closes the cell with `outcome`, which settles a claim that
-  /// is out, and one lent later. A cell that is closed already answers nothing, and keeps its
-  /// first outcome.
+  /// is out, one lent later, and one that its member took and settles after this close. A cell
+  /// that is closed already answers nothing, and keeps its first outcome.
   pub(crate) fn close(&self, outcome: Unanswered<Infallible>) -> Vec<Guarded<G>> {
     let spots = {
       let mut book = lock(&self.book);
@@ -459,6 +481,7 @@ impl<G: Claim> Claims<G> {
       };
       let spots = mem::take(spots);
       *book = Book::Closed(outcome);
+      self.closed.store(true, Ordering::SeqCst);
       spots
     };
     // Sorted after the lock is let go: the list of what rests allocates, and an unwind from here
@@ -470,6 +493,59 @@ impl<G: Claim> Claims<G> {
         Spot::Out | Spot::Taken => None,
       })
       .collect()
+  }
+
+  /// Settles `claim`, which its member took from these claims, and answers what its `settled` mark
+  /// is told under.
+  ///
+  /// ONE reading of whether these claims were closed decides the blame, the outcome and the reply.
+  /// - Clear: `blame` runs, with no lock of the claims' held, and the claim is settled with `own`,
+  ///   which `outcome` makes an outcome. A close that lands after the reading leaves the member's
+  ///   outcome, and its blame, standing together.
+  /// - Set: `blame` does not run, and the claim is settled with the outcome that closed the claims.
+  ///   `own` is handed back, for its caller to let go, or to hand back to the body.
+  ///
+  /// It costs one atomic load; the lock, and a clone of the closing outcome, only where the flag is
+  /// set. The claim's `settle` and its origin's are caught as [`Guarded::settle_for_mark`] catches
+  /// them.
+  pub(crate) fn settle_taken<T>(
+    &self,
+    claim: Guarded<G>,
+    own: T,
+    outcome: impl FnOnce(T) -> Outcome<G::Answer, G::Fault>,
+    blame: impl FnOnce(&mut Vec<Caught>),
+    caught: &mut Vec<Caught>,
+  ) -> Settlement<G::Origin, T> {
+    let closed = self.closed.load(Ordering::SeqCst);
+    let closing = if closed { self.closing_outcome() } else { None };
+    debug_assert!(
+      !closed || closing.is_some(),
+      "claims that read closed hold the outcome that closed them"
+    );
+    match closing {
+      Some(closing) => {
+        let fate = Fate::of(closing.kind());
+        let (origin, first) = claim.settle_for_mark(Outcome::Unanswered(closing.cast()), caught);
+        Settlement {
+          origin,
+          first,
+          fate,
+          own: Some(own),
+        }
+      }
+      None => {
+        blame(caught);
+        let outcome = outcome(own);
+        let fate = Fate::of(outcome.kind());
+        let (origin, first) = claim.settle_for_mark(outcome, caught);
+        Settlement {
+          origin,
+          first,
+          fate,
+          own: None,
+        }
+      }
+    }
   }
 
   /// How many claims are unsettled: at rest, or out for a reading. 0 in a closed cell.

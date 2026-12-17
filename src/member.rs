@@ -22,7 +22,7 @@ use crate::{
   AlreadySettled, CallbackKind, Claim, Defect, Displacement, Downstream, DownstreamClosed,
   EmitError, Fate, Fault, Fingerprint, Loss, Outcome, OutcomeKind, Parent, TeamLane, Unanswered,
   cell::{DownstreamCell, Taken},
-  claim::{Claims, Guarded, discard, dispose, let_go, message},
+  claim::{Claims, Guarded, Settlement, discard, dispose, let_go, message},
   driver::Fact,
   heartbeat::Heartbeat,
   ledger::{Action, Input, Ledger, LostBatch, TurnKind},
@@ -342,6 +342,28 @@ pub(crate) fn mark<'p, Origin: 'p, O, D: Downstream<Origin, O>>(
   true
 }
 
+/// Tells the node below that the item whose claim was just settled emits nothing more: its
+/// `settled` mark, with `fate`, on the clone that rests in `cell`, filed under the claim's own copy
+/// of its origin and its first place. The origin is let go after, under a catch. Answers whether
+/// the mark was told.
+#[allow(dead_code, reason = "driven from step 2")]
+fn settled_mark<Origin, O, D: Downstream<Origin, O>>(
+  cell: &DownstreamCell<D>,
+  origin: Origin,
+  first: Option<(usize, u64)>,
+  fate: Fate,
+  caught: &mut Vec<Caught>,
+) -> bool {
+  let told = mark::<Origin, O, D>(
+    cell,
+    Mark::Settled(fate),
+    || Parent::filed(&origin, first.unwrap_or_default()),
+    caught,
+  );
+  let_go(origin, CallbackKind::Drop, caught);
+  told
+}
+
 /// One poll of the downstream's `poll_flush`, with the flusher's waker, so that what a mark made
 /// ready below does not wait for the turn's end. The clone is out for that one poll, and goes back
 /// with the word it came out with. A cell that is empty or closed polls nothing.
@@ -502,31 +524,46 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
   }
 
   /// ONE take: looking first and taking afterwards would leave room for the supervisor to settle
-  /// the claim in between, and both would then say that they settled it. The claim is settled, and
-  /// then its `settled` mark is told; then one poll of the flush follows, so that what the mark
-  /// made ready below does not wait for the turn's end.
+  /// the claim in between, and both would then say that they settled it. The claim is settled
+  /// through the claims' own door, which reads once whether they were closed since the take; then
+  /// its `settled` mark is told; then one poll of the flush follows, so that what the mark made
+  /// ready below does not wait for the turn's end.
+  ///
+  /// Where the claims were closed, the claim reads the outcome that closed them: the answer is
+  /// handed back, and the ledger is told that the team gave the item up, and not that it was
+  /// answered.
   fn answer(&mut self, at: usize, answer: G::Answer) -> Result<(), AlreadySettled<G::Answer>> {
     let Some(claim) = self.claims.take(at) else {
       return Err(AlreadySettled::new(answer));
     };
     let caught = self.caught.get_mut();
-    claim.settle(Outcome::Answered(answer), caught);
-    let filed = self.filed;
-    mark::<G::Origin, O, D>(
-      self.downstream,
-      Mark::Settled(Fate::Whole),
-      || filed[at].parent(),
-      caught,
-    );
+    let Settlement {
+      origin,
+      first,
+      fate,
+      own,
+    } = self
+      .claims
+      .settle_taken(claim, answer, Outcome::Answered, |_| {}, caught);
+    settled_mark::<G::Origin, O, D>(self.downstream, origin, first, fate, caught);
     flush_once::<G::Origin, O, D>(self.downstream, self.flusher, caught);
-    // Empty, and so with nothing allocated: an answer calls for nothing.
+    // Empty, and so with nothing allocated: an answer, and an item given up, call for nothing.
     let mut recorded = Vec::new();
-    self.ledger.handle(Input::Answered(at), &mut recorded);
+    let reply = match own {
+      None => {
+        self.ledger.handle(Input::Answered(at), &mut recorded);
+        Ok(())
+      }
+      Some(answer) => {
+        self.ledger.handle(Input::GivenUp(at), &mut recorded);
+        Err(AlreadySettled::new(answer))
+      }
+    };
     debug_assert!(
       recorded.is_empty(),
-      "an answer is recorded, and calls for nothing"
+      "an answer, and an item given up, are recorded, and call for nothing"
     );
-    Ok(())
+    reply
   }
 
   /// One poll of `emit`: a refusal touches nothing, `send` follows a `poll_ready` that answers
@@ -1143,15 +1180,27 @@ where
     if let Some(outcome) = outcome
       && let Some(claim) = self.shares.claims.take(at)
     {
-      let fate = Fate::of(outcome.kind());
-      claim.settle(Outcome::Unanswered(outcome), &mut self.caught);
-      if let Some(place) = &place {
-        self.marked |= mark::<G::Origin, O, D>(
-          &self.shares.downstream,
-          Mark::Settled(fate),
-          || place.filed.parent(),
-          &mut self.caught,
-        );
+      let Settlement {
+        origin,
+        first,
+        fate,
+        own,
+      } = self.shares.claims.settle_taken(
+        claim,
+        outcome,
+        Outcome::Unanswered,
+        |_| {},
+        &mut self.caught,
+      );
+      self.marked |= settled_mark::<G::Origin, O, D>(
+        &self.shares.downstream,
+        origin,
+        first,
+        fate,
+        &mut self.caught,
+      );
+      if let Some(own) = own {
+        let_go(own, CallbackKind::Drop, &mut self.caught);
       }
     }
     if let Some(place) = place {
@@ -1216,11 +1265,13 @@ where
   /// The claim at `at`, where it is still there, is settled so, and then its `settled` mark is
   /// told. One that the claims no longer hold was settled by the supervisor: nothing is told.
   ///
-  /// A blame rests on the take. A settle that blames its item, and finds its claim, records that
-  /// this member blamed the item, and quarantines its fingerprint, where it has one, between the
-  /// take and the answer: so a caller that reads `Blamed` finds the content quarantined already.
-  /// Where the supervisor settled the claim first, its outcome stands, and nobody blamed the item:
-  /// nothing is quarantined, the loss's fact names no blame, and its `Explain` spends nothing.
+  /// A blame rests on the take, and on the one reading that decides the claim's outcome. A settle
+  /// that blames its item, finds its claim, and reads the claims open, records that this member
+  /// blamed the item, and quarantines its fingerprint, where it has one, between that reading and
+  /// the answer: so a caller that reads `Blamed` finds the content quarantined already. Where the
+  /// supervisor settled the claim first, or closed the claims after the take, its outcome stands,
+  /// and nobody blamed the item: nothing is quarantined, the loss's fact names no blame, and its
+  /// `Explain` spends nothing.
   fn settle(&mut self, at: usize, kind: OutcomeKind) {
     let blame = self.blame.take_if(|(blamed, _)| *blamed == at);
     let Some(outcome) = self.outcome(kind) else {
@@ -1229,23 +1280,39 @@ where
     let Some(claim) = self.shares.claims.take(at) else {
       return;
     };
-    if kind == OutcomeKind::Blamed {
-      self.blamed = true;
-      if let Some((_, fingerprint)) = blame
-        && let Some(loss) = &self.loss
-      {
-        self.shares.quarantine.add(fingerprint, loss.clone());
-      }
-    }
-    let fate = Fate::of(outcome.kind());
-    claim.settle(Outcome::Unanswered(outcome), &mut self.caught);
-    if let Some(Some(place)) = self.places.get(at) {
-      mark::<G::Origin, O, D>(
-        &self.shares.downstream,
-        Mark::Settled(fate),
-        || place.filed.parent(),
-        &mut self.caught,
-      );
+    let quarantine = &self.shares.quarantine;
+    let loss = &self.loss;
+    let blamed = &mut self.blamed;
+    let Settlement {
+      origin,
+      first,
+      fate,
+      own,
+    } = self.shares.claims.settle_taken(
+      claim,
+      outcome,
+      Outcome::Unanswered,
+      |_| {
+        if kind == OutcomeKind::Blamed {
+          *blamed = true;
+          if let Some((_, fingerprint)) = blame
+            && let Some(loss) = loss
+          {
+            quarantine.add(fingerprint, loss.clone());
+          }
+        }
+      },
+      &mut self.caught,
+    );
+    settled_mark::<G::Origin, O, D>(
+      &self.shares.downstream,
+      origin,
+      first,
+      fate,
+      &mut self.caught,
+    );
+    if let Some(own) = own {
+      let_go(own, CallbackKind::Drop, &mut self.caught);
     }
   }
 
@@ -1290,7 +1357,7 @@ where
         .lost
         .get_or_insert_with(|| Arc::new(LostBatch::new(member))),
     );
-    let Filed { origin, first } = filed;
+    let Filed { origin, .. } = filed;
     let envelope = Envelope::suspect(item, claim, origin, batch);
     let suspects = &self.shares.suspects;
     // A send runs the wakers of whoever it wakes, which are not the crate's own code.
@@ -1309,14 +1376,28 @@ where
     let (item, claim, origin) = envelope.open();
     if let Some(loss) = self.loss.clone() {
       let displaced = Unanswered::Displaced(Displacement::Lost(loss));
-      let fate = Fate::of(displaced.kind());
-      claim.settle(Outcome::Unanswered(displaced), &mut self.caught);
-      mark::<G::Origin, O, D>(
-        &self.shares.downstream,
-        Mark::Settled(fate),
-        || Parent::filed(&origin, first),
+      let Settlement {
+        origin: filed,
+        first,
+        fate,
+        own,
+      } = self.shares.claims.settle_taken(
+        claim,
+        displaced,
+        Outcome::Unanswered,
+        |_| {},
         &mut self.caught,
       );
+      settled_mark::<G::Origin, O, D>(
+        &self.shares.downstream,
+        filed,
+        first,
+        fate,
+        &mut self.caught,
+      );
+      if let Some(own) = own {
+        let_go(own, CallbackKind::Drop, &mut self.caught);
+      }
     }
     let_go(item, CallbackKind::Drop, &mut self.caught);
     let_go(origin, CallbackKind::Drop, &mut self.caught);

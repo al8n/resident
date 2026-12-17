@@ -81,6 +81,10 @@ pub(crate) enum Input {
   Emitted(usize),
   /// The body answered the entry at this position.
   Answered(usize),
+  /// The team gave the entry at this position up while it was lent: its claim reads the team's
+  /// outcome, and an answer of the body's for it was handed back. It is no longer left, and is
+  /// never asked again.
+  GivenUp(usize),
   /// The call returned, with the body's own words.
   CallReturned(Result<(), Fault<()>>),
   /// The call panicked.
@@ -144,11 +148,19 @@ struct InFlight {
   lent: Vec<Lent>,
 }
 
-/// What the body did with one entry that was lent.
+/// What the body did with one entry that was lent, and whether the team gave it up meanwhile.
 #[derive(Debug, Clone, Copy, Default)]
 struct Lent {
   emitted: bool,
   answered: bool,
+  given_up: bool,
+}
+
+impl Lent {
+  /// Whether the entry is still the turn's to deal with: neither answered nor given up.
+  const fn is_left(self) -> bool {
+    !self.answered && !self.given_up
+  }
 }
 
 impl Ledger {
@@ -177,6 +189,7 @@ impl Ledger {
       } => self.began(kind, second, entries, actions),
       Input::Emitted(at) => self.record(at, |lent| lent.emitted = true),
       Input::Answered(at) => self.record(at, |lent| lent.answered = true),
+      Input::GivenUp(at) => self.record(at, |lent| lent.given_up = true),
       Input::CallReturned(Ok(())) => self.returned(true, actions),
       Input::CallReturned(Err(Fault::Recoverable(()))) => self.returned(false, actions),
       Input::CallReturned(Err(Fault::Fatal(()))) => self.lost(LossKind::Declared, actions),
@@ -225,19 +238,19 @@ impl Ledger {
     }
   }
 
-  /// The body emitted for the entry at `at`, or answered it: the ledger marks it, and calls for
-  /// nothing. A `prepare` is handed no door, and is told of no entry; an entry that was answered
-  /// is told of nothing more.
+  /// The body emitted for the entry at `at`, or answered it, or the team gave it up: the ledger
+  /// marks it, and calls for nothing. A `prepare` is handed no door, and is told of no entry; an
+  /// entry that was answered, or given up, is told of nothing more.
   fn record(&mut self, at: usize, mark: impl FnOnce(&mut Lent)) {
     let entry = self
       .turn
       .as_mut()
       .filter(|turn| turn.kind != TurnKind::Prepare)
       .and_then(|turn| turn.lent.get_mut(at))
-      .filter(|entry| !entry.answered);
+      .filter(|entry| entry.is_left());
     debug_assert!(
       entry.is_some(),
-      "a door names an entry that was lent to the turn in flight, and not yet answered"
+      "a door names an entry that was lent to the turn in flight, and is still left"
     );
     if let Some(entry) = entry {
       mark(entry);
@@ -335,14 +348,15 @@ impl Ledger {
 }
 
 impl InFlight {
-  /// The entries the body did not answer, at their positions, in order.
+  /// The entries the body did not answer, and the team did not give up, at their positions, in
+  /// order.
   fn left(&self) -> Vec<(usize, Lent)> {
     self
       .lent
       .iter()
       .copied()
       .enumerate()
-      .filter(|(_, lent)| !lent.answered)
+      .filter(|(_, lent)| lent.is_left())
       .collect()
   }
 
