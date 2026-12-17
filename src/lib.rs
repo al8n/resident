@@ -55,6 +55,7 @@ mod park;
 mod permit;
 mod quarantine;
 mod requests;
+mod stop;
 mod streams;
 mod supervisor;
 mod sync;
