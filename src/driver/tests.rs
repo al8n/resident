@@ -457,10 +457,14 @@ fn a_pass_that_finds_nothing_clones_nothing() {
   assert!(!flusher.words().is_raised());
 
   // No wait is parked: the pass calls no `clone`, and raises no flusher.
+  let made = core::cell::Cell::new(0_usize);
   reach.pass_on(
     crate::heartbeat::Standing::Parked,
     || rx.clone(),
-    || below.edge(),
+    || {
+      made.set(made.get() + 1);
+      below.edge()
+    },
     TeamWords {
       flusher: flusher.waker(),
       record: &record,
@@ -468,6 +472,7 @@ fn a_pass_that_finds_nothing_clones_nothing() {
     &mut letting,
     &mut caught,
   );
+  assert_eq!(made.get(), 0);
   assert_eq!(below.clones(), clones);
   assert!(!flusher.words().is_raised());
   assert!(letting.is_empty());
