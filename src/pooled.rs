@@ -17,7 +17,7 @@ use crate::{
   TeamOptions,
   claim::{Guarded, discard, dispose},
   ledger::LostBatch,
-  sync::Arc,
+  sync::{Arc, AtomicU64, AtomicUsize, Ordering},
 };
 
 /// A pooled team's options: what every team has, the lanes of its queue, and each lane's batch cap
@@ -307,28 +307,106 @@ impl<L: TeamLane> Resolved<L> {
     &self.bands
   }
 
-  /// What one take of a member's may bring: up to the largest of the caller's lanes' batch caps;
-  /// a lane's batch cap at most, where the batch holds an item of that lane; and a suspect, or a
-  /// wake token, alone. It reads the caps as they were resolved.
+  /// What one take of a member's may bring, as [`quota_over`] makes it over the caps as they were
+  /// resolved.
   #[allow(dead_code, reason = "driven from step 2")]
   pub(crate) fn quota(&self) -> Quota<Band<L>> {
-    let largest = self
-      .options
-      .batch
-      .iter()
-      .map(|(_, &cap)| cap)
-      .max()
-      .unwrap_or(NonZeroUsize::MIN);
-    let bands = Quota::up_to(largest.get())
-      .limit_with(Band::Wake, 1)
-      .limit_with(Band::Suspect, 1);
+    quota_over(&self.options.batch)
+  }
+}
+
+/// What one take of a member's may bring, over `caps`, one batch cap for each of the caller's
+/// lanes: up to the largest of them; a lane's cap at most, where the batch holds an item of that
+/// lane; and a suspect, or a wake token, alone.
+fn quota_over<L: TeamLane>(caps: &PerLane<NonZeroUsize, L>) -> Quota<Band<L>> {
+  let largest = caps
+    .iter()
+    .map(|(_, &cap)| cap)
+    .max()
+    .unwrap_or(NonZeroUsize::MIN);
+  let bands = Quota::up_to(largest.get())
+    .limit_with(Band::Wake, 1)
+    .limit_with(Band::Suspect, 1);
+  caps.iter().fold(bands, |quota, (lane, &cap)| {
+    quota.limit_with(Band::Work(lane), cap.get())
+  })
+}
+
+/// The team's live batch caps: one cap for each of the caller's lanes, and one version.
+///
+/// A [`set`](Self::set) writes its cap, and THEN moves the version. A take reads the version, and
+/// THEN the caps, and keeps the version that it read. So a take that begins after a set has
+/// returned reads that cap; and a take that read the caps beside a set finds the version moved at
+/// its next take, and reads them again. The version is written and read `SeqCst`: with a `Relaxed`
+/// version, a take could read the moved version beside an old cap, and keep both.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) struct Caps<L: TeamLane> {
+  caps: PerLane<AtomicUsize, L>,
+  version: AtomicU64,
+}
+
+#[allow(dead_code, reason = "driven from step 2")]
+impl<L: TeamLane> Caps<L> {
+  /// The caps as `resolved` resolved them, at the first version.
+  pub(crate) fn new(resolved: &Resolved<L>) -> Self {
+    Self {
+      caps: PerLane::from_fn(|lane| AtomicUsize::new(resolved.batch(lane).get())),
+      version: AtomicU64::new(0),
+    }
+  }
+
+  /// `lane`'s cap is `cap` from now on, which its caller has read against the lane's ceiling. The
+  /// cap is written FIRST, and then the version moves.
+  pub(crate) fn set(&self, lane: L, cap: NonZeroUsize) {
+    self.caps.get(lane).store(cap.get(), Ordering::SeqCst);
+    // A set is a caller's call: the version never reaches its top.
     self
-      .options
-      .batch
-      .iter()
-      .fold(bands, |quota, (lane, &cap)| {
-        quota.limit_with(Band::Work(lane), cap.get())
-      })
+      .version
+      .update(Ordering::SeqCst, Ordering::SeqCst, |version| {
+        version.saturating_add(1)
+      });
+  }
+
+  /// The version: what a take reads first.
+  pub(crate) fn version(&self) -> u64 {
+    self.version.load(Ordering::SeqCst)
+  }
+
+  /// A take's reading: the version first, and then the caps. Answers the version it read, and the
+  /// quota made over those caps.
+  pub(crate) fn read(&self) -> (u64, Quota<Band<L>>) {
+    let version = self.version();
+    let caps = PerLane::from_fn(|lane| {
+      NonZeroUsize::new(self.caps.get(lane).load(Ordering::SeqCst)).unwrap_or(NonZeroUsize::MIN)
+    });
+    (version, quota_over(&caps))
+  }
+}
+
+/// A member's quota over the team's live caps, with the version it was made at.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) struct LiveQuota<L: TeamLane> {
+  version: u64,
+  quota: Quota<Band<L>>,
+}
+
+#[allow(dead_code, reason = "driven from step 2")]
+impl<L: TeamLane> LiveQuota<L> {
+  /// A quota made over `caps` as they read now.
+  pub(crate) fn new(caps: &Caps<L>) -> Self {
+    let (version, quota) = caps.read();
+    Self { version, quota }
+  }
+
+  /// The quota of one take: made again over `caps` only where their version moved since it was
+  /// made, and kept with the version that the take read.
+  pub(crate) fn take(&mut self, caps: &Caps<L>) -> &Quota<Band<L>> {
+    if caps.version() != self.version {
+      let (version, quota) = caps.read();
+      self.version = version;
+      self.quota = quota;
+    }
+    &self.quota
   }
 }
 

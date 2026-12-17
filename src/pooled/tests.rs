@@ -543,3 +543,29 @@ fn a_work_send_whose_receivers_waker_panics_answers_ok_with_its_item_queued_once
     assert!(names(&log).is_empty());
   }
 }
+
+#[test]
+fn a_cap_is_read_by_the_take_after_its_set() {
+  let resolved = crate::fixtures::resolved(1, 4);
+  let caps = Caps::new(&resolved);
+  let mut quota = LiveQuota::new(&caps);
+  assert_eq!(*quota.take(&caps), resolved.quota());
+  // A take with no set between keeps the quota it made.
+  let version = quota.version;
+  assert_eq!(*quota.take(&caps), resolved.quota());
+  assert_eq!(quota.version, version);
+
+  // The quota made before the set is made again at the next take, with the new cap.
+  let two = NonZeroUsize::new(2).expect("two");
+  caps.set(Priority::Batch, two);
+  let expected = quota_over(&PerLane::from_fn(|lane| match lane {
+    Priority::Batch => two,
+    Priority::Interactive => resolved.batch(Priority::Interactive),
+  }));
+  assert_ne!(expected, resolved.quota());
+  assert_eq!(*quota.take(&caps), expected);
+  assert_ne!(quota.version, version);
+
+  // A quota made after the set has that cap.
+  assert_eq!(*LiveQuota::new(&caps).take(&caps), expected);
+}
