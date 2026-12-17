@@ -281,6 +281,7 @@ a-settle-reads-the-flag-twice.patch claim::tests::one_reading_decides_the_blame_
 a-returned-send-clears-nothing.patch driver::tests::a_downstreams_panics_are_counted_in_a_row
 an-isolate-ignores-its-requeued.patch member::tests::an_item_is_asked_again_only_where_requeued_was_told
 a-closed-cell-swallows-a-settled-mark.patch member::tests::a_settled_mark_that_finds_no_clone_is_owed_to_the_team
+r6-the-close-follows-the-sweep.patch supervisor::tests::t4_a_deadline_that_fires_aborts_the_stop_with_no_grace_left
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
@@ -307,3 +308,6 @@ r24-the-flag-is-cleared-after-the-flush.patch models::flusher::r24_the_last_flus
 r24-the-raise-comes-before-the-last-word.patch models::flusher::r24_the_last_flush_follows_a_late_mark loom
 r29-an-old-flusher-ends-without-a-wake.patch models::flusher::r29_a_second_flusher_against_the_first loom
 r29-a-round-drains-before-it-takes.patch models::flusher::r29_a_late_mark_against_a_second_flusher loom
+r16-a-permit-lets-its-count-go-before-its-send.patch models::team::r16_the_last_owned_permit_against_the_end_of_input loom
+r6-the-close-closes-nothing.patch models::team::r6_an_abort_through_the_inlets_doors loom
+r23-an-enlistment-fills-the-downstream-cell-first.patch models::team::r23_an_enlistment_against_a_member_that_waits_for_it loom
