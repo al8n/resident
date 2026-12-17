@@ -467,6 +467,27 @@ impl<D, Origin> DownstreamCell<D, Origin> {
     })
   }
 
+  /// The act that the clone is out for has ended, and the clone stays out for one that names no
+  /// item: from now on a close names no act in flight. A cell that was closed meanwhile answers as
+  /// [`put`](Self::put) does: the mark that the driver left there for that act, where it left one,
+  /// joins `late` under the cell's lock, and the cell reads closed, with nothing out; its member
+  /// lets the clone go. A cell whose clone is not out answers so too: its caller's defect.
+  pub(crate) fn end_named_act(&self, late: &LateMarks<Origin>) -> Result<(), Moved<Origin>> {
+    let mut state = lock(&self.state);
+    if let Down::Out(place) = &mut *state {
+      *place = None;
+      return Ok(());
+    }
+    let mark = end_act(&mut state, late);
+    let closed = matches!(*state, Down::Closed(_));
+    drop(state);
+    debug_assert!(
+      closed,
+      "an act ends only in the cell whose clone is out for it"
+    );
+    Err(mark)
+  }
+
   /// The member's clone, out for an act, was let go, since its own code panicked: it does not come
   /// back. From out, the cell reads empty again, with the word "vacated", until the driver's sample
   /// fills it with a fresh clone. A cell that was closed meanwhile answers as [`put`](Self::put)

@@ -351,6 +351,19 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
     }
   }
 
+  /// The act the clone is out for has ended, and the clone stays out for one that names no item.
+  /// Answers whether its cell is still open: a cell that was closed meanwhile moved the mark that
+  /// the driver left for that act to the late marks, and the flusher's waker is called after it.
+  fn end_named_act(&mut self, caught: &mut Vec<Caught>) -> bool {
+    match self.way.cell.end_named_act(self.way.late) {
+      Ok(()) => true,
+      Err(mark) => {
+        ended(self.way, mark, caught);
+        false
+      }
+    }
+  }
+
   /// The clone.
   fn downstream(&mut self) -> &mut D {
     self
@@ -805,6 +818,12 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
         // The wait that this door's `poll_ready` answered `Ready` from is spent: none is pending in
         // the clone.
         out.spent(caught);
+        // The send has ended, and so has the act that named its item: the flush names none, and a
+        // reclaim during it tells that item's mark at once. A cell closed by now flushes nothing.
+        if !out.end_named_act(caught) {
+          out.put(caught);
+          return Poll::Ready(Ok(()));
+        }
         out
       }
     };

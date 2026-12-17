@@ -2165,3 +2165,36 @@ fn a_withheld_mark_is_late_before_its_clone_is_let_go() {
   assert_eq!(*found.lock().unwrap_or_else(PoisonError::into_inner), [70]);
   assert!(caught.is_empty());
 }
+
+#[test]
+fn a_reclaim_during_the_first_flush_after_a_send_tells_the_mark_at_once() {
+  let log = Log::default();
+  let below = Below::new(1, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = Arc::new(filled(&below));
+  let in_flight = Arc::new(Mutex::new(None));
+  below.hold_flushes();
+  {
+    let cell = Arc::clone(&cell);
+    let in_flight = Arc::clone(&in_flight);
+    // The reclaim lands while the flush that follows X's send waits below.
+    below.on_pending_flush(move || {
+      let closing = cell.close(&mut Vec::new());
+      *in_flight.lock().unwrap_or_else(PoisonError::into_inner) = Some(closing.in_flight);
+    });
+  }
+  let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  // The cell was closed during the flush: the door answers, as a flush that finds its cell closed.
+  assert!(matches!(
+    doors.poll_emit(cx, &mut Emit::new(0, 70)),
+    Poll::Ready(Ok(()))
+  ));
+  assert_eq!(below.sent(), [(filing(7, 0), 70)]);
+  // The close named no act in flight: the reclaim tells X's mark at once, and withholds nothing.
+  assert_eq!(
+    *in_flight.lock().unwrap_or_else(PoisonError::into_inner),
+    Some(None)
+  );
+}
