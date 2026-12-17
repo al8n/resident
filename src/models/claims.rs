@@ -20,9 +20,11 @@ use crate::{
   work::Doors,
 };
 
-/// How often a model's claims were settled, and how often one read `Dropped`.
+/// How often a model's claims were settled, how often one read `Answered`, and how often one read
+/// `Dropped`.
 struct Settlements {
   settled: AtomicUsize,
+  answered: AtomicUsize,
   dropped: AtomicUsize,
 }
 
@@ -30,6 +32,7 @@ impl Settlements {
   fn new() -> Self {
     Self {
       settled: AtomicUsize::new(0),
+      answered: AtomicUsize::new(0),
       dropped: AtomicUsize::new(0),
     }
   }
@@ -47,6 +50,9 @@ impl Claim for Counted {
 
   fn settle(self, outcome: Outcome<(), ()>) {
     self.0.settled.fetch_add(1, Ordering::SeqCst);
+    if matches!(outcome, Outcome::Answered(())) {
+      self.0.answered.fetch_add(1, Ordering::SeqCst);
+    }
     if matches!(outcome, Outcome::Unanswered(Unanswered::Dropped)) {
       self.0.dropped.fetch_add(1, Ordering::SeqCst);
     }
@@ -109,9 +115,16 @@ fn r1_of_an_answer_and_a_settlement_one_settles() {
 
     let answered = member.join().unwrap();
     let closed = driver.join().unwrap();
-    assert_eq!(usize::from(answered) + closed, 1);
+    // One of the two takes the claim. Where the door's take comes first and the close lands before
+    // its settle, the claim reads the closing outcome, and the door hands the answer back: so the
+    // door answers `Ok` exactly where the claim reads `Answered`.
+    assert!(usize::from(answered) + closed <= 1);
     drop(claims);
     assert_eq!(settlements.settled.load(Ordering::SeqCst), 1);
+    assert_eq!(
+      settlements.answered.load(Ordering::SeqCst),
+      usize::from(answered)
+    );
     assert_eq!(settlements.dropped.load(Ordering::SeqCst), 0);
   });
 }
