@@ -4,6 +4,11 @@
 //!
 //! A cell holds one thing of the member's, which the member takes out for one poll, or one mark,
 //! and puts back; the driver can pass it on, and close the cell, whatever the member is doing.
+//!
+//! A cell keeps the waker of the poll that left a wait in it, and each door that changes what a
+//! waiting member looks at wakes that waker itself: a pass, a fill and a close. The wake comes
+//! after the door's change, outside the cell's lock, under a catch; then the waker is let go, under
+//! a catch. No driver wakes a member for a cell's change.
 
 use core::{
   any::Any,
@@ -24,6 +29,35 @@ use crate::{
   member::Caught,
   sync::{Arc, AtomicU64, Mutex, Ordering, lock},
 };
+
+/// Wakes `waker`, with which a wait was parked in a cell, and then lets it go, each under a catch:
+/// what either panicked with goes into `caught`, as a `Waker`.
+fn wake_parked(waker: Waker, caught: &mut Vec<Caught>) {
+  // The closure wakes another party's waker alone, and touches nothing of the crate's.
+  if let Err(payload) = catch_unwind(AssertUnwindSafe(|| waker.wake_by_ref())) {
+    caught.push(Caught {
+      call: CallbackKind::Waker,
+      payload,
+    });
+  }
+  let_go(waker, CallbackKind::Waker, caught);
+}
+
+/// The waker to keep beside a wait that a poll with `waker` parks: `kept`, where `will_wake` reads
+/// it as the same one, and else a clone of `waker`. A waker it replaces is let go, under a catch,
+/// and what its drop panicked with goes into `caught`, as a `Waker`. It is called with no lock of
+/// a cell's held.
+pub(crate) fn keep(kept: Option<Waker>, waker: &Waker, caught: &mut Vec<Caught>) -> Waker {
+  match kept {
+    Some(kept) if kept.will_wake(waker) => kept,
+    kept => {
+      if let Some(replaced) = kept {
+        let_go(replaced, CallbackKind::Waker, caught);
+      }
+      waker.clone()
+    }
+  }
+}
 
 /// A cell's protocol: a lock of the crate's own around one of four states, empty, resting with a
 /// thing, out, and closed.
@@ -168,66 +202,206 @@ impl<T> Drop for Slot<T> {
 }
 
 /// Where a generation's clone of the downstream rests while no poll of a door, and no mark, has it
-/// out; with the word a sample reads, whether a door's wait is parked in that clone.
+/// out; with the waker of a door's wait that is parked in that clone, which a sample reads.
 ///
-/// The word comes out with the clone, and goes back with it: a mark, or a flush, puts the clone
-/// back with the word it found, since neither lets a wait go; and a door's poll with `true` where
-/// its `poll_ready` answered `Pending`. A clone that is out, a cell that is empty, and a cell that
-/// is closed all read `false`.
+/// The waker comes out with the clone, and goes back with it: a mark, and a flush, put the clone
+/// back with the waker it came out with, since neither lets a wait go; and a door's poll puts it
+/// back with the waker of that poll where its `poll_ready` answered `Pending`. A clone that is out,
+/// a cell that is empty, and a cell that is closed read no wait parked.
+///
+/// While the cell is empty, it keeps the waker of the member that waits for its clone: the member
+/// looks through [`look`](Self::look), and the enlistment's [`fill`](Self::fill) wakes it.
+///
+/// It keeps `Slot`'s rules: a clone that comes back to a closed cell is handed back, and whoever
+/// brought it lets it go; a closed cell stays closed; no clone and no waker is dropped, and no code
+/// of a caller's runs, under its lock.
 pub(crate) struct DownstreamCell<D> {
-  slot: Slot<(D, bool)>,
+  state: Mutex<Down<D>>,
+}
+
+/// A downstream cell's states.
+enum Down<D> {
+  /// No clone was put here yet: with the waker of the member that waits for one, where one does.
+  Empty(Option<Waker>),
+  /// The clone rests here: with the waker of a door's wait that is parked in it, where one is.
+  Resting(D, Option<Waker>),
+  /// The clone is out, and has not come back.
+  Out,
+  /// Closed: no clone rests here again.
+  Closed,
+}
+
+/// What a look into a downstream cell found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Looked {
+  /// A clone was put here: it rests, or is out with its member.
+  Filled,
+  /// No clone was put here yet: the waker of the look is kept, and the fill wakes it.
+  Empty,
+  /// The cell is closed.
+  Closed,
 }
 
 impl<D> DownstreamCell<D> {
   /// An empty cell.
   pub(crate) fn new() -> Self {
-    Self { slot: Slot::new() }
+    Self {
+      state: Mutex::new(Down::Empty(None)),
+    }
   }
 
-  /// The enlistment: `clone` rests here, with no wait parked in it.
-  pub(crate) fn fill(&self, clone: D) -> Result<(), D> {
-    self.slot.fill((clone, false)).map_err(|(clone, _)| clone)
+  /// The enlistment: `clone` rests here, with no wait parked in it, and the member that waits for
+  /// it is woken, outside the lock. A cell that is not empty hands `clone` back. What the wake, or
+  /// the waker's drop, panicked with goes into `caught`, as a `Waker`.
+  pub(crate) fn fill(&self, clone: D, caught: &mut Vec<Caught>) -> Result<(), D> {
+    let waiting = {
+      let mut state = lock(&self.state);
+      let Down::Empty(waiting) = &mut *state else {
+        return Err(clone);
+      };
+      let waiting = waiting.take();
+      *state = Down::Resting(clone, None);
+      waiting
+    };
+    if let Some(waiting) = waiting {
+      wake_parked(waiting, caught);
+    }
+    Ok(())
   }
 
-  /// The clone, out for one poll of a door, or for one mark; and whether a wait was parked in it.
-  pub(crate) fn take(&self) -> Taken<(D, bool)> {
-    self.slot.take()
+  /// Whether a clone was put here: a member that waits for its enlistment looks through this door.
+  /// Where it answers [`Looked::Empty`], it keeps `waker`, which the fill wakes: cloned with no
+  /// lock held, and only where `will_wake` reads another than the one kept. What it replaced is let
+  /// go once the lock is let go, under a catch, and what its drop panicked with goes into
+  /// `caught`, as a `Waker`.
+  pub(crate) fn look(&self, waker: &Waker, caught: &mut Vec<Caught>) -> Looked {
+    {
+      let state = lock(&self.state);
+      match &*state {
+        Down::Resting(..) | Down::Out => return Looked::Filled,
+        Down::Closed => return Looked::Closed,
+        Down::Empty(Some(kept)) if kept.will_wake(waker) => return Looked::Empty,
+        Down::Empty(_) => {}
+      }
+    }
+    let fresh = waker.clone();
+    let (looked, replaced) = {
+      let mut state = lock(&self.state);
+      match &mut *state {
+        Down::Empty(waiting) => (Looked::Empty, waiting.replace(fresh)),
+        Down::Resting(..) | Down::Out => (Looked::Filled, Some(fresh)),
+        Down::Closed => (Looked::Closed, Some(fresh)),
+      }
+    };
+    if let Some(replaced) = replaced {
+      let_go(replaced, CallbackKind::Waker, caught);
+    }
+    looked
   }
 
-  /// The clone comes back. `parked`: a door's wait is pending in it.
-  pub(crate) fn put(&self, clone: D, parked: bool) -> Result<(), D> {
-    self.slot.put((clone, parked)).map_err(|(clone, _)| clone)
+  /// The clone, out for one poll of a door, or for one mark; with the waker of the door's wait that
+  /// is parked in it, where one is.
+  pub(crate) fn take(&self) -> Taken<(D, Option<Waker>)> {
+    let mut state = lock(&self.state);
+    match mem::replace(&mut *state, Down::Out) {
+      Down::Resting(clone, parked) => Taken::Held((clone, parked)),
+      Down::Out => Taken::Nothing,
+      Down::Empty(waiting) => {
+        *state = Down::Empty(waiting);
+        Taken::Nothing
+      }
+      Down::Closed => {
+        *state = Down::Closed;
+        Taken::Closed
+      }
+    }
+  }
+
+  /// The clone comes back, with the waker of a door's wait that is pending in it, where one is. A
+  /// closed cell hands both back: whoever brought them lets them go. A cell whose clone is not out
+  /// hands them back too: its caller's defect.
+  pub(crate) fn put(&self, clone: D, parked: Option<Waker>) -> Result<(), (D, Option<Waker>)> {
+    let mut state = lock(&self.state);
+    if matches!(*state, Down::Out) {
+      *state = Down::Resting(clone, parked);
+      return Ok(());
+    }
+    let closed = matches!(*state, Down::Closed);
+    drop(state);
+    debug_assert!(
+      closed,
+      "a clone comes back only to the cell it was taken out of"
+    );
+    Err((clone, parked))
   }
 
   /// Whether a door's wait is parked in the clone that rests here: the word a sample reads.
   pub(crate) fn is_parked(&self) -> bool {
-    self.slot.peek(|&(_, parked)| parked).unwrap_or(false)
+    matches!(&*lock(&self.state), Down::Resting(_, Some(_)))
   }
 
-  /// Where a clone rests with a wait parked in it: `fresh` rests in its place, with none, and the
-  /// old one is answered. Otherwise `fresh` is handed back. Either way, what it answers is its
-  /// caller's to let go. Where it answers `Ok`, its caller wakes the member, which may have parked
-  /// that wait after the reading that called for the pass.
+  /// Where a clone rests with a door's wait parked in it: `fresh` rests in its place, with none,
+  /// and the old one is answered; then the member is woken, outside the lock, through the waker
+  /// that its wait was parked with. Otherwise `fresh` is handed back. Either way, what it answers is
+  /// its caller's to let go. What the wake, or the waker's drop, panicked with goes into `caught`,
+  /// as a `Waker`.
   ///
   /// Its caller makes `fresh` only where [`is_parked`](Self::is_parked) read `true`: so a pass that
   /// finds nothing clones nothing, and no code of the downstream's runs under the cell's lock.
-  pub(crate) fn pass_on(&self, fresh: D) -> Result<D, D> {
-    self
-      .slot
-      .swap_where((fresh, false), |&(_, parked)| parked)
-      .map(|(old, _)| old)
-      .map_err(|(fresh, _)| fresh)
+  pub(crate) fn pass_on(&self, fresh: D, caught: &mut Vec<Caught>) -> Result<D, D> {
+    let (old, parked) = {
+      let mut state = lock(&self.state);
+      let Down::Resting(clone, parked) = &mut *state else {
+        return Err(fresh);
+      };
+      let Some(parked) = parked.take() else {
+        return Err(fresh);
+      };
+      (mem::replace(clone, fresh), parked)
+    };
+    wake_parked(parked, caught);
+    Ok(old)
   }
 
-  /// Takes the clone that rests, and closes the cell.
-  pub(crate) fn close(&self) -> Option<D> {
-    self.slot.close().map(|(clone, _)| clone)
+  /// Closes the cell, and answers the clone that rested here. Whatever waited here is woken,
+  /// outside the lock: a member that waits for its enlistment, or a door's wait that is parked in
+  /// the clone. What the wake, or the waker's drop, panicked with goes into `caught`, as a
+  /// `Waker`.
+  pub(crate) fn close(&self, caught: &mut Vec<Caught>) -> Option<D> {
+    let was = mem::replace(&mut *lock(&self.state), Down::Closed);
+    let (rested, waiting) = match was {
+      Down::Empty(waiting) => (None, waiting),
+      Down::Resting(clone, parked) => (Some(clone), parked),
+      Down::Out | Down::Closed => (None, None),
+    };
+    if let Some(waiting) = waiting {
+      wake_parked(waiting, caught);
+    }
+    rested
   }
 }
 
 impl<D> Default for DownstreamCell<D> {
   fn default() -> Self {
     Self::new()
+  }
+}
+
+impl<D> Drop for DownstreamCell<D> {
+  /// Never unwinds: a clone that still rests here, and a waker that is kept here, are let go under
+  /// a catch, with nobody to tell. Nobody shares the cell by now, so its state is read with no lock.
+  fn drop(&mut self) {
+    let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+    match mem::replace(state, Down::Closed) {
+      Down::Resting(clone, parked) => {
+        discard(clone);
+        if let Some(parked) = parked {
+          discard(parked);
+        }
+      }
+      Down::Empty(Some(waiting)) => discard(waiting),
+      Down::Empty(None) | Down::Out | Down::Closed => {}
+    }
   }
 }
 
@@ -254,8 +428,8 @@ enum Resting<T, L: Lane, Y: Policy<L>> {
   /// The receiver, with no wait.
   Receiver(Receiver<T, L, Y>),
   /// A wait for work, parked: it owns the receiver. It was parked with this number, by which its
-  /// cell asks it to end.
-  Parked(Parked<T, L, Y>, u64),
+  /// cell asks it to end, and its member's poll left this waker beside it.
+  Parked(Parked<T, L, Y>, u64, Waker),
 }
 
 /// A wait for work, parked: a future that owns its receiver, its batch and its quota, and answers
@@ -359,26 +533,30 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     debug_assert!(batch.is_empty(), "a take begins with an empty batch");
     match self.slot.take() {
       Taken::Held(Resting::Receiver(receiver)) => self.try_take(cx, receiver, batch, quota, caught),
-      Taken::Held(Resting::Parked(wait, number)) => self.poll_wait(cx, wait, number, batch, caught),
+      Taken::Held(Resting::Parked(wait, number, kept)) => {
+        self.poll_wait(cx, wait, number, Some(kept), batch, caught)
+      }
       Taken::Nothing => Poll::Ready(Took::Unfilled),
       Taken::Closed => Poll::Ready(Took::Closed),
     }
   }
 
   /// Lets a parked wait go, and rests `fresh` in its place: the wait's notice, where it held one,
-  /// goes to the next receive in line. Answers whether a wait was parked. Where a receiver rests,
-  /// or nothing does, `fresh` is let go, and nothing changes. Where it answers `true`, its caller
-  /// wakes the member, which may have parked that wait after the reading that called for the pass.
+  /// goes to the next receive in line. Then the member is woken, through the waker its wait was
+  /// parked with: it may have parked that wait after the reading that called for the pass. Answers
+  /// whether a wait was parked. Where a receiver rests, or nothing does, `fresh` is let go, and
+  /// nothing changes.
   ///
   /// The wait is let go as [`close`](Self::close) lets it go, and its caller receives the same:
-  /// what the receive's drop, or the receiver's, panicked with goes into `caught`, as a `Waker`.
+  /// what the receive's drop, the receiver's, the wake or the waker's drop panicked with goes into
+  /// `caught`, as a `Waker`.
   pub(crate) fn pass_on(&self, fresh: Receiver<T, L, Y>, caught: &mut Vec<Caught>) -> bool {
     let swapped = self.slot.swap_where(Resting::Receiver(fresh), |resting| {
       matches!(resting, Resting::Parked(..))
     });
     match swapped {
       Ok(wait) => {
-        self.let_go_of(wait, caught);
+        self.let_go_waking(wait, caught);
         true
       }
       Err(fresh) => {
@@ -388,17 +566,18 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     }
   }
 
-  /// Lets go of what rests, and closes the cell.
+  /// Lets go of what rests, and closes the cell; then the member whose wait was parked here is
+  /// woken, through the waker it was parked with.
   ///
   /// A parked wait is not dropped: it is asked to end, and polled once, here, outside the cell's
   /// lock, so that it ends as a wait that completes does. Its receive is let go under a catch of
   /// its own, inside the wait; then its receiver, and each item of its batch, each under a catch of
-  /// its own, outside any unwind. What the receive's drop, or the receiver's, panicked with goes
-  /// into `caught`, as a `Waker`, as when a wait completes; what an item's drop panicked with, as
-  /// a `Drop`.
+  /// its own, outside any unwind. What the receive's drop, the receiver's, the wake or the waker's
+  /// drop panicked with goes into `caught`, as a `Waker`, as when a wait completes; what an item's
+  /// drop panicked with, as a `Drop`.
   pub(crate) fn close(&self, caught: &mut Vec<Caught>) {
     if let Some(resting) = self.slot.close() {
-      self.let_go_of(resting, caught);
+      self.let_go_waking(resting, caught);
     }
   }
 
@@ -424,7 +603,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     let took = match catch_unwind(AssertUnwindSafe(|| receiver.try_recv_many(batch, quota))) {
       Ok(Ok(0)) => {
         let (wait, number) = park(receiver, mem::take(batch), quota.clone(), &self.asks);
-        return self.poll_wait(cx, wait, number, batch, caught);
+        return self.poll_wait(cx, wait, number, None, batch, caught);
       }
       Ok(Ok(_)) => Took::Work,
       Ok(Err(RecvManyError::Ended)) => Took::Ended,
@@ -445,22 +624,46 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     )
   }
 
-  /// One poll of a parked wait, which was parked with `number`. `Ready`: its receiver rests here
-  /// again, and its batch is the caller's.
+  /// One poll of a parked wait, which was parked with `number`, and beside which its member's last
+  /// poll kept `kept`. `Pending`: it rests here again, beside the waker of this poll. `Ready`: its
+  /// receiver rests here again, and its batch is the caller's.
+  ///
+  /// A kept waker that `will_wake` reads as another than this poll's is let go BEFORE the wait is
+  /// polled: so the receive in the wait holds the last clone of the waker it is polled again with,
+  /// and drops it there, as it would with no cell beside it.
   fn poll_wait(
     &self,
     cx: &mut Context<'_>,
     mut wait: Parked<T, L, Y>,
     number: u64,
+    kept: Option<Waker>,
     batch: &mut Vec<Received<T, L>>,
     caught: &mut Vec<Caught>,
   ) -> Poll<Took> {
+    let kept = match kept {
+      Some(kept) if kept.will_wake(cx.waker()) => Some(kept),
+      replaced => {
+        if let Some(replaced) = replaced {
+          let_go(replaced, CallbackKind::Waker, caught);
+        }
+        None
+      }
+    };
     let polled = wait.as_mut().poll(cx);
     let Poll::Ready(waited) = polled else {
-      return self.rest(Resting::Parked(wait, number), Poll::Pending, batch, caught);
+      let waker = kept.unwrap_or_else(|| cx.waker().clone());
+      return self.rest(
+        Resting::Parked(wait, number, waker),
+        Poll::Pending,
+        batch,
+        caught,
+      );
     };
     // What the wait owned has moved out of it: what is left of it holds nothing.
     drop(wait);
+    if let Some(kept) = kept {
+      let_go(kept, CallbackKind::Waker, caught);
+    }
     let Waited {
       receiver,
       batch: taken,
@@ -521,12 +724,30 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
 }
 
 impl<T, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
-  /// Lets go of what rested here, outside the cell's lock: a receiver under a catch, and a parked
-  /// wait as [`finish`](Self::finish) lets it go. What either panicked with goes into `caught`.
+  /// Lets go of what rested here, outside the cell's lock: a receiver under a catch; and a parked
+  /// wait's kept waker, under a catch, and then the wait, as [`finish`](Self::finish) lets it go.
+  /// The waker goes first, so that the receive in the wait holds the last clone of its waker, and
+  /// drops it inside the wait's own catch. What any of them panicked with goes into `caught`.
   fn let_go_of(&self, resting: Resting<T, L, Y>, caught: &mut Vec<Caught>) {
     match resting {
       Resting::Receiver(receiver) => let_go(receiver, CallbackKind::Waker, caught),
-      Resting::Parked(wait, number) => self.finish(wait, number, caught),
+      Resting::Parked(wait, number, kept) => {
+        let_go(kept, CallbackKind::Waker, caught);
+        self.finish(wait, number, caught);
+      }
+    }
+  }
+
+  /// Lets go of what rested here, as [`let_go_of`](Self::let_go_of) does; but where a wait was
+  /// parked, its member is woken first, through the waker its wait was parked with, before that
+  /// waker is let go and the wait after it.
+  fn let_go_waking(&self, resting: Resting<T, L, Y>, caught: &mut Vec<Caught>) {
+    match resting {
+      Resting::Receiver(receiver) => let_go(receiver, CallbackKind::Waker, caught),
+      Resting::Parked(wait, number, kept) => {
+        wake_parked(kept, caught);
+        self.finish(wait, number, caught);
+      }
     }
   }
 

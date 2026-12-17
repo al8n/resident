@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
   Activity, CallbackKind, CallbackPanic, Defect, Event, Fault, Member, Priority, Stopping, Unbuilt,
-  cell::{DownstreamCell, ReceiverCell, Taken, Took},
+  cell::{DownstreamCell, Looked, ReceiverCell, Took},
   claim::{Claims, let_go},
   driver::Fact,
   fixtures::{Edge, Item, Ticket},
@@ -461,15 +461,17 @@ impl Gen {
       }
       Step::BuildFact(built) => self.built(built, ctx),
       Step::EnlistWrite => self.write(Activity::Idle, None, false, false, Step::EnlistPoll),
-      Step::EnlistPoll => match self.downstream.take() {
-        Taken::Held((clone, parked)) => {
-          // It reads that its cell is filled: the clone goes back as it came out.
-          let _ = self.downstream.put(clone, parked);
-          Step::TakeWrite
+      Step::EnlistPoll => {
+        // The look keeps the member's waker where the cell is empty: the fill wakes it.
+        let mut caught = Vec::new();
+        let looked = self.downstream.look(&self.waker, &mut caught);
+        tell_caught(ctx, caught);
+        match looked {
+          Looked::Filled => Step::TakeWrite,
+          Looked::Empty => self.park(Wait::Enlist, Step::EnlistWrite),
+          Looked::Closed => Step::LetGo,
         }
-        Taken::Nothing => self.park(Wait::Enlist, Step::EnlistWrite),
-        Taken::Closed => Step::LetGo,
-      },
+      }
       Step::TakeWrite => {
         if self.stop.is_raised() {
           self.aborting = true;

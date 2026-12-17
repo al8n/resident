@@ -119,7 +119,7 @@ fn doors_of<'t>(
 /// A downstream cell, filled with an edge of `below`.
 fn filled(below: &Below<u64>) -> DownstreamCell<Edge<u64>> {
   let cell = DownstreamCell::new();
-  assert!(cell.fill(below.edge()).is_ok());
+  assert!(cell.fill(below.edge(), &mut Vec::new()).is_ok());
   cell
 }
 
@@ -146,7 +146,7 @@ fn p30_a_pending_emit_rests_its_clone_in_its_cell() {
   assert_eq!(below.permits(), 1);
   assert!(cell.is_parked());
 
-  let clone = cell.close();
+  let clone = cell.close(&mut Vec::new());
   assert!(clone.is_some());
   drop(clone);
   assert_eq!(below.clones(), 0);
@@ -214,7 +214,7 @@ fn an_emit_is_refused_at_once_where_it_cannot_send() {
   let below = Below::new(8, &log);
   let mut turn = by_hand(&[7], &log);
   let cell = filled(&below);
-  drop(cell.close());
+  drop(cell.close(&mut Vec::new()));
   let mut doors = doors_of(&mut turn, &cell, Waker::noop());
   assert!(matches!(
     doors.poll_emit(cx, &mut Emit::new(0, 70)),
@@ -234,7 +234,7 @@ fn an_emit_is_refused_at_once_where_it_cannot_send() {
     Poll::Ready(Err(EmitError::Closed(70)))
   ));
   assert!(!cell.is_parked());
-  assert!(cell.close().is_some());
+  assert!(cell.close(&mut Vec::new()).is_some());
 }
 
 #[test]
@@ -302,7 +302,7 @@ fn a_flush_that_panics_ends_its_poll() {
   assert_eq!(calls(&doors.caught()), [CallbackKind::PollFlush]);
   assert_eq!(below.sent(), [(filing(7, 0), 70)]);
   assert!(!cell.is_parked());
-  assert!(cell.close().is_some());
+  assert!(cell.close(&mut Vec::new()).is_some());
 }
 
 #[test]
@@ -351,7 +351,7 @@ fn a_door_whose_clone_meets_a_closed_cell_answers_stopping_with_its_output() {
   let cell = Arc::new(filled(&below));
   // A reclaim closes the cell while the door's clone is out, inside its `poll_ready`.
   let closing = Arc::clone(&cell);
-  below.on_pending_ready(move || assert!(closing.close().is_none(), "the clone is out"));
+  below.on_pending_ready(move || assert!(closing.close(&mut Vec::new()).is_none(), "the clone is out"));
   let mut doors = doors_of(&mut turn, &cell, Waker::noop());
   let cx = &mut Context::from_waker(Waker::noop());
   assert_eq!(below.clones(), 1);
@@ -376,7 +376,7 @@ fn a_flush_whose_clone_meets_a_closed_cell_answers_ok() {
   below.hold_flushes();
   // A reclaim closes the cell while the door's clone is out, inside the flush after its send.
   let closing = Arc::clone(&cell);
-  below.on_pending_flush(move || assert!(closing.close().is_none(), "the clone is out"));
+  below.on_pending_flush(move || assert!(closing.close(&mut Vec::new()).is_none(), "the clone is out"));
   let mut doors = doors_of(&mut turn, &cell, Waker::noop());
   let cx = &mut Context::from_waker(Waker::noop());
 
@@ -425,7 +425,7 @@ fn a_cell_closed_inside_a_send_that_panics_lets_its_clone_go_outside_the_unwind(
   // A reclaim closes the cell while the door's clone is out, inside its `send`, which then takes
   // the output in and panics. The clone's drop panics too.
   let closing = Arc::clone(&cell);
-  below.on_send(move || assert!(closing.close().is_none(), "the clone is out"));
+  below.on_send(move || assert!(closing.close(&mut Vec::new()).is_none(), "the clone is out"));
   below.panic_next_send();
   below.shatter_edges();
   let mut doors = doors_of(&mut turn, &cell, Waker::noop());
@@ -475,7 +475,7 @@ fn a_poll_ready_that_panics_goes_on_once_its_output_is_let_go() {
   let below = Below::<Fragile>::new(8, &log);
   let mut turn = by_hand(&[7], &log);
   let cell = DownstreamCell::new();
-  assert!(cell.fill(below.edge()).is_ok());
+  assert!(cell.fill(below.edge(), &mut Vec::new()).is_ok());
   let drops = Arc::new(AtomicUsize::new(0));
   let output = Fragile {
     drops: Arc::clone(&drops),
@@ -510,7 +510,7 @@ fn a_downstream_clone_that_panics_goes_on_once_the_output_is_let_go() {
   let below = Below::<Fragile>::new(0, &log);
   let mut turn = by_hand(&[7], &log);
   let cell = DownstreamCell::new();
-  assert!(cell.fill(below.edge()).is_ok());
+  assert!(cell.fill(below.edge(), &mut Vec::new()).is_ok());
   let drops = Arc::new(AtomicUsize::new(0));
   let mut doors = MemberDoors::new(
     &mut turn.ledger,
@@ -577,7 +577,7 @@ fn an_emit_let_go_while_it_waits_lets_its_output_go_under_a_catch() {
   let below = Below::<Shattering>::new(0, &log);
   let mut turn = by_hand(&[7], &log);
   let cell = DownstreamCell::new();
-  assert!(cell.fill(below.edge()).is_ok());
+  assert!(cell.fill(below.edge(), &mut Vec::new()).is_ok());
   let shards = Arc::new(Shards::default());
   let mut emit = Emit::new(0, Shattering(Arc::clone(&shards)));
   let mut doors = MemberDoors::new(
@@ -654,7 +654,7 @@ impl Bench {
     let resolved = fixtures::resolved(1, 4);
     let (tx, rx) = fixtures::channel(&resolved);
     let cell = Arc::new(DownstreamCell::new());
-    assert!(cell.fill(below.edge()).is_ok());
+    assert!(cell.fill(below.edge(), &mut Vec::new()).is_ok());
     let suspects = match refusal {
       None => Resent::keeping(&log),
       Some(full) => Resent::refusing(full, &log),
@@ -1060,7 +1060,7 @@ fn a_fatal_fault_whose_display_panics_is_lost_as_declared() {
   // Closed once the item is taken: the item that the loss asks again is handed back.
   assert!(tx.close());
   let cell = Arc::new(DownstreamCell::new());
-  assert!(cell.fill(below.edge()).is_ok());
+  assert!(cell.fill(below.edge(), &mut Vec::new()).is_ok());
   let shares = Shares {
     claims: Arc::new(Claims::new()),
     downstream: cell,

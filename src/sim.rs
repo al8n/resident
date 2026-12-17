@@ -793,27 +793,28 @@ impl Sim {
       .push(Gen::new(member, self.plan.kind, hands, claims, downstream));
   }
 
-  /// Fills both cells: a clone of the driver's own clone of the downstream, and a clone of its
-  /// own receiver. Then wakes the member.
+  /// Fills both cells: a clone of its own receiver, first; and a clone of the driver's own clone of
+  /// the downstream, last, whose fill wakes the member that waits for it.
   fn enlist(&mut self, member: Member) {
     let Some(g) = self.find(member) else {
       return;
     };
     let clone = self.driver.as_ref().cloned();
     let receiver = self.rx.as_ref().cloned();
+    let mut caught = Vec::new();
     let generation = &mut self.gens[g];
-    if let Some(clone) = clone
-      && let Err(clone) = generation.downstream.fill(clone)
-    {
-      self.letting.clones.push(clone);
-    }
     if let Some(receiver) = receiver
       && let Err(receiver) = generation.receiver.fill(receiver)
     {
       self.letting.rest.push(Box::new(receiver));
     }
+    if let Some(clone) = clone
+      && let Err(clone) = generation.downstream.fill(clone, &mut caught)
+    {
+      self.letting.clones.push(clone);
+    }
     generation.enlisted = true;
-    generation.wake();
+    self.tell_caught(caught);
   }
 
   /// Closes every cell of one generation, in this order: its claims, each that the close answers
@@ -839,7 +840,7 @@ impl Sim {
     }
     let generation = &mut self.gens[g];
     generation.receiver.close(&mut caught);
-    if let Some(clone) = generation.downstream.close() {
+    if let Some(clone) = generation.downstream.close(&mut caught) {
       self.letting.clones.push(clone);
     }
     generation.closed = true;
@@ -848,35 +849,29 @@ impl Sim {
   }
 
   /// Passes on what one generation's waits had parked: its parked wait for work, for `Woken`; and,
-  /// for every standing, a clone with a door's wait parked in it, for a fresh one.
-  ///
-  /// Where either cell let a wait go, the generation is woken once, after both: a member that
-  /// parked again since the sample polls once more, and finds its cell at rest. A wake before the
-  /// swaps could be spent on a poll that parks a wait anew, which the swaps would then let go.
+  /// for every standing, a clone with a door's wait parked in it, for a fresh one. Each cell that
+  /// lets a wait go wakes the member through the waker that wait was parked with: a member that
+  /// parked again since the sample polls once more, and finds its cell at rest.
   fn pass_on(&mut self, member: Member, standing: Standing) {
     let Some(g) = self.find(member) else {
       return;
     };
     let mut caught = Vec::new();
     let woken = standing == Standing::Woken;
-    let mut parked = false;
     if woken && let Some(rx) = &self.rx {
-      parked = self.gens[g].receiver.pass_on(rx.clone(), &mut caught);
+      self.gens[g].receiver.pass_on(rx.clone(), &mut caught);
     }
     let mut changed = false;
     if self.gens[g].downstream.is_parked()
       && let Some(fresh) = self.driver.as_ref().cloned()
     {
-      match self.gens[g].downstream.pass_on(fresh) {
+      match self.gens[g].downstream.pass_on(fresh, &mut caught) {
         Ok(old) => {
           self.letting.clones.push(old);
           changed = true;
         }
         Err(fresh) => self.letting.clones.push(fresh),
       }
-    }
-    if parked || changed {
-      self.gens[g].wake();
     }
     if woken || changed {
       self.flusher.flag.raise();
