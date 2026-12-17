@@ -1,16 +1,16 @@
 diff --git a/src/member.rs b/src/member.rs
-index d245d1e..604238d 100644
+index 7647c8a..51527d3 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1263,7 +1263,10 @@
+@@ -1295,7 +1295,10 @@
    /// one that a wait may be pending in, and the next item's first door changes it for a fresh one.
    pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
      match Out::of(self.shares.way(), None) {
--      Some(out) => flush::<G::Origin, O, D>(out, cx, &mut self.caught),
-+      Some(mut out) => {
+-      Taken::Held(out) => flush::<G::Origin, O, D>(out, cx, &mut self.caught),
++      Taken::Held(mut out) => {
 +        out.spent(&mut self.caught);
 +        flush::<G::Origin, O, D>(out, cx, &mut self.caught)
 +      }
-       None => Poll::Ready(()),
+       Taken::Nothing | Taken::Closed => Poll::Ready(()),
      }
    }

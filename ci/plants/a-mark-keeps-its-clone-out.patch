@@ -1,13 +1,13 @@
 diff --git a/src/member.rs b/src/member.rs
-index d245d1e..68f1c58 100644
+index 7647c8a..1815e48 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -433,7 +433,7 @@
+@@ -453,7 +453,7 @@
        payload,
      });
    }
 -  out.put(caught);
 +  mem::forget(out);
-   true
+   Marked::Told
  }
  

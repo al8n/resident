@@ -1,11 +1,11 @@
 diff --git a/src/member.rs b/src/member.rs
-index d245d1e..36648e0 100644
+index 7647c8a..11e8337 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -544,7 +544,6 @@
-   out: Out<'_, D, Origin>,
+@@ -568,7 +568,6 @@
    caught: &mut Vec<Caught>,
  ) -> ! {
+   out.way.record.faulted();
 -  emitted(ledger, at);
    out.put(caught);
    resume_unwind(panic)

@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index d245d1e..1046014 100644
+index 7647c8a..26ea772 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -501,9 +501,8 @@
+@@ -522,9 +522,8 @@
    let clone = out.downstream();
    // The closure holds the clone alone, and the clone goes back whatever the poll did.
    let polled = catch_unwind(AssertUnwindSafe(|| clone.poll_flush(cx)));
@@ -12,8 +12,8 @@ index d245d1e..1046014 100644
 -    Ok(Poll::Pending) if !back => Poll::Ready(()),
      Ok(poll) => poll,
      Err(payload) => {
-       caught.push(Caught {
-@@ -735,10 +734,8 @@
+       record.faulted();
+@@ -762,10 +761,8 @@
              // A clone that came back to a closed cell was let go with the wait its `poll_ready`
              // parked, and nothing would wake this door: it hands its output back, as a door that
              // finds its cell closed does.

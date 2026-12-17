@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index ecdbd1e..79b41cb 100644
+index 7647c8a..263a078 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1010,11 +1010,14 @@ where
+@@ -1488,11 +1488,14 @@
    /// The blamed item's fingerprint, read under a catch with its claim at rest, and kept for the
    /// settle that blames it.
    fn quarantine(&mut self, at: usize) {
@@ -19,4 +19,4 @@ index ecdbd1e..79b41cb 100644
 +    }
    }
  
-   /// The item at `at` is asked again, alone. Its `requeued` mark is told first, with the claim at
+   /// The item at `at` is asked again, alone, and only where its `requeued` mark was told. The mark
