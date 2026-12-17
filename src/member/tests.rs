@@ -71,6 +71,8 @@ struct ByHand {
   stubs: Vec<Arc<Stub>>,
   /// The team's late marks.
   late: LateMarks<u64>,
+  /// The team's record.
+  record: Arc<Record>,
 }
 
 fn by_hand(ids: &[u64], log: &Log) -> ByHand {
@@ -107,6 +109,7 @@ fn by_hand(ids: &[u64], log: &Log) -> ByHand {
     filed,
     stubs,
     late: LateMarks::new(),
+    record: record(),
   }
 }
 
@@ -123,6 +126,7 @@ fn doors_of<'t>(
     &turn.filed,
     flusher,
     &turn.late,
+    &turn.record,
   )
 }
 
@@ -514,6 +518,7 @@ fn a_poll_ready_that_panics_goes_on_once_its_output_is_let_go() {
     &turn.filed,
     Waker::noop(),
     &turn.late,
+    &turn.record,
   );
   let cx = &mut Context::from_waker(Waker::noop());
   below.panic_next_ready();
@@ -545,6 +550,7 @@ fn a_downstream_clone_that_panics_goes_on_once_the_output_is_let_go() {
     &turn.filed,
     Waker::noop(),
     &turn.late,
+    &turn.record,
   );
   let cx = &mut Context::from_waker(Waker::noop());
 
@@ -614,6 +620,7 @@ fn an_emit_let_go_while_it_waits_lets_its_output_go_under_a_catch() {
     &turn.filed,
     Waker::noop(),
     &turn.late,
+    &turn.record,
   );
   let cx = &mut Context::from_waker(Waker::noop());
 
@@ -668,6 +675,8 @@ struct Bench {
   raised: Arc<Counter>,
   /// The team's late marks.
   late: Arc<LateMarks<u64>>,
+  /// The team's record.
+  record: Arc<Record>,
 }
 
 impl Bench {
@@ -703,6 +712,7 @@ impl Bench {
       flusher,
       raised,
       late: Arc::new(LateMarks::new()),
+      record: record(),
     }
   }
 
@@ -743,6 +753,7 @@ impl Bench {
       suspects: Box::new(self.suspects.clone()),
       flusher: self.flusher.clone(),
       late: Arc::clone(&self.late),
+      record: Arc::clone(&self.record),
       fingerprint,
     };
     Hands::new(member(), Utf8Bytes::from(LABEL), shares)
@@ -1100,6 +1111,7 @@ fn a_fatal_fault_whose_display_panics_is_lost_as_declared() {
     suspects: Box::new(tx.clone()),
     flusher: Waker::noop().clone(),
     late: Arc::new(LateMarks::new()),
+    record: record(),
     fingerprint,
   };
   let mut hands: Hands<Item, Declares, Edge<u64>, u64> =
@@ -1406,6 +1418,7 @@ fn a_suspect_settled_first_by_its_supervisor_leaves_the_explanation_to_one_that_
     suspects: Box::new(bench.suspects.clone()),
     flusher: bench.flusher.clone(),
     late: Arc::new(LateMarks::new()),
+    record: record(),
     fingerprint,
   };
   let mut hands: BenchHands = Hands::new(member(), Utf8Bytes::from(LABEL), shares);
@@ -1536,6 +1549,7 @@ fn hands_that_are_let_go_let_their_members_sender_go_under_a_catch() {
     suspects: Box::new(Shaky(Arc::clone(&drops))),
     flusher: bench.flusher.clone(),
     late: Arc::new(LateMarks::new()),
+    record: record(),
     fingerprint,
   };
   let hands: BenchHands = Hands::new(member(), Utf8Bytes::from(LABEL), shares);
@@ -1675,6 +1689,7 @@ fn a_label_held_through_a_callers_owner_is_let_go_where_the_team_takes_it() {
     suspects: Box::new(bench.suspects.clone()),
     flusher: bench.flusher.clone(),
     late: Arc::new(LateMarks::new()),
+    record: record(),
     fingerprint,
   };
   let hands: BenchHands = Hands::new(member(), team.label().clone(), shares);
@@ -1744,6 +1759,7 @@ fn hands_that_are_let_go_let_their_flushers_waker_go_under_a_catch() {
     suspects: Box::new(bench.suspects.clone()),
     flusher: Waker::from(Arc::new(Fraying(Arc::clone(&frays)))),
     late: Arc::new(LateMarks::new()),
+    record: record(),
     fingerprint,
   };
   let hands: BenchHands = Hands::new(member(), Utf8Bytes::from(LABEL), shares);
@@ -1832,7 +1848,12 @@ fn a_claim_that_reads_its_siblings_withdrawal_through_the_same_doors_is_answered
   let ledger: &'static mut Ledger = Box::leak(Box::new(Ledger::new(member())));
   let cell: &'static DownstreamCell<Edge<u64>, u64> = Box::leak(Box::new(DownstreamCell::new()));
   let late: &'static LateMarks<u64> = Box::leak(Box::new(LateMarks::new()));
-  let doors: NestedDoors = MemberDoors::new(ledger, claims, cell, &[], Waker::noop(), late);
+  let (record, input) = Record::new();
+  drop(input);
+  let record: &'static Record = Box::leak(Box::new(
+    Arc::into_inner(record).expect("the record has no other handle once its token is let go"),
+  ));
+  let doors: NestedDoors = MemberDoors::new(ledger, claims, cell, &[], Waker::noop(), late, record);
   NESTED.with(|slot| *slot.borrow_mut() = Some(doors));
 
   // The first claim's reading reads the second's, through the same doors, from inside its own.
@@ -1899,6 +1920,12 @@ fn r7_an_exit_guard_sends_what_it_was_told() {
   let mut late = guard(MemberKind::Thread);
   late.stated(Fact::Late(member));
   drop(late);
+}
+
+/// A team's record, whose first token of input is let go at once.
+fn record() -> Arc<Record> {
+  let (record, _input) = Record::new();
+  record
 }
 
 /// What each owed mark names: its origin, its first place, and its fate.
@@ -2003,4 +2030,32 @@ fn a_lend_into_closed_claims_owes_each_mark() {
       (2, (batch_lane(), 1), stopped)
     ]
   );
+}
+
+#[test]
+fn the_doors_count_the_downstreams_panics_in_a_row() {
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let mut turn = by_hand(&[7, 8], &log);
+  let record = Arc::clone(&turn.record);
+  let cell = filled(&below);
+  let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  // A mark that panics, and the flush after it: two panics in a row.
+  below.panic_next_mark();
+  below.panic_next_flush();
+  assert!(Doors::<u64, u64>::answer(&mut doors, 0, 7).is_ok());
+  assert_eq!(
+    calls(&doors.caught()),
+    [CallbackKind::Mark, CallbackKind::PollFlush]
+  );
+  assert_eq!(record.faults(), 2);
+
+  // A send that returns ends the row.
+  assert!(matches!(
+    doors.poll_emit(cx, &mut Emit::new(1, 80)),
+    Poll::Ready(Ok(()))
+  ));
+  assert_eq!(record.faults(), 0);
 }

@@ -98,3 +98,28 @@ fn a_later_write_of_one_number_stands_over_an_earlier_one() {
   );
   assert_eq!(changes.take().count(), 0, "a take empties them");
 }
+
+#[test]
+fn a_downstreams_panics_are_counted_in_a_row() {
+  let (record, _input) = Record::new();
+  record.faulted();
+  record.faulted();
+  record.faulted();
+  assert_eq!(record.faults(), 3);
+  record.sent();
+  assert_eq!(record.faults(), 0);
+  assert_eq!(record.clears.load(Ordering::SeqCst), 1);
+  // A `sent` at zero writes nothing.
+  record.sent();
+  assert_eq!(record.clears.load(Ordering::SeqCst), 1);
+  record.faulted();
+  assert_eq!(record.faults(), 1);
+}
+
+#[test]
+fn a_count_of_panics_at_its_top_stays_there() {
+  let (record, _input) = Record::new();
+  record.faults.store(usize::MAX, Ordering::SeqCst);
+  record.faulted();
+  assert_eq!(record.faults(), usize::MAX);
+}

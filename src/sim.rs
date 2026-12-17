@@ -46,7 +46,7 @@ use crate::{
   Parent, Priority, ShutdownReport, Stopping, Unanswered,
   cell::LateMarks,
   claim::{Claims, Guarded, let_go},
-  driver::{Fact, Raised, Stop},
+  driver::{Counted, Fact, Raised, Record},
   event::tell,
   fixtures::{Below, Edge, LABEL, Log, Stub, Ticket, fingerprint},
   heartbeat::Standing,
@@ -141,7 +141,10 @@ struct Sim {
   letting: Letting,
   armed: Vec<(Timer, Moment, u64)>,
   arming: u64,
-  stop: Stop,
+  /// The team's record: its stop's flag, and its count of the downstream's panics.
+  record: Arc<Record>,
+  /// The `Sim`'s token of the team's input, until the input ends.
+  input: Option<Counted>,
   refused: bool,
   staffed: bool,
   done: bool,
@@ -208,6 +211,7 @@ impl Sim {
     let (tx, rx) = fairlane::channel_with(resolved.bands().clone(), policy)
       .expect("a resolved team's channel is made");
     let quarantine = Arc::new(Quarantine::new(resolved.team().quarantine()));
+    let (record, input) = Record::new();
     let flag = Arc::new(FlusherFlag::default());
     let flusher = Flusher {
       waker: FlusherWaker::waker(&flag),
@@ -242,7 +246,8 @@ impl Sim {
       letting: Letting::default(),
       armed: Vec::new(),
       arming: 0,
-      stop: Stop::new(),
+      record,
+      input: Some(input),
       refused: false,
       staffed: false,
       done: false,
@@ -466,13 +471,20 @@ impl Sim {
   /// Raises the stop's flag. Two stops raised before one sample merge in it: an abort over a
   /// graceful stop, the shortest grace, the earliest deadline.
   fn stop(&mut self, stopping: Stopping, limit: Option<Duration>) {
-    self.stop.raise(Raised { stopping, limit });
+    self.record.stop.raise(Raised { stopping, limit });
     self.stop_at.get_or_insert(self.steps);
   }
 
-  /// The input ends: a graceful stop, with no deadline.
+  /// The input ends: a graceful stop, with no deadline. The first end lets the `Sim`'s token of
+  /// input go, the last one, whose drop raises it; a later end raises it again by hand.
   fn end_input(&mut self) {
-    self.stop(Stopping::Graceful, None);
+    match self.input.take() {
+      Some(last) => {
+        drop(last);
+        self.stop_at.get_or_insert(self.steps);
+      }
+      None => self.stop(Stopping::Graceful, None),
+    }
   }
 
   /// Opens `gate`: whatever waits on it goes on.
@@ -627,7 +639,7 @@ impl Sim {
     while let Some(link) = self.chain.pop_front() {
       match link {
         Link::Stop => {
-          if let Some(Raised { stopping, limit }) = self.stop.take() {
+          if let Some(Raised { stopping, limit }) = self.record.stop.take() {
             self.stop_read_at.get_or_insert(self.now);
             return Some(Input::Stop { stopping, limit });
           }
@@ -773,6 +785,7 @@ impl Sim {
       suspects: Box::new(tx.clone()),
       flusher: self.flusher.waker.clone(),
       late: Arc::clone(&self.late),
+      record: Arc::clone(&self.record),
       fingerprint,
     };
     let hands = Hands::new(member, Utf8Bytes::from_static(LABEL), shares);

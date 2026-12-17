@@ -15,6 +15,7 @@ use crate::{
   Claim, Generation, Member, MemberIndex, Outcome, Stopping, Unanswered,
   cell::{DownstreamCell, LateMarks},
   claim::{Claims, Guarded},
+  driver::Record,
   ledger::{Action, Input, Ledger, TurnKind},
   member::MemberDoors,
   work::{AlreadySettled, Doors},
@@ -110,7 +111,16 @@ fn r1_of_an_answer_and_a_settlement_one_settles() {
         // and for the flush, find no clone, and tell nothing. The mark is owed to the late marks.
         let below = DownstreamCell::<(), ()>::new();
         let late = LateMarks::new();
-        let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop(), &late);
+        let (record, _input) = Record::new();
+        let mut doors = MemberDoors::new(
+          &mut ledger,
+          &claims,
+          &below,
+          &[],
+          Waker::noop(),
+          &late,
+          &record,
+        );
         <MemberDoors<'_, _, ()> as Doors<Infallible, _>>::answer(&mut doors, 0, ANSWER)
           .map_err(AlreadySettled::into_inner)
       })

@@ -10,6 +10,7 @@ use crate::{
   CallbackKind, Claim, Generation, Member, MemberIndex, Outcome, OutcomeKind, Stopping, Unanswered,
   cell::{DownstreamCell, LateMarks},
   claim::{Claims, Guarded, message},
+  driver::Record,
   ledger::{Action, Input, Ledger, TurnKind},
   member::{Caught, MemberDoors},
 };
@@ -155,7 +156,16 @@ fn an_answer_settles_at_once_and_the_end_forgets_the_rest() {
   {
     let below = DownstreamCell::<(), ()>::new();
     let late = LateMarks::new();
-    let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop(), &late);
+    let (record, _input) = Record::new();
+    let mut doors = MemberDoors::new(
+      &mut ledger,
+      &claims,
+      &below,
+      &[],
+      Waker::noop(),
+      &late,
+      &record,
+    );
     let mut turn = Turn::<Body>::new(&items, false, &mut doors);
     assert!(turn.answer(0, 10).is_ok());
     assert_eq!(names(&first_log), [OutcomeKind::Answered]);
@@ -174,7 +184,16 @@ fn a_second_answer_is_handed_back() {
   let items = [1_u32];
   let below = DownstreamCell::<(), ()>::new();
   let late = LateMarks::new();
-  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop(), &late);
+  let (record, _input) = Record::new();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &below,
+    &[],
+    Waker::noop(),
+    &late,
+    &record,
+  );
   let mut turn = Turn::<Body>::new(&items, false, &mut doors);
   assert!(turn.answer(0, 10).is_ok());
   assert!(turn.is_answered(0));
@@ -196,7 +215,16 @@ fn an_answer_after_a_settlement_by_the_supervisor_is_handed_back() {
   let items = [1_u32];
   let below = DownstreamCell::<(), ()>::new();
   let late = LateMarks::new();
-  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop(), &late);
+  let (record, _input) = Record::new();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &below,
+    &[],
+    Waker::noop(),
+    &late,
+    &record,
+  );
   let mut turn = Turn::<Body>::new(&items, false, &mut doors);
   assert!(turn.is_answered(0));
   let answered = turn.answer(0, 10).map_err(AlreadySettled::into_inner);
@@ -214,7 +242,16 @@ fn a_settle_that_panics_at_an_answer_leaves_the_call_whole_and_is_caught() {
   let items = [1_u32];
   let below = DownstreamCell::<(), ()>::new();
   let late = LateMarks::new();
-  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop(), &late);
+  let (record, _input) = Record::new();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &below,
+    &[],
+    Waker::noop(),
+    &late,
+    &record,
+  );
   {
     let mut turn = Turn::<Body>::new(&items, false, &mut doors);
     assert!(turn.answer(0, 10).is_ok());
@@ -238,7 +275,16 @@ fn an_is_withdrawn_that_panics_reads_false_and_is_caught() {
   let items = [1_u32, 2];
   let below = DownstreamCell::<(), ()>::new();
   let late = LateMarks::new();
-  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop(), &late);
+  let (record, _input) = Record::new();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &below,
+    &[],
+    Waker::noop(),
+    &late,
+    &record,
+  );
   {
     let turn = Turn::<Body>::new(&items, false, &mut doors);
     assert!(!turn.is_withdrawn(0));
@@ -256,7 +302,16 @@ fn a_position_past_the_end_panics() {
   let items = [1_u32];
   let below = DownstreamCell::<(), ()>::new();
   let late = LateMarks::new();
-  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop(), &late);
+  let (record, _input) = Record::new();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &below,
+    &[],
+    Waker::noop(),
+    &late,
+    &record,
+  );
   let mut turn = Turn::<Body>::new(&items, false, &mut doors);
   assert!(catch_unwind(AssertUnwindSafe(|| turn.is_answered(1))).is_err());
   assert!(catch_unwind(AssertUnwindSafe(|| turn.is_withdrawn(1))).is_err());
@@ -287,7 +342,16 @@ fn a_withdrawal_after_a_settlement_during_the_reading_reads_false() {
   let items = [1_u32];
   let below = DownstreamCell::<(), ()>::new();
   let late = LateMarks::new();
-  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop(), &late);
+  let (record, _input) = Record::new();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &below,
+    &[],
+    Waker::noop(),
+    &late,
+    &record,
+  );
   {
     let turn = Turn::<Body>::new(&items, false, &mut doors);
     assert!(!turn.is_withdrawn(0));
@@ -313,7 +377,16 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
   let (mut ledger, claims) = lent(vec![reading]);
   let below = DownstreamCell::<(), ()>::new();
   let late = LateMarks::new();
-  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop(), &late);
+  let (record, _input) = Record::new();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &below,
+    &[],
+    Waker::noop(),
+    &late,
+    &record,
+  );
   assert!(!Turn::<Body>::new(&items, false, &mut doors).is_withdrawn(0));
   let caught = doors.caught();
   assert_eq!(calls(&caught), [CallbackKind::IsWithdrawn]);
@@ -329,7 +402,16 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
   let (mut ledger, claims) = lent(vec![settling]);
   let below = DownstreamCell::<(), ()>::new();
   let late = LateMarks::new();
-  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop(), &late);
+  let (record, _input) = Record::new();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &below,
+    &[],
+    Waker::noop(),
+    &late,
+    &record,
+  );
   assert!(
     Turn::<Body>::new(&items, false, &mut doors)
       .answer(0, 10)
@@ -365,7 +447,16 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
   claims.compact();
   let below = DownstreamCell::<(), ()>::new();
   let late = LateMarks::new();
-  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop(), &late);
+  let (record, _input) = Record::new();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &below,
+    &[],
+    Waker::noop(),
+    &late,
+    &record,
+  );
   {
     let turn = Turn::<Body>::new(&items, false, &mut doors);
     assert!(!turn.is_withdrawn(0));

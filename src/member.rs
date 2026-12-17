@@ -23,7 +23,7 @@ use crate::{
   EmitError, Fate, Fault, Fingerprint, Loss, Outcome, OutcomeKind, Parent, TeamLane, Unanswered,
   cell::{Back, DownstreamCell, LateMarks, Owed, Taken, keep},
   claim::{Claims, Guarded, Settlement, discard, dispose, let_go, message},
-  driver::Fact,
+  driver::{Fact, Record},
   heartbeat::Heartbeat,
   ledger::{Action, Input, Ledger, LostBatch, TurnKind},
   pooled::{Banded, Batch, Envelope, Suspects, Unsent},
@@ -248,8 +248,9 @@ impl<Origin> Filed<Origin> {
 }
 
 /// What a member reaches of the way below: its generation's downstream cell; the team's late
-/// marks, where a `settled` mark goes that finds no clone in that cell; and the team's flusher's
-/// waker, which is called after each mark that is owed so.
+/// marks, where a `settled` mark goes that finds no clone in that cell; the team's flusher's waker,
+/// which is called after each mark that is owed so; and the team's record, which counts the
+/// downstream's panics in a row.
 pub(crate) struct Downward<'c, D, Origin> {
   /// The generation's downstream cell.
   pub(crate) cell: &'c DownstreamCell<D, Origin>,
@@ -257,9 +258,11 @@ pub(crate) struct Downward<'c, D, Origin> {
   pub(crate) late: &'c LateMarks<Origin>,
   /// The team's flusher's waker.
   pub(crate) flusher: &'c Waker,
+  /// The team's record.
+  pub(crate) record: &'c Record,
 }
 
-// By hand: three references, which are `Copy` whatever the downstream and the origin are.
+// By hand: four references, which are `Copy` whatever the downstream and the origin are.
 impl<D, Origin> Clone for Downward<'_, D, Origin> {
   fn clone(&self) -> Self {
     *self
@@ -428,6 +431,7 @@ pub(crate) fn mark<'p, Origin: 'p, O, D: Downstream<Origin, O>>(
     Mark::Settled(fate) => clone.settled(parent, fate),
   }));
   if let Err(payload) = told {
+    way.record.faulted();
     caught.push(Caught {
       call: CallbackKind::Mark,
       payload,
@@ -498,6 +502,7 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
   cx: &mut Context<'_>,
   caught: &mut Vec<Caught>,
 ) -> Poll<()> {
+  let record = out.way.record;
   let clone = out.downstream();
   // The closure holds the clone alone, and the clone goes back whatever the poll did.
   let polled = catch_unwind(AssertUnwindSafe(|| clone.poll_flush(cx)));
@@ -506,6 +511,7 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
     Ok(Poll::Pending) if !back => Poll::Ready(()),
     Ok(poll) => poll,
     Err(payload) => {
+      record.faulted();
       caught.push(Caught {
         call: CallbackKind::PollFlush,
         payload,
@@ -526,6 +532,7 @@ fn uncaught<D, Origin, O>(
   output: O,
   caught: &mut Vec<Caught>,
 ) -> ! {
+  out.way.record.faulted();
   out.put(caught);
   let_go(output, CallbackKind::Drop, caught);
   resume_unwind(panic)
@@ -544,6 +551,7 @@ fn unwound_send<D, Origin>(
   out: Out<'_, D, Origin>,
   caught: &mut Vec<Caught>,
 ) -> ! {
+  out.way.record.faulted();
   emitted(ledger, at);
   out.put(caught);
   resume_unwind(panic)
@@ -567,7 +575,7 @@ fn emitted(ledger: &mut Ledger, at: usize) {
 pub(crate) struct MemberDoors<'t, G: Claim, D> {
   ledger: &'t mut Ledger,
   claims: &'t Claims<G>,
-  /// The generation's downstream cell, the team's late marks, and its flusher's waker.
+  /// The generation's downstream cell, the team's late marks, its flusher's waker and its record.
   way: Downward<'t, D, G::Origin>,
   /// What each item lent to the turn is filed under, at its place.
   filed: &'t [Filed<G::Origin>],
@@ -581,7 +589,8 @@ pub(crate) struct MemberDoors<'t, G: Claim, D> {
 impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
   /// The doors of one turn of `ledger`'s, over `claims`; its outputs go downstream through the
   /// clone that rests in `downstream`, each filed under its item's place in `filed`. A `settled`
-  /// mark that finds no clone there is owed to `late`, and `flusher` is called after it.
+  /// mark that finds no clone there is owed to `late`, and `flusher` is called after it. A panic
+  /// of the downstream's own code is counted in `record`, and so is each `send` that returns.
   pub(crate) fn new(
     ledger: &'t mut Ledger,
     claims: &'t Claims<G>,
@@ -589,6 +598,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
     filed: &'t [Filed<G::Origin>],
     flusher: &'t Waker,
     late: &'t LateMarks<G::Origin>,
+    record: &'t Record,
   ) -> Self {
     Self {
       ledger,
@@ -597,6 +607,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
         cell: downstream,
         late,
         flusher,
+        record,
       },
       filed,
       caught: RefCell::new(Vec::new()),
@@ -752,8 +763,9 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
         // send takes.
         let sent = catch_unwind(AssertUnwindSafe(|| out.downstream().send(parent, output)));
         match sent {
-          Ok(Ok(())) => {}
+          Ok(Ok(())) => self.way.record.sent(),
           Ok(Err(DownstreamClosed(output))) => {
+            self.way.record.sent();
             out.spent(caught);
             out.put(caught);
             return Poll::Ready(Err(EmitError::Closed(output)));
@@ -797,19 +809,22 @@ pub(crate) struct Shares<I, G: Claim, D> {
   /// The team's late marks: where a `settled` mark goes that finds no clone in the downstream
   /// cell.
   pub(crate) late: Arc<LateMarks<G::Origin>>,
+  /// The team's record, which counts the downstream's panics in a row.
+  pub(crate) record: Arc<Record>,
   /// The body's `fingerprint`.
   pub(crate) fingerprint: fn(&I) -> Option<Fingerprint>,
 }
 
 #[allow(dead_code, reason = "driven from step 2")]
 impl<I, G: Claim, D> Shares<I, G, D> {
-  /// The way below: the generation's downstream cell, the team's late marks, and its flusher's
-  /// waker.
+  /// The way below: the generation's downstream cell, the team's late marks, its flusher's waker
+  /// and its record.
   fn way(&self) -> Downward<'_, D, G::Origin> {
     Downward {
       cell: &self.downstream,
       late: &self.late,
       flusher: &self.flusher,
+      record: &self.record,
     }
   }
 }
@@ -1192,6 +1207,7 @@ where
         &self.filed,
         &self.shares.flusher,
         &self.shares.late,
+        &self.shares.record,
       ),
       into: &mut self.caught,
     };

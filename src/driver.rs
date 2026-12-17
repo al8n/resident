@@ -65,8 +65,8 @@ pub(crate) enum Fact {
   FlusherEnded(u64),
 }
 
-/// The team's record of words: what its handles write, and what the supervisor's driver reads when
-/// its sample timer fires. Nothing of it wakes the supervisor.
+/// The team's record of words: what its handles and its members write, and what the supervisor's
+/// driver reads when its sample timer fires. Nothing of it wakes the supervisor.
 pub(crate) struct Record {
   /// The stop's flag.
   pub(crate) stop: Stop,
@@ -74,6 +74,11 @@ pub(crate) struct Record {
   pub(crate) changes: Changes,
   /// The end of input: how many tokens of the team's input live.
   inputs: AtomicUsize,
+  /// The count of the downstream's panics in a row, on any of its clones.
+  faults: AtomicUsize,
+  /// How often `sent` wrote the count: what a law reads of it.
+  #[cfg(test)]
+  clears: AtomicUsize,
 }
 
 impl Record {
@@ -84,11 +89,45 @@ impl Record {
       stop: Stop::new(),
       changes: Changes::new(),
       inputs: AtomicUsize::new(1),
+      faults: AtomicUsize::new(0),
+      #[cfg(test)]
+      clears: AtomicUsize::new(0),
     });
     let first = Counted {
       record: Arc::clone(&record),
     };
     (record, first)
+  }
+
+  /// A panic of the downstream's own code was caught, on any of its clones and on any thread: the
+  /// count of its panics in a row moves by one. A count at its top stays there.
+  pub(crate) fn faulted(&self) {
+    self
+      .faults
+      .update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+        count.saturating_add(1)
+      });
+  }
+
+  /// A `send` below returned: the row of the downstream's panics ends. The count is read first, and
+  /// written only where it is not zero, so that a team whose downstream never panics pays one load
+  /// for an output. A panic counted between the two is cleared with the row: a `send` that returned
+  /// stands beside it; and one counted after the write is kept.
+  pub(crate) fn sent(&self) {
+    if self.faults.load(Ordering::SeqCst) != 0 {
+      self.faults.store(0, Ordering::SeqCst);
+      #[cfg(test)]
+      self
+        .clears
+        .update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+          count.saturating_add(1)
+        });
+    }
+  }
+
+  /// The count of the downstream's panics in a row: the driver's reading, once for each sample.
+  pub(crate) fn faults(&self) -> usize {
+    self.faults.load(Ordering::SeqCst)
   }
 }
 
