@@ -304,7 +304,7 @@ pub(crate) async fn in_call<F: Future>(
 
 /// Lets the future in `slot` go in its place, under a catch: what its drop panicked with is
 /// disposed of, and the slot reads empty either way.
-fn let_go_in_place<F>(mut slot: Pin<&mut Option<F>>) {
+pub(crate) fn let_go_in_place<F>(mut slot: Pin<&mut Option<F>>) {
   // The closure holds the slot alone, which an assignment leaves holding `None` even where the
   // future's drop unwinds.
   if let Err(payload) = catch_unwind(AssertUnwindSafe(|| slot.set(None))) {

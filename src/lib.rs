@@ -46,6 +46,7 @@ mod claim;
 mod downstream;
 mod driver;
 mod event;
+mod flusher;
 mod heartbeat;
 mod ledger;
 mod member;

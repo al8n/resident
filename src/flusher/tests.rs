@@ -1,0 +1,314 @@
+use core::{
+  future::{pending, ready},
+  pin::pin,
+};
+use std::sync::Arc;
+
+use super::*;
+use crate::{
+  Fate, OutcomeKind,
+  fixtures::{Below, Counter, Edge, Filing, Log},
+  member::Mark,
+};
+
+type Node = Below<u64>;
+
+/// A team's record, whose first token of input is let go at once.
+fn record() -> std::sync::Arc<Record> {
+  let (record, _input) = Record::new();
+  record
+}
+
+/// A flusher of the first generation, its cell filled with a clone of `below`'s.
+fn standing(below: &Node) -> (Flusher<Edge<u64>>, u64) {
+  let flusher = Flusher::new();
+  let generation = flusher.advance().expect("a first generation");
+  assert!(flusher.cell().fill(below.edge()).is_ok());
+  (flusher, generation)
+}
+
+/// One round of `flusher`'s, of `generation`, with nothing owed: answers the round, and what it
+/// caught.
+fn one_round(
+  flusher: &Flusher<Edge<u64>>,
+  generation: u64,
+  late: &LateMarks<u64>,
+  record: &Record,
+) -> (Round, Vec<CallbackKind>) {
+  let mut told = Vec::new();
+  let mut caught = Vec::new();
+  let round = round::<u64, u64, _>(flusher, generation, late, record, &mut told, &mut caught);
+  assert!(told.is_empty(), "a round keeps no mark");
+  (round, caught.iter().map(|caught| caught.call).collect())
+}
+
+#[test]
+fn a_round_clears_its_flag_before_it_flushes() {
+  let log = Log::default();
+  let below = Node::new(8, &log);
+  let (flusher, generation) = standing(&below);
+  let (late, record) = (LateMarks::new(), record());
+  // The flush below calls the team's flusher waker: a raise that lands during the flush.
+  let raising = flusher.waker().clone();
+  below.hold_flushes();
+  below.on_pending_flush(move || raising.wake_by_ref());
+
+  assert_eq!(
+    one_round(&flusher, generation, &late, &record),
+    (Round::Rest, vec![])
+  );
+  assert_eq!(below.flushes().len(), 1);
+  // That raise stands: the next round runs, and flushes again.
+  assert!(flusher.words().is_raised());
+  assert_eq!(
+    one_round(&flusher, generation, &late, &record),
+    (Round::Rest, vec![])
+  );
+  assert_eq!(below.flushes().len(), 2);
+  // A round with its flag clear rests, and flushes nothing.
+  assert_eq!(
+    one_round(&flusher, generation, &late, &record),
+    (Round::Rest, vec![])
+  );
+  assert_eq!(below.flushes().len(), 2);
+}
+
+#[test]
+fn a_last_flush_is_done_whatever_it_returns() {
+  let log = Log::default();
+  let below = Node::new(8, &log);
+  let (late, record) = (LateMarks::new(), record());
+
+  // `Ready`.
+  let (flusher, generation) = standing(&below);
+  flusher.flush(true);
+  assert_eq!(
+    one_round(&flusher, generation, &late, &record),
+    (Round::Flushed, vec![])
+  );
+
+  // A panic: it is caught, and counted, and the last flush is done all the same.
+  let (flusher, generation) = standing(&below);
+  below.panic_next_flush();
+  flusher.flush(true);
+  assert_eq!(
+    one_round(&flusher, generation, &late, &record),
+    (Round::Flushed, vec![CallbackKind::PollFlush])
+  );
+  assert_eq!(record.faults(), 1);
+
+  // A cell that was never filled flushes nothing, and its last flush is done at once.
+  let flusher = Flusher::<Edge<u64>>::new();
+  let generation = flusher.advance().expect("a first generation");
+  flusher.flush(true);
+  let flushes = below.flushes().len();
+  assert_eq!(
+    one_round(&flusher, generation, &late, &record),
+    (Round::Flushed, vec![])
+  );
+  assert_eq!(below.flushes().len(), flushes);
+
+  // `Pending`: the flusher rests, and its last flush is the next round's.
+  let (flusher, generation) = standing(&below);
+  below.hold_flushes();
+  flusher.flush(true);
+  assert_eq!(
+    one_round(&flusher, generation, &late, &record),
+    (Round::Rest, vec![])
+  );
+}
+
+#[test]
+fn a_flusher_that_was_replaced_clears_nothing() {
+  let log = Log::default();
+  let below = Node::new(8, &log);
+  let (flusher, first) = standing(&below);
+  let (late, record) = (LateMarks::new(), record());
+  let second = flusher.advance().expect("a second generation");
+  assert_ne!(first, second);
+  let run = flusher.words().run().read();
+
+  assert_eq!(
+    one_round(&flusher, first, &late, &record),
+    (Round::Ended, vec![])
+  );
+  // The flag that the advance raised is the second flusher's: it stands, and so does its run word.
+  assert!(flusher.words().is_raised());
+  assert_eq!(flusher.words().run().read(), run);
+  assert!(below.flushes().is_empty());
+}
+
+#[test]
+fn a_round_takes_its_clone_before_it_drains() {
+  let log = Log::default();
+  let below = Node::new(8, &log);
+  let (flusher, first) = standing(&below);
+  let (late, record) = (LateMarks::new(), record());
+  // The first flusher has the clone out; the second stands, and a mark is owed.
+  let FlusherTaken::Held(clone) = flusher.cell().take(first) else {
+    panic!("the clone rests in the cell");
+  };
+  let second = flusher.advance().expect("a second generation");
+  assert!(late.push(owed(7)).is_ok());
+
+  // The second's round finds the clone out with the first: it rests, and drains nothing.
+  assert_eq!(
+    one_round(&flusher, second, &late, &record),
+    (Round::Rest, vec![])
+  );
+  let mut left = Vec::new();
+  late.drain(&mut left);
+  assert_eq!(left.len(), 1, "the owed mark is left where it was");
+  assert!(below.marks().is_empty());
+
+  // The first brings the clone back to a later generation, and calls the waker.
+  assert!(matches!(
+    flusher.cell().put(first, clone),
+    FlusherPut::Replaced
+  ));
+}
+
+#[test]
+fn a_replaced_flusher_gives_back_the_raise_it_spent() {
+  let log = Log::default();
+  let below = Node::new(8, &log);
+  let (flusher, first) = standing(&below);
+  let flusher = Arc::new(flusher);
+  let (late, record) = (LateMarks::new(), record());
+  // The second flusher is started before the first round's take, and the first round's swap
+  // spends the raise of that start: this swap stands for it.
+  let advancing = Arc::clone(&flusher);
+  flusher.before_take(move || {
+    let _ = advancing.advance();
+    assert!(advancing.words().take_flag());
+  });
+  assert!(flusher.words().is_raised());
+
+  assert_eq!(
+    one_round(&flusher, first, &late, &record),
+    (Round::Ended, vec![])
+  );
+  // The round gave back the raise it spent, which was the second flusher's.
+  assert!(flusher.words().is_raised());
+  assert!(below.flushes().is_empty());
+}
+
+#[test]
+fn a_started_flusher_is_raised() {
+  let flusher = Flusher::<Edge<u64>>::new();
+  assert!(!flusher.words().is_raised());
+  let first = flusher.advance().expect("a first generation");
+  assert!(flusher.words().is_raised());
+  assert!(flusher.words().run().read().woken);
+  // Each flusher started is raised once more, whatever its predecessor spent.
+  assert!(flusher.words().take_flag());
+  let second = flusher.advance().expect("a second generation");
+  assert_eq!(second, first + 1);
+  assert!(flusher.words().is_raised());
+}
+
+#[test]
+fn a_replaced_flushers_poll_leaves_the_run_word_as_it_was() {
+  let flusher = Flusher::<Edge<u64>>::new();
+  let first = flusher.advance().expect("a first generation");
+  let (runtime, waker) = Counter::waker();
+  let cx = &mut Context::from_waker(&waker);
+
+  // The first flusher's poll enters and leaves the run word, and puts its runtime's waker in the
+  // place: a raise wakes it.
+  let mut task = pin!(attended(flusher.shared(), first, pending::<()>()));
+  assert!(task.as_mut().poll(cx).is_pending());
+  let run = flusher.words().run().read();
+  assert_eq!((run.woken, run.in_poll, run.polls), (false, false, 1));
+  flusher.flush(false);
+  assert_eq!(runtime.wakes(), 1);
+
+  // The second is started. The first's next poll finds a later generation: it puts no waker, and
+  // neither enters nor leaves the run word, whose woken mark the advance set.
+  let _second = flusher.advance().expect("a second generation");
+  let before = flusher.words().run().read();
+  assert!(before.woken);
+  assert!(task.as_mut().poll(cx).is_pending());
+  assert_eq!(flusher.words().run().read(), before);
+  flusher.flush(false);
+  assert_eq!(
+    runtime.wakes(),
+    1,
+    "the replaced flusher's waker is not in the place"
+  );
+
+  // A future that answers at its first poll answers through the wrapper.
+  let mut done = pin!(attended(flusher.shared(), first, ready(7_u8)));
+  assert!(matches!(done.as_mut().poll(cx), Poll::Ready(Ok(7))));
+}
+
+#[test]
+fn a_first_clone_that_panics_is_made_again_at_the_next_call() {
+  let log = Log::default();
+  let below = Node::new(8, &log);
+  let (late, record) = (LateMarks::new(), record());
+  let flusher = Flusher::<Edge<u64>>::new();
+  let generation = flusher.advance().expect("a first generation");
+  assert!(flusher.words().take_flag());
+  let mut caught = Vec::new();
+
+  // The clone panics: the cell stays never filled, the count moves, and the panic is kept.
+  let made = first_clone(
+    &flusher,
+    &record,
+    || -> Edge<u64> { panic!("a clone that panics") },
+    &mut caught,
+  );
+  assert!(!made);
+  assert_eq!(
+    caught.iter().map(|caught| caught.call).collect::<Vec<_>>(),
+    [CallbackKind::Clone]
+  );
+  assert_eq!(record.faults(), 1);
+  assert!(flusher.cell().is_never_filled());
+
+  // A mark is owed meanwhile: a round that finds the cell never filled drains nothing.
+  assert!(late.push(owed(7)).is_ok());
+  flusher.flush(false);
+  assert_eq!(
+    one_round(&flusher, generation, &late, &record),
+    (Round::Rest, vec![])
+  );
+
+  // The next call makes the clone, fills the cell and raises the flusher; its round tells the mark.
+  let mut caught = Vec::new();
+  assert!(first_clone(&flusher, &record, || below.edge(), &mut caught));
+  assert!(caught.is_empty());
+  assert!(flusher.words().is_raised());
+  assert!(!first_clone(
+    &flusher,
+    &record,
+    || below.edge(),
+    &mut caught
+  ));
+  assert_eq!(
+    one_round(&flusher, generation, &late, &record),
+    (Round::Rest, vec![])
+  );
+  assert_eq!(
+    below.marks(),
+    [(
+      Mark::Settled(Fate::GivenUp(OutcomeKind::Stopped)),
+      Filing {
+        origin: 7,
+        lane: 0,
+        ordinal: 7
+      }
+    )]
+  );
+  assert_eq!(below.flushes().len(), 1);
+}
+
+/// The `settled` mark of item `origin`, first received at `(0, origin)`, given up at a stop.
+fn owed(origin: u64) -> Owed<u64> {
+  Owed {
+    origin,
+    first: (0, origin),
+    fate: Fate::GivenUp(OutcomeKind::Stopped),
+  }
+}
