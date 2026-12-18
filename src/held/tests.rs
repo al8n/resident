@@ -40,6 +40,10 @@ fn unwinds(f: impl FnOnce()) -> bool {
 }
 
 #[test]
+#[cfg_attr(
+  miri,
+  ignore = "it leaks a panic payload by design, and Miri reports leaks"
+)]
 fn a_held_value_is_let_go_under_a_catch_however_its_place_goes() {
   for nested in [false, true] {
     let drops = Arc::new(AtomicUsize::new(0));
