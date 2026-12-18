@@ -40,23 +40,16 @@ fn unwinds(f: impl FnOnce()) -> bool {
 }
 
 #[test]
-#[cfg_attr(
-  miri,
-  ignore = "it leaks a panic payload by design, and Miri reports leaks"
-)]
 fn a_held_value_is_let_go_under_a_catch_however_its_place_goes() {
-  for nested in [false, true] {
-    let drops = Arc::new(AtomicUsize::new(0));
-    // Its place's own drop.
-    let held = Held::new(Shatters {
-      drops: Arc::clone(&drops),
-      nested,
-    });
-    assert!(!unwinds(|| drop(held)));
-    // The value's drop ran once; where its payload's drop panicked too, that ran once, and its
-    // own payload was forgotten.
-    assert_eq!(drops.load(Ordering::SeqCst), if nested { 2 } else { 1 });
-  }
+  // Its place's own drop.
+  let drops = Arc::new(AtomicUsize::new(0));
+  let held = Held::new(Shatters {
+    drops: Arc::clone(&drops),
+    nested: false,
+  });
+  assert!(!unwinds(|| drop(held)));
+  // The value's drop ran once, and its payload was let go.
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
 
   // On an unwinding path: the place goes while another panic unwinds.
   let drops = Arc::new(AtomicUsize::new(0));
@@ -69,6 +62,23 @@ fn a_held_value_is_let_go_under_a_catch_however_its_place_goes() {
     panic!("an unwind that drops the place");
   }));
   assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+#[cfg_attr(
+  miri,
+  ignore = "it leaks a panic payload by design, and Miri reports leaks"
+)]
+fn a_payload_whose_drop_panics_again_is_forgotten() {
+  let drops = Arc::new(AtomicUsize::new(0));
+  let held = Held::new(Shatters {
+    drops: Arc::clone(&drops),
+    nested: true,
+  });
+  assert!(!unwinds(|| drop(held)));
+  // The value's drop ran once, and its payload's drop once: that payload's own payload was
+  // forgotten.
+  assert_eq!(drops.load(Ordering::SeqCst), 2);
 }
 
 #[test]
