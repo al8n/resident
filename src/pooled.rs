@@ -739,6 +739,9 @@ pub(crate) struct Inlet<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) type InletPermit<'a, I, G, L, Y> = Permit<'a, Banded<I, G, L>, Band<L>, Y>;
 
+/// A team's channel's owned permit, as the inlet's owned reserve holds it.
+pub(crate) type InletOwnedPermit<I, G, L, Y> = OwnedPermit<Banded<I, G, L>, Band<L>, Y>;
+
 #[allow(dead_code, reason = "driven from step 2")]
 impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   /// The inlet of a team, over its channel's sender `tx`, its `record`, its `quarantine`, the
@@ -766,6 +769,10 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   /// Dropped before it answers, the channel's reserve is let go under a catch: a reserve that was
   /// granted room passes it on, and wakes the reserve it passes it to, whose waker is not the
   /// crate's own code. What that wake panicked with is discarded, with nobody to tell.
+  #[expect(
+    clippy::result_large_err,
+    reason = "the refusal is the cold path, and its type is the public refusal"
+  )]
   pub(crate) async fn reserve(&self, lane: L) -> Result<InletPermit<'_, I, G, L, Y>, Refused> {
     if self.record.is_refusing() {
       return Err(self.refused());
@@ -777,6 +784,10 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   }
 
   /// A reserve of room in `lane` that never waits, read as [`reserve`](Self::reserve) reads it.
+  #[expect(
+    clippy::result_large_err,
+    reason = "the refusal is the cold path, and its type is the public refusal"
+  )]
   pub(crate) fn try_reserve(&self, lane: L) -> Result<InletPermit<'_, I, G, L, Y>, TryRefused> {
     if self.record.is_refusing() {
       return Err(TryRefused::Refused(self.refused()));
@@ -794,6 +805,10 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   /// as it lets its reserve go. The permit it answers carries `token`, a token of the team's input,
   /// which it lets go only after its send has returned, or its unused room was given back. It
   /// borrows nothing of its caller's.
+  #[expect(
+    clippy::result_large_err,
+    reason = "the refusal is the cold path, and its type is the public refusal"
+  )]
   pub(crate) fn reserve_owned(
     inlet: &Arc<Self>,
     lane: L,
@@ -817,6 +832,10 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   }
 
   /// Sends `item`, with `claim`, through `permit`: as [`send_with`](Self::send_with) sends it.
+  #[expect(
+    clippy::result_large_err,
+    reason = "a send handed back is the cold path, and its type is the public one"
+  )]
   pub(crate) fn send(
     &self,
     permit: InletPermit<'_, I, G, L, Y>,
@@ -831,6 +850,10 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   /// blamed it, which refuses the item, and gives its room back; then the envelope, which reads the
   /// claim's origin; then the commit. An envelope that the channel refused is opened, and its guard
   /// hands the claim back unsettled, with the recorded refusal.
+  #[expect(
+    clippy::result_large_err,
+    reason = "a send handed back is the cold path, and its type is the public one"
+  )]
   fn send_with<P>(
     &self,
     item: I,
@@ -957,7 +980,7 @@ async fn reserved<F: Future>(reserve: F) -> F::Output {
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
   /// The permit, until its send takes it.
-  permit: Option<OwnedPermit<Banded<I, G, L>, Band<L>, Y>>,
+  permit: Option<InletOwnedPermit<I, G, L, Y>>,
   inlet: Arc<Inlet<I, G, L, Y>>,
   token: Counted,
 }
@@ -965,6 +988,10 @@ pub(crate) struct Owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
 #[allow(dead_code, reason = "driven from step 2")]
 impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Owned<I, G, L, Y> {
   /// Sends `item`, with `claim`, as the inlet's send does; then lets the token go.
+  #[expect(
+    clippy::result_large_err,
+    reason = "a send handed back is the cold path, and its type is the public one"
+  )]
   pub(crate) fn send(mut self, item: I, claim: G) -> Result<(), Returned<I, G>> {
     let permit = self
       .permit
