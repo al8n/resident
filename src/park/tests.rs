@@ -203,6 +203,7 @@ fn a_call_that_panics_is_answered_with_its_payload() {
   let mut cx = Context::from_waker(Waker::noop());
   match call.as_mut().poll(&mut cx) {
     Poll::Ready(Called::Panicked(payload)) => {
+      let payload = payload.payload();
       assert_eq!(
         crate::claim::message(&*payload).as_str(),
         "a body that panics"
@@ -797,4 +798,42 @@ fn a_race_answer_dropped_with_its_payloads_unwinds_nothing() {
   assert_eq!(guard.len(), 1);
   let _ = unwinds(move || drop(guard));
   assert_eq!(payloads.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_wrappers_answer_dropped_with_its_payload_unwinds_nothing() {
+  let payloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  // A future whose poll panics with a payload whose own drop panics.
+  let bursting = || {
+    let payloads = Arc::clone(&payloads);
+    poll_fn(move |_| -> Poll<()> { std::panic::panic_any(Bursts(Arc::clone(&payloads))) })
+  };
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  // A body's call.
+  let (heartbeat, beat) = (Heartbeat::new(), Beat::new());
+  let answer = pin!(in_call(&heartbeat, &beat, bursting())).poll(cx);
+  assert!(matches!(answer, Poll::Ready(Called::Panicked(_))));
+  assert!(!unwinds(move || drop(answer)), "a call's answer unwinds");
+  // A task member's wrapper.
+  let answer = pin!(attended(MemberWaker::task(), bursting())).poll(cx);
+  assert!(matches!(answer, Poll::Ready(Err(_))));
+  assert!(!unwinds(move || drop(answer)), "a task's answer unwinds");
+  // The flusher's wrapper.
+  let flusher = crate::flusher::Flusher::<crate::fixtures::Edge<u64>>::new();
+  let generation = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
+  let answer = pin!(crate::flusher::attended(
+    flusher.shared(),
+    generation,
+    bursting()
+  ))
+  .poll(cx);
+  assert!(matches!(answer, Poll::Ready(Err(_))));
+  assert!(
+    !unwinds(move || drop(answer)),
+    "the flusher's answer unwinds"
+  );
+  assert_eq!(payloads.load(std::sync::atomic::Ordering::SeqCst), 3);
 }

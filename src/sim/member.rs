@@ -470,7 +470,11 @@ impl Gen {
         let looked = match looked {
           Ok(looked) => looked,
           // The member's own waker clones with no panic.
-          Err(payload) => resume_unwind(payload),
+          Err(payload) => resume_unwind(
+            payload
+              .into_inner()
+              .expect("a look holds the panic it hands back"),
+          ),
         };
         match looked {
           Looked::Filled => Step::TakeWrite,

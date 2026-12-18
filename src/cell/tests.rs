@@ -944,7 +944,12 @@ fn a_look_whose_waker_clone_panics_hands_the_panic_back_and_keeps_the_kept_waker
   panic_at_the_next_clone();
   let looked = catch_unwind(AssertUnwindSafe(|| cell.look(&other, &mut caught)));
   match looked {
-    Ok(Err(payload)) => assert_eq!(message(&*payload), "a waker's clone that panics"),
+    Ok(Err(payload)) => {
+      let payload = payload
+        .into_inner()
+        .expect("a look holds the panic it hands back");
+      assert_eq!(message(&*payload), "a waker's clone that panics");
+    }
     Ok(Ok(looked)) => panic!("the clone panicked, and the look answered {looked:?}"),
     Err(_) => panic!("a look does not unwind"),
   }

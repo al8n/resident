@@ -29,6 +29,7 @@ use fairlane::{Lane, Policy, Quota, Received, Receiver, RecvManyError};
 use crate::{
   CallbackKind, Fate,
   claim::{discard, dispose, let_go},
+  held::Held,
   member::Caught,
   sync::{Arc, AtomicU64, Mutex, Ordering, lock},
 };
@@ -412,12 +413,12 @@ impl<D, Origin> DownstreamCell<D, Origin> {
   /// catch, and what its drop panicked with goes into `caught`, as a `Waker`.
   ///
   /// The waker is the door's, and so may be any party's: a clone of it that panics leaves the cell
-  /// as it was, and what it panicked with is handed back, for the door to answer for.
+  /// as it was, and what it panicked with is handed back, held, for the door to answer for.
   pub(crate) fn look(
     &self,
     waker: &Waker,
     caught: &mut Vec<Caught>,
-  ) -> Result<Looked, Box<dyn Any + Send>> {
+  ) -> Result<Looked, Held<Box<dyn Any + Send>>> {
     {
       let state = lock(&self.state);
       match &*state {
@@ -430,7 +431,7 @@ impl<D, Origin> DownstreamCell<D, Origin> {
         Down::Empty { .. } => {}
       }
     }
-    let fresh = catch_unwind(AssertUnwindSafe(|| clone_waker(waker)))?;
+    let fresh = catch_unwind(AssertUnwindSafe(|| clone_waker(waker))).map_err(Held::new)?;
     let (looked, replaced) = {
       let mut state = lock(&self.state);
       match &mut *state {

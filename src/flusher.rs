@@ -774,15 +774,16 @@ pub(crate) fn last_flush<D>(
 /// every path. Both are made on the word it took: a later generation that stands meanwhile has a
 /// word of its own, which they do not touch. Where a later generation stands already, it puts no
 /// waker, and neither enters nor leaves any word: it polls `inner` once more, whose round ends at
-/// its first step. It answers what `inner` answered, or what a poll of it panicked with. The
-/// wrapper holds the future from the moment it is made: the future is let go in its place, under a
-/// catch, as soon as it answered or panicked, and so is a future that is pending, or was never
-/// polled, when the wrapper is dropped.
+/// its first step. It answers what `inner` answered, or what a poll of it panicked with, held
+/// until its caller takes it out for its guard, so that an answer dropped with it lets it go under
+/// a catch. The wrapper holds the future from the moment it is made: the future is let go in its
+/// place, under a catch, as soon as it answered or panicked, and so is a future that is pending,
+/// or was never polled, when the wrapper is dropped.
 pub(crate) fn attended<F: Future>(
   words: std::sync::Arc<FlusherWords>,
   generation: u64,
   inner: F,
-) -> impl Future<Output = Result<F::Output, Box<dyn Any + Send>>> {
+) -> impl Future<Output = Result<F::Output, Held<Box<dyn Any + Send>>>> {
   let inner = Held::new(inner);
   async move {
     let inner = pin!(inner.into_inner());
@@ -795,7 +796,7 @@ pub(crate) fn attended<F: Future>(
           // A runtime's waker that cannot be kept would leave the flusher with no wake: the clone's
           // panic ends it, as a panic of a poll does.
           inner.let_go();
-          return Poll::Ready(Err(payload));
+          return Poll::Ready(Err(Held::new(payload)));
         }
       };
       #[cfg(all(test, not(loom)))]
@@ -820,7 +821,7 @@ pub(crate) fn attended<F: Future>(
         Ok(Poll::Pending) => Poll::Pending,
         Err(payload) => {
           inner.let_go();
-          Poll::Ready(Err(payload))
+          Poll::Ready(Err(Held::new(payload)))
         }
       }
     })
