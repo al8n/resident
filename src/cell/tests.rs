@@ -450,10 +450,10 @@ fn a_parked_receive_whose_drop_panics_gives_its_receiver_back() {
       .all(|caught| caught.call == CallbackKind::Waker)
   );
   assert_eq!(
-    message(&*caught[0].payload).as_str(),
+    message(caught[0].payload()).as_str(),
     "a waker whose drop panics"
   );
-  assert_eq!(message(&*caught[1].payload).as_str(), "a waker that panics");
+  assert_eq!(message(caught[1].payload()).as_str(), "a waker that panics");
 
   // The cell is whole: its receiver rests in it again, and takes the item.
   caught.clear();
@@ -591,7 +591,7 @@ fn a_parked_wait_that_is_let_go_lets_its_receiver_go_outside_any_unwind() {
         assert_eq!(caught.len(), 1, "{how:?}");
         assert_eq!(caught[0].call, CallbackKind::Waker, "{how:?}");
         assert_eq!(
-          message(&*caught[0].payload).as_str(),
+          message(caught[0].payload()).as_str(),
           "a waker whose drop panics",
           "{how:?}"
         );
@@ -799,7 +799,7 @@ fn a_cell_closed_inside_a_take_that_brought_nothing_answers_closed() {
   assert_eq!(caught.len(), 1);
   assert_eq!(caught[0].call, CallbackKind::Waker);
   assert_eq!(
-    message(&*caught[0].payload).as_str(),
+    message(caught[0].payload()).as_str(),
     "a waker that closes its cell where it is dropped"
   );
   // The receiver that came back to the closed cell was let go at once: it was the channel's last.

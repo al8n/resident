@@ -113,8 +113,35 @@ impl Member {
 pub(crate) struct Caught {
   /// The call that panicked.
   pub(crate) call: CallbackKind,
-  /// What it panicked with.
-  pub(crate) payload: Box<dyn Any + Send>,
+  /// What it panicked with: held, so that a list of caught panics that goes whole never unwinds.
+  payload: Held<Box<dyn Any + Send>>,
+}
+
+impl Caught {
+  /// A caught panic of `call`, which panicked with `payload`.
+  pub(crate) const fn new(call: CallbackKind, payload: Box<dyn Any + Send>) -> Self {
+    Self {
+      call,
+      payload: Held::new(payload),
+    }
+  }
+
+  /// What it panicked with, as a law reads it.
+  #[cfg(test)]
+  pub(crate) fn payload(&self) -> &(dyn Any + Send) {
+    &**self
+      .payload
+      .get()
+      .expect("a caught panic keeps its payload until it is taken")
+  }
+
+  /// What it panicked with, out of its place: whoever takes it lets it go.
+  pub(crate) fn into_payload(self) -> Box<dyn Any + Send> {
+    self
+      .payload
+      .into_inner()
+      .expect("a caught panic keeps its payload until it is taken")
+  }
 }
 
 /// What tells the supervisor that a member is gone: the first value of a member's frame, so the
@@ -289,10 +316,7 @@ fn owe<D, Origin>(way: Downward<'_, D, Origin>, owed: Owed<Origin>, caught: &mut
 fn raise_flusher<D, Origin>(way: Downward<'_, D, Origin>, caught: &mut Vec<Caught>) {
   // The closure calls the flusher's waker alone, and touches nothing of the crate's.
   if let Err(payload) = catch_unwind(AssertUnwindSafe(|| way.flusher.wake_by_ref())) {
-    caught.push(Caught {
-      call: CallbackKind::Waker,
-      payload,
-    });
+    caught.push(Caught::new(CallbackKind::Waker, payload));
   }
 }
 
@@ -437,7 +461,7 @@ impl<D, Origin> Drop for Out<'_, D, Origin> {
         let mut caught = Vec::new();
         ended(self.way, mark, &mut caught);
         for caught in caught {
-          dispose(caught.payload);
+          dispose(caught.into_payload());
         }
       }
     }
@@ -489,10 +513,7 @@ pub(crate) fn mark<'p, Origin: 'p, O, D: Downstream<Origin, O>>(
   }));
   if let Err(payload) = told {
     way.record.faulted();
-    caught.push(Caught {
-      call: CallbackKind::Mark,
-      payload,
-    });
+    caught.push(Caught::new(CallbackKind::Mark, payload));
   }
   out.put(caught);
   Marked::Told
@@ -548,10 +569,7 @@ pub(crate) fn settled_mark<G: Claim, O, D: Downstream<G::Origin, O>>(
   // The closure holds the clone alone, and the clone goes back whatever the mark did.
   if let Err(payload) = catch_unwind(AssertUnwindSafe(|| clone.settled(parent, fate))) {
     way.record.faulted();
-    caught.push(Caught {
-      call: CallbackKind::Mark,
-      payload,
-    });
+    caught.push(Caught::new(CallbackKind::Mark, payload));
   }
   out.put(caught);
   let_go(origin, CallbackKind::Drop, caught);
@@ -628,10 +646,7 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
     Ok(poll) => poll,
     Err(payload) => {
       record.faulted();
-      caught.push(Caught {
-        call: CallbackKind::PollFlush,
-        payload,
-      });
+      caught.push(Caught::new(CallbackKind::PollFlush, payload));
       Poll::Ready(())
     }
   }
@@ -1151,10 +1166,7 @@ fn withdrawn<G: Claim, D>(
   match read {
     Ok(withdrawn) => withdrawn == Some(true) && claims.holds(at),
     Err(payload) => {
-      caught.push(Caught {
-        call: CallbackKind::IsWithdrawn,
-        payload,
-      });
+      caught.push(Caught::new(CallbackKind::IsWithdrawn, payload));
       false
     }
   }
@@ -1172,10 +1184,7 @@ fn read_fingerprint<I>(
   match catch_unwind(AssertUnwindSafe(|| read(item))) {
     Ok(fingerprint) => fingerprint,
     Err(payload) => {
-      caught.push(Caught {
-        call: CallbackKind::Fingerprint,
-        payload,
-      });
+      caught.push(Caught::new(CallbackKind::Fingerprint, payload));
       None
     }
   }
@@ -1404,10 +1413,9 @@ where
         self.reason = match catch_unwind(AssertUnwindSafe(|| fault.to_string())) {
           Ok(text) => Utf8Bytes::from(text),
           Err(payload) => {
-            self.caught.push(Caught {
-              call: CallbackKind::Display,
-              payload,
-            });
+            self
+              .caught
+              .push(Caught::new(CallbackKind::Display, payload));
             Utf8Bytes::from_static(FAULT_UNWRITTEN)
           }
         };
@@ -1701,10 +1709,7 @@ where
       Ok(Ok(())) => return,
       Ok(Err(unsent)) => unsent,
       Err(payload) => {
-        self.caught.push(Caught {
-          call: CallbackKind::Waker,
-          payload,
-        });
+        self.caught.push(Caught::new(CallbackKind::Waker, payload));
         return;
       }
     };
@@ -1818,7 +1823,7 @@ impl<I, G: Claim, D, O> Drop for Hands<I, G, D, O> {
       Waker::noop().clone(),
     ));
     for caught in self.caught.drain(..) {
-      dispose(caught.payload);
+      dispose(caught.into_payload());
     }
   }
 }

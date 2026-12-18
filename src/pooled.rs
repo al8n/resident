@@ -26,7 +26,6 @@ use crate::{
   event::tell,
   held::Held,
   ledger::LostBatch,
-  member::Caught,
   park::Pinned,
   quarantine::Quarantine,
   sync::{Arc, AtomicU64, AtomicUsize, Ordering},
@@ -729,16 +728,21 @@ fn handed_back<I, G: Claim, L>(message: Banded<I, G, L>) -> Envelope<I, G> {
 /// over it.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Inlet<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
-  tx: Sender<Banded<I, G, L>, Band<L>, Y>,
+  /// Held: the last sender's release closes the channel, which wakes whoever waits on it.
+  tx: Held<InletSender<I, G, L, Y>>,
   record: Arc<Record>,
   quarantine: Arc<Quarantine>,
   fingerprint: fn(&I) -> Option<Fingerprint>,
-  observer: std::sync::Arc<dyn Observer>,
+  /// Held: the last reference's release runs the observer's own drop.
+  observer: Held<std::sync::Arc<dyn Observer>>,
 }
 
 /// A team's channel's permit, as the inlet hands it out.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) type InletPermit<'a, I, G, L, Y> = Permit<'a, Banded<I, G, L>, Band<L>, Y>;
+
+/// A team's channel's sender, as the inlet keeps it.
+pub(crate) type InletSender<I, G, L, Y> = Sender<Banded<I, G, L>, Band<L>, Y>;
 
 /// A team's channel's owned permit, as the inlet's owned reserve holds it.
 pub(crate) type InletOwnedPermit<I, G, L, Y> = OwnedPermit<Banded<I, G, L>, Band<L>, Y>;
@@ -755,12 +759,28 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
     observer: std::sync::Arc<dyn Observer>,
   ) -> Self {
     Self {
-      tx,
+      tx: Held::new(tx),
       record,
       quarantine,
       fingerprint,
-      observer,
+      observer: Held::new(observer),
     }
+  }
+
+  /// The channel's sender, which the inlet keeps until it goes.
+  fn tx(&self) -> &InletSender<I, G, L, Y> {
+    self
+      .tx
+      .get()
+      .expect("an inlet keeps its sender until it goes")
+  }
+
+  /// The team's observer, which the inlet keeps until it goes.
+  fn observer(&self) -> &dyn Observer {
+    &**self
+      .observer
+      .get()
+      .expect("an inlet keeps its observer until it goes")
   }
 
   /// A reserve of room in `lane`. The refusing flag is read first: a team that refuses answers
@@ -778,7 +798,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
     if self.record.is_refusing() {
       return Err(self.refused());
     }
-    match reserved(self.tx.reserve(Band::Work(lane))).await {
+    match reserved(self.tx().reserve(Band::Work(lane))).await {
       Ok(permit) => Ok(permit),
       Err(fairlane::Closed) => Err(self.refused()),
     }
@@ -794,7 +814,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
       return Err(TryRefused::Refused(self.refused()));
     }
     self
-      .tx
+      .tx()
       .try_reserve(Band::Work(lane))
       .map_err(|refused| match refused {
         TryReserveError::Full => TryRefused::Full,
@@ -820,10 +840,10 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
       if inlet.record.is_refusing() {
         return Err(inlet.refused());
       }
-      let reserve = inlet.tx.reserve_owned(Band::Work(lane));
+      let reserve = inlet.tx().reserve_owned(Band::Work(lane));
       match reserved(reserve).await {
         Ok(permit) => Ok(Owned {
-          permit: Some(permit),
+          permit: Held::new(permit),
           inlet,
           token,
         }),
@@ -886,7 +906,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
       Ok(fingerprint) => fingerprint.and_then(|fingerprint| self.quarantine.blamed(&fingerprint)),
       Err(payload) => {
         let panicked = CallbackPanic::caught(CallbackKind::Fingerprint, payload);
-        tell(&*self.observer, &Event::CallbackPanicked(panicked));
+        tell(self.observer(), &Event::CallbackPanicked(panicked));
         None
       }
     }
@@ -900,9 +920,10 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
     let mut caught = Vec::new();
     let claim = guard.into_claim(&mut caught);
     crate::claim::let_go(origin, CallbackKind::Drop, &mut caught);
-    for Caught { call, payload } in caught {
-      let panicked = CallbackPanic::caught(call, payload);
-      tell(&*self.observer, &Event::CallbackPanicked(panicked));
+    for caught in caught {
+      let call = caught.call;
+      let panicked = CallbackPanic::caught(call, caught.into_payload());
+      tell(self.observer(), &Event::CallbackPanicked(panicked));
     }
     Returned {
       item,
@@ -950,9 +971,9 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
       .record
       .refuse_where_none(Unanswered::Stopped(Stopping::Aborting));
     // The closure closes the channel alone: a waker that unwinds leaves its close done.
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.tx.close())) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.tx().close())) {
       let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
-      tell(&*self.observer, &Event::CallbackPanicked(panicked));
+      tell(self.observer(), &Event::CallbackPanicked(panicked));
       payloads.push(payload);
     }
   }
@@ -980,12 +1001,12 @@ fn reserved<F: Future>(reserve: F) -> impl Future<Output = F::Output> {
 ///
 /// A permit that is dropped unsent gives its room back under a catch, as a quarantined item's
 /// permit does: its drop wakes the reserve that the room is granted to, whose waker is not the
-/// crate's own code. What that drop panicked with is discarded, with nobody to tell, and the token
-/// goes only after it.
+/// crate's own code. Then the inlet goes, whose own sender and observer are held so that their
+/// release never unwinds; then the token. What a drop panicked with is let go inline.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
   /// The permit, until its send takes it.
-  permit: Option<InletOwnedPermit<I, G, L, Y>>,
+  permit: Held<InletOwnedPermit<I, G, L, Y>>,
   inlet: Arc<Inlet<I, G, L, Y>>,
   token: Counted,
 }
@@ -997,22 +1018,19 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Owned<I, G, L, Y> {
     clippy::result_large_err,
     reason = "a send handed back is the cold path, and its type is the public one"
   )]
-  pub(crate) fn send(mut self, item: I, claim: G) -> Result<(), Returned<I, G>> {
-    let permit = self
-      .permit
-      .take()
+  pub(crate) fn send(self, item: I, claim: G) -> Result<(), Returned<I, G>> {
+    let Self {
+      permit,
+      inlet,
+      token,
+    } = self;
+    let permit = permit
+      .into_inner()
       .expect("an owned permit holds its permit until its send");
-    // The token goes with `self`, once the send has returned.
-    self.inlet.send_with(item, claim, permit, send_owned)
-  }
-}
-
-impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Drop for Owned<I, G, L, Y> {
-  /// Never unwinds: an unsent permit gives its room back under a catch; then the token goes.
-  fn drop(&mut self) {
-    if let Some(permit) = self.permit.take() {
-      discard(permit);
-    }
+    let sent = inlet.send_with(item, claim, permit, send_owned);
+    // The token goes once the send has returned.
+    drop(token);
+    sent
   }
 }
 

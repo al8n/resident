@@ -945,3 +945,59 @@ fn a_close_leaves_what_a_waker_panicked_with_to_the_guard() {
   assert_eq!(drops.load(Ordering::SeqCst), 1);
   drop(held);
 }
+
+/// An observer whose drop panics.
+struct ShatteringObserver;
+
+impl Observer for ShatteringObserver {}
+
+impl Drop for ShatteringObserver {
+  fn drop(&mut self) {
+    if !std::thread::panicking() {
+      panic!("an observer whose drop panics");
+    }
+  }
+}
+
+/// An inlet whose observer's drop panics, the team's first token of input, and the channel's
+/// receiver: the inlet holds the observer's one reference.
+fn shattering_inlet() -> (Arc<Tested>, crate::driver::Counted, crate::fixtures::Rx) {
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (tx, rx) = crate::fixtures::channel(&resolved);
+  let (record, input) = Record::new();
+  let observer: std::sync::Arc<dyn Observer> = std::sync::Arc::new(ShatteringObserver);
+  let inlet = Inlet::new(
+    tx,
+    record,
+    Arc::new(Quarantine::new(8)),
+    crate::fixtures::fingerprint,
+    observer,
+  );
+  (Arc::new(inlet), input, rx)
+}
+
+#[test]
+fn an_owned_permit_that_outlives_its_team_lets_the_inlet_go_under_a_catch() {
+  let (inlet, input, _rx) = shattering_inlet();
+  let owned = crate::park::park_on(Inlet::reserve_owned(&inlet, Priority::Batch, input))
+    .expect("the lane has room");
+  // The team goes: the owned permit holds the last of the inlet, and of its observer.
+  drop(inlet);
+  let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(owned)));
+  assert!(
+    unwound.is_ok(),
+    "the inlet's observer is let go under a catch"
+  );
+}
+
+#[test]
+fn an_unpolled_owned_reserve_that_outlives_its_team_lets_the_inlet_go_under_a_catch() {
+  let (inlet, input, _rx) = shattering_inlet();
+  let reserve = Inlet::reserve_owned(&inlet, Priority::Batch, input);
+  drop(inlet);
+  let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(reserve)));
+  assert!(
+    unwound.is_ok(),
+    "the inlet's observer is let go under a catch"
+  );
+}

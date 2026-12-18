@@ -38,10 +38,7 @@ use crate::{
 fn wake_parked(waker: Waker, caught: &mut Vec<Caught>) {
   // The closure wakes another party's waker alone, and touches nothing of the crate's.
   if let Err(payload) = catch_unwind(AssertUnwindSafe(|| waker.wake_by_ref())) {
-    caught.push(Caught {
-      call: CallbackKind::Waker,
-      payload,
-    });
+    caught.push(Caught::new(CallbackKind::Waker, payload));
   }
   let_go(waker, CallbackKind::Waker, caught);
 }
@@ -945,10 +942,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
       Ok(Err(RecvManyError::Ended)) => Took::Ended,
       Ok(Err(RecvManyError::EmptyQuota)) => Took::Defect,
       Err(payload) => {
-        caught.push(Caught {
-          call: CallbackKind::Waker,
-          payload,
-        });
+        caught.push(Caught::new(CallbackKind::Waker, payload));
         Took::Work
       }
     };
@@ -1029,10 +1023,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
       End::Answered(Err(RecvManyError::Ended)) => Took::Ended,
       End::Answered(Err(RecvManyError::EmptyQuota)) => Took::Defect,
       End::Panicked(payload) => {
-        caught.push(Caught {
-          call: CallbackKind::Waker,
-          payload,
-        });
+        caught.push(Caught::new(CallbackKind::Waker, payload));
         Took::Work
       }
       // A wait is asked to end only by whoever lets it go, and its member never polls it again.
@@ -1040,10 +1031,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
       End::Asked => Took::Work,
     };
     if let Some(payload) = left {
-      caught.push(Caught {
-        call: CallbackKind::Waker,
-        payload,
-      });
+      caught.push(Caught::new(CallbackKind::Waker, payload));
     }
     self.rest(
       Resting::Receiver(receiver),
@@ -1137,16 +1125,10 @@ impl<T, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     // An asked wait ends `Asked`, with nothing to answer; were its end a panic's, that payload is
     // kept all the same.
     if let End::Panicked(payload) = end {
-      caught.push(Caught {
-        call: CallbackKind::Waker,
-        payload,
-      });
+      caught.push(Caught::new(CallbackKind::Waker, payload));
     }
     if let Some(payload) = left {
-      caught.push(Caught {
-        call: CallbackKind::Waker,
-        payload,
-      });
+      caught.push(Caught::new(CallbackKind::Waker, payload));
     }
   }
 }
@@ -1166,7 +1148,7 @@ impl<T, L: Lane, Y: Policy<L>> Drop for ReceiverCell<T, L, Y> {
       let mut caught = Vec::new();
       self.let_go_of(resting, &mut caught);
       for caught in caught {
-        dispose(caught.payload);
+        dispose(caught.into_payload());
       }
     }
   }

@@ -910,9 +910,8 @@ fn drain(hands: &mut SimHands, ctx: &mut Ctx<'_>) {
 
 /// Tells each caught panic, with the name of its call.
 fn tell_caught(ctx: &mut Ctx<'_>, caught: Vec<Caught>) {
-  ctx.told.extend(
-    caught
-      .into_iter()
-      .map(|caught| Event::CallbackPanicked(CallbackPanic::caught(caught.call, caught.payload))),
-  );
+  ctx.told.extend(caught.into_iter().map(|caught| {
+    let call = caught.call;
+    Event::CallbackPanicked(CallbackPanic::caught(call, caught.into_payload()))
+  }));
 }

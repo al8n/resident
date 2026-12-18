@@ -1166,7 +1166,7 @@ fn a_fatal_fault_whose_display_panics_is_lost_as_declared() {
   let caught = hands.caught();
   assert_eq!(calls(&caught), [CallbackKind::Display]);
   assert_eq!(
-    message(&*caught[0].payload).as_str(),
+    message(caught[0].payload()).as_str(),
     "a fault whose `Display` panics"
   );
 

@@ -702,3 +702,28 @@ fn a_generations_words_are_two_allocations() {
   ));
   assert!(!within(words, whole, run, 1));
 }
+
+#[test]
+fn a_guards_lists_left_whole_let_their_values_go_under_a_catch() {
+  let log = crate::fixtures::Log::default();
+  let below = crate::fixtures::Below::<u64>::new(8, &log);
+  let mut letting: Letting<
+    crate::fixtures::Message,
+    crate::pooled::Band<crate::Priority>,
+    fairlane::DefaultPolicy<crate::pooled::Band<crate::Priority>>,
+    Ticket,
+    crate::fixtures::Edge<u64>,
+  > = Letting::default();
+  letting.clones.push(below.edge());
+  letting
+    .payloads
+    .push(Box::new("a payload that nobody took"));
+  // From now on an edge's drop panics: the lists go whole, with no guard to take them.
+  below.shatter_edges();
+  let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(letting)));
+  assert!(
+    unwound.is_ok(),
+    "the lists let what they hold go under a catch"
+  );
+  assert_eq!(below.clones(), 0);
+}

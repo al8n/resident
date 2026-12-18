@@ -224,7 +224,7 @@ fn an_origin_is_let_go_under_a_catch() {
   assert_eq!(caught.len(), 1);
   assert_eq!(caught[0].call, CallbackKind::Drop);
   assert_eq!(
-    message(&*caught[0].payload).as_str(),
+    message(caught[0].payload()).as_str(),
     "an origin whose drop panics"
   );
 
@@ -681,4 +681,16 @@ fn one_reading_decides_the_blame_and_the_outcome() {
   assert_eq!(names(&log), [OutcomeKind::Blamed]);
   assert_eq!(settlement.fate, Fate::GivenUp(OutcomeKind::Blamed));
   assert!(settlement.own.is_none());
+}
+
+#[test]
+fn claims_that_go_let_an_owed_marks_origin_go_under_a_catch() {
+  let claims = Claims::new();
+  assert!(claims.lend(&mut vec![Guarded::new(Brittle)]).is_none());
+  let claim = claims.take(0).expect("the claim rests at its place");
+  let settled = claims.settle_taken(0, claim, (), Outcome::Answered, |_| {}, &mut Vec::new());
+  assert!(matches!(settled.mark, Owing::InPlace(_)));
+  // The claims go while the mark is still owed in its place: its origin's drop panics, under a
+  // catch.
+  assert!(catch_unwind(AssertUnwindSafe(move || drop(claims))).is_ok());
 }

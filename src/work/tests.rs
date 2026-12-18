@@ -391,7 +391,7 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
   let caught = doors.caught();
   assert_eq!(calls(&caught), [CallbackKind::IsWithdrawn]);
   assert_eq!(
-    message(&*caught[0].payload).as_str(),
+    message(caught[0].payload()).as_str(),
     "an `is_withdrawn` that panics"
   );
 
@@ -420,7 +420,7 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
   let caught = doors.caught();
   assert_eq!(calls(&caught), [CallbackKind::Settle]);
   assert_eq!(
-    message(&*caught[0].payload).as_str(),
+    message(caught[0].payload()).as_str(),
     "a `settle` that panics"
   );
   assert_eq!(names(&log), [OutcomeKind::Answered]);

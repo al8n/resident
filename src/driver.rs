@@ -13,7 +13,7 @@ use crate::{
   CallbackKind, Claim, Downstream, Fate, Limit, LossKind, Member, Outcome, Parent, Stopping,
   Unanswered, Unbuilt,
   cell::{DownstreamCell, Owed, ReceiverCell},
-  claim::{Claims, Guarded, wake_caught},
+  claim::{Claims, Guarded, discard, dispose, wake_caught},
   flusher::FlusherCell,
   heartbeat::{Heartbeat, Reading, RunWord, Sample, Standing},
   held::{Held, release},
@@ -490,6 +490,18 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Letting<T, L, Y, G, D> {
   }
 }
 
+impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Drop for Letting<T, L, Y, G, D> {
+  /// Never unwinds: what the lists still hold, where no guard took it first, is let go here, each
+  /// under a catch, with nobody to tell. A claim reads `Dropped`, through its own guard.
+  fn drop(&mut self) {
+    self.clones.drain(..).for_each(discard);
+    self.receivers.drain(..).for_each(discard);
+    self.origins.drain(..).for_each(discard);
+    self.claims.drain(..).for_each(drop);
+    self.payloads.drain(..).for_each(dispose);
+  }
+}
+
 impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Default for Letting<T, L, Y, G, D> {
   fn default() -> Self {
     Self {
@@ -659,10 +671,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
         },
         Err(payload) => {
           team.record.faulted();
-          caught.push(Caught {
-            call: CallbackKind::Clone,
-            payload,
-          });
+          caught.push(Caught::new(CallbackKind::Clone, payload));
         }
       }
     }
@@ -770,10 +779,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
           }
         }
         Err(payload) => {
-          caught.push(Caught {
-            call: CallbackKind::Clone,
-            payload,
-          });
+          caught.push(Caught::new(CallbackKind::Clone, payload));
           self.enlist_failed(record, letting, caught);
         }
       }
@@ -842,10 +848,7 @@ fn tell_settled<T, L: Lane, Y: Policy<L>, G: Claim, D, O>(
   }));
   if let Err(payload) = told {
     record.faulted();
-    caught.push(Caught {
-      call: CallbackKind::Mark,
-      payload,
-    });
+    caught.push(Caught::new(CallbackKind::Mark, payload));
   }
   letting.origins.push(origin);
 }

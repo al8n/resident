@@ -62,7 +62,7 @@ pub(crate) fn dispose(payload: Box<dyn Any + Send>) {
 pub(crate) fn let_go<T>(value: T, call: CallbackKind, caught: &mut Vec<Caught>) {
   // The closure owns `value` alone: an unwind out of its drop leaves nothing half written.
   if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
-    caught.push(Caught { call, payload });
+    caught.push(Caught::new(call, payload));
   }
 }
 
@@ -72,10 +72,7 @@ pub(crate) fn let_go<T>(value: T, call: CallbackKind, caught: &mut Vec<Caught>) 
 pub(crate) fn wake_caught(waker: &core::task::Waker, caught: &mut Vec<Caught>) {
   // The closure wakes the waker alone, and touches nothing of the crate's.
   if let Err(payload) = catch_unwind(AssertUnwindSafe(|| waker.wake_by_ref())) {
-    caught.push(Caught {
-      call: CallbackKind::Waker,
-      payload,
-    });
+    caught.push(Caught::new(CallbackKind::Waker, payload));
   }
 }
 
@@ -219,10 +216,7 @@ impl<G: Claim> Guarded<G> {
     // The closure owns the claim and its outcome alone: an unwind out of the caller's `settle`
     // leaves nothing of the crate's half written.
     if let Err(payload) = catch_unwind(AssertUnwindSafe(move || claim.settle(outcome))) {
-      caught.push(Caught {
-        call: CallbackKind::Settle,
-        payload,
-      });
+      caught.push(Caught::new(CallbackKind::Settle, payload));
     }
     let origin = self
       .origin
@@ -710,6 +704,21 @@ fn let_go_of_spots<G: Claim>(spots: Vec<Spot<G>>) {
       Spot::Resting(claim) => drop(claim),
       Spot::Owed(owed) => discard(owed.origin),
       Spot::Out | Spot::Taken => {}
+    }
+  }
+}
+
+impl<G: Claim> Drop for Claims<G> {
+  /// Never unwinds: a claim that still rests here reads `Dropped`, and the origin of a mark that is
+  /// still owed here is let go, each under a catch, with nobody to tell. Nobody shares the claims by
+  /// now, so the book is read with no lock.
+  fn drop(&mut self) {
+    let book = self
+      .book
+      .get_mut()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Book::Open(spots) = book {
+      let_go_of_spots(mem::take(spots));
     }
   }
 }

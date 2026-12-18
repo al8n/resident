@@ -266,10 +266,7 @@ impl FlusherWords {
   fn raise_caught(&self, caught: &mut Vec<Caught>) {
     // The closure raises the words alone: the wake that may panic runs once their lock is let go.
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.raise())) {
-      caught.push(Caught {
-        call: CallbackKind::Waker,
-        payload,
-      });
+      caught.push(Caught::new(CallbackKind::Waker, payload));
     }
   }
 
@@ -522,10 +519,7 @@ pub(crate) fn round<Origin, O, D: Downstream<Origin, O>>(
     }));
     if let Err(payload) = marked {
       record.faulted();
-      caught.push(Caught {
-        call: CallbackKind::Mark,
-        payload,
-      });
+      caught.push(Caught::new(CallbackKind::Mark, payload));
     }
     let_go(origin, CallbackKind::Drop, caught);
   }
@@ -537,10 +531,7 @@ pub(crate) fn round<Origin, O, D: Downstream<Origin, O>>(
     Ok(poll) => poll.is_ready(),
     Err(payload) => {
       record.faulted();
-      caught.push(Caught {
-        call: CallbackKind::PollFlush,
-        payload,
-      });
+      caught.push(Caught::new(CallbackKind::PollFlush, payload));
       true
     }
   };
@@ -594,10 +585,7 @@ pub(crate) fn first_clone<D>(
     },
     Err(payload) => {
       record.faulted();
-      caught.push(Caught {
-        call: CallbackKind::Clone,
-        payload,
-      });
+      caught.push(Caught::new(CallbackKind::Clone, payload));
       false
     }
   }

@@ -950,10 +950,7 @@ impl Sim {
     if let Some(clone) = self.driver.as_mut() {
       let parent = Parent::filed(&origin, first);
       if let Err(payload) = catch_unwind(AssertUnwindSafe(|| clone.settled(parent, fate))) {
-        caught.push(Caught {
-          call: CallbackKind::Mark,
-          payload,
-        });
+        caught.push(Caught::new(CallbackKind::Mark, payload));
       }
     }
     let_go(origin, CallbackKind::Drop, caught);
@@ -1004,9 +1001,10 @@ impl Sim {
   /// Tells each caught panic, with the name of its call.
   fn tell_caught(&mut self, caught: Vec<Caught>) {
     for caught in caught {
+      let call = caught.call;
       self.tell(Event::CallbackPanicked(CallbackPanic::caught(
-        caught.call,
-        caught.payload,
+        call,
+        caught.into_payload(),
       )));
     }
   }
