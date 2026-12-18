@@ -1005,6 +1005,14 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   /// is told to the observer, as a `Waker`, and its payload goes into `payloads`, for the guard to
   /// let go: its drop is the caller's code, and may block. So does what the observer itself
   /// panicked with, as it heard that, and as it heard of its own panic.
+  ///
+  /// The channel's close runs every waker it owes, each under a catch of its own, and raises the
+  /// first panic again once all have run: that payload alone reaches this door. Each later panic's
+  /// payload the channel disposes of itself, as it catches it: its drop runs under a catch of its
+  /// own, and so does the drop of each payload that a drop panics with in turn. So a later payload
+  /// whose drop panics cannot unwind out of this door. A payload whose drop blocks holds this
+  /// thread: that wait is the panicking code's own, and a waker that panics is outside its contract
+  /// already.
   pub(crate) fn close(&self, payloads: &mut Vec<Box<dyn Any + Send>>) {
     self
       .record
