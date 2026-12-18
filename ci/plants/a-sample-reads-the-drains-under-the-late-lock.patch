@@ -1,0 +1,12 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index d0e3269..fcb1d2f 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -816,6 +816,7 @@
+ 
+   /// Whether a drain has come since the list's count of drains read `at`: one load, and no lock.
+   pub(crate) fn drained_past(&self, at: u64) -> bool {
++    let _list = lock(&self.list);
+     self.drains.load(Ordering::SeqCst) > at
+   }
+ 

@@ -320,6 +320,10 @@ a-race-polls-with-no-catch.patch park::tests::a_race_whose_poll_panics_answers_t
 a-reserve-is-polled-with-no-catch.patch pooled::tests::a_reserve_whose_new_wakers_clone_panics_lets_its_first_waker_go_before_the_panic_goes_on
 park-on-polls-with-no-catch.patch park::tests::park_on_lets_a_future_whose_poll_panics_go_before_the_panic_goes_on
 park-on-keeps-no-wake-of-its-own.patch park::tests::park_on_keeps_a_wake_whose_park_token_its_future_took
+a-flushs-panic-is-counted-after-its-clone-goes.patch member::tests::a_flushs_panic_is_counted_before_a_send_that_its_clones_drop_leads_to
+a-borrowed-permit-is-held-raw.patch pooled::tests::an_unsent_borrowed_permit_gives_its_room_back_under_a_catch
+a-race-disposes-its-futures-drop-payloads.patch park::tests::a_race_hands_back_its_polls_panic_and_its_futures_drop_panics_together
+a-sample-reads-the-drains-under-the-late-lock.patch driver::tests::a_samples_refill_takes_three_locks
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom

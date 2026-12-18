@@ -1,0 +1,27 @@
+diff --git a/src/member.rs b/src/member.rs
+index d8faba3..8efac0b 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -679,18 +679,16 @@
+   let record = out.way.record;
+   let clone = out.downstream();
+   // The closure holds the clone alone, and the clone goes back whatever the poll did.
+-  let polled = match catch_unwind(AssertUnwindSafe(|| clone.poll_flush(cx))) {
++  let polled = catch_unwind(AssertUnwindSafe(|| clone.poll_flush(cx)));
++  let back = out.put(caught);
++  match polled {
++    Ok(Poll::Pending) if !back => Poll::Ready(()),
+     Ok(poll) => poll,
+     Err(payload) => {
+       record.faulted();
+       caught.push(Caught::new(CallbackKind::PollFlush, payload));
+       Poll::Ready(())
+     }
+-  };
+-  let back = out.put(caught);
+-  match polled {
+-    Poll::Pending if !back => Poll::Ready(()),
+-    poll => poll,
+   }
+ }
+ 

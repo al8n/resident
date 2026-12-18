@@ -1,0 +1,17 @@
+diff --git a/src/park.rs b/src/park.rs
+index f9e9259..9b21441 100644
+--- a/src/park.rs
++++ b/src/park.rs
+@@ -477,9 +477,9 @@
+         Ok(Poll::Ready(raced)) => Ok(raced),
+         Err(payload) => Err(payload),
+       };
+-      let mut left = Vec::new();
+-      first.let_go_into(&mut left);
+-      second.let_go_into(&mut left);
++      let left = Vec::new();
++      first.let_go();
++      second.let_go();
+       Poll::Ready(Race { raced, left })
+     })
+     .await
