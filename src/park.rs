@@ -261,12 +261,13 @@ impl<'a, F> Pinned<'a, F> {
   }
 
   /// Lets the future go in its place, under a catch, as [`let_go`](Self::let_go) does; what its
-  /// drop panicked with goes into `payloads`, for its caller's guard, and is not dropped here.
-  pub(crate) fn let_go_into(&mut self, payloads: &mut Vec<Box<dyn Any + Send>>) {
+  /// drop panicked with goes into `payloads`, held, for its caller's guard, and is not dropped
+  /// here.
+  pub(crate) fn let_go_into(&mut self, payloads: &mut Vec<Held<Box<dyn Any + Send>>>) {
     let mut slot = self.0.as_mut();
     // The closure sets the slot alone: an unwind out of the drop leaves the slot empty.
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| slot.set(None))) {
-      payloads.push(payload);
+      payloads.push(Held::new(payload));
     }
   }
 }
@@ -419,12 +420,14 @@ pub(crate) async fn rest() {
 
 /// What a [`race`] answers: which of its two futures answered first, or what a poll of one panicked
 /// with; and what the drops of the two panicked with as the race let them go. Every payload is its
-/// caller's, for its guard: the race drops none of them.
+/// caller's, for its guard: the race drops none of them. Each is held until its caller takes it
+/// out for that guard, so that one still held where the answer is dropped is let go under a
+/// catch, and no drop of the answer unwinds.
 pub(crate) struct Race<A, B> {
   /// The answer, or what a poll panicked with.
-  pub(crate) raced: Result<Raced<A, B>, Box<dyn Any + Send>>,
+  pub(crate) raced: Result<Raced<A, B>, Held<Box<dyn Any + Send>>>,
   /// What the futures' drops panicked with, in the order they were let go.
-  pub(crate) left: Vec<Box<dyn Any + Send>>,
+  pub(crate) left: Vec<Held<Box<dyn Any + Send>>>,
 }
 
 /// Which of two futures answered first.
@@ -475,7 +478,7 @@ pub(crate) fn race<A: Future, B: Future>(
       let raced = match polled {
         Ok(Poll::Pending) => return Poll::Pending,
         Ok(Poll::Ready(raced)) => Ok(raced),
-        Err(payload) => Err(payload),
+        Err(payload) => Err(Held::new(payload)),
       };
       let mut left = Vec::new();
       first.let_go_into(&mut left);

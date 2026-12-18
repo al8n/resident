@@ -518,6 +518,7 @@ fn a_race_whose_poll_panics_answers_the_panic_and_lets_both_go_after_the_catch()
     }));
     match answer {
       Some(Poll::Ready(Err(payload))) => {
+        let payload = payload.payload();
         assert_eq!(
           crate::claim::message(&*payload),
           "a waker's clone that panics"
@@ -680,6 +681,7 @@ fn a_race_hands_back_its_polls_panic_and_its_futures_drop_panics_together() {
   else {
     panic!("the race answers the panic of its poll");
   };
+  let payload = payload.payload();
   assert_eq!(crate::claim::message(&*payload), "a poll that panics");
   // The race dropped neither payload: the gated one is handed back whole, its gate still shut.
   assert_eq!(left.len(), 1);
@@ -698,4 +700,101 @@ fn a_race_hands_back_its_polls_panic_and_its_futures_drop_panics_together() {
     gate.dropped_shut.load(std::sync::atomic::Ordering::SeqCst),
     0
   );
+}
+
+/// A payload as a race hands it back, whatever holds it, taken out for a law to read.
+trait Handed {
+  /// The payload itself.
+  fn payload(self) -> Box<dyn Any + Send>;
+}
+
+impl Handed for Box<dyn Any + Send> {
+  fn payload(self) -> Box<dyn Any + Send> {
+    self
+  }
+}
+
+impl Handed for crate::held::Held<Box<dyn Any + Send>> {
+  fn payload(self) -> Box<dyn Any + Send> {
+    self
+      .into_inner()
+      .expect("a race holds each payload it hands back")
+  }
+}
+
+/// A payload whose drop panics, but never in a drop that an unwind runs; it counts its drops.
+struct Bursts(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Bursts {
+  fn drop(&mut self) {
+    self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if !thread::panicking() {
+      panic!("a payload whose drop panics");
+    }
+  }
+}
+
+/// A future that answers `answer` at its first poll, or never; and whose drop panics with a
+/// [`Bursts`] payload, but never in a drop that an unwind runs.
+struct Bursting {
+  answer: Option<u8>,
+  payloads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Future for Bursting {
+  type Output = u8;
+
+  fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<u8> {
+    self.answer.map_or(Poll::Pending, Poll::Ready)
+  }
+}
+
+impl Drop for Bursting {
+  fn drop(&mut self) {
+    if !thread::panicking() {
+      std::panic::panic_any(Bursts(Arc::clone(&self.payloads)));
+    }
+  }
+}
+
+/// A race's answer: its first future answered, and the drops of both panicked with a payload
+/// whose own drop panics.
+fn answered(payloads: &Arc<std::sync::atomic::AtomicUsize>) -> Race<u8, u8> {
+  let first = Bursting {
+    answer: Some(1),
+    payloads: Arc::clone(payloads),
+  };
+  let second = Bursting {
+    answer: None,
+    payloads: Arc::clone(payloads),
+  };
+  let mut raced = pin!(race(first, second));
+  let Poll::Ready(answer) = raced.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+    panic!("the first future answers");
+  };
+  answer
+}
+
+#[test]
+fn a_race_answer_dropped_with_its_payloads_unwinds_nothing() {
+  // Whole: both payloads are still held where the answer is dropped.
+  let payloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let answer = answered(&payloads);
+  assert!(matches!(answer.raced, Ok(Raced::First(1))));
+  assert_eq!(answer.left.len(), 2);
+  assert!(!unwinds(move || drop(answer)), "the answer's drop unwinds");
+  assert_eq!(payloads.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+  // In part: one payload is taken out for the guard, and the rest of the answer is dropped.
+  let payloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let Race { raced, mut left } = answered(&payloads);
+  assert!(matches!(raced, Ok(Raced::First(1))));
+  let mut guard = Vec::new();
+  guard.extend(left.pop());
+  assert!(!unwinds(move || drop(left)), "the rest's drop unwinds");
+  assert_eq!(payloads.load(std::sync::atomic::Ordering::SeqCst), 1);
+  // The payload taken out reached the guard whole, which lets it go under a catch of its own.
+  assert_eq!(guard.len(), 1);
+  let _ = unwinds(move || drop(guard));
+  assert_eq!(payloads.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
