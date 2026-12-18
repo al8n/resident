@@ -213,8 +213,10 @@ impl<T> Drop for Slot<T> {
 /// While the cell is empty, it keeps the waker of the member that waits for its clone: the member
 /// looks through [`look`](Self::look), and the enlistment's [`fill`](Self::fill) wakes it.
 ///
-/// A clone that is out names the item its act is for, by the item's first place: an emit's poll,
-/// a `begun` and a `requeued` name one; a flush and a member's own `settled` name none. A close
+/// A clone that is out names the item its act is for, by the item's first place: an emit's poll
+/// until its send returns, a `begun`, a `requeued`, and a member's own `settled` whose mark waited
+/// in its claim's place, name one; a flush, and a `settled` whose mark its member held, name none.
+/// A close
 /// answers the place that an act in flight names, and the driver may leave that one item's
 /// `settled` mark here, [`withhold`](Self::withhold): it comes back with the clone, after the act,
 /// to whoever brings the clone back. So the node below is told that item's `settled` after the act
@@ -413,9 +415,10 @@ impl<D, Origin> DownstreamCell<D, Origin> {
   }
 
   /// The clone, out for one act: one poll of a door, or one mark. `place` is the first place of
-  /// the item that act is for, where it names one: an emit's poll, a `begun` and a `requeued` name
-  /// one, and a flush and a member's own `settled` name none. It answers the clone with the waker of
-  /// the door's wait that is parked in it, where one is.
+  /// the item that act is for, where it names one: an emit's poll, a `begun`, a `requeued`, and a
+  /// member's own `settled` whose mark waited in its claim's place, name one; a flush, and a
+  /// `settled` whose mark its member held, name none. It answers the clone with the waker of the
+  /// door's wait that is parked in it, where one is.
   pub(crate) fn take(&self, place: Option<(usize, u64)>) -> Taken<(D, Option<Waker>)> {
     let mut state = lock(&self.state);
     match mem::replace(&mut *state, Down::Out(place)) {

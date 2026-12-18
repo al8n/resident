@@ -7,7 +7,7 @@ use smol_bytes::Utf8Bytes;
 
 use crate::{
   CallbackKind, Fate, Outcome, Unanswered,
-  cell::Owed,
+  cell::{LateMarks, Moved, Owed},
   member::Caught,
   sync::{AtomicBool, Mutex, Ordering, lock},
 };
@@ -254,6 +254,14 @@ impl<G: Claim> Drop for Guarded<G> {
 /// under the lock, and a member that settles a claim it took reads it, `SeqCst`, just before its
 /// settle (see [`settle_taken`](Self::settle_taken)).
 ///
+/// A claim that its member settled leaves its `settled` mark owed in its place, under the lock,
+/// before that settle returns; the lock then decides, once, who tells it. Its member takes it, once
+/// it holds its clone out for an act that names the item, and tells it on that clone; or, where
+/// its cell holds no clone, it moves the mark to the team's late marks under this lock. The close
+/// takes every mark that is still owed, and the driver tells each at once, or leaves it in the cell
+/// for the act in flight that names its item. So no instant lies between a settle and a place where
+/// a reclaim, or the flusher's last drain, finds its mark.
+///
 /// No code of a caller's runs under its lock, where a door unwinds too. A caller's code is a
 /// claim's `settle`, `origin`, `is_withdrawn` and destructor, an origin's clone and destructor, a
 /// payload's destructor, and a body's: here, a claim's four, and its origin's destructor. So under
@@ -270,19 +278,30 @@ pub(crate) struct Claims<G: Claim> {
   closed: AtomicBool,
 }
 
-/// What a member's settle of a claim it took answers: what the claim's `settled` mark is told
-/// under, and the member's own word, where the claims' close stood in its place.
+/// What a member's settle of a claim it took answers: the fate the claim was settled with, where
+/// its `settled` mark waits to be told, and the member's own word, where the claims' close stood
+/// in its place.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Settlement<Origin, T> {
-  /// What the item's outputs are filed under: the claim's own copy, for whoever tells its mark.
-  pub(crate) origin: Origin,
-  /// Where the item was first received.
-  pub(crate) first: Option<(usize, u64)>,
   /// The fate of the outcome the claim was settled with.
   pub(crate) fate: Fate,
+  /// Where its `settled` mark waits to be told.
+  pub(crate) mark: Owing<Origin>,
   /// The member's own word, handed back: the claims were closed by the time it was read, and the
   /// claim was settled with the outcome that closed them.
   pub(crate) own: Option<T>,
+}
+
+/// Where a settled claim's `settled` mark waits to be told.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) enum Owing<Origin> {
+  /// In the claim's own place: whoever takes it from there tells it, the member that settled the
+  /// claim or the claims' close. This is where the item was first received, which the member's act
+  /// names.
+  InPlace((usize, u64)),
+  /// The claims were closed before the mark found its place: the member that settled the claim
+  /// tells it, or owes it to the team.
+  Held(Owed<Origin>),
 }
 
 /// The claims' two states: open, with a place for each item of the turn; or closed by a
@@ -302,6 +321,9 @@ enum Spot<G: Claim> {
   Out,
   /// It was taken: whoever took it settles it.
   Taken,
+  /// Its member settled it, and its `settled` mark is owed here: until the member takes it, to tell
+  /// it, or the claims' close takes it, for the driver to tell.
+  Owed(Owed<G::Origin>),
 }
 
 #[allow(dead_code, reason = "driven from step 2")]
@@ -343,9 +365,9 @@ impl<G: Claim> Claims<G> {
       Ok(before) => {
         debug_assert!(
           before.iter().all(|spot| matches!(spot, Spot::Taken)),
-          "the turn before settled every claim it was lent"
+          "the turn before settled every claim it was lent, and told every mark it owed"
         );
-        drop(before);
+        let_go_of_spots(before);
         None
       }
       Err(outcome) => Some(outcome),
@@ -380,7 +402,7 @@ impl<G: Claim> Claims<G> {
   }
 
   /// Whether the claim at `at` is still unsettled: it rests there, or is out for a reading. `false`
-  /// in a closed cell.
+  /// where it was settled, and in a closed cell.
   pub(crate) fn holds(&self, at: usize) -> bool {
     let book = lock(&self.book);
     match &*book {
@@ -463,29 +485,51 @@ impl<G: Claim> Claims<G> {
   /// a closed cell it does nothing. While a claim is out for a reading it does nothing either, and
   /// that is a defect of its caller's: a reading brings its claim back to the place it left.
   pub(crate) fn compact(&self) {
-    let out = {
+    let (out, gone) = {
       let mut book = lock(&self.book);
       match &mut *book {
         Book::Open(spots) => {
           let out = spots.iter().any(|spot| matches!(spot, Spot::Out));
+          let mut gone = Vec::new();
           if !out {
-            spots.retain(|spot| !matches!(spot, Spot::Taken));
+            if spots.iter().any(|spot| matches!(spot, Spot::Owed(_))) {
+              // A caller's defect: moved out under the lock, and let go after it, so that nothing
+              // of a caller's is dropped here.
+              let (kept, left): (Vec<_>, Vec<_>) = mem::take(spots)
+                .into_iter()
+                .partition(|spot| matches!(spot, Spot::Resting(_) | Spot::Out));
+              *spots = kept;
+              gone = left;
+            } else {
+              spots.retain(|spot| !matches!(spot, Spot::Taken));
+            }
           }
-          out
+          (out, gone)
         }
-        Book::Closed(_) => false,
+        Book::Closed(_) => (false, Vec::new()),
       }
     };
     debug_assert!(
       !out,
       "no cell is compacted while a claim is out for a reading"
     );
+    debug_assert!(
+      gone.iter().all(|spot| matches!(spot, Spot::Taken)),
+      "a member tells every mark it owes before its claims are compacted"
+    );
+    let_go_of_spots(gone);
   }
 
   /// Takes every claim that rests, and closes the cell with `outcome`, which settles a claim that
-  /// is out, one lent later, and one that its member took and settles after this close. A cell
-  /// that is closed already answers nothing, and keeps its first outcome.
-  pub(crate) fn close(&self, outcome: Unanswered<Infallible>) -> Vec<Guarded<G>> {
+  /// is out, one lent later, and one that its member took and settles after this close. Every
+  /// `settled` mark that is still owed in its place goes into `owed`, for the driver to tell: its
+  /// member finds it gone, and tells nothing. A cell that is closed already answers nothing, and
+  /// keeps its first outcome.
+  pub(crate) fn close(
+    &self,
+    outcome: Unanswered<Infallible>,
+    owed: &mut Vec<Owed<G::Origin>>,
+  ) -> Vec<Guarded<G>> {
     let spots = {
       let mut book = lock(&self.book);
       let Book::Open(spots) = &mut *book else {
@@ -502,13 +546,19 @@ impl<G: Claim> Claims<G> {
       .into_iter()
       .filter_map(|spot| match spot {
         Spot::Resting(claim) => Some(claim),
+        Spot::Owed(mark) => {
+          owed.push(mark);
+          None
+        }
         Spot::Out | Spot::Taken => None,
       })
       .collect()
   }
 
-  /// Settles `claim`, which its member took from these claims, and answers what its `settled` mark
-  /// is told under.
+  /// Settles `claim`, which its member took from these claims at `at`, and answers where its
+  /// `settled` mark waits: owed in that place, where the claims are still open once the claim is
+  /// settled, and else the member's own. The mark finds its place under the lock, before this door
+  /// returns.
   ///
   /// ONE reading of whether these claims were closed decides the blame, the outcome and the reply.
   /// - Clear: `blame` runs, with no lock of the claims' held, and the claim is settled with `own`,
@@ -522,6 +572,7 @@ impl<G: Claim> Claims<G> {
   /// them.
   pub(crate) fn settle_taken<T>(
     &self,
+    at: usize,
     claim: Guarded<G>,
     own: T,
     outcome: impl FnOnce(T) -> Outcome<G::Answer, G::Fault>,
@@ -534,28 +585,89 @@ impl<G: Claim> Claims<G> {
       !closed || closing.is_some(),
       "claims that read closed hold the outcome that closed them"
     );
-    match closing {
+    let ((origin, first), fate, own) = match closing {
       Some(closing) => {
         let fate = Fate::of(closing.kind());
-        let (origin, first) = claim.settle_for_mark(Outcome::Unanswered(closing.cast()), caught);
-        Settlement {
-          origin,
-          first,
-          fate,
-          own: Some(own),
-        }
+        let settled = claim.settle_for_mark(Outcome::Unanswered(closing.cast()), caught);
+        (settled, fate, Some(own))
       }
       None => {
         blame(caught);
         let outcome = outcome(own);
         let fate = Fate::of(outcome.kind());
-        let (origin, first) = claim.settle_for_mark(outcome, caught);
-        Settlement {
-          origin,
-          first,
-          fate,
-          own: None,
-        }
+        (claim.settle_for_mark(outcome, caught), fate, None)
+      }
+    };
+    let owed = Owed {
+      origin,
+      first: first.unwrap_or_default(),
+      fate,
+    };
+    Settlement {
+      fate,
+      mark: self.owe_in_place(at, owed),
+      own,
+    }
+  }
+
+  /// Leaves `owed` in the place at `at`, which its member took, where the claims are still open.
+  /// Answers where it waits: there, or with the member, where the claims were closed.
+  fn owe_in_place(&self, at: usize, owed: Owed<G::Origin>) -> Owing<G::Origin> {
+    let mut book = lock(&self.book);
+    let Book::Open(spots) = &mut *book else {
+      return Owing::Held(owed);
+    };
+    match spots.get_mut(at) {
+      Some(spot) if matches!(spot, Spot::Taken) => {
+        let first = owed.first;
+        *spot = Spot::Owed(owed);
+        Owing::InPlace(first)
+      }
+      _ => {
+        debug_assert!(false, "a settled claim's place is the one its member took");
+        Owing::Held(owed)
+      }
+    }
+  }
+
+  /// The `settled` mark owed at `at`, for its member to tell on the clone it holds out for an act
+  /// that names the item. `None` where the claims' close took it first: the driver tells it.
+  pub(crate) fn take_mark(&self, at: usize) -> Option<Owed<G::Origin>> {
+    let mut book = lock(&self.book);
+    let Book::Open(spots) = &mut *book else {
+      return None;
+    };
+    let spot = spots.get_mut(at)?;
+    match mem::replace(spot, Spot::Taken) {
+      Spot::Owed(owed) => Some(owed),
+      other => {
+        *spot = other;
+        None
+      }
+    }
+  }
+
+  /// The `settled` mark owed at `at`, whose member found no clone to tell it on: it joins `late`,
+  /// whose lock is taken inside this one. So a close of the claims that comes after finds it among
+  /// the late marks, and so does the flusher's last drain, which comes after every close. Answers
+  /// what became of it: [`Moved::Nothing`] where the claims' close took it first, and the driver
+  /// tells it.
+  pub(crate) fn owe_mark(&self, at: usize, late: &LateMarks<G::Origin>) -> Moved<G::Origin> {
+    let mut book = lock(&self.book);
+    let Book::Open(spots) = &mut *book else {
+      return Moved::Nothing;
+    };
+    let Some(spot) = spots.get_mut(at) else {
+      return Moved::Nothing;
+    };
+    match mem::replace(spot, Spot::Taken) {
+      Spot::Owed(owed) => match late.push(owed) {
+        Ok(()) => Moved::Late,
+        Err(owed) => Moved::Finished(owed),
+      },
+      other => {
+        *spot = other;
+        Moved::Nothing
       }
     }
   }
@@ -566,9 +678,23 @@ impl<G: Claim> Claims<G> {
     match &*book {
       Book::Open(spots) => spots
         .iter()
-        .filter(|spot| !matches!(spot, Spot::Taken))
+        .filter(|spot| matches!(spot, Spot::Resting(_) | Spot::Out))
         .count(),
       Book::Closed(_) => 0,
+    }
+  }
+}
+
+/// Lets go of places that a lend, or a compaction, moved out of the claims, once the lock is let
+/// go: a claim that rests there reads `Dropped`, and the origin of a mark that is still owed there
+/// is let go under a catch, each with nobody to tell. Neither is left by a member that settles
+/// every claim it was lent, and tells every mark it owes.
+fn let_go_of_spots<G: Claim>(spots: Vec<Spot<G>>) {
+  for spot in spots {
+    match spot {
+      Spot::Resting(claim) => drop(claim),
+      Spot::Owed(owed) => discard(owed.origin),
+      Spot::Out | Spot::Taken => {}
     }
   }
 }

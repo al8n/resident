@@ -83,7 +83,7 @@ fn settled(claim: Guarded<Kept>, outcome: Outcome<(), ()>) -> Vec<CallbackKind> 
 
 /// Closes `claims` as an aborting stop does, settles what it took, and answers how many it took.
 fn close(claims: &Claims<Kept>) -> usize {
-  let taken = claims.close(Unanswered::Stopped(Stopping::Aborting));
+  let taken = claims.close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new());
   let count = taken.len();
   for claim in taken {
     claim.settle(
@@ -406,7 +406,11 @@ fn a_closed_cell_takes_every_claim_at_rest_and_leaves_a_later_lend_with_its_brin
   let taken = claims.take(1);
   assert_eq!(close(&claims), 1);
   assert_eq!(names(&first_log), [OutcomeKind::Stopped]);
-  assert!(claims.close(Unanswered::Dropped).is_empty());
+  assert!(
+    claims
+      .close(Unanswered::Dropped, &mut Vec::new())
+      .is_empty()
+  );
 
   let (third, third_log) = kept(false);
   let mut later = vec![third];
@@ -429,7 +433,7 @@ fn a_lend_into_a_closed_cell_leaves_every_claim_as_it_was() {
   let claims = Claims::new();
   assert!(
     claims
-      .close(Unanswered::Stopped(Stopping::Aborting))
+      .close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new())
       .is_empty()
   );
   let mut lent = Vec::new();
@@ -617,9 +621,9 @@ fn a_claim_taken_before_its_close_reads_the_closing_outcome() {
   // Taken, and then the claims are closed: the member's own answer is handed back.
   let (claim, log) = kept(false);
   let (claims, claim) = taken(claim);
-  assert!(claims.close(closing.clone()).is_empty());
+  assert!(claims.close(closing.clone(), &mut Vec::new()).is_empty());
   let mut caught = Vec::new();
-  let settlement = claims.settle_taken(claim, (), Outcome::Answered, |_| {}, &mut caught);
+  let settlement = claims.settle_taken(0, claim, (), Outcome::Answered, |_| {}, &mut caught);
   assert_eq!(names(&log), [OutcomeKind::Displaced]);
   assert_eq!(settlement.fate, Fate::GivenUp(OutcomeKind::Displaced));
   assert_eq!(settlement.own, Some(()));
@@ -628,7 +632,7 @@ fn a_claim_taken_before_its_close_reads_the_closing_outcome() {
   // Taken, with no close: the member's own outcome, and nothing comes back.
   let (claim, log) = kept(false);
   let (claims, claim) = taken(claim);
-  let settlement = claims.settle_taken(claim, (), Outcome::Answered, |_| {}, &mut caught);
+  let settlement = claims.settle_taken(0, claim, (), Outcome::Answered, |_| {}, &mut caught);
   assert_eq!(names(&log), [OutcomeKind::Answered]);
   assert_eq!(settlement.fate, Fate::Whole);
   assert_eq!(settlement.own, None);
@@ -643,9 +647,10 @@ fn one_reading_decides_the_blame_and_the_outcome() {
   // After a close: the blame step is not run, and the claim reads the outcome that closed it.
   let (claim, log) = kept(false);
   let (claims, claim) = taken(claim);
-  assert!(claims.close(closing.clone()).is_empty());
+  assert!(claims.close(closing.clone(), &mut Vec::new()).is_empty());
   let mut ran = 0;
   let settlement = claims.settle_taken(
+    0,
     claim,
     blamed.clone(),
     Outcome::Unanswered,
@@ -662,12 +667,13 @@ fn one_reading_decides_the_blame_and_the_outcome() {
   let (claims, claim) = taken(claim);
   let mut ran = 0;
   let settlement = claims.settle_taken(
+    0,
     claim,
     blamed,
     Outcome::Unanswered,
     |_| {
       ran += 1;
-      assert!(claims.close(closing.clone()).is_empty());
+      assert!(claims.close(closing.clone(), &mut Vec::new()).is_empty());
     },
     &mut Vec::new(),
   );

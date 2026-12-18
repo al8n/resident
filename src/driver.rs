@@ -615,10 +615,11 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
 
   /// The generation's reclaim, whole. The downstream cell is closed FIRST, and the clone that
   /// rested there goes to the lists. Then the claims are closed with `outcome`: each that comes
-  /// back is settled so, and its `settled` mark carries that outcome's fate; where its first place
-  /// is the one that the close named for an act in flight, the mark waits in the cell for that act,
-  /// and every other is told at once, on `driver`, the driver's own clone. Then the receiver cell
-  /// is closed. Then the team's flusher waker is called.
+  /// back is settled so, and its `settled` mark carries that outcome's fate; and each mark that a
+  /// member's settle left owed in its place comes back with them. Where a mark's first place is the
+  /// one that the close named for an act in flight, the mark waits in the cell for that act, and
+  /// every other is told at once, on `driver`, the driver's own clone. Then the receiver cell is
+  /// closed. Then the team's flusher waker is called.
   ///
   /// With no outcome, the claims are closed with `Dropped`, which answers no claim of a generation
   /// that never served; a claim that it does answer goes to the lists, and the answer is a
@@ -639,44 +640,40 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
       letting.clones.push(clone);
     }
     let mut defect = None;
+    // The marks that the close found owed in their places, then those of the claims it settles.
+    let mut owed = Vec::new();
     match outcome {
       Some(outcome) => {
         let fate = Fate::of(outcome.kind());
-        for claim in self.claims.close(outcome.clone()) {
+        for claim in self.claims.close(outcome.clone(), &mut owed) {
           let (origin, first) =
             claim.settle_for_mark(Outcome::Unanswered(outcome.clone().cast()), caught);
-          let first = first.unwrap_or_default();
-          if closing.in_flight == Some(first) {
-            match self.downstream.withhold(Owed {
-              origin,
-              first,
-              fate,
-            }) {
-              Ok(()) => continue,
-              Err(owed) => tell_settled(driver, owed, team.record, letting, caught),
-            }
-          } else {
-            tell_settled(
-              driver,
-              Owed {
-                origin,
-                first,
-                fate,
-              },
-              team.record,
-              letting,
-              caught,
-            );
-          }
+          owed.push(Owed {
+            origin,
+            first: first.unwrap_or_default(),
+            fate,
+          });
         }
       }
       None => {
-        let answered = self.claims.close(Unanswered::Dropped);
+        let answered = self.claims.close(Unanswered::Dropped, &mut owed);
         if !answered.is_empty() {
           defect = Some(UNSERVED_CLAIMS);
         }
         letting.claims.extend(answered);
       }
+    }
+    for owed in owed {
+      // The mark of the item that the act in flight names waits in the cell for that act.
+      let owed = if closing.in_flight == Some(owed.first) {
+        match self.downstream.withhold(owed) {
+          Ok(()) => continue,
+          Err(owed) => owed,
+        }
+      } else {
+        owed
+      };
+      tell_settled(driver, owed, team.record, letting, caught);
     }
     self.receiver.close(caught);
     team.flusher.wake_by_ref();

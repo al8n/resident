@@ -44,7 +44,7 @@ use self::{
 use crate::{
   CallbackKind, CallbackPanic, Downstream, Event, Fate, Member, MemberIndex, MemberState, Outcome,
   Parent, Priority, ShutdownReport, Stopping, Unanswered,
-  cell::LateMarks,
+  cell::{LateMarks, Owed},
   claim::{Claims, Guarded, let_go},
   driver::{Counted, Fact, Raised, Record},
   event::tell,
@@ -827,17 +827,22 @@ impl Sim {
     };
     let mut caught = Vec::new();
     let claims = Arc::clone(&self.gens[g].claims);
+    let mut owed = Vec::new();
     match outcome {
       Some(outcome) => {
-        for claim in claims.close(outcome.clone()) {
+        for claim in claims.close(outcome.clone(), &mut owed) {
           self.settle_and_mark(claim, Outcome::Unanswered(outcome.cast()), &mut caught);
         }
       }
       None => {
-        for claim in claims.close(Unanswered::Dropped) {
+        for claim in claims.close(Unanswered::Dropped, &mut owed) {
           self.letting.rest.push(Box::new(claim));
         }
       }
+    }
+    // A mark that a member's settle left owed in its place is told on the driver's own clone.
+    for owed in owed {
+      self.tell_owed(owed, &mut caught);
     }
     let generation = &mut self.gens[g];
     generation.receiver.close(&mut caught);
@@ -925,8 +930,25 @@ impl Sim {
   ) {
     let fate = Fate::of(outcome.kind());
     let (origin, first) = claim.settle_for_mark(outcome, caught);
+    self.tell_owed(
+      Owed {
+        origin,
+        first: first.unwrap_or_default(),
+        fate,
+      },
+      caught,
+    );
+  }
+
+  /// Tells `owed` on the driver's own clone, and lets its origin go.
+  fn tell_owed(&mut self, owed: Owed<u64>, caught: &mut Vec<Caught>) {
+    let Owed {
+      origin,
+      first,
+      fate,
+    } = owed;
     if let Some(clone) = self.driver.as_mut() {
-      let parent = Parent::filed(&origin, first.unwrap_or_default());
+      let parent = Parent::filed(&origin, first);
       if let Err(payload) = catch_unwind(AssertUnwindSafe(|| clone.settled(parent, fate))) {
         caught.push(Caught {
           call: CallbackKind::Mark,

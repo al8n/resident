@@ -64,7 +64,7 @@ impl Claim for Kept {
       // lock fails the law, and hangs nothing.
       let (closed, answered) = mpsc::channel();
       thread::spawn(move || {
-        for claim in cell.close(Unanswered::Stopped(Stopping::Aborting)) {
+        for claim in cell.close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new()) {
           claim.settle(
             Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
             &mut Vec::new(),
@@ -78,7 +78,7 @@ impl Claim for Kept {
     if let Some(cell) = self.closes_on_its_thread.as_ref().and_then(Weak::upgrade) {
       // The cell is closed while this claim is out for its reading: the close answers no claim,
       // and the reading settles this one once it is back.
-      for claim in cell.close(Unanswered::Stopped(Stopping::Aborting)) {
+      for claim in cell.close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new()) {
         claim.settle(
           Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
           &mut Vec::new(),
@@ -206,7 +206,7 @@ fn a_second_answer_is_handed_back() {
 fn an_answer_after_a_settlement_by_the_supervisor_is_handed_back() {
   let (only, log) = kept(Kept::default());
   let (mut ledger, claims) = lent(vec![only]);
-  for claim in claims.close(Unanswered::Stopped(Stopping::Aborting)) {
+  for claim in claims.close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new()) {
     claim.settle(
       Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
       &mut Vec::new(),

@@ -13,13 +13,13 @@ use smol_bytes::Utf8Bytes;
 
 use super::model;
 use crate::{
-  Claim, Displacement, Generation, Loss, LossKind, Member, MemberIndex, Outcome, Stopping,
-  Unanswered,
-  cell::{DownstreamCell, LateMarks},
-  claim::{Claims, Guarded},
+  Claim, Displacement, Downstream, DownstreamClosed, Fate, Generation, Loss, LossKind, Member,
+  MemberIndex, Outcome, OutcomeKind, Parent, Stopping, Unanswered,
+  cell::{DownstreamCell, LateMarks, Owed},
+  claim::{Claims, Guarded, Owing},
   driver::Record,
   ledger::{Action, Input, Ledger, TurnKind},
-  member::MemberDoors,
+  member::{Downward, MemberDoors, settled_mark},
   work::{AlreadySettled, Doors},
 };
 
@@ -77,7 +77,7 @@ impl Claim for Counted {
 /// The driver's side of an aborting stop: it closes the claims, settles what it took, and answers
 /// how many it took.
 fn settle_in_hand(claims: &Claims<Counted>) -> usize {
-  let taken = claims.close(Unanswered::Stopped(Stopping::Aborting));
+  let taken = claims.close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new());
   let count = taken.len();
   for claim in taken {
     claim.settle(
@@ -228,7 +228,7 @@ fn lent(settlements: &Arc<Settlements>) -> Arc<Claims<Counted>> {
 /// `closed`, a word of the model's own.
 fn displace(claims: &Claims<Counted>, closed: &AtomicBool) {
   let closing = Unanswered::Displaced(Displacement::Lost(lost()));
-  for claim in claims.close(closing.clone()) {
+  for claim in claims.close(closing.clone(), &mut Vec::new()) {
     claim.settle(Outcome::Unanswered(closing.clone().cast()), &mut Vec::new());
   }
   closed.store(true, Ordering::SeqCst);
@@ -248,7 +248,7 @@ fn r19_a_late_answer_reads_the_closing_outcome() {
         let claim = claims.take(0)?;
         let read = closed.load(Ordering::SeqCst);
         let settlement =
-          claims.settle_taken(claim, ANSWER, Outcome::Answered, |_| {}, &mut Vec::new());
+          claims.settle_taken(0, claim, ANSWER, Outcome::Answered, |_| {}, &mut Vec::new());
         Some((read, settlement.own))
       })
     };
@@ -293,6 +293,7 @@ fn r19_a_blame_stands_only_beside_its_outcome() {
       thread::spawn(move || {
         if let Some(claim) = claims.take(0) {
           let _ = claims.settle_taken(
+            0,
             claim,
             Unanswered::Blamed(lost()),
             Outcome::Unanswered,
@@ -316,5 +317,137 @@ fn r19_a_blame_stands_only_beside_its_outcome() {
     if blamed.load(Ordering::SeqCst) {
       assert_eq!(settlements.blamed.load(Ordering::SeqCst), 1);
     }
+  });
+}
+
+/// A downstream of the model's, which counts the `settled` marks told on it; and, for the member's
+/// clone, how often a clone of it was let go once the team's last round had begun.
+#[derive(Clone)]
+struct Marks {
+  told: Arc<AtomicUsize>,
+  last_round: Arc<AtomicBool>,
+  let_go_late: Arc<AtomicUsize>,
+}
+
+impl Drop for Marks {
+  fn drop(&mut self) {
+    if self.last_round.load(Ordering::SeqCst) {
+      self.let_go_late.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+}
+
+impl Downstream<(), Infallible> for Marks {
+  fn poll_ready(
+    &mut self,
+    _: &mut core::task::Context<'_>,
+    _: Parent<'_, ()>,
+  ) -> core::task::Poll<Result<(), fairlane::Closed>> {
+    core::task::Poll::Ready(Ok(()))
+  }
+
+  fn send(
+    &mut self,
+    _: Parent<'_, ()>,
+    output: Infallible,
+  ) -> Result<(), DownstreamClosed<Infallible>> {
+    match output {}
+  }
+
+  fn settled(&mut self, _: Parent<'_, ()>, _: Fate) {
+    self.told.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
+#[test]
+fn r19_a_settled_mark_against_a_reclaim_is_told_once() {
+  model(|| {
+    let settlements = Arc::new(Settlements::new());
+    let claims = lent(&settlements);
+    // The member settled X: its mark is owed in its place.
+    let claim = claims.take(0).expect("the claim rests at its place");
+    let settled = claims.settle_taken(0, claim, ANSWER, Outcome::Answered, |_| {}, &mut Vec::new());
+    let Owing::InPlace(first) = settled.mark else {
+      panic!("the claims are open: the mark waits in its place");
+    };
+    let below = Arc::new(DownstreamCell::new());
+    let late = Arc::new(LateMarks::new());
+    let told = Arc::new(AtomicUsize::new(0));
+    let last_round = Arc::new(AtomicBool::new(false));
+    let member_clone = Marks {
+      told: Arc::clone(&told),
+      last_round: Arc::clone(&last_round),
+      let_go_late: Arc::new(AtomicUsize::new(0)),
+    };
+    let let_go_late = Arc::clone(&member_clone.let_go_late);
+    assert!(below.fill(member_clone, &mut Vec::new()).is_ok());
+
+    let member = {
+      let (claims, below, late) = (Arc::clone(&claims), Arc::clone(&below), Arc::clone(&late));
+      thread::spawn(move || {
+        let (record, _input) = Record::new();
+        let way = Downward {
+          cell: &*below,
+          late: &*late,
+          flusher: Waker::noop(),
+          record: &record,
+        };
+        let _ = settled_mark::<Counted, Infallible, Marks>(
+          way,
+          &claims,
+          0,
+          Owing::InPlace(first),
+          &mut Vec::new(),
+        );
+      })
+    };
+    let driver = {
+      let (claims, below, late) = (Arc::clone(&claims), Arc::clone(&below), Arc::clone(&late));
+      let (told, last_round) = (Arc::clone(&told), Arc::clone(&last_round));
+      thread::spawn(move || {
+        // The reclaim: the cell first, then the claims. A mark found owed is left for the act in
+        // flight that names its item, and else told at once, on the driver's own clone.
+        let closing = below.close(&mut Vec::new());
+        drop(closing.rested);
+        let mut owed = Vec::new();
+        let stopped = Unanswered::Stopped(Stopping::Aborting);
+        for claim in claims.close(stopped.clone(), &mut owed) {
+          let (origin, first) =
+            claim.settle_for_mark(Outcome::Unanswered(stopped.clone().cast()), &mut Vec::new());
+          owed.push(Owed {
+            origin,
+            first: first.unwrap_or_default(),
+            fate: Fate::GivenUp(OutcomeKind::Stopped),
+          });
+        }
+        for owed in owed {
+          let at_once = closing.in_flight != Some(owed.first) || below.withhold(owed).is_err();
+          if at_once {
+            told.fetch_add(1, Ordering::SeqCst);
+          }
+        }
+        // The team's last round: what the late marks hold is told; a mark that joins them after
+        // the drain is told by nobody.
+        last_round.store(true, Ordering::SeqCst);
+        let mut drained = Vec::new();
+        late.drain(&mut drained);
+        told.fetch_add(drained.len(), Ordering::SeqCst);
+        drop(late.close());
+      })
+    };
+
+    member.join().unwrap();
+    driver.join().unwrap();
+    // X's mark is told once: on the member's clone, at once by the reclaim, or by the last round.
+    // It goes untold only where the member's act was still in flight on its clone at the last
+    // round: that clone then came back, and was let go, after the round began.
+    let told = told.load(Ordering::SeqCst);
+    let late_act = let_go_late.load(Ordering::SeqCst);
+    assert!(
+      told == 1 || (told == 0 && late_act == 1),
+      "told {told}, late acts {late_act}"
+    );
+    assert_eq!(settlements.settled.load(Ordering::SeqCst), 1);
+    assert_eq!(settlements.answered.load(Ordering::SeqCst), 1);
   });
 }

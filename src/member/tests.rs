@@ -25,6 +25,38 @@ use crate::{
   supervisor::{self, MemberKind, Supervisor},
 };
 
+std::thread_local! {
+  /// A law's hooks, each of which a member's settled mark runs once, at its own instant.
+  static HOOKS: core::cell::RefCell<Vec<(Hook, Box<dyn FnOnce()>)>> =
+    const { core::cell::RefCell::new(Vec::new()) };
+}
+
+/// An instant of a member's settled mark, where a law may run a hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hook {
+  /// The claim is settled, and its mark is owed in its place: no clone is out yet.
+  AfterTheSettlement,
+  /// The member's clone is out, for the act that names the item, and its mark is not taken yet.
+  WithTheCloneOut,
+}
+
+/// Runs the law's hook for `at`, where one was set on this thread.
+pub(super) fn hook(at: Hook) {
+  let hook = HOOKS.with(|hooks| {
+    let mut hooks = hooks.borrow_mut();
+    let found = hooks.iter().position(|(when, _)| *when == at)?;
+    Some(hooks.remove(found).1)
+  });
+  if let Some(hook) = hook {
+    hook();
+  }
+}
+
+/// Sets a hook for `at` on this thread.
+fn set_hook(at: Hook, hook: impl FnOnce() + 'static) {
+  HOOKS.with(|hooks| hooks.borrow_mut().push((at, Box::new(hook))));
+}
+
 #[test]
 fn a_member_index_displays_as_its_number() {
   assert_eq!(MemberIndex::new(2).to_string(), "2");
@@ -882,7 +914,7 @@ fn the_claims_are_lent_before_any_code_of_a_callers_runs() {
   // A reclaim's close finds every claim lent, and settles each.
   let lost = loss(LossKind::Stalled, 3, "");
   let outcome: Unanswered<Infallible> = Unanswered::Displaced(Displacement::Lost(lost.clone()));
-  let closed = bench.claims.close(outcome.clone());
+  let closed = bench.claims.close(outcome.clone(), &mut Vec::new());
   assert_eq!(closed.len(), 3);
   for claim in closed {
     claim.settle(Outcome::Unanswered(outcome.cast()), &mut Vec::new());
@@ -1397,7 +1429,7 @@ fn a_suspect_settled_first_by_its_supervisor_leaves_the_explanation_to_one_that_
   // The first action reads the item's fingerprint, with its claim at rest.
   assert!(matches!(hands.run(), Ran::More));
   let aborting: Unanswered<Infallible> = Unanswered::Stopped(Stopping::Aborting);
-  for claim in bench.claims.close(aborting.clone()) {
+  for claim in bench.claims.close(aborting.clone(), &mut Vec::new()) {
     claim.settle(Outcome::Unanswered(aborting.cast()), &mut Vec::new());
   }
   let (ran, first) = finish(&mut hands);
@@ -1464,7 +1496,7 @@ fn a_blame_whose_claim_was_settled_first_quarantines_nothing() {
   // A fence's reclaim settles that claim before the member's own settle comes.
   let stalled = loss(LossKind::Stalled, 1, "");
   let outcome: Unanswered<Infallible> = Unanswered::Displaced(Displacement::Lost(stalled.clone()));
-  for claim in bench.claims.close(outcome.clone()) {
+  for claim in bench.claims.close(outcome.clone(), &mut Vec::new()) {
     claim.settle(Outcome::Unanswered(outcome.cast()), &mut Vec::new());
   }
   let (ran, _) = finish(&mut hands);
@@ -1501,7 +1533,7 @@ fn a_lend_into_closed_claims_settles_by_the_closing_outcome() {
   assert!(
     bench
       .claims
-      .close(Unanswered::Stopped(Stopping::Aborting))
+      .close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new())
       .is_empty()
   );
   let mut hands = bench.hands();
@@ -2011,7 +2043,7 @@ fn a_lend_into_closed_claims_owes_each_mark() {
   assert!(
     bench
       .claims
-      .close(Unanswered::Stopped(Stopping::Aborting))
+      .close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new())
       .is_empty()
   );
 
@@ -2074,7 +2106,7 @@ fn an_item_is_asked_again_only_where_requeued_was_told() {
   assert!(bench.marks().iter().all(|(mark, _)| *mark == Mark::Begun));
   // The test's own close settles them.
   let stopped = Unanswered::Stopped(Stopping::Aborting);
-  let closed = bench.claims.close(stopped.clone());
+  let closed = bench.claims.close(stopped.clone(), &mut Vec::new());
   assert_eq!(closed.len(), 2);
   for claim in closed {
     claim.settle(Outcome::Unanswered(stopped.clone().cast()), &mut Vec::new());
@@ -2197,4 +2229,154 @@ fn a_reclaim_during_the_first_flush_after_a_send_tells_the_mark_at_once() {
     *in_flight.lock().unwrap_or_else(PoisonError::into_inner),
     Some(None)
   );
+}
+
+/// What the tests' reclaim found and did.
+#[derive(Debug, PartialEq, Eq)]
+struct Reclaimed {
+  /// The first place that the act in flight named.
+  in_flight: Option<(usize, u64)>,
+  /// How many marks the close found owed in their places.
+  found: usize,
+  /// The marks told at once, as their origins.
+  told: Vec<u64>,
+}
+
+/// The tests' reclaim, of the aborting stop's: the cell is closed first, then the claims. Each mark
+/// that the close found owed in its place, or settled, is left in the cell for the act in flight
+/// that names its item, and else told at once.
+fn reclaim(cell: &DownstreamCell<Edge<u64>, u64>, claims: &Claims<Ticket>) -> Reclaimed {
+  let mut caught = Vec::new();
+  let closing = cell.close(&mut caught);
+  drop(closing.rested);
+  let stopped: Unanswered<Infallible> = Unanswered::Stopped(Stopping::Aborting);
+  let mut owed = Vec::new();
+  let rested = claims.close(stopped.clone(), &mut owed);
+  let found = owed.len();
+  for claim in rested {
+    let (origin, first) =
+      claim.settle_for_mark(Outcome::Unanswered(stopped.clone().cast()), &mut caught);
+    owed.push(Owed {
+      origin,
+      first: first.unwrap_or_default(),
+      fate: Fate::GivenUp(OutcomeKind::Stopped),
+    });
+  }
+  let mut told = Vec::new();
+  for owed in owed {
+    if closing.in_flight == Some(owed.first) {
+      if let Err(owed) = cell.withhold(owed) {
+        told.push(owed.origin);
+      }
+    } else {
+      told.push(owed.origin);
+    }
+  }
+  assert!(caught.is_empty());
+  Reclaimed {
+    in_flight: closing.in_flight,
+    found,
+    told,
+  }
+}
+
+#[test]
+fn a_reclaim_right_after_a_settlement_tells_its_mark_at_once() {
+  let log = Log::default();
+  let below = Below::new(1, &log);
+  let ByHand {
+    mut ledger,
+    claims,
+    filed,
+    stubs,
+    late,
+    record,
+  } = by_hand(&[7], &log);
+  let claims = Arc::new(claims);
+  let cell = Arc::new(filled(&below));
+  let told = Arc::new(Mutex::new(None));
+  {
+    let (cell, claims, told) = (Arc::clone(&cell), Arc::clone(&claims), Arc::clone(&told));
+    set_hook(Hook::AfterTheSettlement, move || {
+      let reclaimed = reclaim(&cell, &claims);
+      *told.lock().unwrap_or_else(PoisonError::into_inner) = Some(reclaimed);
+    });
+  }
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &cell,
+    &filed,
+    Waker::noop(),
+    &late,
+    &record,
+  );
+
+  // The answer settled X; the reclaim that lands next finds X's mark in its place, and tells it at
+  // once: the member finds it gone, and tells nothing, on its clone or to the late marks.
+  assert!(Doors::<u64, u64>::answer(&mut doors, 0, 7).is_ok());
+  drop(doors);
+  assert_eq!(stubs[0].outcome(), Some(Ok(7)));
+  assert_eq!(
+    *told.lock().unwrap_or_else(PoisonError::into_inner),
+    Some(Reclaimed {
+      in_flight: None,
+      found: 1,
+      told: vec![7],
+    })
+  );
+  assert!(below.marks().is_empty());
+  assert!(owed(&late).is_empty());
+}
+
+#[test]
+fn a_reclaim_with_the_clone_out_leaves_the_mark_for_its_act() {
+  let log = Log::default();
+  let below = Below::new(1, &log);
+  let ByHand {
+    mut ledger,
+    claims,
+    filed,
+    stubs,
+    late,
+    record,
+  } = by_hand(&[7], &log);
+  let first = filed[0].first;
+  let claims = Arc::new(claims);
+  let cell = Arc::new(filled(&below));
+  let told = Arc::new(Mutex::new(None));
+  {
+    let (cell, claims, told) = (Arc::clone(&cell), Arc::clone(&claims), Arc::clone(&told));
+    set_hook(Hook::WithTheCloneOut, move || {
+      let reclaimed = reclaim(&cell, &claims);
+      *told.lock().unwrap_or_else(PoisonError::into_inner) = Some(reclaimed);
+    });
+  }
+  let (raised, flusher) = Counter::waker();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &cell,
+    &filed,
+    &flusher,
+    &late,
+    &record,
+  );
+
+  // The reclaim found X's act in flight, and X's mark still in its place: the mark waited in the
+  // cell for that act, and joined the late marks as the clone came back. The member told nothing.
+  assert!(Doors::<u64, u64>::answer(&mut doors, 0, 7).is_ok());
+  drop(doors);
+  assert_eq!(stubs[0].outcome(), Some(Ok(7)));
+  assert_eq!(
+    *told.lock().unwrap_or_else(PoisonError::into_inner),
+    Some(Reclaimed {
+      in_flight: Some(first),
+      found: 1,
+      told: Vec::new(),
+    })
+  );
+  assert!(below.marks().is_empty());
+  assert_eq!(owed(&late), [(7, first, Fate::Whole)]);
+  assert_eq!(raised.wakes(), 1);
 }

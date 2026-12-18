@@ -22,7 +22,7 @@ use crate::{
   AlreadySettled, CallbackKind, Claim, Defect, Displacement, Downstream, DownstreamClosed,
   EmitError, Fate, Fault, Fingerprint, Loss, Outcome, OutcomeKind, Parent, TeamLane, Unanswered,
   cell::{Back, DownstreamCell, LateMarks, Moved, Owed, Taken, keep},
-  claim::{Claims, Guarded, Settlement, discard, dispose, let_go, message},
+  claim::{Claims, Guarded, Owing, Settlement, discard, dispose, let_go, message},
   driver::{Fact, Record},
   heartbeat::Heartbeat,
   ledger::{Action, Input, Ledger, LostBatch, TurnKind},
@@ -445,7 +445,8 @@ pub(crate) enum Marked {
 /// Tells the downstream `mark` of the item that `parent` names: the clone is taken out of `way`'s
 /// cell, for an act that names the item first received at `place`, where it names one; the mark is
 /// called under a catch, and the clone goes back with the waker it came out with. A `begun` and a
-/// `requeued` name their item, and a member's own `settled` names none. A cell that holds no clone,
+/// `requeued` name their item, and a `settled` whose mark its member held names none. A cell that
+/// holds no clone,
 /// or is closed, tells no mark: a member whose cells were closed tells the downstream nothing more.
 /// Answers what the mark found.
 ///
@@ -484,19 +485,78 @@ pub(crate) fn mark<'p, Origin: 'p, O, D: Downstream<Origin, O>>(
 }
 
 /// Tells the node below that the item whose claim was just settled emits nothing more: its
-/// `settled` mark, with `fate`, on the clone that rests in `way`'s cell, filed under the claim's own
-/// copy of its origin and its first place; the origin is let go after, under a catch. Where the cell
-/// holds no clone, the mark is owed to the team, with that origin, and nothing is cloned. Answers
-/// whether the mark was told on the clone.
+/// `settled` mark, with its fate. Answers whether the mark was told on the member's clone.
+///
+/// - Owed in the claim's place, at `at`: the clone is taken out FIRST, for an act that names the
+///   item, and only then is the mark taken from its place, under the claims' lock. So a reclaim that
+///   lands in between finds that act in flight, and leaves the mark in the cell for it; one that
+///   lands before finds the mark in its place, and tells it itself; the member then finds the mark
+///   gone, and tells nothing. Where the cell holds no clone, the mark moves from its place to the
+///   team's late marks under the claims' lock, and the flusher's waker is called after it.
+/// - Held, since the claims were closed before it found its place: it is told on the clone that
+///   rests in the cell, and owed to the team where the cell holds none.
+///
+/// The origin is let go once the mark is told, under a catch.
 #[allow(dead_code, reason = "driven from step 2")]
-fn settled_mark<Origin, O, D: Downstream<Origin, O>>(
-  way: Downward<'_, D, Origin>,
-  origin: Origin,
-  first: Option<(usize, u64)>,
-  fate: Fate,
+pub(crate) fn settled_mark<G: Claim, O, D: Downstream<G::Origin, O>>(
+  way: Downward<'_, D, G::Origin>,
+  claims: &Claims<G>,
+  at: usize,
+  mark: Owing<G::Origin>,
   caught: &mut Vec<Caught>,
 ) -> bool {
-  let first = first.unwrap_or_default();
+  let first = match mark {
+    Owing::InPlace(first) => first,
+    Owing::Held(owed) => return held_mark::<G::Origin, O, D>(way, owed, caught),
+  };
+  #[cfg(all(test, not(loom)))]
+  tests::hook(tests::Hook::AfterTheSettlement);
+  let mut out = match Out::of(way, Some(first)) {
+    Taken::Held(out) => out,
+    Taken::Nothing | Taken::Closed => {
+      ended(way, claims.owe_mark(at, way.late), caught);
+      return false;
+    }
+  };
+  #[cfg(all(test, not(loom)))]
+  tests::hook(tests::Hook::WithTheCloneOut);
+  let Some(Owed {
+    origin,
+    first,
+    fate,
+  }) = claims.take_mark(at)
+  else {
+    out.put(caught);
+    return false;
+  };
+  let parent = Parent::filed(&origin, first);
+  let clone = out.downstream();
+  // The closure holds the clone alone, and the clone goes back whatever the mark did.
+  if let Err(payload) = catch_unwind(AssertUnwindSafe(|| clone.settled(parent, fate))) {
+    way.record.faulted();
+    caught.push(Caught {
+      call: CallbackKind::Mark,
+      payload,
+    });
+  }
+  out.put(caught);
+  let_go(origin, CallbackKind::Drop, caught);
+  true
+}
+
+/// Tells `owed`, a `settled` mark that its member holds, on the clone that rests in `way`'s cell,
+/// for an act that names no item; where the cell holds no clone, it is owed to the team. Answers
+/// whether it was told on the clone.
+fn held_mark<Origin, O, D: Downstream<Origin, O>>(
+  way: Downward<'_, D, Origin>,
+  owed: Owed<Origin>,
+  caught: &mut Vec<Caught>,
+) -> bool {
+  let Owed {
+    origin,
+    first,
+    fate,
+  } = owed;
   let told = mark::<Origin, O, D>(
     way,
     Mark::Settled(fate),
@@ -701,15 +761,11 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
       return Err(AlreadySettled::new(answer));
     };
     let caught = self.caught.get_mut();
-    let Settlement {
-      origin,
-      first,
-      fate,
-      own,
-    } = self
-      .claims
-      .settle_taken(claim, answer, Outcome::Answered, |_| {}, caught);
-    settled_mark::<G::Origin, O, D>(self.way, origin, first, fate, caught);
+    let Settlement { mark, own, .. } =
+      self
+        .claims
+        .settle_taken(at, claim, answer, Outcome::Answered, |_| {}, caught);
+    settled_mark::<G, O, D>(self.way, self.claims, at, mark, caught);
     flush_once::<G::Origin, O, D>(self.way, caught);
     // Empty, and so with nothing allocated: an answer, and an item given up, call for nothing.
     let mut recorded = Vec::new();
@@ -1394,20 +1450,21 @@ where
     if let Some(outcome) = outcome
       && let Some(claim) = self.shares.claims.take(at)
     {
-      let Settlement {
-        origin,
-        first,
-        fate,
-        own,
-      } = self.shares.claims.settle_taken(
+      let Settlement { mark, own, .. } = self.shares.claims.settle_taken(
+        at,
         claim,
         outcome,
         Outcome::Unanswered,
         |_| {},
         &mut self.caught,
       );
-      self.marked |=
-        settled_mark::<G::Origin, O, D>(self.shares.way(), origin, first, fate, &mut self.caught);
+      self.marked |= settled_mark::<G, O, D>(
+        self.shares.way(),
+        &self.shares.claims,
+        at,
+        mark,
+        &mut self.caught,
+      );
       if let Some(own) = own {
         let_go(own, CallbackKind::Drop, &mut self.caught);
       }
@@ -1490,12 +1547,8 @@ where
     let quarantine = &self.shares.quarantine;
     let loss = &self.loss;
     let blamed = &mut self.blamed;
-    let Settlement {
-      origin,
-      first,
-      fate,
-      own,
-    } = self.shares.claims.settle_taken(
+    let Settlement { mark, own, .. } = self.shares.claims.settle_taken(
+      at,
       claim,
       outcome,
       Outcome::Unanswered,
@@ -1511,7 +1564,13 @@ where
       },
       &mut self.caught,
     );
-    settled_mark::<G::Origin, O, D>(self.shares.way(), origin, first, fate, &mut self.caught);
+    settled_mark::<G, O, D>(
+      self.shares.way(),
+      &self.shares.claims,
+      at,
+      mark,
+      &mut self.caught,
+    );
     if let Some(own) = own {
       let_go(own, CallbackKind::Drop, &mut self.caught);
     }
@@ -1594,19 +1653,21 @@ where
     let (item, claim, origin) = envelope.open();
     if let Some(loss) = self.loss.clone() {
       let displaced = Unanswered::Displaced(Displacement::Lost(loss));
-      let Settlement {
-        origin: filed,
-        first,
-        fate,
-        own,
-      } = self.shares.claims.settle_taken(
+      let Settlement { mark, own, .. } = self.shares.claims.settle_taken(
+        at,
         claim,
         displaced,
         Outcome::Unanswered,
         |_| {},
         &mut self.caught,
       );
-      settled_mark::<G::Origin, O, D>(self.shares.way(), filed, first, fate, &mut self.caught);
+      settled_mark::<G, O, D>(
+        self.shares.way(),
+        &self.shares.claims,
+        at,
+        mark,
+        &mut self.caught,
+      );
       if let Some(own) = own {
         let_go(own, CallbackKind::Drop, &mut self.caught);
       }

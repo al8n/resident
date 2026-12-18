@@ -81,7 +81,7 @@ fn r17(write: fn(&Heartbeat, &Beat) -> Result<(), Fenced>) {
         let fenced = heartbeat.fence(before);
         if fenced {
           let stopped = Unanswered::Stopped(Stopping::Aborting);
-          for claim in claims.close(stopped.clone()) {
+          for claim in claims.close(stopped.clone(), &mut Vec::new()) {
             claim.settle(Outcome::Unanswered(stopped.clone().cast()), &mut Vec::new());
           }
         }
