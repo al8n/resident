@@ -240,12 +240,14 @@ fn r26_a_starved_waiter_is_passed_on() {
 
     driver.join().unwrap();
     // The item is taken, or A's late poll stands inside its take, or B is woken or inside a poll.
+    // Read in this order: B's word, then the late poll's flag, then the count. Each of the two
+    // threads adds what it took to the count before it leaves its poll, or clears its flag, so a
+    // reading in this order never misses the item on its way to the count.
     let run = b.run().read();
+    let late_polls = polling.load(Ordering::SeqCst);
+    let took = taken.load(Ordering::SeqCst);
     assert!(
-      taken.load(Ordering::SeqCst) > 0
-        || polling.load(Ordering::SeqCst)
-        || run.woken
-        || run.in_poll,
+      took > 0 || late_polls || run.woken || run.in_poll,
       "the item is queued, and no member is woken or inside a poll"
     );
     late.join().unwrap();
@@ -381,12 +383,14 @@ fn r26_a_starved_reserve_is_passed_on() {
     };
 
     driver.join().unwrap();
+    // Read in this order: B's word, then the late poll's flag, then the count. Each of the two
+    // threads counts the unit it was granted before it leaves its poll, or clears its flag, so a
+    // reading in this order never misses the unit on its way to the count.
     let run = b.run().read();
+    let late_polls = polling.load(Ordering::SeqCst);
+    let held = granted.load(Ordering::SeqCst);
     assert!(
-      granted.load(Ordering::SeqCst) > 0
-        || polling.load(Ordering::SeqCst)
-        || run.woken
-        || run.in_poll,
+      held > 0 || late_polls || run.woken || run.in_poll,
       "the unit is granted to a reserve that nobody polls"
     );
     late.join().unwrap();
