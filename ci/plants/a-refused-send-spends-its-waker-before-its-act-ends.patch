@@ -1,0 +1,14 @@
+diff --git a/src/member.rs b/src/member.rs
+index 6d05e92..30052b9 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -969,7 +969,8 @@
+           Ok(Ok(())) => self.way.record.sent(),
+           Ok(Err(DownstreamClosed(output))) => {
+             self.way.record.sent();
+-            out.refused(caught);
++            out.spent(caught);
++            out.put(caught);
+             return Poll::Ready(Err(EmitError::Closed(output)));
+           }
+           Err(panic) => unwound_send(panic, self.ledger, at, out, caught),

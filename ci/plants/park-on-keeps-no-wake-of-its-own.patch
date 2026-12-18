@@ -1,0 +1,15 @@
+diff --git a/src/park.rs b/src/park.rs
+index 59e599f..b83ae2e 100644
+--- a/src/park.rs
++++ b/src/park.rs
+@@ -489,9 +489,7 @@
+         resume_unwind(payload);
+       }
+     }
+-    while !unparker.woken.swap(false, Ordering::SeqCst) {
+-      thread::park();
+-    }
++    thread::park();
+   }
+ }
+ 

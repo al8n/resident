@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index 479fc47..e466b0a 100644
+index 6d05e92..6f737a7 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -954,16 +954,10 @@
+@@ -964,15 +964,9 @@
          }
          // The closure holds the clone, which goes back on every path, and the output, which the
          // send takes.
@@ -11,14 +11,12 @@ index 479fc47..e466b0a 100644
 -          Ok(Ok(())) => self.way.record.sent(),
 -          Ok(Err(DownstreamClosed(output))) => {
 -            self.way.record.sent();
--            out.spent(caught);
--            out.put(caught);
+-            out.refused(caught);
 -            return Poll::Ready(Err(EmitError::Closed(output)));
 -          }
 -          Err(panic) => unwound_send(panic, self.ledger, at, out, caught),
 +        if let Err(DownstreamClosed(output)) = out.downstream().send(parent, output) {
-+          out.spent(caught);
-+          out.put(caught);
++          out.refused(caught);
 +          return Poll::Ready(Err(EmitError::Closed(output)));
          }
          emitted(self.ledger, at);

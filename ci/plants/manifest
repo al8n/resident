@@ -314,6 +314,12 @@ the-hands-drop-their-members-sender-with-no-catch.patch member::tests::shares_th
 the-hands-drop-their-flushers-waker-with-no-catch.patch member::tests::shares_that_never_reach_their_hands_let_their_sender_and_waker_go_under_a_catch
 a-look-clones-its-waker-with-no-catch.patch cell::tests::a_look_whose_waker_clone_panics_hands_the_panic_back_and_keeps_the_kept_waker
 a-send-lets-its-permit-go-on-its-envelopes-unwind.patch pooled::tests::a_send_whose_claims_origin_panics_gives_its_permits_room_back_under_a_catch
+a-refused-ready-spends-its-waker-before-its-act-ends.patch member::tests::a_reclaim_while_a_refused_readys_spent_waker_goes_tells_its_mark_at_once
+a-refused-send-spends-its-waker-before-its-act-ends.patch member::tests::a_reclaim_while_a_refused_sends_spent_waker_goes_tells_its_mark_at_once
+a-race-polls-with-no-catch.patch park::tests::a_race_whose_poll_panics_answers_the_panic_and_lets_both_go_after_the_catch
+a-reserve-is-polled-with-no-catch.patch pooled::tests::a_reserve_whose_new_wakers_clone_panics_lets_its_first_waker_go_before_the_panic_goes_on
+park-on-polls-with-no-catch.patch park::tests::park_on_lets_a_future_whose_poll_panics_go_before_the_panic_goes_on
+park-on-keeps-no-wake-of-its-own.patch park::tests::park_on_keeps_a_wake_whose_park_token_its_future_took
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
