@@ -837,3 +837,47 @@ fn a_vacated_generation_adds_no_late_batch_while_its_last_is_undrained() {
   }
   assert!(caught.is_empty());
 }
+
+#[test]
+fn a_samples_refill_takes_three_locks() {
+  let log = crate::fixtures::Log::default();
+  let below = crate::fixtures::Below::new(8, &log);
+  let flusher = flusher_of(&below);
+  let resolved = crate::fixtures::resolved(1, 1);
+  let (_tx, rx) = crate::fixtures::channel(&resolved);
+  let reach = generation();
+  let (record, _input) = Record::new();
+  let late = LateMarks::new();
+  let mut letting = Letting::default();
+  let mut caught = Vec::new();
+  assert!(matches!(
+    reach.enlist(flusher.cell(), below.edge(), rx, &mut letting, &mut caught),
+    Enlisted::Done
+  ));
+  // The member let its clone go, owed one mark for want of one, and the flusher drained it.
+  let crate::cell::Taken::Held((clone, _)) = reach.downstream().take(None) else {
+    panic!("the clone rests in its cell");
+  };
+  drop(clone);
+  assert!(reach.downstream().vacate(&late).is_ok());
+  let owed = Owed {
+    origin: 7,
+    first: (0, 7),
+    fate: Fate::Whole,
+  };
+  assert!(matches!(
+    reach.downstream().owe(owed, &late),
+    Ok(crate::cell::Moved::Late)
+  ));
+  let mut drained = Vec::new();
+  late.drain(&mut drained);
+  assert_eq!(drained.len(), 1);
+  // The sample that refills the cell takes the cell's lock for its word, the claims' for their
+  // count, and the cell's again for its fill: three, and none of the late marks'.
+  let fresh = below.edge();
+  let before = crate::sync::locks_taken();
+  let _ = reach.sample(0, move || fresh, &record, &late, &mut letting, &mut caught);
+  assert_eq!(crate::sync::locks_taken() - before, 3);
+  assert!(!reach.downstream().is_vacated());
+  assert!(caught.is_empty());
+}

@@ -586,6 +586,10 @@ impl<D, Origin> DownstreamCell<D, Origin> {
   /// The sample's refill of a vacated cell: as [`fill`](Self::fill), and only once a drain of
   /// `late` has passed the last mark that this generation owed there while the cell held no clone.
   /// A cell that is not vacated, or whose marks wait undrained, hands `clone` back.
+  ///
+  /// The check reads the cell's own last owed count under its lock, which every owe of the
+  /// generation takes, against the late marks' published count of drains, which takes no lock: so a
+  /// mark owed meanwhile holds the refill back, and the refill takes one lock.
   pub(crate) fn refill(
     &self,
     clone: D,
@@ -628,7 +632,8 @@ impl<D, Origin> DownstreamCell<D, Origin> {
   /// The cell's word, as a sample reads it, in one hold of the lock: whether a door's wait is
   /// parked in the clone that rests here; whether the cell was vacated, and is not filled again
   /// yet; and whether it may be refilled now, since a drain of `late` has passed the last mark its
-  /// generation owed there, which takes the late marks' lock inside this one.
+  /// generation owed there, read from the late marks' published count of drains, with no lock of
+  /// theirs.
   pub(crate) fn word(&self, late: &LateMarks<Origin>) -> Word {
     let state = lock(&self.state);
     let (vacated, refill) = match &*state {
@@ -768,27 +773,25 @@ impl<D, Origin> Drop for DownstreamCell<D, Origin> {
 /// generation's downstream cell is closed, that generation calls the downstream no more: every
 /// `settled` it still owes is the team's to tell. A push that finds the list closed is handed back:
 /// the team has finished, and the pusher lets the mark's origin go under a catch.
+///
+/// Its count of drains is published beside the lock, and read with no lock: a sample reads it
+/// under a downstream cell's lock, and takes no lock of the team's for it.
 pub(crate) struct LateMarks<Origin> {
-  list: Mutex<Late<Origin>>,
-}
-
-/// The late marks' list, and its count of drains.
-struct Late<Origin> {
   /// `None` once closed.
-  marks: Option<Vec<Owed<Origin>>>,
-  /// How many drains the list has had: a mark pushed when it read `n` is drained by the drain that
-  /// makes it `n + 1`.
-  drains: u64,
+  list: Mutex<Option<Vec<Owed<Origin>>>>,
+  /// How many drains the list has had. It moves under the list's lock, once a drain has swapped
+  /// the list out, and a push reads it under that lock: so a mark pushed when it read `n` is taken
+  /// by the drain that makes it `n + 1`, and a reading past `n` comes after that drain's swap.
+  /// Every ordering of it is `SeqCst`.
+  drains: AtomicU64,
 }
 
 impl<Origin> LateMarks<Origin> {
   /// An open list, with no mark in it.
   pub(crate) fn new() -> Self {
     Self {
-      list: Mutex::new(Late {
-        marks: Some(Vec::new()),
-        drains: 0,
-      }),
+      list: Mutex::new(Some(Vec::new())),
+      drains: AtomicU64::new(0),
     }
   }
 
@@ -802,19 +805,18 @@ impl<Origin> LateMarks<Origin> {
   /// the mark is drained once the count has passed it.
   pub(crate) fn push_counted(&self, owed: Owed<Origin>) -> Result<u64, Owed<Origin>> {
     let mut list = lock(&self.list);
-    let drains = list.drains;
-    match list.marks.as_mut() {
+    match list.as_mut() {
       Some(marks) => {
         marks.push(owed);
-        Ok(drains)
+        Ok(self.drains.load(Ordering::SeqCst))
       }
       None => Err(owed),
     }
   }
 
-  /// Whether a drain has come since the list's count of drains read `at`.
+  /// Whether a drain has come since the list's count of drains read `at`: one load, and no lock.
   pub(crate) fn drained_past(&self, at: u64) -> bool {
-    lock(&self.list).drains > at
+    self.drains.load(Ordering::SeqCst) > at
   }
 
   /// Swaps the list with `into`, which is empty: `into` takes every mark that is owed, and the list
@@ -826,17 +828,16 @@ impl<Origin> LateMarks<Origin> {
       "the late marks are drained into an empty list"
     );
     let mut list = lock(&self.list);
-    let list = &mut *list;
-    if let Some(marks) = list.marks.as_mut() {
+    if let Some(marks) = list.as_mut() {
       mem::swap(marks, into);
-      list.drains = list.drains.saturating_add(1);
+      self.drains.fetch_add(1, Ordering::SeqCst);
     }
   }
 
   /// Closes the list, and answers the marks that are left in it: they are told by nobody. A list
   /// that is closed already answers none.
   pub(crate) fn close(&self) -> Vec<Owed<Origin>> {
-    let left = lock(&self.list).marks.take();
+    let left = lock(&self.list).take();
     left.unwrap_or_default()
   }
 }
@@ -852,7 +853,7 @@ impl<Origin> Drop for LateMarks<Origin> {
   /// tell. Nobody shares the list by now, so it is read with no lock.
   fn drop(&mut self) {
     let list = self.list.get_mut().unwrap_or_else(PoisonError::into_inner);
-    for owed in list.marks.take().into_iter().flatten() {
+    for owed in list.take().into_iter().flatten() {
       discard(owed.origin);
     }
   }
