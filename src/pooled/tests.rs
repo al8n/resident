@@ -1001,3 +1001,59 @@ fn an_unpolled_owned_reserve_that_outlives_its_team_lets_the_inlet_go_under_a_ca
     "the inlet's observer is let go under a catch"
   );
 }
+
+/// An observer whose every `observe` panics, with a payload that counts its drops.
+struct PanicsObserving {
+  calls: AtomicUsize,
+  drops: std::sync::Arc<AtomicUsize>,
+}
+
+impl Observer for PanicsObserving {
+  fn observe(&self, _: &Event) {
+    self.calls.fetch_add(1, Ordering::SeqCst);
+    std::panic::panic_any(Tracked(std::sync::Arc::clone(&self.drops)));
+  }
+}
+
+#[test]
+fn a_close_keeps_the_observers_own_panics_for_the_guard() {
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (tx, _rx) = crate::fixtures::channel(&resolved);
+  let (record, _input) = Record::new();
+  let drops = std::sync::Arc::new(AtomicUsize::new(0));
+  let observer = std::sync::Arc::new(PanicsObserving {
+    calls: AtomicUsize::new(0),
+    drops: std::sync::Arc::clone(&drops),
+  });
+  let inlet = Inlet::new(
+    tx,
+    record,
+    Arc::new(Quarantine::new(8)),
+    crate::fixtures::fingerprint,
+    observer.clone(),
+  );
+  let held: Vec<_> = (0..8)
+    .map(|_| {
+      inlet
+        .try_reserve(Priority::Batch)
+        .expect("the lane has room")
+    })
+    .collect();
+  // A producer waits for room, with a waker that panics when woken.
+  let waker = core::task::Waker::from(std::sync::Arc::new(PanicsWithTracked(
+    std::sync::Arc::clone(&drops),
+  )));
+  let mut waiting = core::pin::pin!(inlet.reserve(Priority::Batch));
+  waits(waiting.as_mut(), &waker);
+
+  // The close wakes it, and the observer that hears of that panic panics too, and again as it hears
+  // of its own: each payload is the guard's, and none is dropped on the supervisor's task.
+  let mut payloads = Vec::new();
+  inlet.close(&mut payloads);
+  assert_eq!(observer.calls.load(Ordering::SeqCst), 2);
+  assert_eq!(payloads.len(), 3);
+  assert_eq!(drops.load(Ordering::SeqCst), 0);
+  drop(payloads);
+  assert_eq!(drops.load(Ordering::SeqCst), 3);
+  drop(held);
+}

@@ -23,7 +23,7 @@ use crate::{
   TryRefused, Unanswered,
   claim::{Guarded, discard, dispose},
   driver::{Counted, Record},
-  event::tell,
+  event::{tell, tell_keeping},
   held::Held,
   ledger::LostBatch,
   park::Pinned,
@@ -965,7 +965,8 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   /// refusal is recorded, it records an aborting stop FIRST; then it closes the channel, under a
   /// catch, since the close wakes every reserve and receive that waits. What a waker panicked with
   /// is told to the observer, as a `Waker`, and its payload goes into `payloads`, for the guard to
-  /// let go: its drop is the caller's code, and may block.
+  /// let go: its drop is the caller's code, and may block. So does what the observer itself
+  /// panicked with, as it heard that, and as it heard of its own panic.
   pub(crate) fn close(&self, payloads: &mut Vec<Box<dyn Any + Send>>) {
     self
       .record
@@ -973,8 +974,12 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
     // The closure closes the channel alone: a waker that unwinds leaves its close done.
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.tx().close())) {
       let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
-      tell(self.observer(), &Event::CallbackPanicked(panicked));
       payloads.push(payload);
+      tell_keeping(
+        self.observer(),
+        &Event::CallbackPanicked(panicked),
+        payloads,
+      );
     }
   }
 }

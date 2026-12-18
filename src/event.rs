@@ -35,6 +35,25 @@ pub(crate) fn tell<V: Observer + ?Sized>(observer: &V, event: &Event) {
   }
 }
 
+/// Hands `event` to `observer`, under a catch, as [`tell`] does, on a driver's path, where the
+/// drop of a caller's value must not run. What an `observe` panicked with, and what its one
+/// follow-up panicked with, go into `payloads`, for the guard, once the first one's message is read.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) fn tell_keeping<V: Observer + ?Sized>(
+  observer: &V,
+  event: &Event,
+  payloads: &mut Vec<Box<dyn Any + Send>>,
+) {
+  // Each catch wraps the observer's own call alone.
+  if let Err(payload) = catch_unwind(AssertUnwindSafe(|| observer.observe(event))) {
+    let panicked = Event::CallbackPanicked(CallbackPanic::read(CallbackKind::Observe, &*payload));
+    payloads.push(payload);
+    if let Err(again) = catch_unwind(AssertUnwindSafe(|| observer.observe(&panicked))) {
+      payloads.push(again);
+    }
+  }
+}
+
 /// One fact of a team.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
