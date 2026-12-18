@@ -37,7 +37,9 @@ fn record() -> std::sync::Arc<Record> {
 /// A flusher of the first generation, its cell filled with a clone of `below`'s.
 fn standing(below: &Node) -> (Flusher<Edge<u64>>, u64) {
   let flusher = Flusher::new();
-  let generation = flusher.advance().expect("a first generation");
+  let generation = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
   assert!(flusher.cell().fill(below.edge()).is_ok());
   (flusher, generation)
 }
@@ -96,7 +98,7 @@ fn a_last_flush_is_done_whatever_it_returns() {
 
   // `Ready`.
   let (flusher, generation) = standing(&below);
-  flusher.flush(true);
+  flusher.flush(true, &mut Vec::new());
   assert_eq!(
     one_round(&flusher, generation, &late, &record),
     (Round::Flushed, vec![])
@@ -105,7 +107,7 @@ fn a_last_flush_is_done_whatever_it_returns() {
   // A panic: it is caught, and counted, and the last flush is done all the same.
   let (flusher, generation) = standing(&below);
   below.panic_next_flush();
-  flusher.flush(true);
+  flusher.flush(true, &mut Vec::new());
   assert_eq!(
     one_round(&flusher, generation, &late, &record),
     (Round::Flushed, vec![CallbackKind::PollFlush])
@@ -114,8 +116,10 @@ fn a_last_flush_is_done_whatever_it_returns() {
 
   // A cell that was never filled flushes nothing, and its last flush is done at once.
   let flusher = Flusher::<Edge<u64>>::new();
-  let generation = flusher.advance().expect("a first generation");
-  flusher.flush(true);
+  let generation = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
+  flusher.flush(true, &mut Vec::new());
   let flushes = below.flushes().len();
   assert_eq!(
     one_round(&flusher, generation, &late, &record),
@@ -126,7 +130,7 @@ fn a_last_flush_is_done_whatever_it_returns() {
   // `Pending`: the flusher rests, and its last flush is the next round's.
   let (flusher, generation) = standing(&below);
   below.hold_flushes();
-  flusher.flush(true);
+  flusher.flush(true, &mut Vec::new());
   assert_eq!(
     one_round(&flusher, generation, &late, &record),
     (Round::Rest, vec![])
@@ -139,7 +143,9 @@ fn a_flusher_that_was_replaced_clears_nothing() {
   let below = Node::new(8, &log);
   let (flusher, first) = standing(&below);
   let (late, record) = (LateMarks::new(), record());
-  let second = flusher.advance().expect("a second generation");
+  let second = flusher
+    .advance(&mut Vec::new())
+    .expect("a second generation");
   assert_ne!(first, second);
   let run = flusher.words().standing_run();
 
@@ -163,7 +169,9 @@ fn a_round_takes_its_clone_before_it_drains() {
   let FlusherTaken::Held(clone) = flusher.cell().take(first) else {
     panic!("the clone rests in the cell");
   };
-  let second = flusher.advance().expect("a second generation");
+  let second = flusher
+    .advance(&mut Vec::new())
+    .expect("a second generation");
   assert!(late.push(owed(7)).is_ok());
 
   // The second's round finds the clone out with the first: it rests, and drains nothing.
@@ -194,7 +202,7 @@ fn a_replaced_flusher_gives_back_the_raise_it_spent() {
   // spends the raise of that start: this swap stands for it.
   let advancing = Arc::clone(&flusher);
   flusher.before_take(move || {
-    let _ = advancing.advance();
+    let _ = advancing.advance(&mut Vec::new());
     assert!(advancing.words().take_flag());
   });
   assert!(flusher.words().is_raised());
@@ -212,12 +220,16 @@ fn a_replaced_flusher_gives_back_the_raise_it_spent() {
 fn a_started_flusher_is_raised() {
   let flusher = Flusher::<Edge<u64>>::new();
   assert!(!flusher.words().is_raised());
-  let first = flusher.advance().expect("a first generation");
+  let first = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
   assert!(flusher.words().is_raised());
   assert!(flusher.words().standing_run().woken);
   // Each flusher started is raised once more, whatever its predecessor spent.
   assert!(flusher.words().take_flag());
-  let second = flusher.advance().expect("a second generation");
+  let second = flusher
+    .advance(&mut Vec::new())
+    .expect("a second generation");
   assert_eq!(second, first + 1);
   assert!(flusher.words().is_raised());
 }
@@ -225,7 +237,9 @@ fn a_started_flusher_is_raised() {
 #[test]
 fn a_replaced_flushers_poll_leaves_the_run_word_as_it_was() {
   let flusher = Flusher::<Edge<u64>>::new();
-  let first = flusher.advance().expect("a first generation");
+  let first = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
   let (runtime, waker) = Counter::waker();
   let cx = &mut Context::from_waker(&waker);
 
@@ -235,17 +249,19 @@ fn a_replaced_flushers_poll_leaves_the_run_word_as_it_was() {
   assert!(task.as_mut().poll(cx).is_pending());
   let run = flusher.words().standing_run();
   assert_eq!((run.woken, run.in_poll, run.polls), (false, false, 1));
-  flusher.flush(false);
+  flusher.flush(false, &mut Vec::new());
   assert_eq!(runtime.wakes(), 1);
 
   // The second is started. The first's next poll finds a later generation: it puts no waker, and
   // neither enters nor leaves the run word, whose woken mark the advance set.
-  let _second = flusher.advance().expect("a second generation");
+  let _second = flusher
+    .advance(&mut Vec::new())
+    .expect("a second generation");
   let before = flusher.words().standing_run();
   assert!(before.woken);
   assert!(task.as_mut().poll(cx).is_pending());
   assert_eq!(flusher.words().standing_run(), before);
-  flusher.flush(false);
+  flusher.flush(false, &mut Vec::new());
   assert_eq!(
     runtime.wakes(),
     1,
@@ -263,7 +279,9 @@ fn a_first_clone_that_panics_is_made_again_at_the_next_call() {
   let below = Node::new(8, &log);
   let (late, record) = (LateMarks::new(), record());
   let flusher = Flusher::<Edge<u64>>::new();
-  let generation = flusher.advance().expect("a first generation");
+  let generation = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
   assert!(flusher.words().take_flag());
   let mut caught = Vec::new();
 
@@ -284,7 +302,7 @@ fn a_first_clone_that_panics_is_made_again_at_the_next_call() {
 
   // A mark is owed meanwhile: a round that finds the cell never filled drains nothing.
   assert!(late.push(owed(7)).is_ok());
-  flusher.flush(false);
+  flusher.flush(false, &mut Vec::new());
   assert_eq!(
     one_round(&flusher, generation, &late, &record),
     (Round::Rest, vec![])
@@ -328,7 +346,9 @@ fn a_last_flush_makes_the_clone_that_was_never_made() {
 
   // The cell holds no clone: the last flush makes one, and flushes through it.
   let flusher = Flusher::<Edge<u64>>::new();
-  let generation = flusher.advance().expect("a first generation");
+  let generation = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
   last_flush(&flusher, &record, || below.edge(), &mut caught);
   assert!(!flusher.cell().is_never_filled());
   assert_eq!(
@@ -354,7 +374,9 @@ fn a_last_flush_makes_the_clone_that_was_never_made() {
 
   // A clone that panics there too: the count moves, and the last flush is done with no clone.
   let flusher = Flusher::<Edge<u64>>::new();
-  let generation = flusher.advance().expect("a first generation");
+  let generation = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
   last_flush(
     &flusher,
     &record,
@@ -384,13 +406,15 @@ fn owed(origin: u64) -> Owed<u64> {
 #[test]
 fn a_replacement_between_attend_and_enter_leaves_the_new_word_woken() {
   let flusher = Arc::new(Flusher::<Edge<u64>>::new());
-  let first = flusher.advance().expect("a first generation");
+  let first = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
   // The first flusher's poll reads that it stands; the driver then starts the second, whose word
   // the advance's raise wakes, before the first's poll enters.
   let advancing = Arc::clone(&flusher);
   BETWEEN_ATTEND_AND_ENTER.with(|hook| {
     *hook.borrow_mut() = Some(Box::new(move || {
-      let _ = advancing.advance();
+      let _ = advancing.advance(&mut Vec::new());
     }));
   });
   let cx = &mut Context::from_waker(Waker::noop());
@@ -407,7 +431,9 @@ fn a_replacement_inside_a_poll_leaves_the_new_polls_word_alone() {
   use std::sync::mpsc;
 
   let flusher = Arc::new(Flusher::<Edge<u64>>::new());
-  let first = flusher.advance().expect("a first generation");
+  let first = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
   let (entered, entered_rx) = mpsc::channel::<()>();
   let (release, released) = mpsc::channel::<()>();
   let advancing = Arc::clone(&flusher);
@@ -416,7 +442,9 @@ fn a_replacement_inside_a_poll_leaves_the_new_polls_word_alone() {
   // on another thread, and waits there, inside its poll, while the first's poll ends.
   let inner = core::future::poll_fn(move |_| {
     let (entered, released, entered_rx) = once.take().expect("the first flusher is polled once");
-    let second = advancing.advance().expect("a second generation");
+    let second = advancing
+      .advance(&mut Vec::new())
+      .expect("a second generation");
     let words = advancing.shared();
     let thread = std::thread::spawn(move || {
       let waits = core::future::poll_fn(move |_| {
@@ -445,4 +473,83 @@ fn a_replacement_inside_a_poll_leaves_the_new_polls_word_alone() {
     .expect("the second poll waits for its release");
   assert!(thread.join().expect("the second flusher's thread").is_ok());
   assert!(!flusher.words().standing_run().in_poll);
+}
+
+/// A runtime's waker whose wake panics.
+struct PanicsAtWake;
+
+impl std::task::Wake for PanicsAtWake {
+  fn wake(self: Arc<Self>) {
+    panic!("a runtime's wake that panics");
+  }
+}
+
+/// A runtime's waker whose last drop panics.
+struct PanicsAtDrop;
+
+impl std::task::Wake for PanicsAtDrop {
+  fn wake(self: Arc<Self>) {}
+}
+
+impl Drop for PanicsAtDrop {
+  fn drop(&mut self) {
+    if !std::thread::panicking() {
+      panic!("a runtime's waker whose drop panics");
+    }
+  }
+}
+
+#[test]
+fn a_runtime_wake_that_panics_is_kept_and_the_raise_stands() {
+  let flusher = Flusher::<Edge<u64>>::new();
+  let first = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
+  assert!(flusher.words().take_flag());
+  // The flusher's poll puts its runtime's waker in the place; that waker panics when woken.
+  let runtime = Waker::from(Arc::new(PanicsAtWake));
+  let mut task = pin!(attended(flusher.shared(), first, pending::<()>()));
+  assert!(
+    task
+      .as_mut()
+      .poll(&mut Context::from_waker(&runtime))
+      .is_pending()
+  );
+
+  // The driver's flush raises the flusher: the wake's panic is kept, and nothing unwinds.
+  let mut caught = Vec::new();
+  flusher.flush(false, &mut caught);
+  assert_eq!(caught.len(), 1);
+  assert_eq!(caught[0].call, CallbackKind::Waker);
+  assert!(flusher.words().is_raised());
+  assert!(flusher.words().standing_run().woken);
+}
+
+#[test]
+fn a_replaced_runtime_waker_whose_drop_panics_is_kept_and_the_advance_stands() {
+  let flusher = Flusher::<Edge<u64>>::new();
+  let first = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
+  {
+    // The place keeps the last clone of a runtime's waker whose drop panics.
+    let runtime = Waker::from(Arc::new(PanicsAtDrop));
+    let mut task = pin!(attended(flusher.shared(), first, pending::<()>()));
+    assert!(
+      task
+        .as_mut()
+        .poll(&mut Context::from_waker(&runtime))
+        .is_pending()
+    );
+  }
+
+  // The driver starts the second flusher: the replaced waker is let go under a catch, and the new
+  // generation stands, raised.
+  let mut caught = Vec::new();
+  let second = flusher.advance(&mut caught).expect("a second generation");
+  assert_eq!(second, first + 1);
+  assert_eq!(caught.len(), 1);
+  assert_eq!(caught[0].call, CallbackKind::Waker);
+  assert!(flusher.words().is_raised());
+  assert!(flusher.words().standing_run().woken);
 }

@@ -6,7 +6,11 @@
 
 use core::task::Waker;
 
-use crate::sync::{AtomicBool, Ordering};
+use crate::{
+  claim::wake_caught,
+  member::Caught,
+  sync::{AtomicBool, Ordering},
+};
 
 /// A member's stop signal: one flag, which the supervisor's driver raises once, and the member's
 /// waker.
@@ -30,10 +34,11 @@ impl StopSignal {
     }
   }
 
-  /// Raises the flag, and then wakes the member.
-  pub(crate) fn raise(&self) {
+  /// Raises the flag, and then wakes the member, under a catch: a task's waker wakes its runtime's,
+  /// and what that wake panicked with goes into `caught`, as a `Waker`.
+  pub(crate) fn raise(&self, caught: &mut Vec<Caught>) {
     self.raised.store(true, Ordering::SeqCst);
-    self.member.wake_by_ref();
+    wake_caught(&self.member, caught);
   }
 
   /// Whether the flag is raised.

@@ -39,7 +39,7 @@ fn r5_a_raise_is_read_by_the_wake_it_makes() {
   assert!(reads.signal.set(Arc::downgrade(&signal)).is_ok());
   assert!(!signal.is_raised());
 
-  signal.raise();
+  signal.raise(&mut Vec::new());
   assert!(signal.is_raised());
   assert_eq!(reads.wakes.load(Ordering::SeqCst), 1);
   assert!(

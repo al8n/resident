@@ -279,7 +279,7 @@ fn r23_an_enlistment_against_a_member_that_waits_for_it() {
         let mut letting = Letting::default();
         let enlisted = reach.enlist(&flusher, 1, rx, &mut letting, &mut Vec::new());
         assert!(matches!(enlisted, Enlisted::Done));
-        reach.signal();
+        reach.signal(&mut Vec::new());
       })
     };
 

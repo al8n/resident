@@ -12,7 +12,7 @@ use crate::{
   CallbackKind, Claim, Downstream, Fate, Limit, LossKind, Member, Outcome, Parent, Stopping,
   Unanswered, Unbuilt,
   cell::{DownstreamCell, Owed, ReceiverCell},
-  claim::{Claims, Guarded},
+  claim::{Claims, Guarded, wake_caught},
   flusher::FlusherCell,
   heartbeat::{Heartbeat, Reading, RunWord, Sample, Standing},
   ledger::{Stage, TurnKind},
@@ -609,7 +609,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
       }
     }
     if woken || changed {
-      team.flusher.wake_by_ref();
+      wake_caught(team.flusher, caught);
     }
   }
 
@@ -676,7 +676,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
       tell_settled(driver, owed, team.record, letting, caught);
     }
     self.receiver.close(caught);
-    team.flusher.wake_by_ref();
+    wake_caught(team.flusher, caught);
     defect
   }
 
@@ -728,9 +728,10 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
     self.heartbeat.fence(from)
   }
 
-  /// The driver's signal: the stop is raised, and then the member is woken.
-  pub(crate) fn signal(&self) {
-    self.stop.raise();
+  /// The driver's signal: the stop is raised, and then the member is woken. What a task's runtime
+  /// waker panicked with goes into `caught`, as a `Waker`.
+  pub(crate) fn signal(&self, caught: &mut Vec<Caught>) {
+    self.stop.raise(caught);
   }
 }
 

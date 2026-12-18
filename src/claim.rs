@@ -66,6 +66,19 @@ pub(crate) fn let_go<T>(value: T, call: CallbackKind, caught: &mut Vec<Caught>) 
   }
 }
 
+/// Wakes `waker`, which is not the crate's own code, or which wakes a runtime's, under a catch:
+/// what the wake panicked with goes into `caught`, as a `Waker`.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) fn wake_caught(waker: &core::task::Waker, caught: &mut Vec<Caught>) {
+  // The closure wakes the waker alone, and touches nothing of the crate's.
+  if let Err(payload) = catch_unwind(AssertUnwindSafe(|| waker.wake_by_ref())) {
+    caught.push(Caught {
+      call: CallbackKind::Waker,
+      payload,
+    });
+  }
+}
+
 /// Drops `value` under a catch, where nobody is there to be told: what its drop panicked with is
 /// disposed of.
 #[allow(dead_code, reason = "driven from step 2")]

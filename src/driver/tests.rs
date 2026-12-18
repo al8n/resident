@@ -567,3 +567,81 @@ fn a_sample_refills_a_vacated_cell() {
     [crate::CallbackKind::Clone]
   );
 }
+
+/// A runtime's waker whose wake panics.
+struct PanicsAtWake;
+
+impl std::task::Wake for PanicsAtWake {
+  fn wake(self: std::sync::Arc<Self>) {
+    panic!("a runtime's wake that panics");
+  }
+}
+
+#[test]
+fn a_signal_whose_runtime_wake_panics_keeps_the_panic() {
+  let reach: Gen = Reach::new(
+    Member::new(MemberIndex::new(0), Generation::new(0)),
+    crate::park::MemberWaker::task(),
+  );
+  // The task's poll puts its runtime's waker in its place; that waker panics when woken.
+  let runtime = Waker::from(std::sync::Arc::new(PanicsAtWake));
+  let mut task = core::pin::pin!(crate::park::attended(
+    std::sync::Arc::clone(reach.waker()),
+    core::future::pending::<()>(),
+  ));
+  assert!(
+    task
+      .as_mut()
+      .poll(&mut core::task::Context::from_waker(&runtime))
+      .is_pending()
+  );
+
+  // The stop is raised, and the wake's panic is kept: nothing unwinds the driver.
+  let mut caught = Vec::new();
+  reach.signal(&mut caught);
+  assert!(reach.stop().is_raised());
+  assert_eq!(caught.len(), 1);
+  assert_eq!(caught[0].call, CallbackKind::Waker);
+}
+
+#[test]
+fn a_reclaim_whose_flusher_wake_panics_completes() {
+  let log = crate::fixtures::Log::default();
+  let below = crate::fixtures::Below::new(8, &log);
+  let flusher = flusher_of(&below);
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (_tx, rx) = crate::fixtures::channel(&resolved);
+  let reach = generation();
+  let (record, _input) = Record::new();
+  let mut letting = Letting::default();
+  let mut caught = Vec::new();
+  assert!(matches!(
+    reach.enlist(flusher.cell(), below.edge(), rx, &mut letting, &mut caught),
+    Enlisted::Done
+  ));
+  let mut driver = below.edge();
+  // The team's flusher waker, as the act calls it, panics.
+  let panics = Waker::from(std::sync::Arc::new(PanicsAtWake));
+  let team = TeamWords {
+    flusher: &panics,
+    record: &record,
+  };
+
+  assert_eq!(
+    reach.reclaim(
+      Some(Unanswered::Stopped(Stopping::Aborting)),
+      &mut driver,
+      team,
+      &mut letting,
+      &mut caught,
+    ),
+    None
+  );
+  // Every cell was closed before the raise, and the raise's panic is kept.
+  assert_eq!(
+    reach.downstream().look(Waker::noop(), &mut Vec::new()),
+    crate::cell::Looked::Closed
+  );
+  assert_eq!(caught.len(), 1);
+  assert_eq!(caught[0].call, CallbackKind::Waker);
+}

@@ -258,6 +258,19 @@ impl FlusherWords {
     }
   }
 
+  /// The raise, as [`raise`](Self::raise) makes it, where a panic of the runtime's waker must not
+  /// unwind its caller: what that wake panicked with goes into `caught`, as a `Waker`. The flag and
+  /// the woken mark are set before the wake, and no lock is held by then.
+  fn raise_caught(&self, caught: &mut Vec<Caught>) {
+    // The closure raises the words alone: the wake that may panic runs once their lock is let go.
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.raise())) {
+      caught.push(Caught {
+        call: CallbackKind::Waker,
+        payload,
+      });
+    }
+  }
+
   /// What the run word of the generation that stands reads.
   pub(crate) fn standing_run(&self) -> Run {
     lock(&self.place).run.read()
@@ -364,20 +377,23 @@ impl<D> Flusher<D> {
 
   /// The driver's `Flush`: where `last`, the last word is set FIRST, and then the flusher is
   /// raised. A raise before the word would let a round take the raise, read the word clear, flush
-  /// and rest, and the last flush would never be done.
-  pub(crate) fn flush(&self, last: bool) {
+  /// and rest, and the last flush would never be done. What the runtime's waker panicked with goes
+  /// into `caught`, as a `Waker`.
+  pub(crate) fn flush(&self, last: bool, caught: &mut Vec<Caught>) {
     if last {
       self.words.last.store(true, Ordering::SeqCst);
     }
-    self.words.raise();
+    self.words.raise_caught(caught);
   }
 
   /// The driver's `SpawnFlusher`: the cell's generation moves on; the place is emptied, tagged with
   /// that generation, and given a run word of that generation's own, made before the lock; and then
   /// the flusher is raised, so that the first round of every flusher runs, whatever its predecessor
   /// spent. Answers the generation that stands now: `None` where the one that stood was the last,
-  /// and nothing changes.
-  pub(crate) fn advance(&self) -> Option<u64> {
+  /// and nothing changes. The runtime's waker of the flusher that stood is let go once the lock is
+  /// let go, under a catch, and what its drop, or the raise's wake, panicked with goes into
+  /// `caught`, as a `Waker`.
+  pub(crate) fn advance(&self, caught: &mut Vec<Caught>) -> Option<u64> {
     let standing = self.cell.advance()?;
     let fresh = std::sync::Arc::new(RunWord::new());
     let (replaced, _left) = {
@@ -385,8 +401,10 @@ impl<D> Flusher<D> {
       place.standing = Some(standing);
       (place.waker.take(), mem::replace(&mut place.run, fresh))
     };
-    drop(replaced);
-    self.words.raise();
+    if let Some(replaced) = replaced {
+      let_go(replaced, CallbackKind::Waker, caught);
+    }
+    self.words.raise_caught(caught);
     Some(standing)
   }
 
@@ -481,7 +499,7 @@ pub(crate) fn round<Origin, O, D: Downstream<Origin, O>>(
     FlusherTaken::Held(clone) => clone,
     FlusherTaken::Out => return Round::Rest,
     FlusherTaken::Replaced => {
-      flusher.words.raise();
+      flusher.words.raise_caught(caught);
       return Round::Ended;
     }
     FlusherTaken::Closed => return Round::Ended,
@@ -526,7 +544,7 @@ pub(crate) fn round<Origin, O, D: Downstream<Origin, O>>(
   match flusher.cell.put(generation, clone) {
     FlusherPut::Rested => {}
     FlusherPut::Replaced => {
-      flusher.words.raise();
+      flusher.words.raise_caught(caught);
       return Round::Ended;
     }
     FlusherPut::Back(clone) => {
@@ -563,7 +581,7 @@ pub(crate) fn first_clone<D>(
   match catch_unwind(AssertUnwindSafe(make_clone)) {
     Ok(clone) => match flusher.cell.fill(clone) {
       Ok(()) => {
-        flusher.words.raise();
+        flusher.words.raise_caught(caught);
         true
       }
       Err(clone) => {
@@ -598,7 +616,7 @@ pub(crate) fn last_flush<D>(
   caught: &mut Vec<Caught>,
 ) {
   first_clone(flusher, record, make_clone, caught);
-  flusher.flush(true);
+  flusher.flush(true, caught);
 }
 
 /// The wrapper around the task of the flusher of `generation`, over the team's flusher words.

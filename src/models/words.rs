@@ -297,7 +297,7 @@ fn r5(wait: fn(&DownstreamCell<u8, ()>, &Waker)) {
     };
     let driver = {
       let stop = Arc::clone(&stop);
-      thread::spawn(move || stop.raise())
+      thread::spawn(move || stop.raise(&mut Vec::new()))
     };
 
     driver.join().unwrap();

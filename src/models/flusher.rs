@@ -77,7 +77,7 @@ fn r24_the_last_flush_follows_a_late_mark() {
   model(|| {
     let told = Arc::new(Told::default());
     let flusher = Arc::new(Flusher::new());
-    let generation = flusher.advance().unwrap();
+    let generation = flusher.advance(&mut Vec::new()).unwrap();
     assert!(flusher.cell().fill(Below(Arc::clone(&told))).is_ok());
     let late = Arc::new(LateMarks::new());
     let (record, _input) = Record::new();
@@ -119,10 +119,10 @@ fn r24_the_last_flush_follows_a_late_mark() {
       let flusher = Arc::clone(&flusher);
       let late = Arc::clone(&late);
       thread::spawn(move || {
-        flusher.flush(false);
+        flusher.flush(false, &mut Vec::new());
         assert!(late.push(owed()).is_ok());
         flusher.waker().wake_by_ref();
-        flusher.flush(true);
+        flusher.flush(true, &mut Vec::new());
       })
     };
 
@@ -134,7 +134,7 @@ fn r24_the_last_flush_follows_a_late_mark() {
       "the last flush is asked, and the flusher is neither raised nor inside a round"
     );
     done.store(true, Ordering::SeqCst);
-    flusher.flush(false);
+    flusher.flush(false, &mut Vec::new());
     // `Flushed` once, after a round that told that mark.
     assert_eq!(task.join().unwrap().ok(), Some(Some(1)));
   });
@@ -147,7 +147,7 @@ fn r24_the_last_flush_follows_a_late_mark() {
 fn r29(owed: usize) {
   let told = Arc::new(Told::default());
   let flusher = Arc::new(Flusher::new());
-  let first = flusher.advance().unwrap();
+  let first = flusher.advance(&mut Vec::new()).unwrap();
   assert!(flusher.cell().fill(Below(Arc::clone(&told))).is_ok());
   let late = Arc::new(LateMarks::new());
   let (record, _input) = Record::new();
@@ -170,7 +170,7 @@ fn r29(owed: usize) {
     let late = Arc::clone(&late);
     let record = Arc::clone(&record);
     thread::spawn(move || {
-      let second = flusher.advance().unwrap();
+      let second = flusher.advance(&mut Vec::new()).unwrap();
       let (mut marks, mut caught) = (Vec::new(), Vec::new());
       let _ = round::<(), (), _>(&flusher, second, &late, &record, &mut marks, &mut caught);
       thread::current().id()
@@ -208,7 +208,7 @@ fn r29_a_late_mark_against_a_second_flusher() {
 fn r29_a_replaced_flushers_poll_against_its_successors_wake() {
   model(|| {
     let flusher = Arc::new(Flusher::<Below>::new());
-    let first = flusher.advance().unwrap();
+    let first = flusher.advance(&mut Vec::new()).unwrap();
 
     // One poll of the first flusher's task, through its wrapper.
     let one = {
@@ -225,7 +225,7 @@ fn r29_a_replaced_flushers_poll_against_its_successors_wake() {
     let driver = {
       let flusher = Arc::clone(&flusher);
       thread::spawn(move || {
-        let _ = flusher.advance().unwrap();
+        let _ = flusher.advance(&mut Vec::new()).unwrap();
       })
     };
 
