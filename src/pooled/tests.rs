@@ -804,3 +804,96 @@ fn an_owned_permit_sends_and_then_lets_its_token_go() {
     })
   );
 }
+
+/// A producer's waker whose wake panics.
+struct PanicsAtWake;
+
+impl std::task::Wake for PanicsAtWake {
+  fn wake(self: std::sync::Arc<Self>) {
+    panic!("a producer's wake that panics");
+  }
+}
+
+/// Polls `reserve` once with `waker`: it waits, for the lane is full.
+fn waits<F: Future>(reserve: core::pin::Pin<&mut F>, waker: &core::task::Waker) {
+  let polled = reserve.poll(&mut core::task::Context::from_waker(waker));
+  assert!(polled.is_pending(), "the lane is full");
+}
+
+#[test]
+fn an_unused_owned_permit_gives_its_room_back_under_a_catch() {
+  let Inleted {
+    inlet,
+    record,
+    input,
+    ..
+  } = inleted();
+  let inlet = Arc::new(inlet);
+  // The owned permit holds one unit of the lane's room, and carries the last token of input;
+  // seven permits hold the rest.
+  let reserve = Inlet::reserve_owned(&inlet, Priority::Batch, input.clone());
+  let owned = crate::park::park_on(reserve).expect("the lane has room");
+  let held: Vec<_> = (0..7)
+    .map(|_| {
+      inlet
+        .try_reserve(Priority::Batch)
+        .expect("the lane has room")
+    })
+    .collect();
+  // A producer waits for room, with a waker that panics when woken.
+  let mut waiting = core::pin::pin!(Inlet::reserve_owned(&inlet, Priority::Batch, input));
+  waits(
+    waiting.as_mut(),
+    &core::task::Waker::from(std::sync::Arc::new(PanicsAtWake)),
+  );
+
+  // The owned permit is dropped unsent: its room goes to the producer that waits, whose wake
+  // panics. The drop does not unwind, and the token goes after it.
+  let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| drop(owned)));
+  assert!(unwound.is_ok(), "an unused permit's drop never unwinds");
+  assert_eq!(
+    record.stop.take(),
+    None,
+    "the waiting reserve keeps a token"
+  );
+  drop(held);
+}
+
+#[test]
+fn a_granted_owned_reserve_that_is_dropped_passes_its_room_on_under_a_catch() {
+  let Inleted { inlet, input, .. } = inleted();
+  let inlet = Arc::new(inlet);
+  let held: Vec<_> = (0..8)
+    .map(|_| {
+      inlet
+        .try_reserve(Priority::Batch)
+        .expect("the lane has room")
+    })
+    .collect();
+  // Two producers wait for room: the first with a waker that counts, the second with one that
+  // panics when woken.
+  let mut first = core::pin::pin!(Inlet::reserve_owned(&inlet, Priority::Batch, input.clone()));
+  let (wakes, waker) = crate::fixtures::Counter::waker();
+  waits(first.as_mut(), &waker);
+  let mut second = core::pin::pin!(Inlet::reserve_owned(&inlet, Priority::Batch, input));
+  waits(
+    second.as_mut(),
+    &core::task::Waker::from(std::sync::Arc::new(PanicsAtWake)),
+  );
+
+  // One unit of room comes back, and is granted to the first.
+  let mut held = held;
+  drop(held.pop());
+  assert_eq!(wakes.wakes(), 1);
+  // The first is dropped before it answers: its room passes on to the second, whose wake panics.
+  // The drop does not unwind.
+  let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+    first.set(Inlet::reserve_owned(
+      &inlet,
+      Priority::Batch,
+      crate::driver::Record::new().1,
+    ));
+  }));
+  assert!(unwound.is_ok(), "a reserve that is let go never unwinds");
+  drop(held);
+}

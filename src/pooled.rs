@@ -2,9 +2,11 @@
 
 use core::{
   convert::Infallible,
-  future::Future,
+  future::{Future, poll_fn},
   num::{NonZeroU32, NonZeroUsize},
   panic::AssertUnwindSafe,
+  pin::pin,
+  task::Poll,
   time::Duration,
 };
 use std::panic::{catch_unwind, resume_unwind};
@@ -23,6 +25,7 @@ use crate::{
   event::tell,
   ledger::LostBatch,
   member::Caught,
+  park::Pinned,
   quarantine::Quarantine,
   sync::{Arc, AtomicU64, AtomicUsize, Ordering},
 };
@@ -758,11 +761,15 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   /// A reserve of room in `lane`. The refusing flag is read first: a team that refuses answers
   /// its recorded refusal at once. Otherwise it is the channel's reserve, and a channel that
   /// answers closed answers the recorded refusal.
+  ///
+  /// Dropped before it answers, the channel's reserve is let go under a catch: a reserve that was
+  /// granted room passes it on, and wakes the reserve it passes it to, whose waker is not the
+  /// crate's own code. What that wake panicked with is discarded, with nobody to tell.
   pub(crate) async fn reserve(&self, lane: L) -> Result<InletPermit<'_, I, G, L, Y>, Refused> {
     if self.record.is_refusing() {
       return Err(self.refused());
     }
-    match self.tx.reserve(Band::Work(lane)).await {
+    match reserved(self.tx.reserve(Band::Work(lane))).await {
       Ok(permit) => Ok(permit),
       Err(fairlane::Closed) => Err(self.refused()),
     }
@@ -782,9 +789,10 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
       })
   }
 
-  /// An owned reserve of room in `lane`, read as [`reserve`](Self::reserve) reads it. The permit
-  /// it answers carries `token`, a token of the team's input, which it lets go only after its send
-  /// has returned. It borrows nothing of its caller's.
+  /// An owned reserve of room in `lane`, read as [`reserve`](Self::reserve) reads it, and let go
+  /// as it lets its reserve go. The permit it answers carries `token`, a token of the team's input,
+  /// which it lets go only after its send has returned, or its unused room was given back. It
+  /// borrows nothing of its caller's.
   pub(crate) fn reserve_owned(
     inlet: &Arc<Self>,
     lane: L,
@@ -795,9 +803,10 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
       if inlet.record.is_refusing() {
         return Err(inlet.refused());
       }
-      match inlet.tx.reserve_owned(Band::Work(lane)).await {
+      let reserve = inlet.tx.reserve_owned(Band::Work(lane));
+      match reserved(reserve).await {
         Ok(permit) => Ok(Owned {
-          permit,
+          permit: Some(permit),
           inlet,
           token,
         }),
@@ -922,12 +931,30 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   }
 }
 
+/// One of the channel's reserves, driven to its answer. Dropped before it answers, the reserve is
+/// let go in its place, under a catch, and what its drop panicked with is discarded.
+async fn reserved<F: Future>(reserve: F) -> F::Output {
+  let reserve = pin!(Some(reserve));
+  let mut reserve = Pinned::new(reserve);
+  poll_fn(|cx| match reserve.future() {
+    Some(future) => future.poll(cx),
+    None => Poll::Pending,
+  })
+  .await
+}
+
 /// An owned permit of a team's channel, which carries a token of the team's input: the token is
 /// let go only after the permit's send has returned, so that the end of input cannot close the
 /// channel under that send.
+///
+/// A permit that is dropped unsent gives its room back under a catch, as a quarantined item's
+/// permit does: its drop wakes the reserve that the room is granted to, whose waker is not the
+/// crate's own code. What that drop panicked with is discarded, with nobody to tell, and the token
+/// goes only after it.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
-  permit: OwnedPermit<Banded<I, G, L>, Band<L>, Y>,
+  /// The permit, until its send takes it.
+  permit: Option<OwnedPermit<Banded<I, G, L>, Band<L>, Y>>,
   inlet: Arc<Inlet<I, G, L, Y>>,
   token: Counted,
 }
@@ -935,15 +962,22 @@ pub(crate) struct Owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
 #[allow(dead_code, reason = "driven from step 2")]
 impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Owned<I, G, L, Y> {
   /// Sends `item`, with `claim`, as the inlet's send does; then lets the token go.
-  pub(crate) fn send(self, item: I, claim: G) -> Result<(), Returned<I, G>> {
-    let Self {
-      permit,
-      inlet,
-      token,
-    } = self;
-    let sent = inlet.send_with(item, claim, permit, send_owned);
-    drop(token);
-    sent
+  pub(crate) fn send(mut self, item: I, claim: G) -> Result<(), Returned<I, G>> {
+    let permit = self
+      .permit
+      .take()
+      .expect("an owned permit holds its permit until its send");
+    // The token goes with `self`, once the send has returned.
+    self.inlet.send_with(item, claim, permit, send_owned)
+  }
+}
+
+impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Drop for Owned<I, G, L, Y> {
+  /// Never unwinds: an unsent permit gives its room back under a catch; then the token goes.
+  fn drop(&mut self) {
+    if let Some(permit) = self.permit.take() {
+      discard(permit);
+    }
   }
 }
 
