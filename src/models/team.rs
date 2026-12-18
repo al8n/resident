@@ -158,7 +158,7 @@ fn r16_the_last_owned_permit_against_the_end_of_input() {
         let raised = record.stop.take();
         if raised.is_some() {
           inlet.refuse(Unanswered::Stopped(Stopping::Graceful));
-          inlet.close();
+          inlet.close(&mut Vec::new());
         }
         raised
       })
@@ -196,7 +196,7 @@ fn r6_an_abort_through_the_inlets_doors() {
         // The machine's own answer to an abort: `Refuse`, `Close`, and then `Sweep`.
         let stopped = Unanswered::Stopped(Stopping::Aborting);
         inlet.refuse(stopped.clone());
-        inlet.close();
+        inlet.close(&mut Vec::new());
         let mut batch = Vec::new();
         while rx.try_recv_many(&mut batch, Quota::up_to(4)).unwrap_or(0) > 0 {
           for received in batch.drain(..) {

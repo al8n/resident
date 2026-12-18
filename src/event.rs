@@ -593,6 +593,16 @@ impl CallbackPanic {
     dispose(payload);
     Self { call, reason }
   }
+
+  /// A caught panic of `call`, read: its message as text. The payload stays its caller's, to let go
+  /// where its drop may block.
+  #[allow(dead_code, reason = "driven from step 2")]
+  pub(crate) fn read(call: CallbackKind, payload: &(dyn Any + Send)) -> Self {
+    Self {
+      call,
+      reason: message(payload),
+    }
+  }
 }
 
 /// Which of the caller's own calls panicked: each is named for the call that was caught.

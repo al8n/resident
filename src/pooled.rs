@@ -1,6 +1,7 @@
 //! A pooled team: interchangeable members over one shared queue.
 
 use core::{
+  any::Any,
   convert::Infallible,
   future::{Future, poll_fn},
   num::{NonZeroU32, NonZeroUsize},
@@ -918,15 +919,17 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   /// The driver's `Close`, and its frame guard's: one door for the record and the channel. Where no
   /// refusal is recorded, it records an aborting stop FIRST; then it closes the channel, under a
   /// catch, since the close wakes every reserve and receive that waits. What a waker panicked with
-  /// is told to the observer, as a `Waker`.
-  pub(crate) fn close(&self) {
+  /// is told to the observer, as a `Waker`, and its payload goes into `payloads`, for the guard to
+  /// let go: its drop is the caller's code, and may block.
+  pub(crate) fn close(&self, payloads: &mut Vec<Box<dyn Any + Send>>) {
     self
       .record
       .refuse_where_none(Unanswered::Stopped(Stopping::Aborting));
     // The closure closes the channel alone: a waker that unwinds leaves its close done.
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.tx.close())) {
-      let panicked = CallbackPanic::caught(CallbackKind::Waker, payload);
+      let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
       tell(&*self.observer, &Event::CallbackPanicked(panicked));
+      payloads.push(payload);
     }
   }
 }

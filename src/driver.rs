@@ -425,6 +425,8 @@ pub(crate) struct Letting<T, L: Lane, Y: Policy<L>, G: Claim, D> {
   pub(crate) origins: Vec<G::Origin>,
   /// The claims of a generation that never served, which a reclaim with no outcome found.
   pub(crate) claims: Vec<Guarded<G>>,
+  /// What a caller's code panicked with on the driver's path, once its message was read.
+  pub(crate) payloads: Vec<Box<dyn core::any::Any + Send>>,
 }
 
 impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Letting<T, L, Y, G, D> {
@@ -434,6 +436,7 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Letting<T, L, Y, G, D> {
       && self.receivers.is_empty()
       && self.origins.is_empty()
       && self.claims.is_empty()
+      && self.payloads.is_empty()
   }
 }
 
@@ -444,6 +447,7 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Default for Letting<T, L, Y, G, D> {
       receivers: Vec::new(),
       origins: Vec::new(),
       claims: Vec::new(),
+      payloads: Vec::new(),
     }
   }
 }

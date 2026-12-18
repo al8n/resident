@@ -670,7 +670,7 @@ fn a_send_into_a_refusing_team_hands_back_the_item_and_the_claim() {
     .try_reserve(Priority::Batch)
     .expect("the lane has room");
   inlet.refuse(Unanswered::Stopped(Stopping::Graceful));
-  inlet.close();
+  inlet.close(&mut Vec::new());
 
   match inlet.send(permit, crate::fixtures::Item::new(7), ticket) {
     Err(Returned {
@@ -755,7 +755,7 @@ fn a_fingerprint_that_panics_at_a_send_refuses_nothing() {
 fn a_close_records_a_refusal_where_none_stands() {
   let Inleted { inlet, record, .. } = inleted();
   assert!(!record.is_refusing());
-  inlet.close();
+  inlet.close(&mut Vec::new());
   assert!(record.is_refusing());
   assert_eq!(
     record.refusal(),
@@ -769,7 +769,7 @@ fn a_close_records_a_refusal_where_none_stands() {
   // A refusal recorded before the close stands.
   let Inleted { inlet, record, .. } = inleted();
   inlet.refuse(Unanswered::Stopped(Stopping::Graceful));
-  inlet.close();
+  inlet.close(&mut Vec::new());
   assert_eq!(
     record.refusal(),
     Some(Unanswered::Stopped(Stopping::Graceful))
@@ -895,5 +895,53 @@ fn a_granted_owned_reserve_that_is_dropped_passes_its_room_on_under_a_catch() {
     ));
   }));
   assert!(unwound.is_ok(), "a reserve that is let go never unwinds");
+  drop(held);
+}
+
+/// A panic's payload that counts its drops.
+struct Tracked(std::sync::Arc<AtomicUsize>);
+
+impl Drop for Tracked {
+  fn drop(&mut self) {
+    self.0.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
+/// A producer's waker whose wake panics with a payload that counts its drops.
+struct PanicsWithTracked(std::sync::Arc<AtomicUsize>);
+
+impl std::task::Wake for PanicsWithTracked {
+  fn wake(self: std::sync::Arc<Self>) {
+    std::panic::panic_any(Tracked(std::sync::Arc::clone(&self.0)));
+  }
+}
+
+#[test]
+fn a_close_leaves_what_a_waker_panicked_with_to_the_guard() {
+  let Inleted { inlet, hears, .. } = inleted();
+  let held: Vec<_> = (0..8)
+    .map(|_| {
+      inlet
+        .try_reserve(Priority::Batch)
+        .expect("the lane has room")
+    })
+    .collect();
+  // A producer waits for room, with a waker that panics when woken.
+  let drops = std::sync::Arc::new(AtomicUsize::new(0));
+  let waker = core::task::Waker::from(std::sync::Arc::new(PanicsWithTracked(
+    std::sync::Arc::clone(&drops),
+  )));
+  let mut waiting = core::pin::pin!(inlet.reserve(Priority::Batch));
+  waits(waiting.as_mut(), &waker);
+
+  // The close wakes it: the observer hears the waker's panic, and its payload is the guard's, not
+  // dropped on the supervisor's task.
+  let mut payloads = Vec::new();
+  inlet.close(&mut payloads);
+  assert_eq!(hears.panicked(), [CallbackKind::Waker]);
+  assert_eq!(payloads.len(), 1);
+  assert_eq!(drops.load(Ordering::SeqCst), 0);
+  drop(payloads);
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
   drop(held);
 }
