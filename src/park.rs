@@ -541,8 +541,13 @@ impl Wake for Unparker {
     self.wake_by_ref();
   }
 
+  /// The flag is set by a swap, as it is taken by one: every write of it reads the write before
+  /// it, so its writes stand in one order, and the take that follows the unpark reads this wake. A
+  /// model checker that orders a plain store against another thread's swaps only by what the
+  /// storing thread has seen, as loom does, could otherwise let that take read the thread's own
+  /// earlier take, and park the thread again with the unpark spent.
   fn wake_by_ref(self: &std::sync::Arc<Self>) {
-    self.woken.store(true, Ordering::SeqCst);
+    let _ = self.woken.swap(true, Ordering::SeqCst);
     self.thread.unpark();
   }
 }
