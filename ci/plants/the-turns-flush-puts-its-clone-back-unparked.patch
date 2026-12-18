@@ -1,15 +1,15 @@
 diff --git a/src/member.rs b/src/member.rs
-index 0345b42..26310a9 100644
+index 3f0fef4..bec535a 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1641,7 +1641,10 @@ where
-   /// same hold as the put, so that a reclaim's close after it wakes the member.
+@@ -1679,7 +1679,10 @@ where
+   /// that wakes it already stays, and nothing is cloned.
    pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-     match Out::of(self.shares.way(), None) {
--      Taken::Held(out) => flush::<G::Origin, O, D>(out, cx, true, &mut self.caught),
-+      Taken::Held(mut out) => {
+     match Out::flushing(self.shares.way(), cx.waker()) {
+-      Taken::Held((out, parks)) => flush::<G::Origin, O, D>(out, cx, parks, &mut self.caught),
++      Taken::Held((mut out, parks)) => {
 +        out.spent(&mut self.caught);
-+        flush::<G::Origin, O, D>(out, cx, true, &mut self.caught)
++        flush::<G::Origin, O, D>(out, cx, parks, &mut self.caught)
 +      }
        Taken::Nothing | Taken::Closed => Poll::Ready(()),
      }

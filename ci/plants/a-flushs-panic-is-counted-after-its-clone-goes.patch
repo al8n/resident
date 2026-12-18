@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index 0345b42..73dd9c3 100644
+index 3f0fef4..b0814d9 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -728,10 +728,11 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
+@@ -765,10 +765,11 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
    let record = out.way.record;
    let clone = out.downstream();
    // The closure holds the clone alone, and the clone goes back whatever the poll did.
@@ -15,9 +15,9 @@ index 0345b42..73dd9c3 100644
        caught.push(Caught::new(CallbackKind::PollFlush, payload));
        Poll::Ready(())
      }
-@@ -753,6 +754,9 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
-   } else {
-     out.put(caught)
+@@ -790,6 +791,9 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
+       }
+     }
    };
 +  if panicked {
 +    record.faulted();

@@ -1,13 +1,16 @@
 diff --git a/src/cell.rs b/src/cell.rs
-index 2c99321..ad6b0ca 100644
+index 5ef12fd..67417ca 100644
 --- a/src/cell.rs
 +++ b/src/cell.rs
-@@ -759,7 +759,7 @@ impl<D, Origin> DownstreamCell<D, Origin> {
+@@ -803,7 +803,10 @@ impl<D, Origin> DownstreamCell<D, Origin> {
+       };
+       (mem::replace(clone, fresh), parked, waiter.take())
      };
-     wake_parked(parked, caught);
-     if let Some(waiter) = waiter {
--      wake_parked(waiter, caught);
+-    wake_each(Some(parked), waiter, caught);
++    wake_parked(parked, caught);
++    if let Some(waiter) = waiter {
 +      let_go(waiter, CallbackKind::Waker, caught);
-     }
++    }
      Ok(old)
    }
+ 

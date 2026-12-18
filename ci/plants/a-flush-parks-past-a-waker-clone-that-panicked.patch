@@ -1,12 +1,12 @@
 diff --git a/src/member.rs b/src/member.rs
-index 0345b42..86a680e 100644
+index 3f0fef4..f1eb4bf 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -743,7 +743,6 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
-         Ok(waiter) => Some(waiter),
+@@ -784,7 +784,6 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
+         Ok(waiter) => out.put_flushed(Some(waiter), caught),
          Err(payload) => {
            caught.push(Caught::new(CallbackKind::Waker, payload));
 -          polled = Poll::Ready(());
-           None
+           out.put_flushed(None, caught)
          }
-       },
+       }

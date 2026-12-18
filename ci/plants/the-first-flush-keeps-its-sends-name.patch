@@ -1,13 +1,15 @@
 diff --git a/src/member.rs b/src/member.rs
-index 5c59b32..bd6743f 100644
+index 3f0fef4..118e177 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1005,7 +1005,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+@@ -1114,8 +1114,8 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
          if !back {
            return Poll::Ready(Ok(()));
          }
--        match Out::of(self.way, None) {
+-        match Out::flushing(self.way, cx.waker()) {
+-          Taken::Held(held) => held,
 +        match Out::of(self.way, place) {
-           Taken::Held(out) => out,
++          Taken::Held(out) => (out, Parks::Changed),
            Taken::Nothing | Taken::Closed => return Poll::Ready(Ok(())),
          }
+       }

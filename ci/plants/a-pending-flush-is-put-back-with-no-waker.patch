@@ -1,13 +1,13 @@
 diff --git a/src/member.rs b/src/member.rs
-index 0345b42..127f63a 100644
+index 3f0fef4..4318fa2 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -740,7 +740,7 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
-     let waiter = match polled {
-       // The closure clones another party's waker alone, and touches nothing of the crate's.
-       Poll::Pending => match catch_unwind(AssertUnwindSafe(|| clone_waker(cx.waker()))) {
--        Ok(waiter) => Some(waiter),
-+        Ok(_) => None,
+@@ -781,7 +781,7 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
+     // The closure clones another party's waker alone, and touches nothing of the crate's.
+     (Parks::Changed, Poll::Pending) => {
+       match catch_unwind(AssertUnwindSafe(|| clone_waker(cx.waker()))) {
+-        Ok(waiter) => out.put_flushed(Some(waiter), caught),
++        Ok(_) => out.put_flushed(None, caught),
          Err(payload) => {
            caught.push(Caught::new(CallbackKind::Waker, payload));
            polled = Poll::Ready(());

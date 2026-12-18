@@ -361,6 +361,9 @@ a-flush-parks-past-a-waker-clone-that-panicked.patch member::tests::a_pending_fl
 a-close-wakes-nobody.patch cell::tests::a_flushs_waiter_rests_apart_from_a_doors_wait_and_a_close_wakes_it
 a-pass-leaves-a-flushs-waiter-asleep.patch cell::tests::a_pass_wakes_the_waiter_of_a_flush_of_the_clone_it_changes
 a-vacate-lets-a-flushs-waiter-go.patch cell::tests::a_vacated_cell_keeps_a_flushs_waiter_for_its_refill_or_its_close
+a-repeated-flush-clones-its-waker-again.patch member::tests::a_door_that_waits_on_its_flush_again_with_the_same_waker_clones_nothing
+a-repeated-flush-clones-its-waker-again.patch member::tests::a_turn_flush_that_waits_again_with_the_same_waker_clones_nothing
+a-pass-and-a-close-wake-one-waiter-twice.patch cell::tests::a_pass_and_a_close_wake_one_waiter_once
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom

@@ -1,10 +1,10 @@
 diff --git a/src/member.rs b/src/member.rs
-index 0345b42..31a48e9 100644
+index 3f0fef4..886297b 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -753,10 +753,8 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
-   } else {
-     out.put(caught)
+@@ -790,10 +790,8 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
+       }
+     }
    };
 -  match polled {
 -    Poll::Pending if !back => Poll::Ready(()),
@@ -15,7 +15,7 @@ index 0345b42..31a48e9 100644
  }
  
  /// The downstream's own call in an `emit` unwound: its `poll_ready`, or its `clone`, which no door
-@@ -1030,10 +1028,8 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+@@ -1067,10 +1065,8 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
              // A clone that came back to a closed cell was let go with the wait its `poll_ready`
              // parked, and nothing would wake this door: it hands its output back, as a door that
              // finds its cell closed does.
