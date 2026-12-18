@@ -1617,13 +1617,19 @@ fn f1_a_flusher_that_ends_unasked_is_replaced() {
 }
 
 #[test]
-fn f2_a_flusher_that_ends_after_the_last_flush_was_asked_ends_the_stop() {
+fn f2_a_flusher_that_ends_after_the_last_flush_was_asked_is_replaced() {
   let mut supervisor = running(&team(), 1, MemberKind::Task);
   supervisor.handle(secs(5), stop(Stopping::Graceful, None));
   supervisor.handle(secs(6), exited(member(0, 0)));
+  // An end is no `Flushed`: the next flusher is asked for the last flush, and the stop goes on.
   assert_eq!(
     supervisor.handle(secs(7), Input::Fact(Fact::FlusherEnded(0))),
-    [defect(), Action::Disarm(Timer::Sample), finish(0)]
+    [Action::SpawnFlusher, Action::Flush { last: true }, defect()]
+  );
+  assert_eq!(supervisor.phase(), Phase::Graceful);
+  assert_eq!(
+    supervisor.handle(secs(8), Input::Fact(Fact::Flushed(1))),
+    [Action::Disarm(Timer::Sample), finish(0)]
   );
 }
 

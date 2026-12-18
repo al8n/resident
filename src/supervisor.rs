@@ -1499,29 +1499,28 @@ impl Supervisor {
     }
   }
 
-  /// The flusher ended, and stated no end. Where every generation is spent, it is not replaced, and
-  /// the team stops.
+  /// The flusher ended, and stated no end. It is replaced, and the new one is asked for the last
+  /// flush where it was asked: an end is never read as the last flush done, since only a round that
+  /// answers `Flushed` has drained what was owed. A graceful stop waits for that flush up to its
+  /// deadline, as for any. Where every generation is spent, it is not replaced, and the team stops.
   fn flusher_ended(&mut self, now: Moment, generation: u64, actions: &mut Vec<Action>) {
     if self.flusher.generation != Some(generation) {
       return;
     }
     let defect = Action::Tell(Event::Defect(Defect::new(FLUSHER_ENDED)));
     match self.phase {
-      Phase::Running | Phase::Graceful | Phase::Dead if !self.last_flush => {
+      Phase::Running | Phase::Graceful | Phase::Dead => {
         if self.spawn_flusher(actions) {
-          actions.push(Action::Flush { last: false });
+          actions.push(Action::Flush {
+            last: self.last_flush,
+          });
           actions.push(defect);
         } else {
           actions.push(defect);
           self.flushers_spent(now, actions);
         }
       }
-      // That end is read as `Flushed`.
-      Phase::Graceful | Phase::Dead => {
-        actions.push(defect);
-        self.finish(actions);
-      }
-      Phase::Launching | Phase::Running | Phase::Aborting | Phase::Stopped => {}
+      Phase::Launching | Phase::Aborting | Phase::Stopped => {}
     }
   }
 

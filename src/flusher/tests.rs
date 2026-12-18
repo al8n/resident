@@ -979,3 +979,107 @@ fn a_round_settles_each_late_lend_and_tells_its_mark() {
   assert!(!lends.hand(&mut refused, &stopped));
   assert_eq!(refused.len(), 1);
 }
+
+#[test]
+fn a_last_flush_whose_flusher_ends_is_asked_of_the_next_one() {
+  use core::{num::NonZeroUsize, time::Duration};
+
+  use crate::{
+    Defect, Event, Generation, Limit, Member, MemberIndex, Stopping, TeamOptions, Width,
+    supervisor::{Action, FLUSHER_ENDED, Input, MemberKind, Supervisor, Timer},
+  };
+
+  let at = |seconds: u64| fairlane::Moment::from_nanos(seconds * 1_000_000_000);
+  let member = Member::new(MemberIndex::new(0), Generation::new(0));
+  let log = Log::default();
+  let below = Node::new(8, &log);
+  let (flusher, first) = standing(&below);
+  let (late, record) = (LateMarks::new(), record());
+
+  // A graceful stop: the member exits, and the last flush is asked, with a mark owed.
+  let team = TeamOptions::new(
+    crate::fixtures::LABEL,
+    Width::Fixed(NonZeroUsize::MIN),
+    Limit::After(Duration::from_secs(60)),
+    Limit::Unlimited,
+  );
+  let (mut watch, _) = Supervisor::launch(&team, NonZeroUsize::MIN, MemberKind::Task, at(0));
+  watch.handle(at(1), Input::Fact(Fact::Built(member)));
+  watch.handle(
+    at(2),
+    Input::Stop {
+      stopping: Stopping::Graceful,
+      limit: None,
+    },
+  );
+  let exited = Input::Fact(Fact::Exited {
+    member,
+    stopping: Stopping::Graceful,
+  });
+  assert!(
+    watch
+      .handle(at(3), exited)
+      .contains(&Action::Flush { last: true })
+  );
+  assert!(late.push(owed(7)).is_ok());
+  flusher.flush(true, &mut Vec::new());
+
+  // The first flusher's task: the clone of its runtime's waker panics at its first poll, so the
+  // wrapper ends before any round, and its guard, told nothing, sends `FlusherEnded`.
+  let (facts, mut heard) = futures_channel::mpsc::unbounded();
+  let guard = FlusherGuard::new(facts, first);
+  let (_, runtime) = Counter::waker();
+  crate::cell::tests::panic_at_the_next_clone();
+  let task = pin!(attended(
+    flusher.shared(),
+    first,
+    poll_fn(|_| Poll::<Round>::Pending)
+  ));
+  assert!(matches!(
+    task.poll(&mut Context::from_waker(&runtime)),
+    Poll::Ready(Err(_))
+  ));
+  drop(guard);
+  let Ok(ended) = heard.try_recv() else {
+    panic!("the guard sends its end fact");
+  };
+  assert_eq!(ended, Fact::FlusherEnded(first));
+  assert!(below.marks().is_empty());
+
+  // That end is no `Flushed`: the next flusher is started, and asked for the last flush.
+  assert_eq!(
+    watch.handle(at(4), Input::Fact(ended)),
+    [
+      Action::SpawnFlusher,
+      Action::Flush { last: true },
+      Action::Tell(Event::Defect(Defect::new(FLUSHER_ENDED))),
+    ]
+  );
+  let second = flusher
+    .advance(&mut Vec::new())
+    .expect("a second generation");
+  flusher.flush(true, &mut Vec::new());
+  // Its round tells the mark, and its flush is the last: that finishes the stop.
+  assert_eq!(
+    one_round(&flusher, second, &late, &record),
+    (Round::Flushed, vec![])
+  );
+  assert_eq!(
+    below.marks(),
+    [(
+      Mark::Settled(Fate::GivenUp(OutcomeKind::Stopped)),
+      Filing {
+        origin: 7,
+        lane: 0,
+        ordinal: 7
+      }
+    )]
+  );
+  assert_eq!(
+    watch.handle(at(5), Input::Fact(Fact::Flushed(second))),
+    [
+      Action::Disarm(Timer::Sample),
+      Action::Finish { detached: 0 }
+    ]
+  );
+}
