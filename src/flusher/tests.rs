@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::*;
 use crate::{
   Fate, OutcomeKind,
-  fixtures::{Below, Counter, Edge, Filing, Log},
+  fixtures::{Below, Counter, Edge, Filing, Log, Ticket},
   member::Mark,
 };
 
@@ -44,7 +44,7 @@ fn standing(below: &Node) -> (Flusher<Edge<u64>>, u64) {
   (flusher, generation)
 }
 
-/// One round of `flusher`'s, of `generation`, with nothing owed: answers the round, and what it
+/// One round of `flusher`'s, of `generation`, with no late lend: answers the round, and what it
 /// caught.
 fn one_round(
   flusher: &Flusher<Edge<u64>>,
@@ -52,9 +52,29 @@ fn one_round(
   late: &LateMarks<u64>,
   record: &Record,
 ) -> (Round, Vec<CallbackKind>) {
+  lent_round(flusher, generation, late, &LateLends::new(), record)
+}
+
+/// One round of `flusher`'s, of `generation`, over the team's late `lends`: answers the round, and
+/// what it caught.
+fn lent_round(
+  flusher: &Flusher<Edge<u64>>,
+  generation: u64,
+  late: &LateMarks<u64>,
+  lends: &LateLends<Ticket>,
+  record: &Record,
+) -> (Round, Vec<CallbackKind>) {
   let mut told = Vec::new();
   let mut caught = Vec::new();
-  let round = round::<u64, u64, _>(flusher, generation, late, record, &mut told, &mut caught);
+  let round = round::<Ticket, u64, _>(
+    flusher,
+    generation,
+    late,
+    lends,
+    record,
+    &mut told,
+    &mut caught,
+  );
   assert!(told.is_empty(), "a round keeps no mark");
   (round, caught.iter().map(|caught| caught.call).collect())
 }
@@ -727,4 +747,93 @@ fn a_last_flush_is_not_done_while_a_raise_waits_for_a_round() {
       }
     )]
   );
+}
+
+/// The claim of item `id`, first received at `ordinal` of the batch lane, guarded, with its stub.
+fn received(
+  id: u64,
+  ordinal: u64,
+  log: &Log,
+) -> (crate::claim::Guarded<Ticket>, Arc<crate::fixtures::Stub>) {
+  let (ticket, stub) = Ticket::new(id, log);
+  let mut guard = crate::claim::Guarded::new(ticket);
+  guard.receive(crate::Priority::Batch, ordinal);
+  (guard, stub)
+}
+
+#[test]
+fn a_round_settles_each_late_lend_and_tells_its_mark() {
+  use fairlane::Lane;
+
+  let log = Log::default();
+  let below = Node::new(8, &log);
+  let (late, lends, record) = (LateMarks::new(), LateLends::new(), record());
+  let stopped = crate::Unanswered::Stopped(crate::Stopping::Aborting);
+  let (first, first_stub) = received(1, 0, &log);
+  let (second, second_stub) = received(2, 1, &log);
+  let mut lent = vec![first, second];
+  assert!(lends.hand(&mut lent, &stopped));
+  assert!(lent.is_empty());
+  assert_eq!(lends.waiting(), 2);
+
+  // A round with no clone to tell a mark on settles nothing: what was handed stays.
+  let unfilled = Flusher::<Edge<u64>>::new();
+  let generation = unfilled
+    .advance(&mut Vec::new())
+    .expect("a first generation");
+  assert_eq!(
+    lent_round(&unfilled, generation, &late, &lends, &record),
+    (Round::Rest, vec![])
+  );
+  assert_eq!(lends.waiting(), 2);
+  assert_eq!(first_stub.outcome(), None);
+
+  // A round with its clone settles each with its outcome, and then tells its mark.
+  let (flusher, generation) = standing(&below);
+  assert_eq!(
+    lent_round(&flusher, generation, &late, &lends, &record),
+    (Round::Rest, vec![])
+  );
+  let aborted = Some(Err(crate::Unanswered::Stopped(crate::Stopping::Aborting)));
+  assert_eq!(first_stub.outcome(), aborted);
+  assert_eq!(second_stub.outcome(), aborted);
+  assert_eq!(lends.waiting(), 0);
+  let lane = crate::Priority::Batch.index();
+  let mark = Mark::Settled(Fate::GivenUp(OutcomeKind::Stopped));
+  assert_eq!(
+    below.marks(),
+    [
+      (
+        mark,
+        Filing {
+          origin: 1,
+          lane,
+          ordinal: 0
+        }
+      ),
+      (
+        mark,
+        Filing {
+          origin: 2,
+          lane,
+          ordinal: 1
+        }
+      )
+    ]
+  );
+
+  // At the finish the list closes: what waits in it is settled by whoever lets it go, with no
+  // mark; and a later hand is refused.
+  let (third, third_stub) = received(3, 2, &log);
+  assert!(lends.hand(&mut vec![third], &stopped));
+  let left = lends.close();
+  assert_eq!(left.len(), 1);
+  assert_eq!(third_stub.outcome(), None);
+  drop(left);
+  assert_eq!(third_stub.outcome(), aborted);
+  assert_eq!(below.marks().len(), 2);
+  let (fourth, _) = received(4, 3, &log);
+  let mut refused = vec![fourth];
+  assert!(!lends.hand(&mut refused, &stopped));
+  assert_eq!(refused.len(), 1);
 }

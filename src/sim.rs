@@ -45,7 +45,7 @@ use crate::{
   CallbackKind, CallbackPanic, Downstream, Event, Fate, Member, MemberIndex, MemberState, Outcome,
   Parent, Priority, ShutdownReport, Stopping, Unanswered,
   cell::{LateMarks, Owed},
-  claim::{Claims, Guarded, let_go},
+  claim::{Claims, Guarded, LateLends, let_go},
   driver::{Counted, Fact, Raised, Record},
   event::tell,
   fixtures::{Below, Edge, LABEL, Log, Stub, Ticket, fingerprint},
@@ -129,6 +129,8 @@ struct Sim {
   quarantine: Arc<Quarantine>,
   /// The team's late marks.
   late: Arc<LateMarks<u64>>,
+  /// The team's late lends.
+  lends: Arc<LateLends<Ticket>>,
   heard: Heard,
   events: Vec<(Moment, Event)>,
   // The driver.
@@ -235,6 +237,7 @@ impl Sim {
       driver: Some(driver),
       quarantine,
       late: Arc::new(LateMarks::new()),
+      lends: Arc::new(LateLends::new()),
       heard: Heard::default(),
       events: Vec::new(),
       answer: VecDeque::new(),
@@ -785,6 +788,7 @@ impl Sim {
       suspects: Box::new(tx.clone()),
       flusher: self.flusher.waker.clone(),
       late: Arc::clone(&self.late),
+      lends: Arc::clone(&self.lends),
       record: Arc::clone(&self.record),
       fingerprint,
     };
@@ -956,8 +960,9 @@ impl Sim {
     let_go(origin, CallbackKind::Drop, caught);
   }
 
-  /// The stop is over: every cell is closed; the driver's own clone and the flusher's go to the
-  /// guard; its sender and its receiver go; and `Stopped` is told.
+  /// The stop is over: every cell is closed; the team's late lends are closed, and what waits in
+  /// them goes to the guard, which settles each with its outcome; the driver's own clone and the
+  /// flusher's go to the guard; its sender and its receiver go; and `Stopped` is told.
   fn finish(&mut self, detached: usize) {
     for generation in &self.gens {
       assert!(
@@ -965,6 +970,10 @@ impl Sim {
         "the finish finds {:?}'s cells open",
         generation.member
       );
+    }
+    let lends = self.lends.close();
+    if !lends.is_empty() {
+      self.letting.rest.push(Box::new(lends));
     }
     if let Some(clone) = self.driver.take() {
       self.letting.clones.push(clone);
@@ -1074,13 +1083,34 @@ impl Sim {
     }
   }
 
-  /// One step of the flusher: its flag is cleared, and its clone is polled once, under a catch.
-  /// `Ready`, or a panic: where the flush was the last, `Flushed` is sent.
+  /// One step of the flusher: its flag is cleared; with its clone, each claim that waits in the
+  /// team's late lends is settled, and its `settled` mark told on that clone; and the clone is
+  /// polled once, under a catch. `Ready`, or a panic: where the flush was the last, `Flushed` is
+  /// sent.
   fn flusher_step(&mut self) -> bool {
     let flusher = &mut self.flusher;
     if flusher.ended || flusher.generation.is_none() || !flusher.flag.take() {
       return false;
     }
+    if let Some(clone) = flusher.clone.as_mut() {
+      let (mut told, mut caught) = (Vec::new(), Vec::new());
+      self.lends.settle_into(&mut told, &mut caught);
+      for Owed {
+        origin,
+        first,
+        fate,
+      } in told
+      {
+        let parent = Parent::filed(&origin, first);
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| clone.settled(parent, fate))) {
+          caught.push(Caught::new(CallbackKind::Mark, payload));
+        }
+        let_go(origin, CallbackKind::Drop, &mut caught);
+      }
+      self.tell_caught(caught);
+      self.settled_by(None);
+    }
+    let flusher = &mut self.flusher;
     flusher.flag.run.enter();
     let waker = flusher.waker.clone();
     let polled = match flusher.clone.as_mut() {

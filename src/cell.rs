@@ -1052,6 +1052,8 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     quota: &Quota<L>,
     caught: &mut Vec<Caught>,
   ) -> Poll<Took> {
+    #[cfg(all(test, not(loom)))]
+    tests::before_a_dequeue();
     // A take runs the wakers of the producers it made room for, and raises the first panic of one
     // once all have run: the items it took are in `batch` by then, and the receiver is whole.
     let took = match catch_unwind(AssertUnwindSafe(|| receiver.try_recv_many(batch, quota))) {

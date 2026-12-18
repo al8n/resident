@@ -3,10 +3,10 @@
   reason = "driven from the supervisor's driver and the flusher's task"
 )]
 //! The team's flusher: one clone of the downstream, which flushes what the members' sends and
-//! marks made ready below, and tells each `settled` mark that the team owes. Its cell, which the
-//! driver fills, advances and closes; the team's flusher waker, with its flag and its last word;
-//! one round of a flush; the act that makes the flusher's first clone; the wrapper around a
-//! flusher's task; and its exit guard.
+//! marks made ready below, and tells each `settled` mark that the team owes, settling first each
+//! claim that a late lend handed to the team. Its cell, which the driver fills, advances and
+//! closes; the team's flusher waker, with its flag and its last word; one round of a flush; the act
+//! that makes the flusher's first clone; the wrapper around a flusher's task; and its exit guard.
 //!
 //! No lock of the crate's own is held while a waker is woken, cloned or dropped, or while any code
 //! of a caller's runs.
@@ -24,9 +24,9 @@ use std::{panic::catch_unwind, sync::PoisonError, task::Wake};
 use futures_channel::mpsc::UnboundedSender;
 
 use crate::{
-  CallbackKind, Downstream, Parent,
+  CallbackKind, Claim, Downstream, Parent,
   cell::{LateMarks, Owed, clone_waker},
-  claim::{discard, let_go},
+  claim::{LateLends, discard, let_go},
   driver::{Fact, Record, send_end},
   heartbeat::{Run, RunWord},
   held::Held,
@@ -485,9 +485,10 @@ pub(crate) enum Round {
 ///    exists to tell a mark on, so it drains nothing, and what was owed stays owed; it goes on as a
 ///    poll that answered `Ready`;
 /// 5. with the clone in hand, it drains the late marks into `told`, its own list, which is empty
-///    between two rounds; tells each mark with its fate, under a catch, and lets its origin go
-///    under a catch after it; then makes one poll of `poll_flush`, under a catch, with the team's
-///    flusher waker; then the clone goes back;
+///    between two rounds; settles each claim that waits in the team's late `lends` with its
+///    outcome, and adds its mark to `told`; tells each mark with its fate, under a catch, and lets
+///    its origin go under a catch after it; then makes one poll of `poll_flush`, under a catch,
+///    with the team's flusher waker; then the clone goes back;
 /// 6. where a later generation stands as the clone goes back, it calls the waker, and ends;
 /// 7. a poll that answered `Ready`, or panicked, with the last word set as step 3 read it, and the
 ///    flag read clear again once the clone is back: the last flush is done. A raise that came after
@@ -496,13 +497,15 @@ pub(crate) enum Round {
 ///    last flush asked for after step 3 is the next round's.
 ///
 /// A mark or a `poll_flush` that panics goes into `caught`, under its call's name, and moves the
-/// team's count of the downstream's panics in `record`.
-pub(crate) fn round<Origin, O, D: Downstream<Origin, O>>(
+/// team's count of the downstream's panics in `record`; so does a `settle` of a late lend's, under
+/// its own name, which moves no count.
+pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
   flusher: &Flusher<D>,
   generation: u64,
-  late: &LateMarks<Origin>,
+  late: &LateMarks<G::Origin>,
+  lends: &LateLends<G>,
   record: &Record,
-  told: &mut Vec<Owed<Origin>>,
+  told: &mut Vec<Owed<G::Origin>>,
   caught: &mut Vec<Caught>,
 ) -> Round {
   if flusher.cell.standing() != Some(generation) {
@@ -524,6 +527,7 @@ pub(crate) fn round<Origin, O, D: Downstream<Origin, O>>(
     FlusherTaken::Never => return if last { Round::Flushed } else { Round::Rest },
   };
   late.drain(told);
+  lends.settle_into(told, caught);
   for Owed {
     origin,
     first,

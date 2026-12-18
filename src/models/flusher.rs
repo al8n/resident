@@ -15,10 +15,12 @@ use loom::{
 
 use super::model;
 use crate::{
-  Downstream, DownstreamClosed, Fate, OutcomeKind, Parent,
-  cell::{LateMarks, Owed},
+  Claim, Downstream, DownstreamClosed, Fate, Outcome, OutcomeKind, Parent, Stopping, Unanswered,
+  cell::{DownstreamCell, LateMarks, Owed},
+  claim::{Claims, Guarded, LateLends},
   driver::Record,
   flusher::{Flusher, Round, attended, round},
+  member::{Downward, hand_back},
   park::park_on,
 };
 
@@ -63,6 +65,34 @@ impl Downstream<(), ()> for Below {
   }
 }
 
+/// What became of the one claim of an item that a member's receive took after its generation's
+/// reclaim: how often it was settled, and how often once the team's finish had begun, which the
+/// driver writes in `finished` before it closes the team's late lends.
+#[derive(Default)]
+struct Seen {
+  settled: AtomicUsize,
+  after_finish: AtomicUsize,
+  finished: AtomicBool,
+}
+
+/// The claim of an item that a member's receive took after its generation's reclaim.
+struct Late(Arc<Seen>);
+
+impl Claim for Late {
+  type Answer = ();
+  type Fault = ();
+  type Origin = ();
+
+  fn origin(&self) {}
+
+  fn settle(self, _: Outcome<(), ()>) {
+    self.0.settled.fetch_add(1, Ordering::SeqCst);
+    if self.0.finished.load(Ordering::SeqCst) {
+      self.0.after_finish.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+}
+
 /// A mark that the team owes.
 fn owed() -> Owed<()> {
   Owed {
@@ -93,11 +123,13 @@ fn r24_the_last_flush_follows_a_late_mark() {
       let told = Arc::clone(&told);
       thread::spawn(move || {
         let (mut marks, mut caught) = (Vec::new(), Vec::new());
+        let lends = LateLends::<Late>::new();
         let inner = poll_fn(|_| {
-          match round::<(), (), _>(
+          match round::<Late, (), _>(
             &flusher,
             generation,
             &late,
+            &lends,
             &record,
             &mut marks,
             &mut caught,
@@ -172,7 +204,16 @@ fn r29(owed: usize) {
     let record = Arc::clone(&record);
     thread::spawn(move || {
       let (mut marks, mut caught) = (Vec::new(), Vec::new());
-      let _ = round::<(), (), _>(&flusher, first, &late, &record, &mut marks, &mut caught);
+      let lends = LateLends::<Late>::new();
+      let _ = round::<Late, (), _>(
+        &flusher,
+        first,
+        &late,
+        &lends,
+        &record,
+        &mut marks,
+        &mut caught,
+      );
     })
   };
   let driver = {
@@ -182,7 +223,16 @@ fn r29(owed: usize) {
     thread::spawn(move || {
       let second = flusher.advance(&mut Vec::new()).unwrap();
       let (mut marks, mut caught) = (Vec::new(), Vec::new());
-      let _ = round::<(), (), _>(&flusher, second, &late, &record, &mut marks, &mut caught);
+      let lends = LateLends::<Late>::new();
+      let _ = round::<Late, (), _>(
+        &flusher,
+        second,
+        &late,
+        &lends,
+        &record,
+        &mut marks,
+        &mut caught,
+      );
       thread::current().id()
     })
   };
@@ -247,5 +297,104 @@ fn r29_a_replaced_flushers_poll_against_its_successors_wake() {
     assert!(run.woken, "a replaced flusher cleared its successor's wake");
     assert!(!run.in_poll);
     assert_eq!(run.polls, 0);
+  });
+}
+
+/// The member's lend of a batch that its receive took after its generation's reclaim, against the
+/// team's last flush and its finish. The generation's downstream cell and its claims are closed,
+/// and the last flush is asked, before the three threads begin: the member lends `X`; the
+/// flusher's task runs its rounds until the last flush is done; and the driver, once that is so,
+/// begins the finish, and closes the team's late lends and its late marks. `X` is settled once:
+/// by a round, which tells its `settled` mark, or after the finish began, with no mark.
+#[test]
+fn r24_a_late_lend_against_the_last_flush() {
+  model(|| {
+    let told = Arc::new(Told::default());
+    let seen = Arc::new(Seen::default());
+    let flusher = Arc::new(Flusher::new());
+    let generation = flusher.advance(&mut Vec::new()).unwrap();
+    assert!(flusher.cell().fill(Below(Arc::clone(&told))).is_ok());
+    let late = Arc::new(LateMarks::new());
+    let lends = Arc::new(LateLends::new());
+    let (record, _input) = Record::new();
+    let cell = Arc::new(DownstreamCell::<Below, ()>::new());
+    drop(cell.close(&mut Vec::new()));
+    let claims = Claims::new();
+    assert!(
+      claims
+        .close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new())
+        .is_empty()
+    );
+    flusher.flush(true, &mut Vec::new());
+
+    let member = {
+      let (flusher, late, lends, record, seen) = (
+        Arc::clone(&flusher),
+        Arc::clone(&late),
+        Arc::clone(&lends),
+        Arc::clone(&record),
+        Arc::clone(&seen),
+      );
+      thread::spawn(move || {
+        let mut lent = vec![Guarded::new(Late(seen))];
+        let outcome = claims.lend(&mut lent).expect("the claims are closed");
+        let way = Downward {
+          cell: &cell,
+          late: &late,
+          flusher: flusher.waker(),
+          record: &record,
+        };
+        hand_back(way, &lends, &mut lent, &outcome, &mut Vec::new());
+      })
+    };
+    let task = {
+      let (flusher, late, lends, record) = (
+        Arc::clone(&flusher),
+        Arc::clone(&late),
+        Arc::clone(&lends),
+        Arc::clone(&record),
+      );
+      thread::spawn(move || {
+        let (mut marks, mut caught) = (Vec::new(), Vec::new());
+        let inner = poll_fn(|_| {
+          match round::<Late, (), _>(
+            &flusher,
+            generation,
+            &late,
+            &lends,
+            &record,
+            &mut marks,
+            &mut caught,
+          ) {
+            Round::Flushed => Poll::Ready(true),
+            Round::Ended => Poll::Ready(false),
+            Round::Rest => Poll::Pending,
+          }
+        });
+        park_on(attended(flusher.shared(), generation, inner))
+      })
+    };
+    let driver = {
+      let (late, lends, seen) = (Arc::clone(&late), Arc::clone(&lends), Arc::clone(&seen));
+      thread::spawn(move || {
+        assert_eq!(
+          task.join().unwrap().ok(),
+          Some(true),
+          "the last flush is done"
+        );
+        seen.finished.store(true, Ordering::SeqCst);
+        drop(lends.close());
+        drop(late.close());
+      })
+    };
+
+    member.join().unwrap();
+    driver.join().unwrap();
+    assert_eq!(seen.settled.load(Ordering::SeqCst), 1, "X is settled once");
+    assert_eq!(
+      told.marks.load(Ordering::SeqCst) + seen.after_finish.load(Ordering::SeqCst),
+      1,
+      "X is settled before the finish, and its mark is never told"
+    );
   });
 }

@@ -13,7 +13,7 @@ use crate::{
   CallbackKind, Claim, Downstream, Fate, Limit, LossKind, Member, Outcome, Parent, Stopping,
   Unanswered, Unbuilt,
   cell::{DownstreamCell, LateMarks, Owed, ReceiverCell},
-  claim::{Claims, Guarded, discard, dispose, wake_caught},
+  claim::{Claims, Guarded, Unlent, discard, dispose, wake_caught},
   flusher::FlusherCell,
   heartbeat::{Heartbeat, Reading, RunWord, Sample, Standing},
   held::{Held, release},
@@ -481,6 +481,9 @@ pub(crate) struct Letting<T, L: Lane, Y: Policy<L>, G: Claim, D> {
   pub(crate) origins: Vec<G::Origin>,
   /// The claims of a generation that never served, which a reclaim with no outcome found.
   pub(crate) claims: Vec<Guarded<G>>,
+  /// The claims that a late lend handed to the team, and that no round of the flusher settled
+  /// before the team's finish: each is settled with its outcome where it is let go, with no mark.
+  pub(crate) lends: Vec<Unlent<G>>,
   /// What a caller's code panicked with on the driver's path, once its message was read.
   pub(crate) payloads: Vec<Box<dyn core::any::Any + Send>>,
 }
@@ -492,18 +495,22 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Letting<T, L, Y, G, D> {
       && self.receivers.is_empty()
       && self.origins.is_empty()
       && self.claims.is_empty()
+      && self.lends.is_empty()
       && self.payloads.is_empty()
   }
 }
 
 impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Drop for Letting<T, L, Y, G, D> {
   /// Never unwinds: what the lists still hold, where no guard took it first, is let go here, each
-  /// under a catch, with nobody to tell. A claim reads `Dropped`, through its own guard.
+  /// under a catch, with nobody to tell. A claim of a generation that never served reads
+  /// `Dropped`, through its own guard; a claim that a late lend handed to the team reads its own
+  /// outcome.
   fn drop(&mut self) {
     self.clones.drain(..).for_each(discard);
     self.receivers.drain(..).for_each(discard);
     self.origins.drain(..).for_each(discard);
     self.claims.drain(..).for_each(drop);
+    self.lends.drain(..).for_each(drop);
     self.payloads.drain(..).for_each(dispose);
   }
 }
@@ -515,6 +522,7 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Default for Letting<T, L, Y, G, D> {
       receivers: Vec::new(),
       origins: Vec::new(),
       claims: Vec::new(),
+      lends: Vec::new(),
       payloads: Vec::new(),
     }
   }

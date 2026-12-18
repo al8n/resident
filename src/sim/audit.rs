@@ -116,8 +116,8 @@ impl Sim {
   }
 
   /// Every ticket that was committed and is not settled is in exactly one place: the channel, a
-  /// member's hands between its take and its lend, or a generation's claims. No ticket is settled
-  /// twice.
+  /// member's hands between its take and its lend, a generation's claims, or the team's late lends.
+  /// No ticket is settled twice.
   fn every_item_is_in_one_place(&self, here: &Here<'_>) {
     let mut unsettled = 0;
     for (id, stub) in &self.stubs {
@@ -141,10 +141,12 @@ impl Sim {
       .iter()
       .map(|generation| generation.claims.in_hand())
       .sum();
+    let lent = self.lends.waiting();
     assert_eq!(
       unsettled,
-      queued + taken + in_hand,
-      "every ticket is in one place, {here}: {queued} queued, {taken} taken, {in_hand} in hand"
+      queued + taken + in_hand + lent,
+      "every ticket is in one place, {here}: {queued} queued, {taken} taken, {in_hand} in hand, \
+       {lent} lent late"
     );
   }
 

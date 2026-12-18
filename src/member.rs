@@ -22,7 +22,7 @@ use crate::{
   AlreadySettled, CallbackKind, Claim, Defect, Displacement, Downstream, DownstreamClosed,
   EmitError, Fate, Fault, Fingerprint, Loss, Outcome, OutcomeKind, Parent, TeamLane, Unanswered,
   cell::{Back, DownstreamCell, LateMarks, Moved, Owed, Taken, keep},
-  claim::{Claims, Guarded, Owing, Settlement, discard, dispose, let_go, message},
+  claim::{Claims, Guarded, LateLends, Owing, Settlement, discard, dispose, let_go, message},
   driver::{Fact, Record, Words, send_end},
   held::Held,
   ledger::{Action, Input, Ledger, LostBatch, TurnKind},
@@ -1026,6 +1026,9 @@ pub(crate) struct Shares<I, G: Claim, D> {
   /// The team's late marks: where a `settled` mark goes that finds no clone in the downstream
   /// cell.
   pub(crate) late: Arc<LateMarks<G::Origin>>,
+  /// The team's late lends: where the claims go, unsettled, of a batch that the lend brings to
+  /// closed claims.
+  pub(crate) lends: Arc<LateLends<G>>,
   /// The team's record, which counts the downstream's panics in a row.
   pub(crate) record: Arc<Record>,
   /// The body's `fingerprint`.
@@ -1054,6 +1057,29 @@ impl<I, G: Claim, D> Shares<I, G, D> {
       late: &self.late,
       flusher: &self.flusher,
       record: &self.record,
+    }
+  }
+}
+
+/// What a lend does with `guards`, the claims it brought to claims that were closed with
+/// `outcome`: none of them becomes a claim of the generation that was reclaimed. They go to the
+/// team's late `lends`, unsettled, with that outcome, and the flusher's waker is called after it,
+/// under a catch: a round of the flusher settles each so, and tells its `settled` mark. Where the
+/// late lends are closed, the team has finished: each is settled here, with that outcome, and no
+/// mark. What a waker's call, or a `settle`, panicked with goes into `caught`.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) fn hand_back<G: Claim, D>(
+  way: Downward<'_, D, G::Origin>,
+  lends: &LateLends<G>,
+  guards: &mut Vec<Guarded<G>>,
+  outcome: &Unanswered<core::convert::Infallible>,
+  caught: &mut Vec<Caught>,
+) {
+  if lends.hand(guards, outcome) {
+    raise_flusher(way, caught);
+  } else {
+    for guard in guards.drain(..) {
+      guard.settle(Outcome::Unanswered(outcome.cast()), caught);
     }
   }
 }
@@ -1128,8 +1154,10 @@ pub(crate) enum Lent {
   Turn,
   /// Nothing came to lend: a take of nothing, or of a wake token alone.
   Nothing,
-  /// The claims were closed: each was settled by the outcome that closed them, and its `settled`
-  /// mark is owed to the team.
+  /// The claims were closed: none of what the take brought became a claim of this generation's.
+  /// Each went to the team's late lends, unsettled, with the outcome that closed the claims, for
+  /// the flusher to settle so, and to tell; or, where the team has finished, it was settled so at
+  /// the lend, with no mark.
   Closed,
 }
 
@@ -1278,9 +1306,16 @@ where
   }
 
   /// The lend: opens what a take brought, and rests its claims in the member's claims. It runs the
-  /// crate's own lines alone, with no code of a caller's, but where the claims were closed: each
-  /// claim is then settled by the outcome that closed them, its `settled` mark is owed to the team,
-  /// with the guard's own copy of its origin, and each payload is let go under a catch.
+  /// crate's own lines alone, with no code of a caller's, but where the claims were closed, which
+  /// the claims' lend reads under their lock, where their close writes it.
+  ///
+  /// Then none of what the take brought becomes a claim of this generation's: the take may have
+  /// come after the reclaim, out of a receive that was out of its cell, and this member may never
+  /// come back. Each claim goes to the team's late lends, unsettled, with the outcome that closed
+  /// the claims, and the flusher's waker is called after it: a round of the flusher settles each
+  /// so, and tells its `settled` mark. Where the team has finished, and its late lends are closed,
+  /// each is settled here, with that outcome, and no mark. Each payload, and the member's copy of
+  /// each origin, is let go under a catch.
   ///
   /// A suspect's turn keeps its lost batch; a work item's guard is told its first place, in the
   /// caller's lane it was reserved in. A wake token carries nothing, and is let go.
@@ -1323,18 +1358,13 @@ where
     let Some(outcome) = self.shares.claims.lend(&mut self.guards) else {
       return Lent::Turn;
     };
-    let fate = Fate::of(outcome.kind());
-    let way = self.shares.way();
-    for guard in self.guards.drain(..) {
-      let (origin, first) =
-        guard.settle_for_mark(Outcome::Unanswered(outcome.cast()), &mut self.caught);
-      let owed = Owed {
-        origin,
-        first: first.unwrap_or_default(),
-        fate,
-      };
-      owe::<G::Origin, O, D>(way, owed, &mut self.caught);
-    }
+    hand_back(
+      self.shares.way(),
+      &self.shares.lends,
+      &mut self.guards,
+      &outcome,
+      &mut self.caught,
+    );
     self.let_go_of_places();
     Lent::Closed
   }

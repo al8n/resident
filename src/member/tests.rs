@@ -711,6 +711,8 @@ struct Bench {
   raised: Arc<Counter>,
   /// The team's late marks.
   late: Arc<LateMarks<u64>>,
+  /// The team's late lends.
+  lends: Arc<LateLends<Ticket>>,
   /// The team's record.
   record: Arc<Record>,
 }
@@ -748,6 +750,7 @@ impl Bench {
       flusher,
       raised,
       late: Arc::new(LateMarks::new()),
+      lends: Arc::new(LateLends::new()),
       record: record(),
     }
   }
@@ -789,6 +792,7 @@ impl Bench {
       suspects: Box::new(self.suspects.clone()),
       flusher: self.flusher.clone(),
       late: Arc::clone(&self.late),
+      lends: Arc::clone(&self.lends),
       record: Arc::clone(&self.record),
       fingerprint,
     };
@@ -1147,6 +1151,7 @@ fn a_fatal_fault_whose_display_panics_is_lost_as_declared() {
     suspects: Box::new(tx.clone()),
     flusher: Waker::noop().clone(),
     late: Arc::new(LateMarks::new()),
+    lends: Arc::new(LateLends::new()),
     record: record(),
     fingerprint,
   };
@@ -1454,6 +1459,7 @@ fn a_suspect_settled_first_by_its_supervisor_leaves_the_explanation_to_one_that_
     suspects: Box::new(bench.suspects.clone()),
     flusher: bench.flusher.clone(),
     late: Arc::new(LateMarks::new()),
+    lends: Arc::new(LateLends::new()),
     record: record(),
     fingerprint,
   };
@@ -1530,7 +1536,7 @@ fn a_fingerprint_that_panics_reads_as_none() {
 }
 
 #[test]
-fn a_lend_into_closed_claims_settles_by_the_closing_outcome() {
+fn a_lend_into_closed_claims_hands_them_to_the_team_unsettled() {
   let bench = Bench::new(None);
   let stubs = bench.send(&[Item::new(1), Item::new(2)]);
   let mut batch = bench.take();
@@ -1546,18 +1552,39 @@ fn a_lend_into_closed_claims_settles_by_the_closing_outcome() {
   );
   let mut hands = bench.hands();
   assert_eq!(hands.lend(&mut batch), Lent::Closed);
+  // No claim of the reclaimed generation is made of the batch: each waits, unsettled, in the
+  // team's late lends, and the flusher is raised once. No mark is owed, and none told below.
+  for stub in &stubs {
+    assert_eq!(stub.outcome(), None);
+  }
+  assert_eq!(bench.lends.waiting(), 2);
+  assert_eq!(bench.raised.wakes(), 1);
+  assert!(owed(&bench.late).is_empty());
+  assert!(bench.marks().is_empty());
+  assert!(hands.caught().is_empty());
+
+  // The flusher settles each with the outcome that closed the claims, and owes its mark to the
+  // round that holds its clone.
+  let (mut told, mut caught) = (Vec::new(), Vec::new());
+  bench.lends.settle_into(&mut told, &mut caught);
   for stub in &stubs {
     assert_eq!(
       stub.outcome(),
       Some(Err(Unanswered::Stopped(Stopping::Aborting)))
     );
   }
-  // Each claim's mark is owed to the team: none is told below by the member.
-  assert!(bench.marks().is_empty());
-  let mut owed = Vec::new();
-  bench.late.drain(&mut owed);
-  assert_eq!(owed.len(), 2);
-  assert!(hands.caught().is_empty());
+  let stopped = Fate::GivenUp(OutcomeKind::Stopped);
+  assert_eq!(
+    told
+      .iter()
+      .map(|owed| (owed.origin, owed.first, owed.fate))
+      .collect::<Vec<_>>(),
+    [
+      (1, (batch_lane(), 0), stopped),
+      (2, (batch_lane(), 1), stopped)
+    ]
+  );
+  assert!(caught.is_empty());
 }
 
 /// A suspects lane that hands back what it is sent, counts its drops, and whose drop panics, but
@@ -1593,6 +1620,7 @@ fn hands_that_are_let_go_let_their_members_sender_go_under_a_catch() {
     suspects: Box::new(Shaky(Arc::clone(&drops))),
     flusher: bench.flusher.clone(),
     late: Arc::new(LateMarks::new()),
+    lends: Arc::new(LateLends::new()),
     record: record(),
     fingerprint,
   };
@@ -1733,6 +1761,7 @@ fn a_label_held_through_a_callers_owner_is_let_go_where_the_team_takes_it() {
     suspects: Box::new(bench.suspects.clone()),
     flusher: bench.flusher.clone(),
     late: Arc::new(LateMarks::new()),
+    lends: Arc::new(LateLends::new()),
     record: record(),
     fingerprint,
   };
@@ -1803,6 +1832,7 @@ fn hands_that_are_let_go_let_their_flushers_waker_go_under_a_catch() {
     suspects: Box::new(bench.suspects.clone()),
     flusher: Waker::from(Arc::new(Fraying(Arc::clone(&frays)))),
     late: Arc::new(LateMarks::new()),
+    lends: Arc::new(LateLends::new()),
     record: record(),
     fingerprint,
   };
@@ -1824,6 +1854,7 @@ fn shares_that_never_reach_their_hands_let_their_sender_and_waker_go_under_a_cat
     suspects: Box::new(Shaky(Arc::clone(&drops))),
     flusher: Waker::from(Arc::new(Fraying(Arc::clone(&frays)))),
     late: Arc::new(LateMarks::new()),
+    lends: Arc::new(LateLends::new()),
     record: record(),
     fingerprint,
   };
@@ -2066,12 +2097,13 @@ fn a_mark_left_for_the_act_in_flight_comes_back_with_its_clone_and_is_owed() {
 }
 
 #[test]
-fn a_lend_into_closed_claims_owes_each_mark() {
+fn a_lend_into_closed_claims_after_the_finish_settles_with_no_mark() {
   let bench = Bench::new(None);
   let stubs = bench.send(&[Item::new(1), Item::new(2)]);
   let mut batch = bench.take();
   let mut hands = bench.hands();
-  // A reclaim closed the cell, and then the claims, before the take was lent.
+  // A reclaim closed the cell, and then the claims, before the take was lent; and the team has
+  // finished since: its late lends are closed.
   assert!(bench.cell.close(&mut Vec::new()).rested.is_some());
   assert!(
     bench
@@ -2079,22 +2111,130 @@ fn a_lend_into_closed_claims_owes_each_mark() {
       .close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new())
       .is_empty()
   );
+  assert!(bench.lends.close().is_empty());
 
+  // Each claim is settled at the lend, with the outcome that closed the claims, after the finish:
+  // no mark is owed, and the flusher is not raised.
   assert_eq!(hands.lend(&mut batch), Lent::Closed);
   let aborted = Some(Err(Unanswered::Stopped(Stopping::Aborting)));
   for stub in &stubs {
     assert_eq!(stub.outcome(), aborted);
   }
   assert!(bench.marks().is_empty());
-  assert_eq!(bench.raised.wakes(), 2);
-  let stopped = Fate::GivenUp(OutcomeKind::Stopped);
-  assert_eq!(
-    owed(&bench.late),
-    [
-      (1, (batch_lane(), 0), stopped),
-      (2, (batch_lane(), 1), stopped)
-    ]
+  assert_eq!(bench.raised.wakes(), 0);
+  assert!(owed(&bench.late).is_empty());
+  assert_eq!(bench.lends.waiting(), 0);
+}
+
+/// The deterministic history of a receive that is out of its cell when its generation is
+/// reclaimed: the receive is held before its dequeue while the driver reclaims the generation, and
+/// a producer then commits `X`; the receive takes `X`; the lend comes after the team's last drain,
+/// or, with `lend_first`, before it. Answers `X`'s stub, the round's answer, and the bench.
+fn a_receive_out_of_its_cell_at_its_reclaim(
+  lend_first: bool,
+) -> (Arc<Stub>, crate::flusher::Round, Bench) {
+  let bench = Bench::new(None);
+  let receivers = Arc::new(crate::cell::ReceiverCell::new());
+  assert!(receivers.fill(bench.rx.clone()).is_ok());
+  let (ticket, stub) = Ticket::new(9, &bench.log);
+  let (cell, claims, closing, tx) = (
+    Arc::clone(&bench.cell),
+    Arc::clone(&bench.claims),
+    Arc::clone(&receivers),
+    bench.tx.clone(),
   );
+  crate::cell::tests::before_the_next_dequeue(move || {
+    // The reclaim, whole: the downstream cell, the claims, then the receiver cell.
+    drop(cell.close(&mut Vec::new()));
+    let stalled = Unanswered::Displaced(Displacement::Lost(loss(LossKind::Stalled, 0, "")));
+    assert!(claims.close(stalled, &mut Vec::new()).is_empty());
+    closing.close(&mut Vec::new());
+    // A producer commits `X` after the reclaim.
+    let permit = tx
+      .try_reserve(Band::Work(Priority::Batch))
+      .expect("the batch lane has room");
+    assert!(pooled::send(permit, Envelope::new(Item::new(9), ticket)).is_ok());
+  });
+  let mut batch = Vec::new();
+  let took = receivers.poll_take(
+    &mut Context::from_waker(Waker::noop()),
+    &mut batch,
+    &bench.resolved.quota(),
+    &mut Vec::new(),
+  );
+  // The receive took `X` after the reclaim, and its cell, closed, let its receiver go.
+  assert_eq!(took, Poll::Ready(crate::cell::Took::Work));
+  assert_eq!(batch.len(), 1);
+
+  let flusher = crate::flusher::Flusher::new();
+  let generation = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
+  assert!(flusher.cell().fill(bench.below.edge()).is_ok());
+  let mut hands = bench.hands();
+  if lend_first {
+    assert_eq!(hands.lend(&mut batch), Lent::Closed);
+  }
+  // The team's last drain.
+  flusher.flush(true, &mut Vec::new());
+  let (mut told, mut caught) = (Vec::new(), Vec::new());
+  let round = crate::flusher::round::<Ticket, u64, _>(
+    &flusher,
+    generation,
+    &bench.late,
+    &bench.lends,
+    &bench.record,
+    &mut told,
+    &mut caught,
+  );
+  if !lend_first {
+    assert_eq!(hands.lend(&mut batch), Lent::Closed);
+  }
+  drop(hands);
+  (stub, round, bench)
+}
+
+#[test]
+fn a_batch_taken_after_its_reclaim_is_no_claim_of_the_reclaimed_generation() {
+  let displaced = |outcome: Option<Result<u64, Unanswered<&'static str>>>| {
+    matches!(
+      outcome,
+      Some(Err(Unanswered::Displaced(Displacement::Lost(_))))
+    )
+  };
+
+  // The lend comes after the last drain: `X` is no claim of the reclaimed generation's. It waits
+  // unsettled for the team's finish, and no `settled` mark of it is owed anywhere; the finish
+  // closes the late lends, and `X` is settled where what waited is let go, after the finish.
+  let (stub, round, bench) = a_receive_out_of_its_cell_at_its_reclaim(false);
+  assert_eq!(round, crate::flusher::Round::Flushed);
+  assert_eq!(stub.outcome(), None, "the reclaimed generation settled `X`");
+  assert!(owed(&bench.late).is_empty());
+  assert_eq!(bench.lends.waiting(), 1);
+  let left = bench.lends.close();
+  assert_eq!(stub.outcome(), None);
+  drop(left);
+  assert!(displaced(stub.outcome()), "{:?}", stub.outcome());
+  assert!(bench.marks().is_empty());
+
+  // The lend comes before the last drain: that round settles `X`, and tells its mark, before it
+  // answers that the last flush is done.
+  let (stub, round, bench) = a_receive_out_of_its_cell_at_its_reclaim(true);
+  assert_eq!(round, crate::flusher::Round::Flushed);
+  assert!(displaced(stub.outcome()), "{:?}", stub.outcome());
+  assert_eq!(
+    bench.marks(),
+    [(
+      Mark::Settled(Fate::GivenUp(OutcomeKind::Displaced)),
+      Filing {
+        origin: 9,
+        lane: batch_lane(),
+        ordinal: 0
+      }
+    )]
+  );
+  assert!(owed(&bench.late).is_empty());
+  assert_eq!(bench.lends.waiting(), 0);
 }
 
 #[test]

@@ -16,6 +16,24 @@ use crate::{OutcomeKind, Priority, claim::message, fixtures::Counter};
 std::thread_local! {
   /// Whether a law asked that the next clone of another party's waker, on this thread, panic.
   static PANIC_AT_THE_NEXT_CLONE: Cell<bool> = const { Cell::new(false) };
+  /// A law's hook, which the next take of a receiver that rests runs on this thread, with the
+  /// receiver out of its cell, before its dequeue.
+  static BEFORE_A_DEQUEUE: core::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    const { core::cell::RefCell::new(None) };
+}
+
+/// A law's hook: the next take of a receiver that rests, on this thread, runs `hook` with the
+/// receiver out of its cell, before its dequeue.
+pub(crate) fn before_the_next_dequeue(hook: impl FnOnce() + 'static) {
+  BEFORE_A_DEQUEUE.with(|hooked| *hooked.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Runs the law's hook, where one was set on this thread.
+pub(super) fn before_a_dequeue() {
+  let hook = BEFORE_A_DEQUEUE.with(|hooked| hooked.borrow_mut().take());
+  if let Some(hook) = hook {
+    hook();
+  }
 }
 
 /// A law's hook: the next clone of another party's waker, on this thread, panics.
