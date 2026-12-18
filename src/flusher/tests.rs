@@ -1094,7 +1094,12 @@ struct Spent {
   told: std::sync::atomic::AtomicUsize,
   flushes: std::sync::atomic::AtomicUsize,
   dropped: std::sync::Mutex<Vec<(u64, usize)>>,
+  /// The item whose `settled` mark runs a hook, as the team's finish does where it lands there.
+  closing: std::sync::Mutex<Option<Closing>>,
 }
+
+/// An item, and the hook that its `settled` mark runs.
+type Closing = (u64, Box<dyn FnOnce() + Send>);
 
 /// What an item is filed under, in the law of spent origins. Its drop records where a gate would
 /// hold it: a drop that blocked there would hold whatever came after it.
@@ -1154,11 +1159,28 @@ impl Downstream<Gate, ()> for Counting {
     Ok(())
   }
 
-  fn settled(&mut self, _: Parent<'_, Gate>, _: Fate) {
+  fn settled(&mut self, parent: Parent<'_, Gate>, _: Fate) {
     self
       .0
       .told
       .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let closing = {
+      let mut closing = self
+        .0
+        .closing
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+      match closing.take() {
+        Some((id, close)) if id == parent.origin().id => Some(close),
+        kept => {
+          *closing = kept;
+          None
+        }
+      }
+    };
+    if let Some(close) = closing {
+      close();
+    }
   }
 
   fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<()> {
@@ -1402,5 +1424,93 @@ fn a_finish_inside_the_second_settle_leaves_every_mark_before_it_told() {
   assert_eq!(spent.told.load(std::sync::atomic::Ordering::SeqCst), 2);
   assert_eq!(spent.flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
   assert_eq!(lists.spent().len(), 3);
+  assert!(caught.is_empty());
+}
+
+/// A flusher whose cell holds its first clone, a counting node below, and the hook that closes
+/// that cell inside the `settled` mark of item `id`, as the team's finish does where it lands
+/// there.
+fn closing_at(id: u64) -> (Arc<Spent>, Arc<Flusher<Counting>>, u64) {
+  let spent = Arc::new(Spent::default());
+  let flusher = Arc::new(Flusher::new());
+  let generation = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
+  assert!(flusher.cell().fill(Counting(Arc::clone(&spent))).is_ok());
+  let finishing = Arc::downgrade(&flusher);
+  let close: Box<dyn FnOnce() + Send> = Box::new(move || {
+    if let Some(flusher) = finishing.upgrade() {
+      drop(flusher.cell().close());
+    }
+  });
+  *spent.closing.lock().unwrap_or_else(PoisonError::into_inner) = Some((id, close));
+  (spent, flusher, generation)
+}
+
+#[test]
+fn a_finish_inside_the_last_drained_marks_settled_polls_no_flush() {
+  let (spent, flusher, generation) = closing_at(2);
+  let (late, lends, record) = (LateMarks::new(), LateLends::<Finishing>::new(), record());
+  for id in [1, 2] {
+    let owed = Owed {
+      origin: Gate {
+        id,
+        spent: Arc::clone(&spent),
+      },
+      first: (0, id),
+      fate: Fate::Whole,
+    };
+    assert!(late.push(owed).is_ok());
+  }
+  let (mut lists, mut caught) = (RoundLists::new(), Vec::new());
+  assert_eq!(
+    round::<Finishing, (), _>(
+      &flusher,
+      generation,
+      &late,
+      &lends,
+      &record,
+      &mut lists,
+      &mut caught
+    ),
+    Round::Ended
+  );
+  // Both drained marks were told; the finish closed the cell inside the last one, and the round
+  // polled no flush after it.
+  assert_eq!(spent.told.load(std::sync::atomic::Ordering::SeqCst), 2);
+  assert_eq!(spent.flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
+  assert_eq!(lists.spent().len(), 2);
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_finish_inside_the_last_lends_mark_polls_no_flush() {
+  let (spent, flusher, generation) = closing_at(3);
+  let (late, lends, record) = (LateMarks::new(), LateLends::new(), record());
+  let mut claims = vec![crate::claim::Guarded::new(Finishing {
+    id: 3,
+    spent: Arc::clone(&spent),
+    flusher: None,
+  })];
+  let stopped = crate::Unanswered::Stopped(crate::Stopping::Aborting);
+  assert!(lends.hand(&mut claims, &stopped));
+  let (mut lists, mut caught) = (RoundLists::new(), Vec::new());
+  assert_eq!(
+    round::<Finishing, (), _>(
+      &flusher,
+      generation,
+      &late,
+      &lends,
+      &record,
+      &mut lists,
+      &mut caught
+    ),
+    Round::Ended
+  );
+  // The lend's mark was told; the finish closed the cell inside it, and the round polled no flush
+  // after it.
+  assert_eq!(spent.told.load(std::sync::atomic::Ordering::SeqCst), 1);
+  assert_eq!(spent.flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
+  assert_eq!(lists.spent().len(), 1);
   assert!(caught.is_empty());
 }

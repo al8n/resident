@@ -639,6 +639,8 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
     }
     told.push(owed);
   }
+  // The last mark's `settled` is a caller's code too: the cell is read again before the flush.
+  open = open && !flusher.cell.is_closed();
   let ready = if open {
     // The closure holds the clone and the team's waker alone.
     let polled = catch_unwind(AssertUnwindSafe(|| {
