@@ -1534,6 +1534,10 @@ fn a_lend_into_closed_claims_settles_by_the_closing_outcome() {
   let bench = Bench::new(None);
   let stubs = bench.send(&[Item::new(1), Item::new(2)]);
   let mut batch = bench.take();
+  // A reclaim closes the downstream cell first, and the claims after it.
+  let closing = bench.cell.close(&mut Vec::new());
+  assert!(closing.rested.is_some());
+  drop(closing);
   assert!(
     bench
       .claims
@@ -1548,7 +1552,11 @@ fn a_lend_into_closed_claims_settles_by_the_closing_outcome() {
       Some(Err(Unanswered::Stopped(Stopping::Aborting)))
     );
   }
+  // Each claim's mark is owed to the team: none is told below by the member.
   assert!(bench.marks().is_empty());
+  let mut owed = Vec::new();
+  bench.late.drain(&mut owed);
+  assert_eq!(owed.len(), 2);
   assert!(hands.caught().is_empty());
 }
 
@@ -2411,6 +2419,7 @@ fn a_waker_clone_that_panics_keeps_the_doors_parked_wait() {
   let log = Log::default();
   let below = Below::<Fragile>::new(0, &log);
   let mut turn = by_hand(&[7], &log);
+  let stub = Arc::clone(&turn.stubs[0]);
   let cell = DownstreamCell::new();
   assert!(cell.fill(below.edge(), &mut Vec::new()).is_ok());
   let drops = Arc::new(AtomicUsize::new(0));
@@ -2438,8 +2447,8 @@ fn a_waker_clone_that_panics_keeps_the_doors_parked_wait() {
   assert!(cell.is_parked());
 
   // The next poll comes with another waker, whose clone panics. The panic goes on to the body; the
-  // clone goes back with the wait it held; and the output, which was not sent, was let go before
-  // the unwind, its own panic caught.
+  // clone goes back with the wait it held; the item was given up, as one whose output did not go
+  // below; and the output, which was not sent, was let go before the unwind, its own panic caught.
   let (_, second) = Counter::waker();
   crate::cell::tests::panic_at_the_next_clone();
   let said = unwound(|| {
@@ -2451,7 +2460,12 @@ fn a_waker_clone_that_panics_keeps_the_doors_parked_wait() {
   assert_eq!(drops.load(Ordering::SeqCst), 1);
   assert!(emit.output.is_none());
   assert_eq!(calls(&doors.caught()), [CallbackKind::Drop]);
-  assert!(log.entries().is_empty());
+  assert_eq!(
+    stub.outcome(),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
+  let given_up = Fate::GivenUp(OutcomeKind::Displaced);
+  assert_eq!(below.marks(), [(Mark::Settled(given_up), filing(7, 0))]);
 }
 
 #[test]
