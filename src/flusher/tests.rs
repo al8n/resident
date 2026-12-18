@@ -78,7 +78,7 @@ fn lent_round(
   lends: &LateLends<Ticket>,
   record: &Record,
 ) -> (Round, Vec<CallbackKind>) {
-  let mut told = Vec::new();
+  let mut lists = RoundLists::new();
   let mut caught = Vec::new();
   let round = round::<Ticket, u64, _>(
     flusher,
@@ -86,10 +86,13 @@ fn lent_round(
     late,
     lends,
     record,
-    &mut told,
+    &mut lists,
     &mut caught,
   );
-  assert!(told.is_empty(), "a round keeps no mark");
+  assert!(
+    lists.told.is_empty() && lists.lent.is_empty(),
+    "a round keeps no mark, and no lend"
+  );
   (round, caught.iter().map(|caught| caught.call).collect())
 }
 
@@ -1082,4 +1085,192 @@ fn a_last_flush_whose_flusher_ends_is_asked_of_the_next_one() {
       Action::Finish { detached: 0 }
     ]
   );
+}
+
+/// What the law of spent origins reads: how many `settled` marks the node below was told, and, at
+/// each origin's drop, its item and how many marks were told by then.
+#[derive(Default)]
+struct Spent {
+  told: std::sync::atomic::AtomicUsize,
+  dropped: std::sync::Mutex<Vec<(u64, usize)>>,
+}
+
+/// What an item is filed under, in the law of spent origins. Its drop records where a gate would
+/// hold it: a drop that blocked there would hold whatever came after it.
+#[derive(Clone)]
+struct Gate {
+  id: u64,
+  spent: Arc<Spent>,
+}
+
+impl Drop for Gate {
+  fn drop(&mut self) {
+    let told = self.spent.told.load(std::sync::atomic::Ordering::SeqCst);
+    self
+      .spent
+      .dropped
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .push((self.id, told));
+  }
+}
+
+/// The claim of an item whose origin is a [`Gate`].
+struct Gated {
+  id: u64,
+  spent: Arc<Spent>,
+}
+
+impl Claim for Gated {
+  type Answer = ();
+  type Fault = ();
+  type Origin = Gate;
+
+  fn origin(&self) -> Gate {
+    Gate {
+      id: self.id,
+      spent: Arc::clone(&self.spent),
+    }
+  }
+
+  fn settle(self, _: crate::Outcome<(), ()>) {}
+}
+
+/// The node below of the law of spent origins: it counts each `settled` mark.
+#[derive(Clone)]
+struct Counting(Arc<Spent>);
+
+impl Downstream<Gate, ()> for Counting {
+  fn poll_ready(
+    &mut self,
+    _: &mut Context<'_>,
+    _: Parent<'_, Gate>,
+  ) -> Poll<Result<(), fairlane::Closed>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn send(&mut self, _: Parent<'_, Gate>, (): ()) -> Result<(), crate::DownstreamClosed<()>> {
+    Ok(())
+  }
+
+  fn settled(&mut self, _: Parent<'_, Gate>, _: Fate) {
+    self
+      .0
+      .told
+      .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+  }
+}
+
+#[test]
+fn a_round_lets_no_origin_go_before_its_clone_is_back() {
+  let spent = Arc::new(Spent::default());
+  let flusher = Flusher::new();
+  let generation = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
+  assert!(flusher.cell().fill(Counting(Arc::clone(&spent))).is_ok());
+  let (late, lends, record) = (LateMarks::new(), LateLends::new(), record());
+  // Two late claims wait for a round.
+  let mut claims: Vec<_> = [1, 2]
+    .map(|id| {
+      crate::claim::Guarded::new(Gated {
+        id,
+        spent: Arc::clone(&spent),
+      })
+    })
+    .into();
+  let stopped = crate::Unanswered::Stopped(crate::Stopping::Aborting);
+  assert!(lends.hand(&mut claims, &stopped));
+
+  let (mut lists, mut caught) = (RoundLists::new(), Vec::new());
+  assert_eq!(
+    round::<Gated, (), _>(
+      &flusher,
+      generation,
+      &late,
+      &lends,
+      &record,
+      &mut lists,
+      &mut caught
+    ),
+    Round::Rest
+  );
+  // Both marks are told, and the clone is back; and no origin was let go inside the round.
+  assert_eq!(spent.told.load(std::sync::atomic::Ordering::SeqCst), 2);
+  assert!(matches!(
+    lock(&flusher.cell.state).clone,
+    Holding::Resting(_)
+  ));
+  assert!(
+    spent
+      .dropped
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .is_empty(),
+    "an origin was let go inside the round"
+  );
+  // The task hands both to its guard, which lets them go after the round.
+  lists.spent().drain(..).for_each(drop);
+  assert_eq!(
+    *spent.dropped.lock().unwrap_or_else(PoisonError::into_inner),
+    [(1, 2), (2, 2)]
+  );
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn equal_late_batches_grow_no_list_after_two_rounds() {
+  let log = Log::default();
+  let below = Node::new(8, &log);
+  let (flusher, generation) = standing(&below);
+  let (late, lends, record) = (LateMarks::new(), LateLends::<Ticket>::new(), record());
+  let stopped = crate::Unanswered::Stopped(crate::Stopping::Aborting);
+  let (mut lists, mut caught) = (RoundLists::new(), Vec::new());
+  let mut stubs = Vec::new();
+  // Each list's room, with the two that a round swaps read as one pair; and the room that the
+  // team's two lists keep for the next batch.
+  let mut rooms = Vec::new();
+  for batch in 0..6_u64 {
+    // Four marks are owed, and four claims are lent late: an equal batch each time.
+    for n in 0..4 {
+      assert!(late.push(owed(batch * 8 + n)).is_ok());
+    }
+    let mut claims: Vec<_> = (4..8)
+      .map(|n| {
+        let (ticket, stub) = Ticket::new(batch * 8 + n, &log);
+        stubs.push(stub);
+        crate::claim::Guarded::new(ticket)
+      })
+      .collect();
+    assert!(lends.hand(&mut claims, &stopped));
+    flusher.flush(false, &mut caught);
+    assert_eq!(
+      round::<Ticket, u64, _>(
+        &flusher,
+        generation,
+        &late,
+        &lends,
+        &record,
+        &mut lists,
+        &mut caught
+      ),
+      Round::Rest
+    );
+    // The task hands the origins to its guard, and empties its list in place.
+    lists.spent().clear();
+    let pair = |a: usize, b: usize| (a.min(b), a.max(b));
+    rooms.push((
+      pair(late.room(), lists.told.capacity()),
+      pair(lends.room(), lists.lent.capacity()),
+      lists.spent.capacity(),
+      (late.room(), lends.room()),
+    ));
+  }
+  assert_eq!(below.marks().len(), 48);
+  assert!(caught.is_empty());
+  // From the second round on, no list grows, and the team's two lists keep room for the next
+  // batch: no equal batch after it allocates.
+  assert!(rooms[1..].iter().all(|room| room == &rooms[1]), "{rooms:?}");
+  let (late_room, lends_room) = rooms[1].3;
+  assert!(late_room >= 4 && lends_room >= 4, "{rooms:?}");
 }

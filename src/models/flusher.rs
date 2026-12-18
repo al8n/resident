@@ -19,7 +19,7 @@ use crate::{
   cell::{DownstreamCell, LateMarks, Owed},
   claim::{Claims, Guarded, LateLends},
   driver::Record,
-  flusher::{Flusher, Round, attended, round},
+  flusher::{Flusher, Round, RoundLists, attended, round},
   member::{Downward, hand_back},
   park::park_on,
 };
@@ -122,7 +122,7 @@ fn r24_the_last_flush_follows_a_late_mark() {
       let flushed = Arc::clone(&flushed);
       let told = Arc::clone(&told);
       thread::spawn(move || {
-        let (mut marks, mut caught) = (Vec::new(), Vec::new());
+        let (mut lists, mut caught) = (RoundLists::new(), Vec::new());
         let lends = LateLends::<Late>::new();
         let inner = poll_fn(|_| {
           match round::<Late, (), _>(
@@ -131,7 +131,7 @@ fn r24_the_last_flush_follows_a_late_mark() {
             &late,
             &lends,
             &record,
-            &mut marks,
+            &mut lists,
             &mut caught,
           ) {
             // The last flush is done: it answers what was told before it.
@@ -203,7 +203,7 @@ fn r29(owed: usize) {
     let late = Arc::clone(&late);
     let record = Arc::clone(&record);
     thread::spawn(move || {
-      let (mut marks, mut caught) = (Vec::new(), Vec::new());
+      let (mut lists, mut caught) = (RoundLists::new(), Vec::new());
       let lends = LateLends::<Late>::new();
       let _ = round::<Late, (), _>(
         &flusher,
@@ -211,7 +211,7 @@ fn r29(owed: usize) {
         &late,
         &lends,
         &record,
-        &mut marks,
+        &mut lists,
         &mut caught,
       );
     })
@@ -222,7 +222,7 @@ fn r29(owed: usize) {
     let record = Arc::clone(&record);
     thread::spawn(move || {
       let second = flusher.advance(&mut Vec::new()).unwrap();
-      let (mut marks, mut caught) = (Vec::new(), Vec::new());
+      let (mut lists, mut caught) = (RoundLists::new(), Vec::new());
       let lends = LateLends::<Late>::new();
       let _ = round::<Late, (), _>(
         &flusher,
@@ -230,7 +230,7 @@ fn r29(owed: usize) {
         &late,
         &lends,
         &record,
-        &mut marks,
+        &mut lists,
         &mut caught,
       );
       thread::current().id()
@@ -382,7 +382,7 @@ fn r29_a_replaced_flusher_against_its_successors_last_raise() {
         let second = flusher.advance(&mut Vec::new()).unwrap();
         flusher.flush(true, &mut Vec::new());
         let _ = armed.swap(true, Ordering::SeqCst);
-        let (mut marks, mut caught) = (Vec::new(), Vec::new());
+        let (mut lists, mut caught) = (RoundLists::new(), Vec::new());
         let lends = LateLends::<Late>::new();
         let inner = poll_fn(|_| {
           match round::<Late, (), _>(
@@ -391,7 +391,7 @@ fn r29_a_replaced_flusher_against_its_successors_last_raise() {
             &late,
             &lends,
             &record,
-            &mut marks,
+            &mut lists,
             &mut caught,
           ) {
             // The last flush is done: it answers what was told before it.
@@ -404,7 +404,7 @@ fn r29_a_replaced_flusher_against_its_successors_last_raise() {
       })
     };
 
-    let (mut marks, mut caught) = (Vec::new(), Vec::new());
+    let (mut lists, mut caught) = (RoundLists::new(), Vec::new());
     let lends = LateLends::<Late>::new();
     let _ = round::<Late, (), _>(
       &flusher,
@@ -412,7 +412,7 @@ fn r29_a_replaced_flusher_against_its_successors_last_raise() {
       &late,
       &lends,
       &record,
-      &mut marks,
+      &mut lists,
       &mut caught,
     );
 
@@ -479,7 +479,7 @@ fn r24_a_late_lend_against_the_last_flush() {
         Arc::clone(&record),
       );
       thread::spawn(move || {
-        let (mut marks, mut caught) = (Vec::new(), Vec::new());
+        let (mut lists, mut caught) = (RoundLists::new(), Vec::new());
         let inner = poll_fn(|_| {
           match round::<Late, (), _>(
             &flusher,
@@ -487,7 +487,7 @@ fn r24_a_late_lend_against_the_last_flush() {
             &late,
             &lends,
             &record,
-            &mut marks,
+            &mut lists,
             &mut caught,
           ) {
             Round::Flushed => Poll::Ready(true),

@@ -852,6 +852,12 @@ impl<Origin> LateMarks<Origin> {
     }
   }
 
+  /// The room of the list's buffer, for a law that reads that equal batches grow it no more.
+  #[cfg(all(test, not(loom)))]
+  pub(crate) fn room(&self) -> usize {
+    lock(&self.list).as_ref().map_or(0, Vec::capacity)
+  }
+
   /// Closes the list, and answers the marks that are left in it: they are told by nobody. A list
   /// that is closed already answers none.
   pub(crate) fn close(&self) -> Vec<Owed<Origin>> {

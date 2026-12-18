@@ -1566,7 +1566,9 @@ fn a_lend_into_closed_claims_hands_them_to_the_team_unsettled() {
   // The flusher settles each with the outcome that closed the claims, and owes its mark to the
   // round that holds its clone.
   let (mut told, mut caught) = (Vec::new(), Vec::new());
-  bench.lends.settle_into(&mut told, &mut caught);
+  bench
+    .lends
+    .settle_into(&mut Vec::new(), &mut told, &mut caught);
   for stub in &stubs {
     assert_eq!(
       stub.outcome(),
@@ -2177,14 +2179,14 @@ fn a_receive_out_of_its_cell_at_its_reclaim(
   }
   // The team's last drain.
   flusher.flush(true, &mut Vec::new());
-  let (mut told, mut caught) = (Vec::new(), Vec::new());
+  let (mut lists, mut caught) = (crate::flusher::RoundLists::new(), Vec::new());
   let round = crate::flusher::round::<Ticket, u64, _>(
     &flusher,
     generation,
     &bench.late,
     &bench.lends,
     &bench.record,
-    &mut told,
+    &mut lists,
     &mut caught,
   );
   if !lend_first {
@@ -2396,18 +2398,18 @@ fn an_aborting_stops_finish_leaves_a_late_mark_untold() {
   drop(clone);
   assert!(bench.cell.vacate(&bench.late).is_ok());
   // The flusher's round after it is its last: it tells nothing.
-  let (mut told, mut caught) = (Vec::new(), Vec::new());
+  let (mut lists, mut caught) = (crate::flusher::RoundLists::new(), Vec::new());
   let round = crate::flusher::round::<Ticket, u64, _>(
     &flusher,
     generation,
     &bench.late,
     &bench.lends,
     &bench.record,
-    &mut told,
+    &mut lists,
     &mut caught,
   );
   assert_eq!(round, crate::flusher::Round::Rest);
-  assert!(told.is_empty() && caught.is_empty());
+  assert!(lists.spent().is_empty() && caught.is_empty());
 
   // The team's machine, whose member serves, stops with a grace: nothing is queued, M is
   // signalled, and no last flush is asked.

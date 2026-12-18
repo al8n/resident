@@ -1094,7 +1094,9 @@ impl Sim {
     }
     if let Some(clone) = flusher.clone.as_mut() {
       let (mut told, mut caught) = (Vec::new(), Vec::new());
-      self.lends.settle_into(&mut told, &mut caught);
+      self
+        .lends
+        .settle_into(&mut Vec::new(), &mut told, &mut caught);
       for Owed {
         origin,
         first,

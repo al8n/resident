@@ -866,26 +866,43 @@ impl<G: Claim> LateLends<G> {
   }
 
   /// The flusher's, with its clone in hand: settles each claim that waits here with its outcome,
-  /// and puts its `settled` mark into `told`, for the round to tell on that clone. The list is
-  /// taken out under its lock, and each claim is settled once the lock is let go, under a catch:
-  /// what a `settle` panicked with goes into `caught`. Where none waits: one load, and no lock.
-  pub(crate) fn settle_into(&self, told: &mut Vec<Owed<G::Origin>>, caught: &mut Vec<Caught>) {
+  /// and puts its `settled` mark into `told`, for the round to tell on that clone. Under its lock,
+  /// the list is swapped with `lent`, which is empty: `lent` takes every claim that waits, and the
+  /// list keeps `lent`'s room, so that both keep their room. Each claim is settled once the lock is
+  /// let go, under a catch: what a `settle` panicked with goes into `caught`; and `lent` is left
+  /// empty. Where none waits: one load, and no lock.
+  pub(crate) fn settle_into(
+    &self,
+    lent: &mut Vec<Unlent<G>>,
+    told: &mut Vec<Owed<G::Origin>>,
+    caught: &mut Vec<Caught>,
+  ) {
     if self.waiting() == 0 {
       return;
     }
-    let waiting = {
+    debug_assert!(
+      lent.is_empty(),
+      "the late lends are swapped with an empty list"
+    );
+    {
       let mut list = lock(&self.list);
       let Some(waiting) = list.as_mut() else {
         return;
       };
       self.waiting.store(0, Ordering::SeqCst);
-      mem::take(waiting)
-    };
-    for unlent in waiting {
+      mem::swap(waiting, lent);
+    }
+    for unlent in lent.drain(..) {
       if let Some(owed) = unlent.settle(caught) {
         told.push(owed);
       }
     }
+  }
+
+  /// The room of the list's buffer, for a law that reads that equal batches grow it no more.
+  #[cfg(all(test, not(loom)))]
+  pub(crate) fn room(&self) -> usize {
+    lock(&self.list).as_ref().map_or(0, Vec::capacity)
   }
 
   /// The team's finish: closes the list, and answers the claims that wait in it, unsettled.
