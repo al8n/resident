@@ -1,0 +1,18 @@
+diff --git a/src/work.rs b/src/work.rs
+index 0ae68ef..996d36c 100644
+--- a/src/work.rs
++++ b/src/work.rs
+@@ -357,12 +357,7 @@ impl<'t, W: Work + ?Sized> Turn<'t, W> {
+   ///
+   /// Where `at` is past the end of [`items`](Self::items).
+   pub fn answer(&mut self, at: usize, answer: W::Answer) -> Result<(), AlreadySettled<W::Answer>> {
+-    if at >= self.items.len() {
+-      // The answer is the caller's: it is let go under a catch of its own before the panic, so
+-      // that a drop of it that panics never runs inside that panic's unwind.
+-      discard(answer);
+-      self.not_lent(at);
+-    }
++    self.assert_lent(at);
+     self.doors.answer(at, answer)
+   }
+ 

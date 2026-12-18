@@ -1,29 +1,21 @@
 diff --git a/src/flusher.rs b/src/flusher.rs
-index 0bfff7b..c6a95f7 100644
+index 73c5b0e..cd1c9f2 100644
 --- a/src/flusher.rs
 +++ b/src/flusher.rs
-@@ -618,26 +618,14 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+@@ -619,32 +619,14 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
      FlusherTaken::Never => return if last { Round::Flushed } else { Round::Rest },
    };
    let RoundLists { told, lent, spent } = lists;
--  // Each late mark was owed before this round: each is told now, before any caller's code runs.
+-  // The cell is read before every call of the downstream in the round: each `settled`, and each
+-  // late lend's `settle`, is a caller's code, and only an aborting stop's finish closes the cell
+-  // while a round runs. Once it reads closed, the round tells nothing more: what it holds untold
+-  // goes to the task's guard with the rest, and is the aborting stop's to leave untold.
+-  let mut open = true;
    late.drain(told);
 -  for owed in told.iter() {
--    tell(&mut clone, owed, record, caught);
--  }
--  // The late lends, one at a time: a claim is settled, and the cell read after its `settle`, a
--  // caller's code that runs with the clone out. Open, its mark is told before the next settle.
--  // Closed, the team's finish landed inside that code: the round calls the downstream no more,
--  // and what is left is settled with no mark, as a finish settles what it finds.
--  lends.take_into(lent);
--  let mut open = true;
--  for unlent in lent.drain(..) {
--    let Some(owed) = unlent.settle(caught) else {
--      continue;
--    };
 -    open = open && !flusher.cell.is_closed();
--    if open {
--      tell(&mut clone, &owed, record, caught);
+-    if !open {
+-      break;
 +  let drained = told.len();
 +  lends.settle_into(lent, told, caught);
 +  let mut open = !(told.len() > drained && flusher.cell.is_closed());
@@ -31,7 +23,21 @@ index 0bfff7b..c6a95f7 100644
 +    for owed in told.iter() {
 +      tell(&mut clone, owed, record, caught);
      }
+-    tell(&mut clone, owed, record, caught);
+-  }
+-  // The late lends, one at a time: a claim is settled, and the cell read after its `settle`; open,
+-  // its mark is told before the next settle. Closed, what is left is settled with no mark, as a
+-  // finish settles what it finds.
+-  lends.take_into(lent);
+-  for unlent in lent.drain(..) {
+-    let Some(owed) = unlent.settle(caught) else {
+-      continue;
+-    };
+-    open = open && !flusher.cell.is_closed();
+-    if open {
+-      tell(&mut clone, &owed, record, caught);
+-    }
 -    told.push(owed);
    }
-   // The last mark's `settled` is a caller's code too: the cell is read again before the flush.
    open = open && !flusher.cell.is_closed();
+   let ready = if open {

@@ -1,13 +1,13 @@
 diff --git a/src/flusher.rs b/src/flusher.rs
-index 0bfff7b..f08d8fc 100644
+index 73c5b0e..aef7e6e 100644
 --- a/src/flusher.rs
 +++ b/src/flusher.rs
-@@ -637,7 +637,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+@@ -644,7 +644,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
      if open {
        tell(&mut clone, &owed, record, caught);
      }
 -    told.push(owed);
 +    let_go(owed.origin, CallbackKind::Drop, caught);
    }
-   // The last mark's `settled` is a caller's code too: the cell is read again before the flush.
    open = open && !flusher.cell.is_closed();
+   let ready = if open {

@@ -351,6 +351,8 @@ a-door-sends-after-a-reclaim-in-its-ready.patch member::tests::a_reclaim_inside_
 a-calls-answer-holds-its-return-raw.patch park::tests::a_calls_answer_dropped_with_its_returned_fault_unwinds_nothing
 a-turns-end-holds-its-return-raw.patch member::tests::an_end_dropped_with_its_returned_fault_unwinds_nothing
 an-enlistment-put-off-hands-back-raw.patch driver::tests::an_enlistment_put_off_holds_nothing_of_the_callers
+a-round-tells-its-drained-marks-unread.patch flusher::tests::a_finish_inside_the_first_drained_marks_settled_tells_the_second_nothing
+an-answer-at-no-position-unwinds-with-its-answer.patch work::tests::an_answer_at_no_position_is_let_go_before_the_panic
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
