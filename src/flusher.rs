@@ -37,7 +37,8 @@ use crate::{
 
 /// The flusher's cell: one lock around the flusher's clone of the downstream, and the generation of
 /// the flusher that stands. Only the driver fills it, advances it and closes it; a flusher takes
-/// the clone out for one round, and puts it back.
+/// the clone out for one round, and puts it back. A round also takes the team's flusher flag under
+/// this lock, and only while its own generation stands there: [`Flusher::take_flag`].
 pub(crate) struct FlusherCell<D> {
   state: Mutex<Flushing<D>>,
 }
@@ -285,7 +286,8 @@ impl FlusherWords {
     self.flag.load(Ordering::SeqCst)
   }
 
-  /// One swap that clears the flag: answers whether it was raised.
+  /// One swap that clears the flag: answers whether it was raised. A round takes the flag only
+  /// through [`Flusher::take_flag`], under the cell's lock, while its generation stands.
   pub(crate) fn take_flag(&self) -> bool {
     self.flag.swap(false, Ordering::SeqCst)
   }
@@ -408,6 +410,11 @@ impl<D> Flusher<D> {
   /// and nothing changes. The runtime's waker of the flusher that stood is let go once the lock is
   /// let go, under a catch, and what its drop, or the raise's wake, panicked with goes into
   /// `caught`, as a `Waker`.
+  ///
+  /// A round takes the flag only under the cell's lock, while its generation stands
+  /// ([`take_flag`](Self::take_flag)). So every take of the flusher that this advance replaces
+  /// comes before the cell's step, and every raise after that step, this one first, is left for
+  /// the flusher that stands now.
   pub(crate) fn advance(&self, caught: &mut Vec<Caught>) -> Option<u64> {
     let standing = self.cell.advance()?;
     let fresh = std::sync::Arc::new(RunWord::new());
@@ -421,6 +428,25 @@ impl<D> Flusher<D> {
     }
     self.words.raise_caught(caught);
     Some(standing)
+  }
+
+  /// The flag, as a round of the flusher of `generation` takes it: ONE hold of the cell's lock,
+  /// under which [`advance`](Self::advance) moves the generation that stands, reads that
+  /// generation, and only where it is `generation` clears the flag, with one swap. Answers whether
+  /// the flag was raised; `None` where a later generation stands, and the flag is left as it was,
+  /// for that generation.
+  ///
+  /// So a flusher takes the flag only while it stands: its take comes before the advance that
+  /// replaces it, or it reads the later generation, and takes nothing. A raise that comes after
+  /// the advance, such as one that lands inside the new flusher's last flush, is never taken by
+  /// the flusher it replaced, and stays for the new flusher's next round.
+  fn take_flag(&self, generation: u64) -> Option<bool> {
+    let state = lock(&self.cell.state);
+    if state.standing == Some(generation) {
+      Some(self.words.take_flag())
+    } else {
+      None
+    }
   }
 
   /// What a sample reads of the flusher: the generation that stands, with its own run word.
@@ -476,14 +502,17 @@ pub(crate) enum Round {
 /// One round of the flusher of `generation`. It awaits nothing, so nothing can end it half way. In
 /// order:
 /// 1. where a later generation stands, it ends, and clears no flag and no mark;
-/// 2. it clears the flag with one swap, before it flushes; where the flag read clear, it rests;
+/// 2. it clears the flag with one swap, before it flushes; where the flag read clear, it rests.
+///    Steps 1 and 2 are ONE hold of the cell's lock, [`Flusher::take_flag`]: a flusher clears the
+///    flag only while it stands, so a raise that comes after the advance that replaced it is
+///    never its own to clear;
 /// 3. it reads the last word;
 /// 4. it takes its clone, and drains nothing before it has it. The clone is out with another
 ///    flusher: it rests, and that flusher calls the waker as it brings the clone back. A later
-///    generation stands: it calls the waker, since its swap spent a raise that was that
-///    generation's, and it ends. The cell is closed: it ends. The cell was never filled: no clone
-///    exists to tell a mark on, so it drains nothing, and what was owed stays owed; it goes on as a
-///    poll that answered `Ready`;
+///    generation stands: it calls the waker, giving back the raise that its swap took, and it
+///    ends. The cell is closed: it ends. The cell was never filled: no clone exists to tell a mark
+///    on, so it drains nothing, and what was owed stays owed; it goes on as a poll that answered
+///    `Ready`;
 /// 5. with the clone in hand, it drains the late marks into `told`, its own list, which is empty
 ///    between two rounds; settles each claim that waits in the team's late `lends` with its
 ///    outcome, and adds its mark to `told`; tells each mark with its fate, under a catch, and lets
@@ -508,10 +537,12 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
   told: &mut Vec<Owed<G::Origin>>,
   caught: &mut Vec<Caught>,
 ) -> Round {
-  if flusher.cell.standing() != Some(generation) {
+  #[cfg(all(test, not(loom)))]
+  tests::before_the_flag();
+  let Some(raised) = flusher.take_flag(generation) else {
     return Round::Ended;
-  }
-  if !flusher.words.take_flag() {
+  };
+  if !raised {
     return Round::Rest;
   }
   let last = flusher.words.last.load(Ordering::SeqCst);

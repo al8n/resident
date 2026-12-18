@@ -300,6 +300,130 @@ fn r29_a_replaced_flushers_poll_against_its_successors_wake() {
   });
 }
 
+/// A node below that, once armed, owes the team one mark from inside its next flush, and raises
+/// the flusher through the waker that flush was polled with: as a member's late settle lands
+/// inside a flush of the flusher's.
+struct Raising {
+  told: Arc<Told>,
+  late: Arc<LateMarks<()>>,
+  armed: Arc<AtomicBool>,
+}
+
+impl Clone for Raising {
+  fn clone(&self) -> Self {
+    Self {
+      told: Arc::clone(&self.told),
+      late: Arc::clone(&self.late),
+      armed: Arc::clone(&self.armed),
+    }
+  }
+}
+
+impl Downstream<(), ()> for Raising {
+  fn poll_ready(
+    &mut self,
+    _: &mut Context<'_>,
+    _: Parent<'_, ()>,
+  ) -> Poll<Result<(), fairlane::Closed>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn send(&mut self, _: Parent<'_, ()>, (): ()) -> Result<(), DownstreamClosed<()>> {
+    Ok(())
+  }
+
+  fn settled(&mut self, _: Parent<'_, ()>, _: Fate) {
+    self.told.marks.fetch_add(1, Ordering::SeqCst);
+  }
+
+  fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    self.told.flushes.fetch_add(1, Ordering::SeqCst);
+    if self.armed.swap(false, Ordering::SeqCst) {
+      assert!(self.late.push(owed()).is_ok());
+      cx.waker().wake_by_ref();
+    }
+    Poll::Ready(())
+  }
+}
+
+/// The first flusher runs one round, which may begin before the second is started, while the
+/// driver starts the second, asks for the last flush, arms the node below, and runs the second's
+/// task until its last flush is done. The node below owes one mark from inside the first flush
+/// after it was armed, and raises the flusher: the second answers `Flushed` only after a round
+/// that told that mark.
+#[test]
+fn r29_a_replaced_flusher_against_its_successors_last_raise() {
+  model(|| {
+    let told = Arc::new(Told::default());
+    let late = Arc::new(LateMarks::new());
+    let armed = Arc::new(AtomicBool::new(false));
+    let flusher = Arc::new(Flusher::new());
+    let first = flusher.advance(&mut Vec::new()).unwrap();
+    assert!(
+      flusher
+        .cell()
+        .fill(Raising {
+          told: Arc::clone(&told),
+          late: Arc::clone(&late),
+          armed: Arc::clone(&armed),
+        })
+        .is_ok()
+    );
+    let (record, _input) = Record::new();
+
+    let driver = {
+      let (flusher, late, record, told) = (
+        Arc::clone(&flusher),
+        Arc::clone(&late),
+        Arc::clone(&record),
+        Arc::clone(&told),
+      );
+      thread::spawn(move || {
+        let second = flusher.advance(&mut Vec::new()).unwrap();
+        flusher.flush(true, &mut Vec::new());
+        let _ = armed.swap(true, Ordering::SeqCst);
+        let (mut marks, mut caught) = (Vec::new(), Vec::new());
+        let lends = LateLends::<Late>::new();
+        let inner = poll_fn(|_| {
+          match round::<Late, (), _>(
+            &flusher,
+            second,
+            &late,
+            &lends,
+            &record,
+            &mut marks,
+            &mut caught,
+          ) {
+            // The last flush is done: it answers what was told before it.
+            Round::Flushed => Poll::Ready(Some(told.marks.load(Ordering::SeqCst))),
+            Round::Ended => Poll::Ready(None),
+            Round::Rest => Poll::Pending,
+          }
+        });
+        park_on(attended(flusher.shared(), second, inner))
+      })
+    };
+
+    let (mut marks, mut caught) = (Vec::new(), Vec::new());
+    let lends = LateLends::<Late>::new();
+    let _ = round::<Late, (), _>(
+      &flusher,
+      first,
+      &late,
+      &lends,
+      &record,
+      &mut marks,
+      &mut caught,
+    );
+
+    assert_eq!(
+      driver.join().unwrap().ok(),
+      Some(Some(1)),
+      "the second's last flush is done only after a round told the mark owed inside a flush"
+    );
+  });
+}
+
 /// The member's lend of a batch that its receive took after its generation's reclaim, against the
 /// team's last flush and its finish. The generation's downstream cell and its claims are closed,
 /// and the last flush is asked, before the three threads begin: the member lends `X`; the

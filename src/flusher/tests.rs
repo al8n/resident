@@ -28,6 +28,20 @@ pub(super) fn between_attend_and_enter() {
   }
 }
 
+std::thread_local! {
+  /// A law's hook, which a round runs once, just before it takes the flag.
+  static BEFORE_THE_FLAG: core::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    const { core::cell::RefCell::new(None) };
+}
+
+/// Runs the law's hook, where one was set on this thread.
+pub(super) fn before_the_flag() {
+  let hook = BEFORE_THE_FLAG.with(|hook| hook.borrow_mut().take());
+  if let Some(hook) = hook {
+    hook();
+  }
+}
+
 /// A team's record, whose first token of input is let go at once.
 fn record() -> std::sync::Arc<Record> {
   let (record, _input) = Record::new();
@@ -218,8 +232,8 @@ fn a_replaced_flusher_gives_back_the_raise_it_spent() {
   let (flusher, first) = standing(&below);
   let flusher = Arc::new(flusher);
   let (late, record) = (LateMarks::new(), record());
-  // The second flusher is started before the first round's take, and the first round's swap
-  // spends the raise of that start: this swap stands for it.
+  // The second flusher is started between the first round's swap and its take, and the raise of
+  // that start is taken before the first round's take: this swap stands for that take.
   let advancing = Arc::clone(&flusher);
   flusher.before_take(move || {
     let _ = advancing.advance(&mut Vec::new());
@@ -231,7 +245,7 @@ fn a_replaced_flusher_gives_back_the_raise_it_spent() {
     one_round(&flusher, first, &late, &record),
     (Round::Ended, vec![])
   );
-  // The round gave back the raise it spent, which was the second flusher's.
+  // The round gave back the raise that its own swap took: the flag stands raised.
   assert!(flusher.words().is_raised());
   assert!(below.flushes().is_empty());
 }
@@ -734,6 +748,134 @@ fn a_last_flush_is_not_done_while_a_raise_waits_for_a_round() {
   // The next round tells that mark, and its flush is the last.
   assert_eq!(
     one_round(&flusher, generation, &late, &record),
+    (Round::Flushed, vec![])
+  );
+  assert_eq!(
+    below.marks(),
+    [(
+      Mark::Settled(Fate::GivenUp(OutcomeKind::Stopped)),
+      Filing {
+        origin: 7,
+        lane: 0,
+        ordinal: 7
+      }
+    )]
+  );
+}
+
+/// How far the first flusher's round, on a thread of its own, has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+  /// It waits, just before it takes the flag.
+  BeforeTheFlag,
+  /// It came to its take, past a flag that it took, and waits there.
+  AtItsTake,
+  /// It answered.
+  Answered(Round),
+}
+
+#[test]
+fn a_replaced_flusher_takes_no_raise_of_its_successors() {
+  use std::sync::{Mutex, mpsc};
+
+  const LIMIT: core::time::Duration = core::time::Duration::from_secs(10);
+  let log = Log::default();
+  let below = Node::new(8, &log);
+  let (flusher, first) = standing(&below);
+  let flusher = Arc::new(flusher);
+  let (late, record) = (Arc::new(LateMarks::new()), record());
+  let (way, heard) = mpsc::channel::<Way>();
+  let heard = Arc::new(Mutex::new(heard));
+  let (go, gone) = mpsc::channel::<()>();
+
+  // The first flusher's round runs on a thread of its own, and waits just before it takes the
+  // flag, until the law lets it go on.
+  let first_round = {
+    let (flusher, late, record, way) = (
+      Arc::clone(&flusher),
+      Arc::clone(&late),
+      Arc::clone(&record),
+      way.clone(),
+    );
+    std::thread::spawn(move || {
+      let waits = way.clone();
+      BEFORE_THE_FLAG.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+          let _ = waits.send(Way::BeforeTheFlag);
+          let _ = gone.recv_timeout(LIMIT);
+        }));
+      });
+      let answered = one_round(&flusher, first, &late, &record);
+      let _ = way.send(Way::Answered(answered.0));
+      answered
+    })
+  };
+  assert_eq!(
+    heard
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .recv_timeout(LIMIT),
+    Ok(Way::BeforeTheFlag)
+  );
+
+  // The second flusher stands, and its last flush is asked.
+  let second = flusher
+    .advance(&mut Vec::new())
+    .expect("a second generation");
+  flusher.flush(true, &mut Vec::new());
+  // Inside the second's flush, a mark is owed and the flusher is raised once more, as a member's
+  // late settle lands there. Then the first goes on from before its flag, and the flush returns
+  // once the first has answered, or has come to its take, where it waits.
+  let (release, released) = mpsc::channel::<()>();
+  let inside = Arc::new(Mutex::new(None));
+  {
+    let (pushing, flusher, heard, inside) = (
+      Arc::clone(&late),
+      Arc::clone(&flusher),
+      Arc::clone(&heard),
+      Arc::clone(&inside),
+    );
+    below.on_flush(move || {
+      assert!(pushing.push(owed(7)).is_ok());
+      flusher.waker().wake_by_ref();
+      flusher.before_take(move || {
+        let _ = way.send(Way::AtItsTake);
+        let _ = released.recv_timeout(LIMIT);
+      });
+      let _ = go.send(());
+      let first_came = heard
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .recv_timeout(LIMIT)
+        .ok();
+      *inside.lock().unwrap_or_else(PoisonError::into_inner) = first_came;
+    });
+  }
+
+  // The second's last round drains, and flushes: the raise inside its flush stands at its end, and
+  // the round rests.
+  assert_eq!(
+    one_round(&flusher, second, &late, &record),
+    (Round::Rest, vec![])
+  );
+  assert_eq!(
+    *inside.lock().unwrap_or_else(PoisonError::into_inner),
+    Some(Way::Answered(Round::Ended)),
+    "the first flusher ends inside the second's flush, and takes no flag"
+  );
+  assert!(flusher.words().is_raised());
+  assert!(below.marks().is_empty());
+  // The take that the first never came to is no law's any more.
+  flusher.before_take(|| {});
+  drop(release);
+  assert_eq!(
+    first_round.join().expect("the first flusher's round"),
+    (Round::Ended, vec![])
+  );
+
+  // The second's next round follows that raise: it tells the mark, and its flush is the last.
+  assert_eq!(
+    one_round(&flusher, second, &late, &record),
     (Round::Flushed, vec![])
   );
   assert_eq!(
