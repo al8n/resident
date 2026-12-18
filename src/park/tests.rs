@@ -560,3 +560,46 @@ fn park_on_keeps_a_wake_whose_park_token_its_future_took() {
   );
   assert!(driving.join().is_ok());
 }
+
+/// A future whose poll panics, and whose drop is counted, as a `Pole`'s is.
+struct Breaks(Arc<Poles>);
+
+impl Future for Breaks {
+  type Output = ();
+
+  fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+    panic!("a poll that panics")
+  }
+}
+
+impl Drop for Breaks {
+  fn drop(&mut self) {
+    self
+      .0
+      .dropped
+      .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if thread::panicking() {
+      self
+        .0
+        .dropped_unwinding
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+  }
+}
+
+#[test]
+fn park_on_lets_a_future_whose_poll_panics_go_before_the_panic_goes_on() {
+  let poles = Arc::new(Poles::default());
+  let future = Breaks(Arc::clone(&poles));
+  let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || park_on(future)));
+  let payload = unwound.expect_err("the poll's panic goes on, once the future is let go");
+  assert_eq!(crate::claim::message(&*payload), "a poll that panics");
+  // The future was let go once the catch was left, with no unwind in progress.
+  assert_eq!(poles.dropped.load(std::sync::atomic::Ordering::SeqCst), 1);
+  assert_eq!(
+    poles
+      .dropped_unwinding
+      .load(std::sync::atomic::Ordering::SeqCst),
+    0
+  );
+}
