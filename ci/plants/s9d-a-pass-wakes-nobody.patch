@@ -1,17 +1,20 @@
 diff --git a/src/cell.rs b/src/cell.rs
-index 7890aae..3e34374 100644
+index 2c99321..fdf2a4d 100644
 --- a/src/cell.rs
 +++ b/src/cell.rs
-@@ -451,7 +451,7 @@
+@@ -757,9 +757,9 @@ impl<D, Origin> DownstreamCell<D, Origin> {
        };
-       (mem::replace(clone, fresh), parked)
+       (mem::replace(clone, fresh), parked, waiter.take())
      };
 -    wake_parked(parked, caught);
 +    let_go(parked, CallbackKind::Waker, caught);
+     if let Some(waiter) = waiter {
+-      wake_parked(waiter, caught);
++      let_go(waiter, CallbackKind::Waker, caught);
+     }
      Ok(old)
    }
- 
-@@ -737,7 +737,7 @@
+@@ -1145,7 +1145,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
      });
      match swapped {
        Ok(wait) => {

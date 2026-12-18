@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index 5c59b32..f20d066 100644
+index 0345b42..aecc28a 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -995,20 +995,12 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+@@ -1067,20 +1067,12 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
          // that named the item; only then is the waker let go. Its drop is another party's code: a
          // reclaim that lands inside it finds no act in flight, and tells that item's mark at once.
          // The flush takes the clone again, and a cell closed by then is called no more.
@@ -26,4 +26,4 @@ index 5c59b32..f20d066 100644
 +        out
        }
      };
-     // The door answers as its flush does: `Pending` while what the send made ready waits below. A
+     // The door answers as its flush does: `Pending` while what the send made ready waits below,

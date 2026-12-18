@@ -1,11 +1,11 @@
 diff --git a/src/cell.rs b/src/cell.rs
-index 6e2fb9f..e0d1205 100644
+index 2c99321..dd03496 100644
 --- a/src/cell.rs
 +++ b/src/cell.rs
-@@ -397,13 +397,13 @@
+@@ -410,13 +410,13 @@ impl<D, Origin> DownstreamCell<D, Origin> {
        };
        let waiting = waiting.take();
-       *state = Down::Resting(clone, None);
+       *state = Down::Resting(clone, None, None);
        waiting
      };
      if let Some(waiting) = waiting {

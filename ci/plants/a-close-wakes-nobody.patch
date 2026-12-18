@@ -1,17 +1,21 @@
 diff --git a/src/cell.rs b/src/cell.rs
-index 35c330c..e3f6ee6 100644
+index 2c99321..ac5c49d 100644
 --- a/src/cell.rs
 +++ b/src/cell.rs
-@@ -555,7 +555,7 @@
-       Down::Closed(_) => (None, None, None),
+@@ -793,10 +793,10 @@ impl<D, Origin> DownstreamCell<D, Origin> {
+       Down::Closed(_) => (None, None, None, None),
      };
      if let Some(waiting) = waiting {
 -      wake_parked(waiting, caught);
 +      let_go(waiting, CallbackKind::Waker, caught);
      }
+     if let Some(waiter) = waiter {
+-      wake_parked(waiter, caught);
++      let_go(waiter, CallbackKind::Waker, caught);
+     }
      Closing { rested, in_flight }
    }
-@@ -835,7 +835,7 @@
+@@ -1166,7 +1166,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
    /// drop panicked with, as a `Drop`.
    pub(crate) fn close(&self, caught: &mut Vec<Caught>) {
      if let Some(resting) = self.slot.close() {

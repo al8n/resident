@@ -1,22 +1,25 @@
 diff --git a/src/cell.rs b/src/cell.rs
-index 7890aae..7e4a1ce 100644
+index 2c99321..8dcd28d 100644
 --- a/src/cell.rs
 +++ b/src/cell.rs
-@@ -441,18 +441,7 @@
+@@ -747,21 +747,7 @@ impl<D, Origin> DownstreamCell<D, Origin> {
    /// Its caller makes `fresh` only where [`is_parked`](Self::is_parked) read `true`: so a pass that
    /// finds nothing clones nothing, and no code of the downstream's runs under the cell's lock.
    pub(crate) fn pass_on(&self, fresh: D, caught: &mut Vec<Caught>) -> Result<D, D> {
--    let (old, parked) = {
+-    let (old, parked, waiter) = {
 -      let mut state = lock(&self.state);
--      let Down::Resting(clone, parked) = &mut *state else {
+-      let Down::Resting(clone, parked, waiter) = &mut *state else {
 -        return Err(fresh);
 -      };
 -      let Some(parked) = parked.take() else {
 -        return Err(fresh);
 -      };
--      (mem::replace(clone, fresh), parked)
+-      (mem::replace(clone, fresh), parked, waiter.take())
 -    };
 -    wake_parked(parked, caught);
+-    if let Some(waiter) = waiter {
+-      wake_parked(waiter, caught);
+-    }
 -    Ok(old)
 +    Err(fresh)
    }

@@ -353,6 +353,14 @@ a-turns-end-holds-its-return-raw.patch member::tests::an_end_dropped_with_its_re
 an-enlistment-put-off-hands-back-raw.patch driver::tests::an_enlistment_put_off_holds_nothing_of_the_callers
 a-round-tells-its-drained-marks-unread.patch flusher::tests::a_finish_inside_the_first_drained_marks_settled_tells_the_second_nothing
 an-answer-at-no-position-unwinds-with-its-answer.patch work::tests::an_answer_at_no_position_is_let_go_before_the_panic
+a-pending-flush-is-put-back-with-no-waker.patch member::tests::a_close_after_the_put_of_a_pending_flush_after_a_send_wakes_its_door
+a-pending-flush-is-put-back-with-no-waker.patch member::tests::a_close_after_the_put_of_a_pending_turn_flush_wakes_its_member
+a-door-back-in-a-closed-cell-answers-pending.patch member::tests::a_close_before_the_put_of_a_pending_flush_after_a_send_ends_the_emit
+a-door-back-in-a-closed-cell-answers-pending.patch member::tests::a_close_before_the_put_of_a_pending_turn_flush_ends_it
+a-flush-parks-past-a-waker-clone-that-panicked.patch member::tests::a_pending_flush_whose_wakers_clone_panics_reads_as_done
+a-close-wakes-nobody.patch cell::tests::a_flushs_waiter_rests_apart_from_a_doors_wait_and_a_close_wakes_it
+a-pass-leaves-a-flushs-waiter-asleep.patch cell::tests::a_pass_wakes_the_waiter_of_a_flush_of_the_clone_it_changes
+a-vacate-lets-a-flushs-waiter-go.patch cell::tests::a_vacated_cell_keeps_a_flushs_waiter_for_its_refill_or_its_close
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom

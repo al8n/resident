@@ -1,27 +1,27 @@
 diff --git a/src/member.rs b/src/member.rs
-index d8faba3..8efac0b 100644
+index 0345b42..73dd9c3 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -679,18 +679,16 @@
+@@ -728,10 +728,11 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
    let record = out.way.record;
    let clone = out.downstream();
    // The closure holds the clone alone, and the clone goes back whatever the poll did.
--  let polled = match catch_unwind(AssertUnwindSafe(|| clone.poll_flush(cx))) {
-+  let polled = catch_unwind(AssertUnwindSafe(|| clone.poll_flush(cx)));
-+  let back = out.put(caught);
-+  match polled {
-+    Ok(Poll::Pending) if !back => Poll::Ready(()),
++  let mut panicked = false;
+   let mut polled = match catch_unwind(AssertUnwindSafe(|| clone.poll_flush(cx))) {
      Ok(poll) => poll,
      Err(payload) => {
-       record.faulted();
+-      record.faulted();
++      panicked = true;
        caught.push(Caught::new(CallbackKind::PollFlush, payload));
        Poll::Ready(())
      }
--  };
--  let back = out.put(caught);
--  match polled {
--    Poll::Pending if !back => Poll::Ready(()),
--    poll => poll,
-   }
- }
- 
+@@ -753,6 +754,9 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
+   } else {
+     out.put(caught)
+   };
++  if panicked {
++    record.faulted();
++  }
+   match polled {
+     Poll::Pending if !back => Poll::Ready(()),
+     poll => poll,

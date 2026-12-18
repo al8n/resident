@@ -1,13 +1,13 @@
 diff --git a/src/member.rs b/src/member.rs
-index d245d1e..9510a1e 100644
+index 0345b42..7f8b7a8 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -769,6 +769,8 @@
+@@ -1085,6 +1085,8 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
      };
-     // The door answers as its flush does: `Pending` while what the send made ready waits below. A
-     // flush lets no wait go, so the clone goes back with its waker.
+     // The door answers as its flush does: `Pending` while what the send made ready waits below,
+     // with the waker of this poll left in the cell for a close to wake.
 +    let mut out = out;
 +    out.spent(self.caught.get_mut());
-     flush::<G::Origin, O, D>(out, cx, self.caught.get_mut()).map(Ok)
+     flush::<G::Origin, O, D>(out, cx, true, self.caught.get_mut()).map(Ok)
    }
  }
