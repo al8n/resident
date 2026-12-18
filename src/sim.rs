@@ -1108,7 +1108,6 @@ impl Sim {
         let_go(origin, CallbackKind::Drop, &mut caught);
       }
       self.tell_caught(caught);
-      self.settled_by(None);
     }
     let flusher = &mut self.flusher;
     flusher.flag.run.enter();
@@ -1136,6 +1135,7 @@ impl Sim {
       self.flusher.ended = true;
     }
     self.steps += 1;
+    self.settled_by(None);
     true
   }
 
