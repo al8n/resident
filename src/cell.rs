@@ -624,6 +624,12 @@ impl<D, Origin> DownstreamCell<D, Origin> {
     matches!(&*lock(&self.state), Down::Empty { vacated: true, .. })
   }
 
+  /// Whether the cell is closed: a member whose clone is out reads it after another party's code
+  /// ran, before its next call of the downstream.
+  pub(crate) fn is_closed(&self) -> bool {
+    matches!(&*lock(&self.state), Down::Closed(_))
+  }
+
   /// Whether a door's wait is parked in the clone that rests here: the word a sample reads.
   pub(crate) fn is_parked(&self) -> bool {
     matches!(&*lock(&self.state), Down::Resting(_, Some(_)))

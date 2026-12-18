@@ -946,6 +946,14 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
           let_go(output, CallbackKind::Drop, self.caught.get_mut());
           resume_unwind(panic);
         }
+        // Another party's code may have run with the clone out: the drops of a spent waker and of
+        // a changed clone above, and the clone of this poll's waker. A reclaim that landed inside
+        // it closed the cell: the door calls the downstream no more, and hands its output back, as
+        // a door that finds its cell closed does.
+        if out.way.cell.is_closed() {
+          out.put(caught);
+          return Poll::Ready(Err(EmitError::Stopping(output)));
+        }
         // The closure holds the clone, which goes back on every path, and the door's context.
         let ready = catch_unwind(AssertUnwindSafe(|| out.downstream().poll_ready(cx, parent)));
         let ready = match ready {
@@ -982,18 +990,25 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
           Err(panic) => unwound_send(panic, self.ledger, at, out, caught),
         }
         emitted(self.ledger, at);
-        // The send has ended, and so has the act that named its item, before any code of a
-        // caller's runs again: the spent waker's drop below is another party's code, and a reclaim
-        // that lands inside it, or inside the flush, tells that item's mark at once. A cell closed
-        // by now flushes nothing.
-        if !out.end_named_act(caught) {
-          out.put(caught);
+        // The send has ended, and the wait that this door's `poll_ready` answered `Ready` from is
+        // spent. Its waker comes off the clone, and the clone goes back first, which ends the act
+        // that named the item; only then is the waker let go. Its drop is another party's code: a
+        // reclaim that lands inside it finds no act in flight, and tells that item's mark at once.
+        // The flush takes the clone again, and a cell closed by then is called no more.
+        let spent = out.parked.take();
+        let back = out.put(caught);
+        if let Some(spent) = spent {
+          #[cfg(all(test, not(loom)))]
+          tests::hook(tests::Hook::WhileTheSpentWakerGoes);
+          let_go(spent, CallbackKind::Waker, caught);
+        }
+        if !back {
           return Poll::Ready(Ok(()));
         }
-        // The wait that this door's `poll_ready` answered `Ready` from is spent: none is pending in
-        // the clone.
-        out.spent(caught);
-        out
+        match Out::of(self.way, None) {
+          Taken::Held(out) => out,
+          Taken::Nothing | Taken::Closed => return Poll::Ready(Ok(())),
+        }
       }
     };
     // The door answers as its flush does: `Pending` while what the send made ready waits below. A

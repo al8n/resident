@@ -2905,6 +2905,8 @@ fn a_reclaim_while_a_sends_spent_waker_goes_tells_its_mark_at_once() {
     &record,
   );
   let (_, waker) = Counter::waker();
+  // A flush of the clone after the reclaim would panic, and move the team's count.
+  below.panic_next_flush();
 
   // The output is sent; its act ended before the spent waker went, so the reclaim named no act
   // in flight, and told X's mark at once: nothing was left for the last drain to miss.
@@ -2914,6 +2916,9 @@ fn a_reclaim_while_a_sends_spent_waker_goes_tells_its_mark_at_once() {
   ));
   drop(doors);
   assert_eq!(below.sent(), [(filing(7, 0), 70)]);
+  // The door's flush found the cell closed: the clone was called no more after the reclaim.
+  assert!(below.flushes().is_empty());
+  assert_eq!(record.faults(), 0);
   assert_eq!(
     *seen.lock().unwrap_or_else(PoisonError::into_inner),
     Some((
@@ -2990,4 +2995,45 @@ fn an_exit_guards_end_fact_whose_wake_panics_is_sent_once() {
     }
     assert_eq!(sent, [Fact::Late(member)]);
   }
+}
+
+#[test]
+fn a_reclaim_inside_a_changed_clones_drop_ends_the_door_before_its_poll() {
+  let bench = Bench::with_room(0, None);
+  let cx = &mut Context::from_waker(Waker::noop());
+  // The first item's door parks its wait in the clone, and the body lets the door go.
+  let (mut hands, _) = bench.turn(&[Item::new(1)]);
+  let polled = hands.with_doors(|_, doors| doors.poll_emit(cx, &mut Emit::new(0, 10_u64)));
+  assert!(polled.is_pending());
+  hands.conclude(Ended::Returned(Ok(())));
+  let _ = finish(&mut hands);
+
+  // The next item's first door changes that clone for a fresh one. The reclaim lands inside the
+  // old clone's drop; a `poll_ready` after it would panic, and move the team's count.
+  let stubs = bench.send(&[Item::new(2)]);
+  let mut batch = bench.take();
+  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  hands.begin();
+  assert!(matches!(hands.run(), Ran::Call));
+  let (cell, claims) = (Arc::clone(&bench.cell), Arc::clone(&bench.claims));
+  bench.below.on_edge_drop(move || {
+    let _ = reclaim(&cell, &claims);
+  });
+  bench.below.panic_next_ready();
+  let polled = hands.with_doors(|_, doors| doors.poll_emit(cx, &mut Emit::new(0, 20_u64)));
+
+  // The door calls the downstream no more: it hands its output back, and nothing panicked below.
+  assert!(matches!(polled, Poll::Ready(Err(EmitError::Stopping(20)))));
+  assert_eq!(bench.record.faults(), 0);
+  assert_eq!(
+    stubs[0].outcome(),
+    Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+  );
+  // The reclaim left its mark for the act in flight, which ended without a call below.
+  let late: Vec<(u64, Fate)> = owed(&bench.late)
+    .into_iter()
+    .map(|(origin, _, fate)| (origin, fate))
+    .collect();
+  assert_eq!(late, [(2, Fate::GivenUp(OutcomeKind::Stopped))]);
+  assert!(bench.below.sent().is_empty());
 }
