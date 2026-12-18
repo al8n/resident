@@ -657,10 +657,10 @@ fn a_generations_words_are_two_allocations() {
 
   let reach = generation();
   // The heartbeat and the stop signal lie in one allocation, the words'.
-  let words = std::sync::Arc::as_ptr(reach.words()) as usize;
+  let words = std::sync::Arc::as_ptr(reach.words()).addr();
   let whole = size_of::<Words>();
-  let heartbeat = core::ptr::from_ref(reach.heartbeat()) as usize;
-  let stop = core::ptr::from_ref(reach.stop()) as usize;
+  let heartbeat = core::ptr::from_ref(reach.heartbeat()).addr();
+  let stop = core::ptr::from_ref(reach.stop()).addr();
   assert!(within(
     words,
     whole,
@@ -674,8 +674,8 @@ fn a_generations_words_are_two_allocations() {
     size_of::<crate::stop::StopSignal>()
   ));
   // The run word lies in the other, the waker's, which holds nothing of the words'.
-  let waker = std::sync::Arc::as_ptr(reach.waker()) as usize;
-  let run = core::ptr::from_ref(reach.waker().run()) as usize;
+  let waker = std::sync::Arc::as_ptr(reach.waker()).addr();
+  let run = core::ptr::from_ref(reach.waker().run()).addr();
   assert!(within(
     waker,
     size_of::<crate::park::MemberWaker>(),
