@@ -1,9 +1,9 @@
 diff --git a/src/flusher.rs b/src/flusher.rs
-index d4f23d2..6562dfd 100644
+index d492355..35832b6 100644
 --- a/src/flusher.rs
 +++ b/src/flusher.rs
-@@ -545,7 +545,6 @@
-   match flusher.cell.put(generation, clone) {
+@@ -639,7 +639,6 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+   match put {
      FlusherPut::Rested => {}
      FlusherPut::Replaced => {
 -      flusher.words.raise_caught(caught);

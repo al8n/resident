@@ -1,0 +1,21 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index d492355..1782c3c 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -610,7 +610,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+   let RoundLists { told, lent, spent } = lists;
+   late.drain(told);
+   lends.settle_into(lent, told, caught);
+-  for owed in told.iter() {
++  for owed in told.drain(..) {
+     // The closure holds the clone, and reads the mark: the clone goes back below, whatever the
+     // mark did.
+     let marked = catch_unwind(AssertUnwindSafe(|| {
+@@ -620,6 +620,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+       record.faulted();
+       caught.push(Caught::new(CallbackKind::Mark, payload));
+     }
++    let_go(owed.origin, CallbackKind::Drop, caught);
+   }
+   // The closure holds the clone and the team's waker alone.
+   let polled = catch_unwind(AssertUnwindSafe(|| {

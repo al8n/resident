@@ -1,8 +1,8 @@
 diff --git a/src/flusher.rs b/src/flusher.rs
-index 94bd212..1901290 100644
+index d492355..4c80e87 100644
 --- a/src/flusher.rs
 +++ b/src/flusher.rs
-@@ -532,7 +532,7 @@
+@@ -630,7 +630,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
      Err(payload) => {
        record.faulted();
        caught.push(Caught::new(CallbackKind::PollFlush, payload));
@@ -10,4 +10,4 @@ index 94bd212..1901290 100644
 +      false
      }
    };
-   match flusher.cell.put(generation, clone) {
+   let put = flusher.cell.put(generation, clone);

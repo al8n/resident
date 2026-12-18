@@ -334,6 +334,10 @@ a-late-lend-settles-what-it-took.patch member::tests::a_lend_into_closed_claims_
 a-round-settles-no-late-lend.patch flusher::tests::a_round_settles_each_late_lend_and_tells_its_mark
 a-round-settles-no-late-lend.patch member::tests::a_batch_taken_after_its_reclaim_is_no_claim_of_the_reclaimed_generation
 a-round-takes-the-flag-outside-the-cells-lock.patch flusher::tests::a_replaced_flusher_takes_no_raise_of_its_successors
+a-flusher-end-reads-as-the-last-flush.patch supervisor::tests::f2_a_flusher_that_ends_after_the_last_flush_was_asked_is_replaced
+a-flusher-end-reads-as-the-last-flush.patch flusher::tests::a_last_flush_whose_flusher_ends_is_asked_of_the_next_one
+a-round-lets-each-origin-go-inline.patch flusher::tests::a_round_lets_no_origin_go_before_its_clone_is_back
+the-late-lends-are-taken-with-no-spare.patch flusher::tests::equal_late_batches_grow_no_list_after_two_rounds
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom

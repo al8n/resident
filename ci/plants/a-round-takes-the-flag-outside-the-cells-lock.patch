@@ -1,9 +1,9 @@
 diff --git a/src/flusher.rs b/src/flusher.rs
-index 788d4cb..1b0d305 100644
+index d492355..48b5d15 100644
 --- a/src/flusher.rs
 +++ b/src/flusher.rs
-@@ -539,12 +539,12 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
-   told: &mut Vec<Owed<G::Origin>>,
+@@ -587,12 +587,12 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+   lists: &mut RoundLists<G>,
    caught: &mut Vec<Caught>,
  ) -> Round {
 +  if flusher.cell.standing() != Some(generation) {
