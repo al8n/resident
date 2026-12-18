@@ -814,6 +814,9 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   /// Dropped before it answers, the channel's reserve is let go under a catch: a reserve that was
   /// granted room passes it on, and wakes the reserve it passes it to, whose waker is not the
   /// crate's own code. What that wake panicked with is discarded, with nobody to tell.
+  ///
+  /// A poll of the channel's reserve that panics goes on through this one, once that reserve is let
+  /// go: this future holds nothing else of its own.
   #[expect(
     clippy::result_large_err,
     reason = "the refusal is the cold path, and its type is the public refusal"
@@ -823,8 +826,9 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
       return Err(self.refused());
     }
     match reserved(self.tx().reserve(Band::Work(lane))).await {
-      Ok(permit) => Ok(InletPermit::new(permit)),
-      Err(fairlane::Closed) => Err(self.refused()),
+      Ok(Ok(permit)) => Ok(InletPermit::new(permit)),
+      Ok(Err(fairlane::Closed)) => Err(self.refused()),
+      Err(panic) => resume_unwind(panic),
     }
   }
 
@@ -851,6 +855,12 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   /// as it lets its reserve go. The permit it answers carries `token`, a token of the team's input,
   /// which it lets go only after its send has returned, or its unused room was given back. It
   /// borrows nothing of its caller's.
+  ///
+  /// A poll of the channel's reserve that panics goes on through this one only once that reserve,
+  /// the token and the inlet are let go, in that order, with no unwind in progress. This future may
+  /// hold the last of the inlet, whose release lets the team's observer go: a future that is
+  /// dropped inside the panic's unwind, as a runtime drops a task whose poll panicked, then holds
+  /// none of them.
   #[expect(
     clippy::result_large_err,
     reason = "the refusal is the cold path, and its type is the public refusal"
@@ -867,12 +877,17 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
       }
       let reserve = inlet.tx().reserve_owned(Band::Work(lane));
       match reserved(reserve).await {
-        Ok(permit) => Ok(Owned {
+        Ok(Ok(permit)) => Ok(Owned {
           permit: Held::new(permit),
           inlet,
           token,
         }),
-        Err(fairlane::Closed) => Err(inlet.refused()),
+        Ok(Err(fairlane::Closed)) => Err(inlet.refused()),
+        Err(panic) => {
+          drop(token);
+          drop(inlet);
+          resume_unwind(panic)
+        }
       }
     }
   }
@@ -888,7 +903,11 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
     item: I,
     claim: G,
   ) -> Result<(), Returned<I, G>> {
-    self.send_with(item, claim, permit.into_permit(), send)
+    match self.send_with(item, claim, permit.into_permit(), send) {
+      Ok(sent) => sent,
+      // The permit gave its room back already, and this door holds nothing else of its own.
+      Err(panic) => resume_unwind(panic),
+    }
   }
 
   /// One send, through `permit`, by `commit`, which is `send` or `send_owned`. In order: where
@@ -897,39 +916,36 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   /// claim's origin; then the commit. An envelope that the channel refused is opened, and its guard
   /// hands the claim back unsettled, with the recorded refusal.
   ///
-  /// A claim whose `origin`, or whose origin's clone, panics sends that panic on to the producer
-  /// once the permit has given its room back, under a catch: that drop wakes the reserve its room
-  /// is granted to, and so runs no other party's code on the panic's unwind.
-  #[expect(
-    clippy::result_large_err,
-    reason = "a send handed back is the cold path, and its type is the public one"
-  )]
+  /// A claim whose `origin`, or whose origin's clone, panics: the permit gives its room back,
+  /// under a catch, since that drop wakes the reserve its room is granted to; and the panic is
+  /// answered, for the caller to send on to the producer once it has let go of what it holds
+  /// itself. So no other party's code runs on that panic's unwind.
   fn send_with<P>(
     &self,
     item: I,
     claim: G,
     permit: P,
     commit: impl FnOnce(P, Envelope<I, G>) -> Result<(), Envelope<I, G>>,
-  ) -> Result<(), Returned<I, G>> {
+  ) -> Result<Result<(), Returned<I, G>>, Box<dyn Any + Send>> {
     if let Some(loss) = self.quarantined(&item) {
       // A permit's drop gives its room back, and wakes the reserve that room is granted to.
       discard(permit);
-      return Err(Returned {
+      return Ok(Err(Returned {
         item,
         claim,
         refused: Refused::Quarantined(loss),
-      });
+      }));
     }
     // The closure makes the envelope alone, which lets go of what it was given before its panic
-    // goes on.
+    // comes back here.
     let envelope = match catch_unwind(AssertUnwindSafe(|| Envelope::new(item, claim))) {
       Ok(envelope) => envelope,
       Err(panic) => {
         discard(permit);
-        resume_unwind(panic)
+        return Err(panic);
       }
     };
-    commit(permit, envelope).map_err(|envelope| self.returned(envelope))
+    Ok(commit(permit, envelope).map_err(|envelope| self.returned(envelope)))
   }
 
   /// The loss that blamed `item`'s fingerprint, where the quarantine holds one. The quarantine is
@@ -1037,8 +1053,9 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
 /// Each poll of it is made under a catch. A poll that panics, as one does where the clone of the
 /// producer's new waker panics while the reserve registers it, leaves the reserve in its place,
 /// still holding the waker it registered before: the reserve, and that waker with it, are let go
-/// once the catch is left, with no unwind in progress, and only then does the panic go on.
-fn reserved<F: Future>(reserve: F) -> impl Future<Output = F::Output> {
+/// once the catch is left, with no unwind in progress, and then the poll answers that panic. Its
+/// caller lets go of what it holds itself, and only then sends the panic on.
+fn reserved<F: Future>(reserve: F) -> impl Future<Output = Result<F::Output, Box<dyn Any + Send>>> {
   let reserve = Held::new(reserve);
   async move {
     let reserve = pin!(reserve.into_inner());
@@ -1049,11 +1066,11 @@ fn reserved<F: Future>(reserve: F) -> impl Future<Output = F::Output> {
         reserve.future().map(|future| future.poll(cx))
       }));
       match polled {
-        Ok(Some(poll)) => poll,
+        Ok(Some(poll)) => poll.map(Ok),
         Ok(None) => Poll::Pending,
         Err(payload) => {
           reserve.let_go();
-          resume_unwind(payload)
+          Poll::Ready(Err(payload))
         }
       }
     })
@@ -1079,7 +1096,13 @@ pub(crate) struct Owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
 
 #[allow(dead_code, reason = "driven from step 2")]
 impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Owned<I, G, L, Y> {
-  /// Sends `item`, with `claim`, as the inlet's send does; then lets the token go.
+  /// Sends `item`, with `claim`, as the inlet's send does; then lets the token go, and then the
+  /// inlet.
+  ///
+  /// Where the claim's `origin`, or its clone, panics, the permit gives its room back, and then the
+  /// token and the inlet go, with no unwind in progress; only then does the panic go on. The inlet
+  /// may be the last, and its release lets the team's observer go: no drop of a caller's runs
+  /// inside that unwind.
   #[expect(
     clippy::result_large_err,
     reason = "a send handed back is the cold path, and its type is the public one"
@@ -1094,9 +1117,14 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Owned<I, G, L, Y> {
       .into_inner()
       .expect("an owned permit holds its permit until its send");
     let sent = inlet.send_with(item, claim, permit, send_owned);
-    // The token goes once the send has returned.
+    // The token goes once the send has returned, and the inlet after it, both before a panic of
+    // the claim's goes on.
     drop(token);
-    sent
+    drop(inlet);
+    match sent {
+      Ok(sent) => sent,
+      Err(panic) => resume_unwind(panic),
+    }
   }
 }
 

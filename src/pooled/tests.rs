@@ -1271,18 +1271,158 @@ fn a_reserve_whose_new_wakers_clone_panics_lets_its_first_waker_go_before_the_pa
   drop(first);
   let (_, second) = crate::fixtures::Counter::waker();
   crate::cell::tests::panic_at_the_next_clone();
-  // The reserve goes with the poll: a reserve whose poll unwound would let the first waker go on
-  // that unwind.
+  // The reserve goes with the poll, which answers the clone's panic for its caller to send on: a
+  // reserve whose poll unwound would let the first waker go on that unwind.
+  let unwound = catch_unwind(AssertUnwindSafe(move || {
+    let mut reserve = reserve;
+    let polled = reserve
+      .as_mut()
+      .poll(&mut core::task::Context::from_waker(&second));
+    match polled {
+      core::task::Poll::Ready(Err(payload)) => payload,
+      core::task::Poll::Ready(Ok(())) | core::task::Poll::Pending => {
+        panic!("the poll answers the clone's panic")
+      }
+    }
+  }));
+  let payload = unwound.expect("the poll answers the clone's panic, once the reserve is let go");
+  assert_eq!(message(&*payload).as_str(), "a waker's clone that panics");
+  dispose(payload);
+  // The first waker went with its reserve before the panic went on, with no unwind in progress.
+  assert_eq!(watch.dropped.load(Ordering::SeqCst), 1);
+  assert_eq!(watch.dropped_unwinding.load(Ordering::SeqCst), 0);
+}
+
+/// An observer whose drop is counted, and whose drops that ran while the thread was unwinding are
+/// counted apart.
+#[cfg(not(loom))]
+struct WatchedObserver(std::sync::Arc<Watch>);
+
+#[cfg(not(loom))]
+impl Observer for WatchedObserver {}
+
+#[cfg(not(loom))]
+impl Drop for WatchedObserver {
+  fn drop(&mut self) {
+    self.0.dropped.fetch_add(1, Ordering::SeqCst);
+    if std::thread::panicking() {
+      self.0.dropped_unwinding.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+}
+
+/// A producer's waker whose last drop panics, but never in a drop that an unwind runs.
+#[cfg(not(loom))]
+struct ShattersAtItsDrop;
+
+#[cfg(not(loom))]
+#[allow(
+  clippy::manual_noop_waker,
+  reason = "the waker is made for its drop, and is never woken"
+)]
+impl std::task::Wake for ShattersAtItsDrop {
+  fn wake(self: std::sync::Arc<Self>) {}
+}
+
+#[cfg(not(loom))]
+impl Drop for ShattersAtItsDrop {
+  fn drop(&mut self) {
+    if !std::thread::panicking() {
+      panic!("a waker whose drop panics");
+    }
+  }
+}
+
+#[cfg(not(loom))]
+#[test]
+fn an_owned_send_whose_origin_panics_lets_its_inlet_go_before_the_panic_goes_on() {
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (tx, _rx) =
+    fairlane::channel::<Banded<u32, Unfiled, Priority>, Band<Priority>>(resolved.bands().clone())
+      .expect("a resolved team's channel is made");
+  let (record, input) = Record::new();
+  let watch = std::sync::Arc::new(Watch::default());
+  let observer: std::sync::Arc<dyn Observer> =
+    std::sync::Arc::new(WatchedObserver(std::sync::Arc::clone(&watch)));
+  let inlet = Arc::new(Inlet::new(
+    tx,
+    record,
+    Arc::new(Quarantine::new(8)),
+    |_| None,
+    observer,
+  ));
+  let owned = crate::park::park_on(Inlet::reserve_owned(&inlet, Priority::Batch, input))
+    .expect("the lane has room");
+  // The team goes: the owned permit holds the last of the inlet, and of its observer.
+  drop(inlet);
+
+  // The send's claim panics in its `origin`: the permit gives its room back, the token and the
+  // inlet go, the observer with it, and only then does the panic go on.
+  let counts = std::sync::Arc::new(LetGo::default());
+  let claim = Unfiled(std::sync::Arc::clone(&counts));
+  let unwound = catch_unwind(AssertUnwindSafe(move || owned.send(1, claim).is_ok()));
+  let payload = unwound.expect_err("an origin that panics unwinds the owned send");
+  assert_eq!(message(&*payload).as_str(), "an origin that panics");
+  dispose(payload);
+  assert_eq!(watch.dropped.load(Ordering::SeqCst), 1);
+  assert_eq!(
+    watch.dropped_unwinding.load(Ordering::SeqCst),
+    0,
+    "the observer went on the origin's unwind"
+  );
+  assert_eq!(counts.dropped_unwinding.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(not(loom))]
+#[test]
+fn an_owned_reserve_whose_poll_panics_lets_its_inlet_go_before_the_panic_goes_on() {
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (tx, _rx) = crate::fixtures::channel(&resolved);
+  // A sender of the test's own holds every unit of the lane's room, apart from the inlet.
+  let holder = tx.clone();
+  let mut held = Vec::new();
+  while let Ok(permit) = holder.try_reserve(Band::Work(Priority::Batch)) {
+    held.push(permit);
+  }
+  assert!(!held.is_empty(), "the lane had room to hold");
+  let (record, input) = Record::new();
+  let watch = std::sync::Arc::new(Watch::default());
+  let observer: std::sync::Arc<dyn Observer> =
+    std::sync::Arc::new(WatchedObserver(std::sync::Arc::clone(&watch)));
+  let inlet: Arc<Tested> = Arc::new(Inlet::new(
+    tx,
+    record,
+    Arc::new(Quarantine::new(8)),
+    crate::fixtures::fingerprint,
+    observer,
+  ));
+  // The owned reserve waits for room, in line with a waker whose last drop panics; the line keeps
+  // the one clone of it that is left. Then the team goes: the reserve holds the last of the inlet.
+  let mut reserve = Box::pin(Inlet::reserve_owned(&inlet, Priority::Batch, input));
+  {
+    let first = core::task::Waker::from(std::sync::Arc::new(ShattersAtItsDrop));
+    waits(reserve.as_mut(), &first);
+  }
+  drop(inlet);
+
+  // A poll with another waker replaces the first, whose drop panics inside the channel's poll. The
+  // reserve is dropped inside that unwind, as a runtime drops a task whose poll panicked: by then
+  // it holds neither the token nor the inlet.
+  let (_, second) = crate::fixtures::Counter::waker();
   let unwound = catch_unwind(AssertUnwindSafe(move || {
     let mut reserve = reserve;
     let _ = reserve
       .as_mut()
       .poll(&mut core::task::Context::from_waker(&second));
   }));
-  let payload = unwound.expect_err("the clone's panic goes on, once the reserve is let go");
-  assert_eq!(message(&*payload).as_str(), "a waker's clone that panics");
+  let payload = unwound.expect_err("the waker's panic goes on through the owned reserve");
+  assert_eq!(message(&*payload).as_str(), "a waker whose drop panics");
   dispose(payload);
-  // The first waker went with its reserve before the panic went on, with no unwind in progress.
   assert_eq!(watch.dropped.load(Ordering::SeqCst), 1);
-  assert_eq!(watch.dropped_unwinding.load(Ordering::SeqCst), 0);
+  assert_eq!(
+    watch.dropped_unwinding.load(Ordering::SeqCst),
+    0,
+    "the observer went on the reserve's unwind"
+  );
+  drop(held);
 }
