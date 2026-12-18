@@ -426,6 +426,17 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
     }
   }
 
+  /// The end of an act that the node below refused, by its `poll_ready` or by its `send`: the act
+  /// that named the item ends first, under the cell's lock; only then is the spent waker let go,
+  /// and the clone put back. So a reclaim that lands inside that waker's drop, or the clone's,
+  /// finds no act in flight for the item, and tells its mark at once.
+  fn refused(mut self, caught: &mut Vec<Caught>) {
+    // Where the cell was closed meanwhile, the act has ended inside this door as well.
+    let _ = self.end_named_act(caught);
+    self.spent(caught);
+    self.put(caught);
+  }
+
   /// The act the clone is out for has ended, and the clone stays out for one that names no item.
   /// Answers whether its cell is still open: a cell that was closed meanwhile moved the mark that
   /// the driver left for that act to the late marks, and the flusher's waker is called after it.
@@ -946,8 +957,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
             return Poll::Pending;
           }
           Poll::Ready(Err(fairlane::Closed)) => {
-            out.spent(caught);
-            out.put(caught);
+            out.refused(caught);
             return Poll::Ready(Err(EmitError::Closed(output)));
           }
           Poll::Ready(Ok(())) => {}
@@ -959,8 +969,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
           Ok(Ok(())) => self.way.record.sent(),
           Ok(Err(DownstreamClosed(output))) => {
             self.way.record.sent();
-            out.spent(caught);
-            out.put(caught);
+            out.refused(caught);
             return Poll::Ready(Err(EmitError::Closed(output)));
           }
           Err(panic) => unwound_send(panic, self.ledger, at, out, caught),

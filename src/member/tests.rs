@@ -2468,6 +2468,90 @@ fn a_waker_clone_that_panics_keeps_the_doors_parked_wait() {
   assert_eq!(below.marks(), [(Mark::Settled(given_up), filing(7, 0))]);
 }
 
+/// A door whose node below refuses it, as `refuse` has it refuse, while a reclaim, and then the
+/// team's last drain, land inside the drop of the waker that the refused door spent. Answers what
+/// the reclaim found and told, and the origins that the drain found.
+fn a_reclaim_inside_a_refusals_spent_waker(refuse: fn(&Below<u64>)) -> (Reclaimed, Vec<u64>) {
+  let log = Log::default();
+  let below = Below::new(1, &log);
+  let ByHand {
+    mut ledger,
+    claims,
+    filed,
+    record,
+    ..
+  } = by_hand(&[7], &log);
+  let claims = Arc::new(claims);
+  let late = Arc::new(LateMarks::new());
+  let cell = Arc::new(filled(&below));
+  let seen = Arc::new(Mutex::new(None));
+  {
+    let (cell, claims, late, seen) = (
+      Arc::clone(&cell),
+      Arc::clone(&claims),
+      Arc::clone(&late),
+      Arc::clone(&seen),
+    );
+    set_hook(Hook::WhileTheSpentWakerGoes, move || {
+      let reclaimed = reclaim(&cell, &claims);
+      let mut drained = Vec::new();
+      late.drain(&mut drained);
+      drained.extend(late.close());
+      let drained: Vec<u64> = drained.into_iter().map(|owed| owed.origin).collect();
+      *seen.lock().unwrap_or_else(PoisonError::into_inner) = Some((reclaimed, drained));
+    });
+  }
+  refuse(&below);
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &cell,
+    &filed,
+    Waker::noop(),
+    &late,
+    &record,
+  );
+  let (_, waker) = Counter::waker();
+  let polled = doors.poll_emit(&mut Context::from_waker(&waker), &mut Emit::new(0, 70));
+  assert!(matches!(polled, Poll::Ready(Err(EmitError::Closed(70)))));
+  drop(doors);
+  assert!(below.sent().is_empty());
+  let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).take();
+  seen.expect("the refused door spent the waker it attended with")
+}
+
+#[test]
+fn a_reclaim_while_a_refused_readys_spent_waker_goes_tells_its_mark_at_once() {
+  // The node below is closed: its `poll_ready` refuses. The act ended before the spent waker
+  // went, so the reclaim named no act in flight, and told the mark at once.
+  let (reclaimed, drained) = a_reclaim_inside_a_refusals_spent_waker(Below::close);
+  assert_eq!(
+    reclaimed,
+    Reclaimed {
+      in_flight: None,
+      found: 0,
+      told: vec![7],
+    }
+  );
+  assert!(drained.is_empty());
+}
+
+#[test]
+fn a_reclaim_while_a_refused_sends_spent_waker_goes_tells_its_mark_at_once() {
+  // The node below hands the output back from its `send`. The act ended before the spent waker
+  // went, so the reclaim named no act in flight, and told the mark at once.
+  let (reclaimed, drained) = a_reclaim_inside_a_refusals_spent_waker(Below::refuse_next_send);
+  assert_eq!(
+    reclaimed,
+    Reclaimed {
+      in_flight: None,
+      found: 0,
+      told: vec![7],
+    }
+  );
+  assert!(drained.is_empty());
+}
+
 #[test]
 fn a_reclaim_while_a_sends_spent_waker_goes_tells_its_mark_at_once() {
   let log = Log::default();

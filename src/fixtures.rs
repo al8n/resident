@@ -319,6 +319,8 @@ struct Node<O> {
   panic_next_clone: bool,
   /// The next send takes its output in, and then panics.
   panic_next_send: bool,
+  /// The next send hands its output back, as a node that closed would.
+  refuse_next_send: bool,
   /// Whether an edge's drop panics, but never in a drop that an unwind runs.
   edges_shatter: bool,
   /// How many edges were dropped while their thread was unwinding.
@@ -384,6 +386,7 @@ impl<O> Below<O> {
       panic_next_ready: false,
       panic_next_clone: false,
       panic_next_send: false,
+      refuse_next_send: false,
       edges_shatter: false,
       dropped_unwinding: 0,
       readies: Vec::new(),
@@ -499,6 +502,11 @@ impl<O> Below<O> {
   /// The next send takes its output in, and then panics.
   pub(crate) fn panic_next_send(&self) {
     lock(&self.node).panic_next_send = true;
+  }
+
+  /// The next send hands its output back, as a node that closed would, and leaves the node open.
+  pub(crate) fn refuse_next_send(&self) {
+    lock(&self.node).refuse_next_send = true;
   }
 
   /// The next send runs `hook` before it takes its output in, with the node's lock let go.
@@ -718,7 +726,7 @@ impl<O: Send + 'static> Downstream<u64, O> for Edge<O> {
     let panics = {
       let mut guard = lock(&self.node);
       let node = &mut *guard;
-      if node.closed {
+      if node.closed || mem::take(&mut node.refuse_next_send) {
         return Err(DownstreamClosed(output));
       }
       let hold = node.holds.remove(&self.id);
