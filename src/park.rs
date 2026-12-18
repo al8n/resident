@@ -329,16 +329,27 @@ pub(crate) fn attended<F: Future>(
   }
 }
 
-/// How a body's call ended, inside its wrapper.
+/// How a body's call ended, inside its wrapper. What it holds of the caller's is held until its
+/// caller takes it out, so that an answer dropped with it lets it go under a catch.
 pub(crate) enum Called<T> {
   /// It returned this.
-  Returned(T),
-  /// A poll of it panicked, with this: held until its caller takes it out for its guard, so that
-  /// an answer dropped with it lets it go under a catch.
+  Returned(Held<T>),
+  /// A poll of it panicked, with this.
   Panicked(Held<Box<dyn Any + Send>>),
   /// A write that begins a poll met the fence: the call's future was polled no more, and was let
   /// go.
   Fenced,
+}
+
+impl<T> Called<T> {
+  /// What the call returned, taken out for its caller: `None` where it panicked, or met the fence,
+  /// and what it panicked with is let go under a catch.
+  pub(crate) fn into_returned(self) -> Option<T> {
+    match self {
+      Self::Returned(returned) => returned.into_inner(),
+      Self::Panicked(_) | Self::Fenced => None,
+    }
+  }
 }
 
 /// The wrapper around the future of a body's call, inside a task member's own future.
@@ -384,7 +395,7 @@ pub(crate) fn in_call<F: Future>(
         Ok(Poll::Ready(output)) => {
           // The returned value is held here while the future goes: nothing unwinds beside it.
           call.let_go();
-          Poll::Ready(Called::Returned(output))
+          Poll::Ready(Called::Returned(Held::new(output)))
         }
         Ok(Poll::Pending) => Poll::Pending,
         Err(payload) => {

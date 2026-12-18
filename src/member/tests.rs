@@ -856,7 +856,7 @@ where
 
 /// A payload of a panic that says nothing.
 fn silent() -> Ended<&'static str> {
-  Ended::Panicked(Held::new(Box::new(())))
+  Ended::panicked(Box::new(()))
 }
 
 #[test]
@@ -1043,7 +1043,7 @@ fn a_members_own_loss_is_the_one_its_supervisor_tells() {
     (answered.is_ok(), matches!(emitted, Poll::Ready(Ok(()))))
   });
   assert_eq!(called, (true, true));
-  hands.conclude(Ended::Panicked(Held::new(Box::new("boom"))));
+  hands.conclude(Ended::panicked(Box::new("boom")));
   let (_, fact) = finish(&mut hands);
 
   let Some(Err(Unanswered::Displaced(Displacement::Lost(lost)))) = stubs[1].outcome() else {
@@ -1162,7 +1162,7 @@ fn a_fatal_fault_whose_display_panics_is_lost_as_declared() {
   assert!(matches!(hands.run(), Ran::Call));
 
   let concluded = catch_unwind(AssertUnwindSafe(|| {
-    hands.conclude(Ended::Returned(Err(Fault::Fatal(Unwritable))));
+    hands.conclude(Ended::returned(Err(Fault::Fatal(Unwritable))));
   }));
   assert!(
     concluded.is_ok(),
@@ -1655,7 +1655,7 @@ fn a_send_that_takes_its_output_in_and_panics_counts_it_as_sent() {
 
   // The output counts as sent. At the turn's loss, the item that emitted is displaced, and is never
   // asked again; the other is asked again alone.
-  hands.conclude(Ended::Panicked(Held::new(payload)));
+  hands.conclude(Ended::panicked(payload));
   let (ran, _) = finish(&mut hands);
   assert_eq!(ran, ["More", "More", "DropState", "Report", "Exit"]);
   let lost = loss(LossKind::Panicked, 2, "a send that panics");
@@ -1683,7 +1683,7 @@ fn a_clone_parked_at_the_turns_flush_is_changed_at_the_next_items_first_door() {
   let polled = hands.with_doors(|_, doors| doors.poll_emit(cx, &mut Emit::new(0, 10_u64)));
   assert!(polled.is_pending());
   assert!(bench.cell.is_parked());
-  hands.conclude(Ended::Returned(Ok(())));
+  hands.conclude(Ended::returned(Ok(())));
   let (ran, _) = finish(&mut hands);
   assert_eq!(ran, ["More", "Done"]);
   assert_eq!(stubs[0].outcome(), Some(Err(Unanswered::Forgotten)));
@@ -2445,7 +2445,7 @@ fn an_aborting_stops_finish_leaves_a_late_mark_untold() {
   let answered = hands.with_doors(|_, doors| Doors::<u64, u64>::answer(doors, 0, y));
   assert!(answered.is_ok());
   assert!(flusher.words().is_raised());
-  hands.conclude(Ended::Returned(Ok(())));
+  hands.conclude(Ended::returned(Ok(())));
   let _ = finish(&mut hands);
   drop(hands);
 
@@ -3006,7 +3006,7 @@ fn a_reclaim_inside_a_changed_clones_drop_ends_the_door_before_its_poll() {
   let (mut hands, _) = bench.turn(&[Item::new(1)]);
   let polled = hands.with_doors(|_, doors| doors.poll_emit(cx, &mut Emit::new(0, 10_u64)));
   assert!(polled.is_pending());
-  hands.conclude(Ended::Returned(Ok(())));
+  hands.conclude(Ended::returned(Ok(())));
   let _ = finish(&mut hands);
 
   // The next item's first door changes that clone for a fresh one. The reclaim lands inside the
@@ -3089,4 +3089,26 @@ fn a_reclaim_inside_a_ready_poll_ready_sends_nothing() {
     .map(|(origin, _, fate)| (origin, fate))
     .collect();
   assert_eq!(late, [(7, Fate::GivenUp(OutcomeKind::Stopped))]);
+}
+
+/// A fault whose drop panics, but never in a drop that an unwind runs.
+struct Breaks;
+
+impl Drop for Breaks {
+  fn drop(&mut self) {
+    if !std::thread::panicking() {
+      panic!("a fault whose drop panics");
+    }
+  }
+}
+
+#[test]
+fn an_end_dropped_with_its_returned_fault_unwinds_nothing() {
+  for ended in [
+    Ended::returned(Err(Fault::Recoverable(Breaks))),
+    Ended::returned(Err(Fault::Fatal(Breaks))),
+  ] {
+    let dropped = std::panic::catch_unwind(AssertUnwindSafe(move || drop(ended)));
+    assert!(dropped.is_ok(), "an end's drop unwinds");
+  }
 }

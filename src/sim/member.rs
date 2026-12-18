@@ -784,7 +784,7 @@ impl Gen {
       if call.at < call.items.len() {
         return Step::Act;
       }
-      call.ended = Some(Ended::Returned(Ok(())));
+      call.ended = Some(Ended::returned(Ok(())));
       return Step::CallEnd;
     };
     call.act += 1;
@@ -815,17 +815,17 @@ impl Gen {
         Step::Act
       }
       Act::Panic => {
-        call.ended = Some(Ended::Panicked(crate::held::Held::new(Box::new(PANIC))));
+        call.ended = Some(Ended::panicked(Box::new(PANIC)));
         self.lost = true;
         Step::CallEnd
       }
       Act::Lose => {
-        call.ended = Some(Ended::Returned(Err(Fault::Fatal(LOSE))));
+        call.ended = Some(Ended::returned(Err(Fault::Fatal(LOSE))));
         self.lost = true;
         Step::CallEnd
       }
       Act::Fail => {
-        call.ended = Some(Ended::Returned(Err(Fault::Recoverable(FAIL))));
+        call.ended = Some(Ended::returned(Err(Fault::Recoverable(FAIL))));
         ctx.faulted.extend(call.items.iter().map(|item| item.id));
         Step::CallEnd
       }

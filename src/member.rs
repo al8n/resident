@@ -1183,14 +1183,27 @@ pub(crate) enum Lent {
   Closed,
 }
 
-/// How the body's call ended.
+/// How the body's call ended. What it holds of the caller's is held until the hands take it in,
+/// so that an end dropped with it lets it go under a catch.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) enum Ended<F> {
   /// It returned, with the body's own words.
-  Returned(Result<(), Fault<F>>),
-  /// It panicked, with this payload: held until the hands take it in, so that an end dropped with
-  /// it lets it go under a catch.
+  Returned(Held<Result<(), Fault<F>>>),
+  /// It panicked, with this payload.
   Panicked(Held<Box<dyn Any + Send>>),
+}
+
+#[allow(dead_code, reason = "driven from step 2")]
+impl<F> Ended<F> {
+  /// The end of a call that returned `returned`.
+  pub(crate) const fn returned(returned: Result<(), Fault<F>>) -> Self {
+    Self::Returned(Held::new(returned))
+  }
+
+  /// The end of a call that panicked with `payload`.
+  pub(crate) const fn panicked(payload: Box<dyn Any + Send>) -> Self {
+    Self::Panicked(Held::new(payload))
+  }
 }
 
 /// What one run of the hands did.
@@ -1507,13 +1520,17 @@ where
         .zip(filed)
         .map(|(item, filed)| Some(Place { item, filed })),
     );
+    let ended = match ended {
+      Ended::Returned(returned) => Ok(returned.into_inner()),
+      Ended::Panicked(payload) => Err(payload),
+    };
     let input = match ended {
-      Ended::Returned(Ok(())) => Input::CallReturned(Ok(())),
-      Ended::Returned(Err(Fault::Recoverable(fault))) => {
+      Ok(None | Some(Ok(()))) => Input::CallReturned(Ok(())),
+      Ok(Some(Err(Fault::Recoverable(fault)))) => {
         self.fault = Held::new(std::sync::Arc::new(fault));
         Input::CallReturned(Err(Fault::Recoverable(())))
       }
-      Ended::Returned(Err(Fault::Fatal(fault))) => {
+      Ok(Some(Err(Fault::Fatal(fault)))) => {
         // The closure reads the fault, which stays the hands' to let go, and writes nothing of the
         // crate's: a `Display` that panics costs the loss its text, and nothing else.
         self.reason = match catch_unwind(AssertUnwindSafe(|| fault.to_string())) {
@@ -1528,7 +1545,7 @@ where
         let_go(fault, CallbackKind::Drop, &mut self.caught);
         Input::CallReturned(Err(Fault::Fatal(())))
       }
-      Ended::Panicked(payload) => {
+      Err(payload) => {
         self.reason = payload
           .get()
           .map_or_else(Utf8Bytes::default, |payload| message(&**payload));

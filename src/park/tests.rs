@@ -312,8 +312,8 @@ fn a_call_that_returns_lets_its_future_go_under_a_catch() {
   let mut answered = None;
   assert!(!unwinds(|| {
     let mut call = pin!(in_call(&heartbeat, &beat, body));
-    if let Poll::Ready(Called::Returned(output)) = call.as_mut().poll(&mut cx) {
-      answered = Some(output);
+    if let Poll::Ready(called) = call.as_mut().poll(&mut cx) {
+      answered = called.into_returned();
     }
   }));
   // The future was let go once, before the wrapper answered, and its value came back whole.
@@ -836,4 +836,21 @@ fn a_wrappers_answer_dropped_with_its_payload_unwinds_nothing() {
     "the flusher's answer unwinds"
   );
   assert_eq!(payloads.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[test]
+fn a_calls_answer_dropped_with_its_returned_fault_unwinds_nothing() {
+  let (heartbeat, beat) = (Heartbeat::new(), Beat::new());
+  let cx = &mut Context::from_waker(Waker::noop());
+  let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  for fault in [
+    crate::Fault::Recoverable(Bursts(Arc::clone(&drops))),
+    crate::Fault::Fatal(Bursts(Arc::clone(&drops))),
+  ] {
+    let body = core::future::ready(Err::<(), _>(fault));
+    let answer = pin!(in_call(&heartbeat, &beat, body)).poll(cx);
+    assert!(matches!(answer, Poll::Ready(Called::Returned(_))));
+    assert!(!unwinds(move || drop(answer)), "a call's answer unwinds");
+  }
+  assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
