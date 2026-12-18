@@ -13,6 +13,21 @@ use crate::{
 
 type Node = Below<u64>;
 
+std::thread_local! {
+  /// A law's hook, which a flusher's wrapper runs once, between its reading of the place and the
+  /// entry of its poll.
+  static BETWEEN_ATTEND_AND_ENTER: core::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    const { core::cell::RefCell::new(None) };
+}
+
+/// Runs the law's hook, where one was set on this thread.
+pub(super) fn between_attend_and_enter() {
+  let hook = BETWEEN_ATTEND_AND_ENTER.with(|hook| hook.borrow_mut().take());
+  if let Some(hook) = hook {
+    hook();
+  }
+}
+
 /// A team's record, whose first token of input is let go at once.
 fn record() -> std::sync::Arc<Record> {
   let (record, _input) = Record::new();
@@ -126,7 +141,7 @@ fn a_flusher_that_was_replaced_clears_nothing() {
   let (late, record) = (LateMarks::new(), record());
   let second = flusher.advance().expect("a second generation");
   assert_ne!(first, second);
-  let run = flusher.words().run().read();
+  let run = flusher.words().standing_run();
 
   assert_eq!(
     one_round(&flusher, first, &late, &record),
@@ -134,7 +149,7 @@ fn a_flusher_that_was_replaced_clears_nothing() {
   );
   // The flag that the advance raised is the second flusher's: it stands, and so does its run word.
   assert!(flusher.words().is_raised());
-  assert_eq!(flusher.words().run().read(), run);
+  assert_eq!(flusher.words().standing_run(), run);
   assert!(below.flushes().is_empty());
 }
 
@@ -199,7 +214,7 @@ fn a_started_flusher_is_raised() {
   assert!(!flusher.words().is_raised());
   let first = flusher.advance().expect("a first generation");
   assert!(flusher.words().is_raised());
-  assert!(flusher.words().run().read().woken);
+  assert!(flusher.words().standing_run().woken);
   // Each flusher started is raised once more, whatever its predecessor spent.
   assert!(flusher.words().take_flag());
   let second = flusher.advance().expect("a second generation");
@@ -218,7 +233,7 @@ fn a_replaced_flushers_poll_leaves_the_run_word_as_it_was() {
   // place: a raise wakes it.
   let mut task = pin!(attended(flusher.shared(), first, pending::<()>()));
   assert!(task.as_mut().poll(cx).is_pending());
-  let run = flusher.words().run().read();
+  let run = flusher.words().standing_run();
   assert_eq!((run.woken, run.in_poll, run.polls), (false, false, 1));
   flusher.flush(false);
   assert_eq!(runtime.wakes(), 1);
@@ -226,10 +241,10 @@ fn a_replaced_flushers_poll_leaves_the_run_word_as_it_was() {
   // The second is started. The first's next poll finds a later generation: it puts no waker, and
   // neither enters nor leaves the run word, whose woken mark the advance set.
   let _second = flusher.advance().expect("a second generation");
-  let before = flusher.words().run().read();
+  let before = flusher.words().standing_run();
   assert!(before.woken);
   assert!(task.as_mut().poll(cx).is_pending());
-  assert_eq!(flusher.words().run().read(), before);
+  assert_eq!(flusher.words().standing_run(), before);
   flusher.flush(false);
   assert_eq!(
     runtime.wakes(),
@@ -364,4 +379,70 @@ fn owed(origin: u64) -> Owed<u64> {
     first: (0, origin),
     fate: Fate::GivenUp(OutcomeKind::Stopped),
   }
+}
+
+#[test]
+fn a_replacement_between_attend_and_enter_leaves_the_new_word_woken() {
+  let flusher = Arc::new(Flusher::<Edge<u64>>::new());
+  let first = flusher.advance().expect("a first generation");
+  // The first flusher's poll reads that it stands; the driver then starts the second, whose word
+  // the advance's raise wakes, before the first's poll enters.
+  let advancing = Arc::clone(&flusher);
+  BETWEEN_ATTEND_AND_ENTER.with(|hook| {
+    *hook.borrow_mut() = Some(Box::new(move || {
+      let _ = advancing.advance();
+    }));
+  });
+  let cx = &mut Context::from_waker(Waker::noop());
+  let mut task = pin!(attended(flusher.shared(), first, pending::<()>()));
+  assert!(task.as_mut().poll(cx).is_pending());
+
+  // The first entered and left its own word: the second's still reads its wake, and no poll.
+  let run = flusher.words().standing_run();
+  assert_eq!((run.woken, run.in_poll, run.polls), (true, false, 0));
+}
+
+#[test]
+fn a_replacement_inside_a_poll_leaves_the_new_polls_word_alone() {
+  use std::sync::mpsc;
+
+  let flusher = Arc::new(Flusher::<Edge<u64>>::new());
+  let first = flusher.advance().expect("a first generation");
+  let (entered, entered_rx) = mpsc::channel::<()>();
+  let (release, released) = mpsc::channel::<()>();
+  let advancing = Arc::clone(&flusher);
+  let mut once = Some((entered, released, entered_rx));
+  // The first flusher's poll: inside it, the driver starts the second, whose own poll then begins
+  // on another thread, and waits there, inside its poll, while the first's poll ends.
+  let inner = core::future::poll_fn(move |_| {
+    let (entered, released, entered_rx) = once.take().expect("the first flusher is polled once");
+    let second = advancing.advance().expect("a second generation");
+    let words = advancing.shared();
+    let thread = std::thread::spawn(move || {
+      let waits = core::future::poll_fn(move |_| {
+        entered.send(()).expect("the law waits for the second poll");
+        released.recv().expect("the law releases the second poll");
+        Poll::Ready(())
+      });
+      crate::park::park_on(attended(words, second, waits))
+    });
+    entered_rx.recv().expect("the second flusher's poll begins");
+    Poll::Ready(thread)
+  });
+  let cx = &mut Context::from_waker(Waker::noop());
+  let mut task = pin!(attended(flusher.shared(), first, inner));
+  let Poll::Ready(Ok(thread)) = task.as_mut().poll(cx) else {
+    panic!("the first flusher's poll answers");
+  };
+
+  // The first's poll left its own word: the second's still reads it inside its poll.
+  assert!(
+    flusher.words().standing_run().in_poll,
+    "the second flusher is inside its poll"
+  );
+  release
+    .send(())
+    .expect("the second poll waits for its release");
+  assert!(thread.join().expect("the second flusher's thread").is_ok());
+  assert!(!flusher.words().standing_run().in_poll);
 }

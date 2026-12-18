@@ -206,20 +206,26 @@ impl<D> Drop for FlusherCell<D> {
 }
 
 /// What the team's flusher waker sets and wakes: the flag, the word that the next flush is the
-/// last, the flusher's own run word, and the place of the runtime's waker of the flusher that
-/// stands, tagged with its generation. Called, it sets the flag, then the woken mark, and then
-/// wakes the waker in that place. Every ordering of the flag and of the last word is `SeqCst`.
+/// last, and the place of the flusher that stands, tagged with its generation, which holds that
+/// generation's own run word and the runtime's waker of its last poll. Called, it sets the flag,
+/// then the woken mark of the generation that stands, and then wakes the waker in that place.
+/// Every ordering of the flag and of the last word is `SeqCst`.
+///
+/// Each generation of the flusher has its own run word, which [`Flusher::advance`] puts in the
+/// place: a replaced flusher that is polled once more enters and leaves only its own word, which no
+/// sample reads, and never the word of the generation that replaced it.
 pub(crate) struct FlusherWords {
   flag: AtomicBool,
   last: AtomicBool,
-  run: RunWord,
   place: Mutex<Place>,
 }
 
-/// The place of the runtime's waker of the flusher that stands.
+/// The place of the flusher that stands.
 struct Place {
   /// The generation that stands: a flusher's poll puts its waker here only where it is its own.
   standing: Option<u64>,
+  /// The run word of the generation that stands.
+  run: std::sync::Arc<RunWord>,
   /// The runtime's waker of that flusher's last poll.
   waker: Option<Waker>,
 }
@@ -229,28 +235,32 @@ impl FlusherWords {
     Self {
       flag: AtomicBool::new(false),
       last: AtomicBool::new(false),
-      run: RunWord::new(),
       place: Mutex::new(Place {
         standing: None,
+        run: std::sync::Arc::new(RunWord::new()),
         waker: None,
       }),
     }
   }
 
-  /// The raise: the flag first, then the woken mark; then the waker of the flusher that stands is
-  /// taken out under the lock, and woken by value after it.
+  /// The raise: the flag first, then the woken mark of the generation that stands, under the
+  /// place's lock; then the waker of that flusher is taken out under the same lock, and woken by
+  /// value after it.
   fn raise(&self) {
     self.flag.store(true, Ordering::SeqCst);
-    self.run.wake();
-    let waker = lock(&self.place).waker.take();
+    let waker = {
+      let mut place = lock(&self.place);
+      place.run.wake();
+      place.waker.take()
+    };
     if let Some(waker) = waker {
       waker.wake();
     }
   }
 
-  /// The flusher's own run word.
-  pub(crate) const fn run(&self) -> &RunWord {
-    &self.run
+  /// What the run word of the generation that stands reads.
+  pub(crate) fn standing_run(&self) -> Run {
+    lock(&self.place).run.read()
   }
 
   /// Whether the flag is raised.
@@ -266,32 +276,33 @@ impl FlusherWords {
   /// A poll of the flusher of `generation` begins: where that generation stands, `runtime`, the
   /// waker its runtime polled it with, stands in the place, cloned with no lock held, and only
   /// where the place is empty or holds one that `will_wake` reads as another; what it replaced is
-  /// dropped once the lock is let go. Answers whether `generation` stands.
-  fn attend(&self, generation: u64, runtime: &Waker) -> bool {
+  /// dropped once the lock is let go. Answers that generation's own run word, where it stands.
+  fn attend(&self, generation: u64, runtime: &Waker) -> Option<std::sync::Arc<RunWord>> {
     {
       let place = lock(&self.place);
       if place.standing != Some(generation) {
-        return false;
+        return None;
       }
       if place
         .waker
         .as_ref()
         .is_some_and(|kept| kept.will_wake(runtime))
       {
-        return true;
+        return Some(std::sync::Arc::clone(&place.run));
       }
     }
     let fresh = runtime.clone();
-    let (stands, replaced) = {
+    let (own, replaced) = {
       let mut place = lock(&self.place);
       if place.standing == Some(generation) {
-        (true, place.waker.replace(fresh))
+        let own = std::sync::Arc::clone(&place.run);
+        (Some(own), place.waker.replace(fresh))
       } else {
-        (false, Some(fresh))
+        (None, Some(fresh))
       }
     };
     drop(replaced);
-    stands
+    own
   }
 }
 
@@ -361,28 +372,30 @@ impl<D> Flusher<D> {
     self.words.raise();
   }
 
-  /// The driver's `SpawnFlusher`: the cell's generation moves on; the place is emptied, and tagged
-  /// with that generation; and then the flusher is raised, so that the first round of every
-  /// flusher runs, whatever its predecessor spent. Answers the generation that stands now: `None`
-  /// where the one that stood was the last, and nothing changes.
+  /// The driver's `SpawnFlusher`: the cell's generation moves on; the place is emptied, tagged with
+  /// that generation, and given a run word of that generation's own, made before the lock; and then
+  /// the flusher is raised, so that the first round of every flusher runs, whatever its predecessor
+  /// spent. Answers the generation that stands now: `None` where the one that stood was the last,
+  /// and nothing changes.
   pub(crate) fn advance(&self) -> Option<u64> {
     let standing = self.cell.advance()?;
-    let replaced = {
+    let fresh = std::sync::Arc::new(RunWord::new());
+    let (replaced, _left) = {
       let mut place = lock(&self.words.place);
       place.standing = Some(standing);
-      place.waker.take()
+      (place.waker.take(), mem::replace(&mut place.run, fresh))
     };
     drop(replaced);
     self.words.raise();
     Some(standing)
   }
 
-  /// What a sample reads of the flusher: the generation that stands, with its run word.
+  /// What a sample reads of the flusher: the generation that stands, with its own run word.
   pub(crate) fn sampled(&self) -> Option<(u64, Run)> {
     self
       .cell
       .standing()
-      .map(|generation| (generation, self.words.run.read()))
+      .map(|generation| (generation, self.words.standing_run()))
   }
 
   /// A law's hook: `hook` runs once, in the next round, just before its take.
@@ -591,13 +604,15 @@ pub(crate) fn last_flush<D>(
 /// The wrapper around the task of the flusher of `generation`, over the team's flusher words.
 ///
 /// At each poll it first reads, under its place's lock, whether its generation stands. Where it
-/// does, the runtime's waker goes in the place, as a raise finds it there; then the poll begins,
-/// [`RunWord::enter`]; then `inner` is polled with the team's flusher waker, under a catch; then
-/// the poll ends, [`RunWord::leave`], on every path. Where a later generation stands, it puts no
-/// waker, and neither enters nor leaves the run word, which is the standing flusher's: it polls
-/// `inner` once more, whose round ends at its first step. It answers what `inner` answered, or what
-/// a poll of it panicked with. A future that panicked is let go in its place, under a catch of its
-/// own, and what its drop panicked with is disposed of.
+/// does, the runtime's waker goes in the place, as a raise finds it there, and the wrapper takes
+/// that generation's own run word; then the poll begins, [`RunWord::enter`]; then `inner` is
+/// polled with the team's flusher waker, under a catch; then the poll ends, [`RunWord::leave`], on
+/// every path. Both are made on the word it took: a later generation that stands meanwhile has a
+/// word of its own, which they do not touch. Where a later generation stands already, it puts no
+/// waker, and neither enters nor leaves any word: it polls `inner` once more, whose round ends at
+/// its first step. It answers what `inner` answered, or what a poll of it panicked with. A future
+/// that panicked is let go in its place, under a catch of its own, and what its drop panicked with
+/// is disposed of.
 pub(crate) async fn attended<F: Future>(
   words: std::sync::Arc<FlusherWords>,
   generation: u64,
@@ -606,17 +621,19 @@ pub(crate) async fn attended<F: Future>(
   let waker = Waker::from(std::sync::Arc::clone(&words));
   let mut inner = pin!(Some(inner));
   poll_fn(|cx| {
-    let stands = words.attend(generation, cx.waker());
-    if stands {
-      words.run.enter();
+    let own = words.attend(generation, cx.waker());
+    #[cfg(all(test, not(loom)))]
+    tests::between_attend_and_enter();
+    if let Some(own) = &own {
+      own.enter();
     }
     // The closure polls the pinned future alone: one that unwinds is let go below, whole or not.
     let polled = catch_unwind(AssertUnwindSafe(|| match inner.as_mut().as_pin_mut() {
       Some(future) => future.poll(&mut Context::from_waker(&waker)),
       None => Poll::Pending,
     }));
-    if stands {
-      words.run.leave();
+    if let Some(own) = &own {
+      own.leave();
     }
     match polled {
       Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),

@@ -128,7 +128,7 @@ fn r24_the_last_flush_follows_a_late_mark() {
 
     driver.join().unwrap();
     // The last flush is asked: the flusher is raised, or inside a round, or it has flushed.
-    let run = flusher.words().run().read();
+    let run = flusher.words().standing_run();
     assert!(
       flusher.words().is_raised() || run.in_poll || flushed.load(Ordering::SeqCst),
       "the last flush is asked, and the flusher is neither raised nor inside a round"
@@ -202,4 +202,40 @@ fn r29_a_second_flusher_against_the_first() {
 #[test]
 fn r29_a_late_mark_against_a_second_flusher() {
   model(|| r29(1));
+}
+
+#[test]
+fn r29_a_replaced_flushers_poll_against_its_successors_wake() {
+  model(|| {
+    let flusher = Arc::new(Flusher::<Below>::new());
+    let first = flusher.advance().unwrap();
+
+    // One poll of the first flusher's task, through its wrapper.
+    let one = {
+      let flusher = Arc::clone(&flusher);
+      thread::spawn(move || {
+        let _ = park_on(attended(
+          flusher.shared(),
+          first,
+          poll_fn(|_| Poll::Ready(())),
+        ));
+      })
+    };
+    // The driver starts the second, whose word the advance's raise wakes.
+    let driver = {
+      let flusher = Arc::clone(&flusher);
+      thread::spawn(move || {
+        let _ = flusher.advance().unwrap();
+      })
+    };
+
+    one.join().unwrap();
+    driver.join().unwrap();
+    // The second flusher was never polled: its word reads its wake, and no poll, whatever the
+    // first's poll did meanwhile.
+    let run = flusher.words().standing_run();
+    assert!(run.woken, "a replaced flusher cleared its successor's wake");
+    assert!(!run.in_poll);
+    assert_eq!(run.polls, 0);
+  });
 }
