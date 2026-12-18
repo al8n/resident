@@ -8,6 +8,7 @@ use core::{
 };
 use std::{
   collections::{BTreeSet, VecDeque},
+  panic::resume_unwind,
   sync::Arc,
   task::Waker,
 };
@@ -466,6 +467,11 @@ impl Gen {
         let mut caught = Vec::new();
         let looked = self.downstream.look(&self.waker, &mut caught);
         tell_caught(ctx, caught);
+        let looked = match looked {
+          Ok(looked) => looked,
+          // The member's own waker clones with no panic.
+          Err(payload) => resume_unwind(payload),
+        };
         match looked {
           Looked::Filled => Step::TakeWrite,
           Looked::Empty => self.park(Wait::Enlist, Step::EnlistWrite),

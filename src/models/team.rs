@@ -249,7 +249,10 @@ fn r23_an_enlistment_against_a_member_that_waits_for_it() {
         loop {
           park(&member);
           if !ended.load(Ordering::SeqCst) {
-            if reach.downstream().look(&waker, &mut Vec::new()) == Looked::Filled {
+            if matches!(
+              reach.downstream().look(&waker, &mut Vec::new()),
+              Ok(Looked::Filled)
+            ) {
               // Both cells are filled: its receiver cell is never read unfilled.
               let mut batch = Vec::new();
               let took = reach.receiver().poll_take(

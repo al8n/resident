@@ -895,14 +895,14 @@ fn a_fill_wakes_the_member_that_waits_for_it() {
   let mut caught = Vec::new();
   let cell = DownstreamCell::<u32, u32>::new();
   let (wakes, waker) = Counter::waker();
-  assert_eq!(cell.look(&waker, &mut caught), Looked::Empty);
+  assert_eq!(cell.look(&waker, &mut caught).ok(), Some(Looked::Empty));
   // A second look through the same waker keeps the one that is kept.
-  assert_eq!(cell.look(&waker, &mut caught), Looked::Empty);
+  assert_eq!(cell.look(&waker, &mut caught).ok(), Some(Looked::Empty));
   assert_eq!(wakes.wakes(), 0);
 
   assert_eq!(cell.fill(1_u32, &mut caught), Ok(()));
   assert_eq!(wakes.wakes(), 1);
-  assert_eq!(cell.look(&waker, &mut caught), Looked::Filled);
+  assert_eq!(cell.look(&waker, &mut caught).ok(), Some(Looked::Filled));
   assert!(
     !cell.is_parked(),
     "a member that waits for its enlistment parks no door's wait"
@@ -914,16 +914,40 @@ fn a_fill_wakes_the_member_that_waits_for_it() {
 }
 
 #[test]
+fn a_look_whose_waker_clone_panics_hands_the_panic_back_and_keeps_the_kept_waker() {
+  let mut caught = Vec::new();
+  let cell = DownstreamCell::<u32, u32>::new();
+  let (kept_wakes, kept) = Counter::waker();
+  assert_eq!(cell.look(&kept, &mut caught).ok(), Some(Looked::Empty));
+
+  // A look through another waker clones it, and that clone panics: the look does not unwind, and
+  // hands back what the clone panicked with; the cell keeps the waker it kept.
+  let (other_wakes, other) = Counter::waker();
+  panic_at_the_next_clone();
+  let looked = catch_unwind(AssertUnwindSafe(|| cell.look(&other, &mut caught)));
+  match looked {
+    Ok(Err(payload)) => assert_eq!(message(&*payload), "a waker's clone that panics"),
+    Ok(Ok(looked)) => panic!("the clone panicked, and the look answered {looked:?}"),
+    Err(_) => panic!("a look does not unwind"),
+  }
+  assert!(caught.is_empty());
+  assert_eq!(cell.fill(1, &mut caught), Ok(()));
+  assert_eq!(kept_wakes.wakes(), 1);
+  assert_eq!(other_wakes.wakes(), 0);
+  assert!(caught.is_empty());
+}
+
+#[test]
 fn a_close_wakes_whatever_is_parked() {
   let mut caught = Vec::new();
 
   // A downstream cell, with a member that waits for its enlistment.
   let cell = Arc::new(DownstreamCell::<u32, u32>::new());
   let (sees, waker) = Sees::waker(downstream_closed(&cell));
-  assert_eq!(cell.look(&waker, &mut caught), Looked::Empty);
+  assert_eq!(cell.look(&waker, &mut caught).ok(), Some(Looked::Empty));
   assert_eq!(cell.close(&mut caught).rested, None);
   assert_eq!(sees.read(), (1, true));
-  assert_eq!(cell.look(&waker, &mut caught), Looked::Closed);
+  assert_eq!(cell.look(&waker, &mut caught).ok(), Some(Looked::Closed));
 
   // A downstream cell, with a door's wait parked in its clone.
   let cell = Arc::new(DownstreamCell::<u32, u32>::new());
@@ -1042,7 +1066,10 @@ fn a_downstream_cell_moves_between_its_states() {
 
   // Empty.
   assert_eq!(came_out(empty().take(None)), Err("nothing"));
-  assert_eq!(empty().look(Waker::noop(), &mut caught), Looked::Empty);
+  assert_eq!(
+    empty().look(Waker::noop(), &mut caught).ok(),
+    Some(Looked::Empty)
+  );
   assert_eq!(empty().pass_on(2, &mut caught), Err(2));
   assert!(empty().withhold(owed(1, (0, 0))).is_err());
   assert!(!empty().is_parked());
@@ -1052,7 +1079,10 @@ fn a_downstream_cell_moves_between_its_states() {
 
   // Resting.
   assert_eq!(resting().fill(2, &mut caught), Err(2));
-  assert_eq!(resting().look(Waker::noop(), &mut caught), Looked::Filled);
+  assert_eq!(
+    resting().look(Waker::noop(), &mut caught).ok(),
+    Some(Looked::Filled)
+  );
   assert_eq!(resting().pass_on(2, &mut caught), Err(2));
   assert!(resting().withhold(owed(1, (0, 0))).is_err());
   let closing = resting().close(&mut caught);
@@ -1060,7 +1090,10 @@ fn a_downstream_cell_moves_between_its_states() {
 
   // Out.
   assert_eq!(out(None).fill(2, &mut caught), Err(2));
-  assert_eq!(out(None).look(Waker::noop(), &mut caught), Looked::Filled);
+  assert_eq!(
+    out(None).look(Waker::noop(), &mut caught).ok(),
+    Some(Looked::Filled)
+  );
   assert_eq!(came_out(out(None).take(None)), Err("nothing"));
   assert_eq!(out(None).pass_on(2, &mut caught), Err(2));
   assert!(out(Some((0, 0))).withhold(owed(1, (0, 0))).is_err());
@@ -1072,7 +1105,10 @@ fn a_downstream_cell_moves_between_its_states() {
 
   // Closed.
   assert_eq!(closed().fill(1, &mut caught), Err(1));
-  assert_eq!(closed().look(Waker::noop(), &mut caught), Looked::Closed);
+  assert_eq!(
+    closed().look(Waker::noop(), &mut caught).ok(),
+    Some(Looked::Closed)
+  );
   assert_eq!(closed().pass_on(1, &mut caught), Err(1));
   assert!(closed().withhold(owed(1, (0, 0))).is_err());
   assert!(closed().put(1, None, &LateMarks::new()).is_err());
@@ -1127,7 +1163,7 @@ fn a_vacated_cell_waits_for_its_refill() {
   // wait is parked.
   assert!(matches!(cell.take(None), Taken::Nothing));
   let (wakes, waker) = Counter::waker();
-  assert_eq!(cell.look(&waker, &mut caught), Looked::Empty);
+  assert_eq!(cell.look(&waker, &mut caught).ok(), Some(Looked::Empty));
   assert!(!cell.is_parked());
   assert_eq!(wakes.wakes(), 0);
 
@@ -1147,7 +1183,7 @@ fn a_vacated_cell_is_closed_as_an_empty_one_is() {
   assert_eq!(came_out(cell.take(None)), Ok((1, false)));
   assert!(cell.vacate(&LateMarks::new()).is_ok());
   let (wakes, waker) = Counter::waker();
-  assert_eq!(cell.look(&waker, &mut caught), Looked::Empty);
+  assert_eq!(cell.look(&waker, &mut caught).ok(), Some(Looked::Empty));
   // The close wakes the member that waits, and the cell stays closed.
   assert!(cell.close(&mut caught).rested.is_none());
   assert_eq!(wakes.wakes(), 1);

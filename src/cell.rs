@@ -407,24 +407,30 @@ impl<D, Origin> DownstreamCell<D, Origin> {
 
   /// Whether a clone is here: a member that waits for its enlistment, or for the refill of a
   /// vacated cell, looks through this door. Where it answers [`Looked::Empty`], it keeps `waker`,
-  /// which the fill wakes: cloned with no lock held, and only where `will_wake` reads another than
-  /// the one kept. What it replaced is let
-  /// go once the lock is let go, under a catch, and what its drop panicked with goes into
-  /// `caught`, as a `Waker`.
-  pub(crate) fn look(&self, waker: &Waker, caught: &mut Vec<Caught>) -> Looked {
+  /// which the fill wakes: cloned with no lock held, under a catch, and only where `will_wake`
+  /// reads another than the one kept. What it replaced is let go once the lock is let go, under a
+  /// catch, and what its drop panicked with goes into `caught`, as a `Waker`.
+  ///
+  /// The waker is the door's, and so may be any party's: a clone of it that panics leaves the cell
+  /// as it was, and what it panicked with is handed back, for the door to answer for.
+  pub(crate) fn look(
+    &self,
+    waker: &Waker,
+    caught: &mut Vec<Caught>,
+  ) -> Result<Looked, Box<dyn Any + Send>> {
     {
       let state = lock(&self.state);
       match &*state {
-        Down::Resting(..) | Down::Out(_) => return Looked::Filled,
-        Down::Closed(_) => return Looked::Closed,
+        Down::Resting(..) | Down::Out(_) => return Ok(Looked::Filled),
+        Down::Closed(_) => return Ok(Looked::Closed),
         Down::Empty {
           waiting: Some(kept),
           ..
-        } if kept.will_wake(waker) => return Looked::Empty,
+        } if kept.will_wake(waker) => return Ok(Looked::Empty),
         Down::Empty { .. } => {}
       }
     }
-    let fresh = waker.clone();
+    let fresh = catch_unwind(AssertUnwindSafe(|| clone_waker(waker)))?;
     let (looked, replaced) = {
       let mut state = lock(&self.state);
       match &mut *state {
@@ -436,7 +442,7 @@ impl<D, Origin> DownstreamCell<D, Origin> {
     if let Some(replaced) = replaced {
       let_go(replaced, CallbackKind::Waker, caught);
     }
-    looked
+    Ok(looked)
   }
 
   /// The clone, out for one act: one poll of a door, or one mark. `place` is the first place of

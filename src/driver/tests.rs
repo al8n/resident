@@ -355,8 +355,8 @@ fn an_enlistment_fills_the_receiver_cell_first() {
   let waker = Waker::from(std::sync::Arc::clone(&takes));
   let mut caught = Vec::new();
   assert_eq!(
-    reach.downstream().look(&waker, &mut caught),
-    crate::cell::Looked::Empty
+    reach.downstream().look(&waker, &mut caught).ok(),
+    Some(crate::cell::Looked::Empty)
   );
   let mut letting = Letting::default();
 
@@ -373,8 +373,8 @@ fn an_enlistment_fills_the_receiver_cell_first() {
     Some(crate::cell::Took::Work)
   );
   assert_eq!(
-    reach.downstream().look(&waker, &mut caught),
-    crate::cell::Looked::Filled
+    reach.downstream().look(&waker, &mut caught).ok(),
+    Some(crate::cell::Looked::Filled)
   );
   assert!(letting.is_empty());
   assert!(caught.is_empty());
@@ -407,8 +407,8 @@ fn an_enlistment_waits_for_the_flushers_first_clone() {
     panic!("an enlistment waits for the flusher's first clone");
   };
   assert_eq!(
-    reach.downstream().look(Waker::noop(), &mut caught),
-    crate::cell::Looked::Empty
+    reach.downstream().look(Waker::noop(), &mut caught).ok(),
+    Some(crate::cell::Looked::Empty)
   );
   assert!(letting.is_empty());
 
@@ -424,8 +424,8 @@ fn an_enlistment_waits_for_the_flushers_first_clone() {
     Enlisted::Done
   ));
   assert_eq!(
-    reach.downstream().look(Waker::noop(), &mut caught),
-    crate::cell::Looked::Filled
+    reach.downstream().look(Waker::noop(), &mut caught).ok(),
+    Some(crate::cell::Looked::Filled)
   );
   assert_eq!(
     caught.iter().map(|caught| caught.call).collect::<Vec<_>>(),
@@ -471,8 +471,8 @@ fn a_reclaim_closes_the_downstream_cell_first() {
     None
   );
   assert_eq!(
-    reach.downstream().look(Waker::noop(), &mut caught),
-    crate::cell::Looked::Closed
+    reach.downstream().look(Waker::noop(), &mut caught).ok(),
+    Some(crate::cell::Looked::Closed)
   );
   assert_eq!(
     stub.outcome(),
@@ -582,8 +582,8 @@ fn a_sample_refills_a_vacated_cell() {
   assert!(reach.downstream().vacate(&LateMarks::new()).is_ok());
   let (wakes, waker) = crate::fixtures::Counter::waker();
   assert_eq!(
-    reach.downstream().look(&waker, &mut caught),
-    crate::cell::Looked::Empty
+    reach.downstream().look(&waker, &mut caught).ok(),
+    Some(crate::cell::Looked::Empty)
   );
 
   // The sample refills it, and the fill wakes the member.
@@ -617,8 +617,8 @@ fn a_sample_refills_a_vacated_cell() {
   );
   assert_eq!(record.faults(), 1);
   assert_eq!(
-    reach.downstream().look(Waker::noop(), &mut caught),
-    crate::cell::Looked::Closed
+    reach.downstream().look(Waker::noop(), &mut caught).ok(),
+    Some(crate::cell::Looked::Closed)
   );
   assert_eq!(
     caught.iter().map(|caught| caught.call).collect::<Vec<_>>(),
@@ -697,8 +697,8 @@ fn a_reclaim_whose_flusher_wake_panics_completes() {
   );
   // Every cell was closed before the raise, and the raise's panic is kept.
   assert_eq!(
-    reach.downstream().look(Waker::noop(), &mut Vec::new()),
-    crate::cell::Looked::Closed
+    reach.downstream().look(Waker::noop(), &mut Vec::new()).ok(),
+    Some(crate::cell::Looked::Closed)
   );
   assert_eq!(caught.len(), 1);
   assert_eq!(caught[0].call, CallbackKind::Waker);
