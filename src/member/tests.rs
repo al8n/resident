@@ -2468,6 +2468,47 @@ fn a_waker_clone_that_panics_keeps_the_doors_parked_wait() {
   assert_eq!(below.marks(), [(Mark::Settled(given_up), filing(7, 0))]);
 }
 
+#[test]
+fn a_flushs_panic_is_counted_before_a_send_that_its_clones_drop_leads_to() {
+  let log = Log::default();
+  let below = Below::new(2, &log);
+  let mut first = by_hand(&[7], &log);
+  let mut second = by_hand(&[8], &log);
+  second.record = Arc::clone(&first.record);
+  let record = Arc::clone(&first.record);
+  let cell = Arc::new(filled(&below));
+  let cell_of_the_second = filled(&below);
+  // The first member's flush finds its cell closed by a reclaim, and then panics.
+  below.panic_next_flush();
+  {
+    let cell = Arc::clone(&cell);
+    below.on_flush(move || {
+      assert!(cell.close(&mut Vec::new()).rested.is_none());
+    });
+  }
+  // Its clone, let go to its closed cell, leads to the second member's send, which returns.
+  below.on_edge_drop(move || {
+    let mut second = second;
+    let mut doors = doors_of(&mut second, &cell_of_the_second, Waker::noop());
+    let sent = doors.poll_emit(
+      &mut Context::from_waker(Waker::noop()),
+      &mut Emit::new(0, 80),
+    );
+    assert!(matches!(sent, Poll::Ready(Ok(()))));
+  });
+  let mut doors = doors_of(&mut first, &cell, Waker::noop());
+  let (_, waker) = Counter::waker();
+  assert!(matches!(
+    doors.poll_emit(&mut Context::from_waker(&waker), &mut Emit::new(0, 70)),
+    Poll::Ready(Ok(()))
+  ));
+  assert_eq!(calls(&doors.caught()), [CallbackKind::PollFlush]);
+  drop(doors);
+  assert_eq!(below.sent(), [(filing(7, 0), 70), (filing(8, 0), 80)]);
+  // The flush's panic was counted first, and the send after it cleared the count.
+  assert_eq!(record.faults(), 0);
+}
+
 /// A door whose node below refuses it, as `refuse` has it refuse, while a reclaim, and then the
 /// team's last drain, land inside the drop of the waker that the refused door spent. Answers what
 /// the reclaim found and told, and the origins that the drain found.

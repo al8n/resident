@@ -329,6 +329,11 @@ struct Node<O> {
   readies: Vec<(u64, Filing)>,
   /// Run by the next `poll_ready` that answers `Pending`, before it answers.
   on_pending_ready: Option<Hook>,
+  /// Run by the next `poll_flush`, first, with the node's lock let go, before it panics or
+  /// answers.
+  on_flush: Option<Hook>,
+  /// Run by the next drop of an edge, once it gave back what it held, with the lock let go.
+  on_edge_drop: Option<Hook>,
   /// Run by the next `poll_flush` that answers `Pending`, before it answers.
   on_pending_flush: Option<Hook>,
   /// Run by the next `send`, before it takes its output in.
@@ -392,6 +397,8 @@ impl<O> Below<O> {
       readies: Vec::new(),
       on_pending_ready: None,
       on_pending_flush: None,
+      on_flush: None,
+      on_edge_drop: None,
       on_send: None,
     };
     Self {
@@ -497,6 +504,17 @@ impl<O> Below<O> {
   /// lock let go.
   pub(crate) fn on_pending_flush(&self, hook: impl FnOnce() + Send + 'static) {
     lock(&self.node).on_pending_flush = Some(Box::new(hook));
+  }
+
+  /// The next `poll_flush` runs `hook` first, with the node's lock let go, before it panics or
+  /// answers.
+  pub(crate) fn on_flush(&self, hook: impl FnOnce() + Send + 'static) {
+    lock(&self.node).on_flush = Some(Box::new(hook));
+  }
+
+  /// The next drop of an edge runs `hook` once it gave back what it held, with the lock let go.
+  pub(crate) fn on_edge_drop(&self, hook: impl FnOnce() + Send + 'static) {
+    lock(&self.node).on_edge_drop = Some(Box::new(hook));
   }
 
   /// The next send takes its output in, and then panics.
@@ -672,7 +690,7 @@ impl<O> Drop for Edge<O> {
   fn drop(&mut self) {
     let mut wake = Vec::new();
     let unwinding = std::thread::panicking();
-    let shatters = {
+    let (shatters, hook) = {
       let mut guard = lock(&self.node);
       let node = &mut *guard;
       node.live -= 1;
@@ -686,9 +704,12 @@ impl<O> Drop for Edge<O> {
       if unwinding {
         node.dropped_unwinding += 1;
       }
-      node.edges_shatter
+      (node.edges_shatter, node.on_edge_drop.take())
     };
     wake.into_iter().for_each(Waker::wake);
+    if let Some(hook) = hook {
+      hook();
+    }
     if shatters && !unwinding {
       panic!("a clone of the downstream whose drop panics");
     }
@@ -765,6 +786,10 @@ impl<O: Send + 'static> Downstream<u64, O> for Edge<O> {
   }
 
   fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    let first = lock(&self.node).on_flush.take();
+    if let Some(first) = first {
+      first();
+    }
     let (panics, held, hook) = {
       let mut node = lock(&self.node);
       node.flushes.push(cx.waker().clone());

@@ -665,6 +665,11 @@ pub(crate) fn flush_once<Origin, O, D: Downstream<Origin, O>>(
 /// into `caught`, as a `PollFlush`, and reads as `Ready`. So does a `Pending` whose clone came back
 /// to a closed cell, as a flush that finds its cell closed does: the clone was let go with the wait
 /// its poll parked, and nothing would wake it.
+///
+/// A panic is counted among the downstream's panics in a row before the clone goes back: a put to
+/// a cell closed meanwhile drops the clone, whose drop is another party's code, and a send that it
+/// leads to on another member, which clears that count, comes after this panic, and must find it
+/// counted.
 #[allow(dead_code, reason = "driven from step 2")]
 fn flush<Origin, O, D: Downstream<Origin, O>>(
   mut out: Out<'_, D, Origin>,
@@ -674,16 +679,18 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
   let record = out.way.record;
   let clone = out.downstream();
   // The closure holds the clone alone, and the clone goes back whatever the poll did.
-  let polled = catch_unwind(AssertUnwindSafe(|| clone.poll_flush(cx)));
-  let back = out.put(caught);
-  match polled {
-    Ok(Poll::Pending) if !back => Poll::Ready(()),
+  let polled = match catch_unwind(AssertUnwindSafe(|| clone.poll_flush(cx))) {
     Ok(poll) => poll,
     Err(payload) => {
       record.faulted();
       caught.push(Caught::new(CallbackKind::PollFlush, payload));
       Poll::Ready(())
     }
+  };
+  let back = out.put(caught);
+  match polled {
+    Poll::Pending if !back => Poll::Ready(()),
+    poll => poll,
   }
 }
 
