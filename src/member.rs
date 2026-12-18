@@ -977,6 +977,13 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
           }
           Poll::Ready(Ok(())) => {}
         }
+        // `poll_ready` is a caller's code: a reclaim that landed inside it closed the cell. The
+        // door calls the downstream no more: the clone goes back to the closed cell, which lets it
+        // go with the room it took, and the output is handed back.
+        if out.way.cell.is_closed() {
+          out.put(caught);
+          return Poll::Ready(Err(EmitError::Stopping(output)));
+        }
         // The closure holds the clone, which goes back on every path, and the output, which the
         // send takes.
         let sent = catch_unwind(AssertUnwindSafe(|| out.downstream().send(parent, output)));

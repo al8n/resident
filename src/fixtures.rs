@@ -329,6 +329,8 @@ struct Node<O> {
   readies: Vec<(u64, Filing)>,
   /// Run by the next `poll_ready` that answers `Pending`, before it answers.
   on_pending_ready: Option<Hook>,
+  /// Run by the next `poll_ready` that answers `Ready`, before it answers.
+  on_ready: Option<Hook>,
   /// Run by the next `poll_flush`, first, with the node's lock let go, before it panics or
   /// answers.
   on_flush: Option<Hook>,
@@ -396,6 +398,7 @@ impl<O> Below<O> {
       dropped_unwinding: 0,
       readies: Vec::new(),
       on_pending_ready: None,
+      on_ready: None,
       on_pending_flush: None,
       on_flush: None,
       on_edge_drop: None,
@@ -498,6 +501,12 @@ impl<O> Below<O> {
   /// lock let go.
   pub(crate) fn on_pending_ready(&self, hook: impl FnOnce() + Send + 'static) {
     lock(&self.node).on_pending_ready = Some(Box::new(hook));
+  }
+
+  /// The next `poll_ready` that answers `Ready` runs `hook` before it answers, with the node's lock
+  /// let go.
+  pub(crate) fn on_ready(&self, hook: impl FnOnce() + Send + 'static) {
+    lock(&self.node).on_ready = Some(Box::new(hook));
   }
 
   /// The next `poll_flush` that answers `Pending` runs `hook` before it answers, with the node's
@@ -727,12 +736,14 @@ impl<O: Send + 'static> Downstream<u64, O> for Edge<O> {
     }
     lock(&self.node).readies.push((self.id, Filing::of(parent)));
     let ready = self.reserve(cx);
-    if ready.is_pending() {
-      // Taken under the lock, and run once it is let go.
-      let hook = lock(&self.node).on_pending_ready.take();
-      if let Some(hook) = hook {
-        hook();
-      }
+    // Taken under the lock, and run once it is let go.
+    let hook = if ready.is_pending() {
+      lock(&self.node).on_pending_ready.take()
+    } else {
+      lock(&self.node).on_ready.take()
+    };
+    if let Some(hook) = hook {
+      hook();
     }
     ready
   }

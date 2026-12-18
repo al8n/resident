@@ -3038,3 +3038,55 @@ fn a_reclaim_inside_a_changed_clones_drop_ends_the_door_before_its_poll() {
   assert_eq!(late, [(2, Fate::GivenUp(OutcomeKind::Stopped))]);
   assert!(bench.below.sent().is_empty());
 }
+
+#[test]
+fn a_reclaim_inside_a_ready_poll_ready_sends_nothing() {
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let ByHand {
+    mut ledger,
+    claims,
+    filed,
+    stubs,
+    record,
+    ..
+  } = by_hand(&[7], &log);
+  let claims = Arc::new(claims);
+  let late = Arc::new(LateMarks::new());
+  let cell = Arc::new(filled(&below));
+  {
+    // The reclaim lands inside the door's `poll_ready`, which answers `Ready` all the same.
+    let (cell, claims) = (Arc::clone(&cell), Arc::clone(&claims));
+    below.on_ready(move || {
+      let _ = reclaim(&cell, &claims);
+    });
+  }
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &cell,
+    &filed,
+    Waker::noop(),
+    &late,
+    &record,
+  );
+  let polled = doors.poll_emit(
+    &mut Context::from_waker(Waker::noop()),
+    &mut Emit::new(0, 70),
+  );
+  drop(doors);
+
+  // The door calls the downstream no more: its output is handed back, and nothing went below.
+  assert!(matches!(polled, Poll::Ready(Err(EmitError::Stopping(70)))));
+  assert!(below.sent().is_empty());
+  assert_eq!(
+    stubs[0].outcome(),
+    Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+  );
+  // The reclaim left X's mark for the act in flight, which ended with no call below.
+  let late: Vec<(u64, Fate)> = owed(&late)
+    .into_iter()
+    .map(|(origin, _, fate)| (origin, fate))
+    .collect();
+  assert_eq!(late, [(7, Fate::GivenUp(OutcomeKind::Stopped))]);
+}
