@@ -1,14 +1,14 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index 3744a76..93ef501 100644
+index bbd7e1f..521ce7d 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -922,9 +922,6 @@
-   /// is told to the observer, as a `Waker`, and its payload goes into `payloads`, for the guard to
-   /// let go: its drop is the caller's code, and may block.
+@@ -968,9 +968,6 @@
+   /// let go: its drop is the caller's code, and may block. So does what the observer itself
+   /// panicked with, as it heard that, and as it heard of its own panic.
    pub(crate) fn close(&self, payloads: &mut Vec<Box<dyn Any + Send>>) {
 -    self
 -      .record
 -      .refuse_where_none(Unanswered::Stopped(Stopping::Aborting));
      // The closure closes the channel alone: a waker that unwinds leaves its close done.
-     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.tx.close())) {
+     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.tx().close())) {
        let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);

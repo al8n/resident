@@ -1,0 +1,12 @@
+diff --git a/src/member.rs b/src/member.rs
+index 479fc47..c3884fc 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -924,7 +924,6 @@
+           // Then the output is let go under a catch, so that no drop of the caller's runs inside
+           // the unwind, and the panic goes on, as it was.
+           out.put(caught);
+-          self.give_up::<O>(at, Unanswered::Displaced(Displacement::Undelivered));
+           let_go(output, CallbackKind::Drop, self.caught.get_mut());
+           resume_unwind(panic);
+         }

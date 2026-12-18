@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index 7647c8a..c407aa7 100644
+index 479fc47..e466b0a 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -777,16 +777,10 @@
+@@ -954,16 +954,10 @@
          }
          // The closure holds the clone, which goes back on every path, and the output, which the
          // send takes.
@@ -22,4 +22,4 @@ index 7647c8a..c407aa7 100644
 +          return Poll::Ready(Err(EmitError::Closed(output)));
          }
          emitted(self.ledger, at);
-         // The wait that this door's `poll_ready` answered `Ready` from is spent: none is pending in
+         // The send has ended, and so has the act that named its item, before any code of a

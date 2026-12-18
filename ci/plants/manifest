@@ -293,9 +293,23 @@ a-wake-on-a-drivers-path-is-made-with-no-catch.patch driver::tests::a_signal_who
 a-wake-on-a-drivers-path-is-made-with-no-catch.patch driver::tests::a_reclaim_whose_flusher_wake_panics_completes
 a-wrapper-lets-its-future-go-with-no-catch.patch park::tests::a_call_whose_wrapper_is_dropped_lets_its_future_go_under_a_catch
 a-wrapper-lets-its-future-go-with-no-catch.patch flusher::tests::a_flushers_wrapper_lets_its_future_go_under_a_catch
-an-unsent-owned-permit-is-dropped-with-no-catch.patch pooled::tests::an_unused_owned_permit_gives_its_room_back_under_a_catch
 a-close-lets-a-caught-payload-go-itself.patch pooled::tests::a_close_leaves_what_a_waker_panicked_with_to_the_guard
 a-task-poll-locks-its-place-twice.patch park::tests::a_task_poll_takes_its_places_lock_once
+an-emits-spent-waker-goes-before-its-act-ends.patch member::tests::a_reclaim_while_a_sends_spent_waker_goes_tells_its_mark_at_once
+a-failed-waker-clone-gives-nothing-up.patch member::tests::a_caught_waker_clone_panic_gives_its_item_up
+a-sample-refills-a-cell-whose-late-batch-waits.patch driver::tests::a_vacated_generation_adds_no_late_batch_while_its_last_is_undrained
+a-wrapper-takes-its-future-at-its-first-poll.patch park::tests::a_wrapper_dropped_before_its_first_poll_lets_its_future_go_under_a_catch
+a-held-value-is-dropped-with-no-catch.patch held::tests::a_held_value_is_let_go_under_a_catch_however_its_place_goes
+a-held-value-is-dropped-with-no-catch.patch park::tests::a_tasks_last_runtime_waker_is_let_go_under_a_catch
+a-held-value-is-dropped-with-no-catch.patch flusher::tests::a_flushers_last_runtime_waker_is_let_go_under_a_catch
+a-held-value-is-dropped-with-no-catch.patch pooled::tests::an_unused_owned_permit_gives_its_room_back_under_a_catch
+a-held-value-is-dropped-with-no-catch.patch pooled::tests::an_owned_permit_that_outlives_its_team_lets_the_inlet_go_under_a_catch
+a-held-value-is-dropped-with-no-catch.patch pooled::tests::an_unpolled_owned_reserve_that_outlives_its_team_lets_the_inlet_go_under_a_catch
+an-end-fact-is-sent-with-no-catch.patch member::tests::an_exit_guards_end_fact_whose_wake_panics_is_sent_once
+an-end-fact-is-sent-with-no-catch.patch flusher::tests::a_flushers_end_fact_whose_wake_panics_is_sent_once
+a-close-lets-the-observers-panics-go-itself.patch pooled::tests::a_close_keeps_the_observers_own_panics_for_the_guard
+claims-drop-an-owed-origin-with-no-catch.patch claim::tests::claims_that_go_let_an_owed_marks_origin_go_under_a_catch
+the-guards-lists-drop-with-no-catch.patch driver::tests::a_guards_lists_left_whole_let_their_values_go_under_a_catch
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom

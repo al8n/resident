@@ -1,12 +1,12 @@
 diff --git a/src/park.rs b/src/park.rs
-index de6a946..9bf4806 100644
+index ff67e0a..60f2304 100644
 --- a/src/park.rs
 +++ b/src/park.rs
-@@ -134,6 +134,7 @@
+@@ -136,6 +136,7 @@
      };
      // The closure clones the runtime's waker alone, and touches nothing of the crate's.
      let fresh = catch_unwind(AssertUnwindSafe(|| clone_waker(runtime)))?;
 +    drop(lock(place));
      let gone = {
        let mut place = lock(place);
-       match place.as_ref() {
+       match place.get() {

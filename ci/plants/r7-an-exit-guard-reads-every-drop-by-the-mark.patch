@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index a747c34..e574a9a 100644
+index 479fc47..e3d58b2 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -203,11 +203,7 @@
+@@ -234,11 +234,7 @@
      let fact = match self.told.take() {
        Some(Told::Stated(fact)) => Some(fact),
        Some(Told::Quiet) => None,
@@ -14,4 +14,4 @@ index a747c34..e574a9a 100644
 +      Some(Told::Crash) | None => self.words.heartbeat().is_fenced().then_some(crashed),
      };
      if let Some(fact) = fact {
-       // A supervisor that is gone hands the fact back, and it is let go here: it holds nothing of
+       send_end(&self.facts, fact);

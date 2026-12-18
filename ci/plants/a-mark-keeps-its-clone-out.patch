@@ -1,10 +1,10 @@
 diff --git a/src/member.rs b/src/member.rs
-index 7647c8a..1815e48 100644
+index 479fc47..80b79e8 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -453,7 +453,7 @@
-       payload,
-     });
+@@ -552,7 +552,7 @@
+     way.record.faulted();
+     caught.push(Caught::new(CallbackKind::Mark, payload));
    }
 -  out.put(caught);
 +  mem::forget(out);

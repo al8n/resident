@@ -1,13 +1,17 @@
 diff --git a/src/member.rs b/src/member.rs
-index a747c34..a2f3fa6 100644
+index 479fc47..7d2b057 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -524,7 +524,7 @@
-   let mut out = match Out::of(way, Some(first)) {
-     Taken::Held(out) => out,
-     Taken::Nothing | Taken::Closed => {
--      ended(way, claims.owe_mark(at, way.late), caught);
-+      drop(claims.take_mark(at));
-       return false;
+@@ -589,10 +589,8 @@
+     match Out::of(way, Some(first)) {
+       Taken::Held(out) => break out,
+       Taken::Nothing | Taken::Closed => {
+-        if let Some(moved) = claims.owe_mark(at, way.cell, way.late) {
+-          ended(way, moved, caught);
+-          return false;
+-        }
++        drop(claims.take_mark(at));
++        return false;
+       }
      }
    };

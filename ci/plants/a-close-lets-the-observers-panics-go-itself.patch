@@ -1,0 +1,17 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index bbd7e1f..b5346c7 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -975,11 +975,7 @@
+     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.tx().close())) {
+       let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+       payloads.push(payload);
+-      tell_keeping(
+-        self.observer(),
+-        &Event::CallbackPanicked(panicked),
+-        payloads,
+-      );
++      tell(self.observer(), &Event::CallbackPanicked(panicked));
+     }
+   }
+ }

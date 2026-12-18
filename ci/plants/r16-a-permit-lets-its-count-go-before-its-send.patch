@@ -1,15 +1,15 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index 3744a76..1a16205 100644
+index bbd7e1f..e8a9ec0 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -970,8 +970,9 @@
-       .permit
-       .take()
+@@ -1032,10 +1032,8 @@
+     let permit = permit
+       .into_inner()
        .expect("an owned permit holds its permit until its send");
--    // The token goes with `self`, once the send has returned.
--    self.inlet.send_with(item, claim, permit, send_owned)
-+    let inlet = Arc::clone(&self.inlet);
-+    drop(self);
+-    let sent = inlet.send_with(item, claim, permit, send_owned);
+-    // The token goes once the send has returned.
+     drop(token);
+-    sent
 +    inlet.send_with(item, claim, permit, send_owned)
    }
  }

@@ -1,0 +1,15 @@
+diff --git a/src/park.rs b/src/park.rs
+index ff67e0a..68a0901 100644
+--- a/src/park.rs
++++ b/src/park.rs
+@@ -333,9 +333,8 @@
+   beat: &Beat,
+   call: F,
+ ) -> impl Future<Output = Called<F::Output>> {
+-  let call = Held::new(call);
+   async move {
+-    let call = pin!(call.into_inner());
++    let call = pin!(Some(call));
+     let mut call = Pinned::new(call);
+     poll_fn(|cx| {
+       let kept = beat.reading();

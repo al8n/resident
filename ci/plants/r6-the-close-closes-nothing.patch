@@ -1,16 +1,20 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index 3744a76..e4cebad 100644
+index bbd7e1f..4fc0a8d 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -925,12 +925,7 @@
+@@ -971,16 +971,7 @@
      self
        .record
        .refuse_where_none(Unanswered::Stopped(Stopping::Aborting));
 -    // The closure closes the channel alone: a waker that unwinds leaves its close done.
--    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.tx.close())) {
+-    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.tx().close())) {
 -      let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
--      tell(&*self.observer, &Event::CallbackPanicked(panicked));
 -      payloads.push(payload);
+-      tell_keeping(
+-        self.observer(),
+-        &Event::CallbackPanicked(panicked),
+-        payloads,
+-      );
 -    }
 +    let _ = payloads;
    }

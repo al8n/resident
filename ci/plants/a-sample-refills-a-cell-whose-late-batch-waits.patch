@@ -1,0 +1,23 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index d9c50be..1f6cf80 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -596,9 +596,6 @@
+       else {
+         return Err(clone);
+       };
+-      if owed_at.is_some_and(|at| !late.drained_past(at)) {
+-        return Err(clone);
+-      }
+       let waiting = waiting.take();
+       *state = Down::Resting(clone, None);
+       waiting
+@@ -630,7 +627,7 @@
+         vacated: true,
+         owed_at,
+         ..
+-      } => (true, owed_at.is_none_or(|at| late.drained_past(at))),
++      } => (true, owed_at.is_none_or(|_| true)),
+       Down::Empty { .. } | Down::Resting(..) | Down::Out(_) | Down::Closed(_) => (false, false),
+     };
+     Word {

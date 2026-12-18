@@ -1,0 +1,19 @@
+diff --git a/src/member.rs b/src/member.rs
+index 479fc47..347ae64 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -970,13 +970,11 @@
+         // caller's runs again: the spent waker's drop below is another party's code, and a reclaim
+         // that lands inside it, or inside the flush, tells that item's mark at once. A cell closed
+         // by now flushes nothing.
++        out.spent(caught);
+         if !out.end_named_act(caught) {
+           out.put(caught);
+           return Poll::Ready(Ok(()));
+         }
+-        // The wait that this door's `poll_ready` answered `Ready` from is spent: none is pending in
+-        // the clone.
+-        out.spent(caught);
+         out
+       }
+     };

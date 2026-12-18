@@ -1,26 +1,36 @@
 diff --git a/src/member.rs b/src/member.rs
-index a747c34..b35d708 100644
+index 479fc47..2be881f 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -521,20 +521,23 @@
+@@ -583,26 +583,23 @@
    };
    #[cfg(all(test, not(loom)))]
    tests::hook(tests::Hook::AfterTheSettlement);
+-  // At most twice round: only the driver refills the cell, between this member's look and its
+-  // owe, and only this member could vacate it again.
+-  let mut out = loop {
+-    match Out::of(way, Some(first)) {
+-      Taken::Held(out) => break out,
+-      Taken::Nothing | Taken::Closed => {
+-        if let Some(moved) = claims.owe_mark(at, way.cell, way.late) {
+-          ended(way, moved, caught);
+-          return false;
+-        }
+-      }
+-    }
+-  };
 +  let taken = claims.take_mark(at);
-+  #[cfg(all(test, not(loom)))]
-+  tests::hook(tests::Hook::WithTheCloneOut);
-   let mut out = match Out::of(way, Some(first)) {
-     Taken::Held(out) => out,
-     Taken::Nothing | Taken::Closed => {
--      ended(way, claims.owe_mark(at, way.late), caught);
+   #[cfg(all(test, not(loom)))]
+   tests::hook(tests::Hook::WithTheCloneOut);
++  let mut out = match Out::of(way, Some(first)) {
++    Taken::Held(out) => out,
++    Taken::Nothing | Taken::Closed => {
 +      if let Some(owed) = taken {
-+        owe(way, owed, caught);
++        owe::<G::Origin, O, D>(way, owed, caught);
 +      }
-       return false;
-     }
-   };
--  #[cfg(all(test, not(loom)))]
--  tests::hook(tests::Hook::WithTheCloneOut);
++      return false;
++    }
++  };
    let Some(Owed {
      origin,
      first,

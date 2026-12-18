@@ -1,8 +1,8 @@
 diff --git a/src/cell.rs b/src/cell.rs
-index 1a6444c..e8092bf 100644
+index d9c50be..3d53eaa 100644
 --- a/src/cell.rs
 +++ b/src/cell.rs
-@@ -331,10 +331,10 @@
+@@ -332,10 +332,10 @@
      return Moved::Nothing;
    };
    match mem::replace(in_flight, InFlight::Nothing) {
@@ -18,15 +18,18 @@ index 1a6444c..e8092bf 100644
    }
  }
 diff --git a/src/member.rs b/src/member.rs
-index a747c34..2bc9c19 100644
+index 479fc47..9783fec 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -301,7 +301,7 @@
+@@ -364,7 +364,10 @@
    match mark {
      Moved::Nothing => {}
      Moved::Late => raise_flusher(way, caught),
 -    Moved::Finished(owed) => let_go(owed.origin, CallbackKind::Drop, caught),
-+    Moved::Finished(owed) => owe(way, owed, caught),
++    Moved::Finished(owed) => match way.late.push(owed) {
++      Ok(()) => raise_flusher(way, caught),
++      Err(owed) => let_go(owed.origin, CallbackKind::Drop, caught),
++    },
    }
  }
  
