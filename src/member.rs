@@ -728,6 +728,38 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
     }
   }
 
+  /// The team gives the item at `at` up, with `outcome`: ONE take of its claim, which is settled
+  /// so through the claims' door; its `settled` mark is told as any settled mark is, from its
+  /// place, and one poll of the flush follows a mark told on the member's clone; and the ledger is
+  /// told that the item left the turn. A take that finds nothing tells nothing: the item was
+  /// settled before.
+  fn give_up<O>(&mut self, at: usize, outcome: Unanswered<G::Fault>)
+  where
+    D: Downstream<G::Origin, O>,
+  {
+    let Some(claim) = self.claims.take(at) else {
+      return;
+    };
+    let caught = self.caught.get_mut();
+    let Settlement { mark, own, .. } =
+      self
+        .claims
+        .settle_taken(at, claim, outcome, Outcome::Unanswered, |_| {}, caught);
+    if settled_mark::<G, O, D>(self.way, self.claims, at, mark, caught) {
+      flush_once::<G::Origin, O, D>(self.way, caught);
+    }
+    if let Some(own) = own {
+      let_go(own, CallbackKind::Drop, caught);
+    }
+    // Empty, and so with nothing allocated: an item given up is recorded, and calls for nothing.
+    let mut recorded = Vec::new();
+    self.ledger.handle(Input::GivenUp(at), &mut recorded);
+    debug_assert!(
+      recorded.is_empty(),
+      "an item given up is recorded, and calls for nothing"
+    );
+  }
+
   /// Takes out what a caller's code panicked with at these doors, each with the name of its call,
   /// for whoever tells the observer.
   pub(crate) fn caught(&mut self) -> Vec<Caught> {
@@ -845,11 +877,14 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
         // Should the downstream's own code unwind, the clone goes back as one that this door's wait
         // may be pending in.
         if let Err(panic) = out.attend(cx.waker(), caught) {
-          // The clone of this poll's waker panicked: the clone goes back with the wait it held,
-          // and the output, which is not sent, is let go under a catch, so that no drop of the
-          // caller's runs inside the unwind. Then the panic goes on, as it was.
+          // The clone of this poll's waker panicked: the clone goes back with the wait it held.
+          // The output never went below, and the team gives its item up before the panic goes
+          // on, so that a body that catches the panic and answers the item finds it settled.
+          // Then the output is let go under a catch, so that no drop of the caller's runs inside
+          // the unwind, and the panic goes on, as it was.
           out.put(caught);
-          let_go(output, CallbackKind::Drop, caught);
+          self.give_up::<O>(at, Unanswered::Displaced(Displacement::Undelivered));
+          let_go(output, CallbackKind::Drop, self.caught.get_mut());
           resume_unwind(panic);
         }
         // The closure holds the clone, which goes back on every path, and the door's context.

@@ -2501,3 +2501,37 @@ fn a_reclaim_while_a_sends_spent_waker_goes_tells_its_mark_at_once() {
     Some(Err(Unanswered::Stopped(Stopping::Aborting)))
   );
 }
+
+#[test]
+fn a_caught_waker_clone_panic_gives_its_item_up() {
+  let log = Log::default();
+  let below = Below::new(0, &log);
+  let mut turn = by_hand(&[7], &log);
+  let stub = Arc::clone(&turn.stubs[0]);
+  let cell = filled(&below);
+  let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+  let mut emit = Emit::new(0, 70);
+  let (_, first) = Counter::waker();
+  assert!(
+    doors
+      .poll_emit(&mut Context::from_waker(&first), &mut emit)
+      .is_pending()
+  );
+
+  // The next poll's waker clone panics, and the body catches that panic, and answers the item:
+  // the team gave it up first, as an item whose output did not go below.
+  let (_, second) = Counter::waker();
+  crate::cell::tests::panic_at_the_next_clone();
+  let said = unwound(|| doors.poll_emit(&mut Context::from_waker(&second), &mut emit));
+  assert_eq!(said.as_str(), "a waker's clone that panics");
+  let answered = Doors::<u64, u64>::answer(&mut doors, 0, 7).map_err(AlreadySettled::into_inner);
+  assert_eq!(answered, Err(7));
+  drop(doors);
+  assert_eq!(
+    stub.outcome(),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
+  assert!(below.sent().is_empty());
+  let given_up = Fate::GivenUp(OutcomeKind::Displaced);
+  assert_eq!(below.marks(), [(Mark::Settled(given_up), filing(7, 0))]);
+}
