@@ -12,7 +12,7 @@ use smol_bytes::Utf8Bytes;
 use crate::{
   CallbackKind, Claim, Downstream, Fate, Limit, LossKind, Member, Outcome, Parent, Stopping,
   Unanswered, Unbuilt,
-  cell::{DownstreamCell, Owed, ReceiverCell},
+  cell::{DownstreamCell, LateMarks, Owed, ReceiverCell},
   claim::{Claims, Guarded, discard, dispose, wake_caught},
   flusher::FlusherCell,
   heartbeat::{Heartbeat, Reading, RunWord, Sample, Standing},
@@ -383,11 +383,15 @@ pub(crate) struct Sampled {
   pub(crate) sample: Sample,
   /// The downstream cell read vacated.
   pub(crate) vacated: bool,
+  /// The downstream cell read vacated, and may be refilled now: no mark that its generation owed
+  /// the team's late marks waits there undrained.
+  pub(crate) refill: bool,
 }
 
 /// A sample's one reading of `member`, whose count of turns is `turns`, in this order: its
 /// `heartbeat`; its `run` word; its cells' word, which is its `downstream` cell's, read with that
-/// cell's word "vacated" in one hold of its lock; its heartbeat again; and what its `claims` hold.
+/// cell's word "vacated", and whether the team's `late` marks were drained since its generation
+/// last owed them a mark, in one hold of its lock; its heartbeat again; and what its `claims` hold.
 /// It answers the second reading of the heartbeat, and a door's wait as parked only where the cells'
 /// word read set between two EQUAL readings of the heartbeat: a write between the two says that the
 /// member moved, and a wait it parked before that write may be gone.
@@ -396,6 +400,7 @@ pub(crate) fn sample<D, Origin, G: Claim>(
   heartbeat: &Heartbeat,
   run: &RunWord,
   downstream: &DownstreamCell<D, Origin>,
+  late: &LateMarks<Origin>,
   claims: &Claims<G>,
   turns: u64,
 ) -> Sampled {
@@ -403,7 +408,7 @@ pub(crate) fn sample<D, Origin, G: Claim>(
   let run = run.read();
   #[cfg(all(test, not(loom)))]
   tests::before_the_cells();
-  let word = downstream.word();
+  let word = downstream.word(late);
   let after = heartbeat.read();
   Sampled {
     sample: Sample {
@@ -415,6 +420,7 @@ pub(crate) fn sample<D, Origin, G: Claim>(
       in_hand: claims.in_hand(),
     },
     vacated: word.vacated,
+    refill: word.refill,
   }
 }
 
@@ -748,17 +754,20 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
   }
 
   /// A sample of the generation: its one reading, [`sample`], with `turns` for its count of turns.
-  /// Where the downstream cell read vacated, the act refills it: `make_clone` makes a fresh clone
-  /// from the driver's own, under a catch, once the reading has let the cell's lock go; then the
-  /// cell's fill, which takes the lock again, clears the word, and wakes the member that waits.
-  /// Nothing changes the cell between the two: only the driver fills or closes it, and a member
-  /// that looks at a vacated cell only leaves its waker there. A clone that cannot be made is
-  /// [`enlist_failed`](Self::enlist_failed), which moves the count once and closes both cells.
+  /// Where the downstream cell read vacated, and the team's `late` marks were drained since its
+  /// generation last owed them a mark, the act refills it: `make_clone` makes a fresh clone from
+  /// the driver's own, under a catch, once the reading has let the cell's lock go; then the cell's
+  /// refill, which takes the lock again, reads the late marks' drains again, clears the word, and
+  /// wakes the member that waits. A cell whose generation's late batch still waits undrained is
+  /// refilled at a later sample: so no generation adds a second batch while its first waits. A
+  /// clone that cannot be made is [`enlist_failed`](Self::enlist_failed), which moves the count
+  /// once and closes both cells.
   pub(crate) fn sample(
     &self,
     turns: u64,
     make_clone: impl FnOnce() -> D,
     record: &Record,
+    late: &LateMarks<G::Origin>,
     letting: &mut Letting<T, L, Y, G, D>,
     caught: &mut Vec<Caught>,
   ) -> Sample {
@@ -767,14 +776,15 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
       self.words.heartbeat(),
       self.waker.run(),
       &self.downstream,
+      late,
       &self.claims,
       turns,
     );
-    if sampled.vacated {
+    if sampled.refill {
       // The closure runs the caller's clone alone, and touches nothing of the crate's.
       match catch_unwind(AssertUnwindSafe(make_clone)) {
         Ok(fresh) => {
-          if let Err(fresh) = self.downstream.fill(fresh, caught) {
+          if let Err(fresh) = self.downstream.refill(fresh, late, caught) {
             letting.clones.push(fresh);
           }
         }

@@ -7,7 +7,7 @@ use smol_bytes::Utf8Bytes;
 
 use crate::{
   CallbackKind, Fate, Outcome, Unanswered,
-  cell::{LateMarks, Moved, Owed},
+  cell::{DownstreamCell, LateMarks, Moved, Owed},
   member::Caught,
   sync::{AtomicBool, Mutex, Ordering, lock},
 };
@@ -264,7 +264,8 @@ impl<G: Claim> Drop for Guarded<G> {
 /// A claim that its member settled leaves its `settled` mark owed in its place, under the lock,
 /// before that settle returns; the lock then decides, once, who tells it. Its member takes it, once
 /// it holds its clone out for an act that names the item, and tells it on that clone; or, where
-/// its cell holds no clone, it moves the mark to the team's late marks under this lock. The close
+/// its cell holds no clone, it moves the mark to the team's late marks through that cell, under
+/// this lock, then the cell's, then the late marks'. The close
 /// takes every mark that is still owed, and the driver tells each at once, or leaves it in the cell
 /// for the act in flight that names its item. So no instant lies between a settle and a place where
 /// a reclaim, or the flusher's last drain, finds its mark.
@@ -656,27 +657,37 @@ impl<G: Claim> Claims<G> {
     }
   }
 
-  /// The `settled` mark owed at `at`, whose member found no clone to tell it on: it joins `late`,
-  /// whose lock is taken inside this one. So a close of the claims that comes after finds it among
-  /// the late marks, and so does the flusher's last drain, which comes after every close. Answers
-  /// what became of it: [`Moved::Nothing`] where the claims' close took it first, and the driver
-  /// tells it.
-  pub(crate) fn owe_mark(&self, at: usize, late: &LateMarks<G::Origin>) -> Moved<G::Origin> {
+  /// The `settled` mark owed at `at`, whose member found no clone in `cell` to tell it on: it joins
+  /// `late` through that cell, whose lock is taken inside this one, and the late marks' lock inside
+  /// that. So a close of the claims that comes after finds it among the late marks, and so does the
+  /// flusher's last drain, which comes after every close; and the cell keeps when its generation
+  /// last owed a mark. Answers what became of it: [`Moved::Nothing`] where the claims' close took
+  /// it first, and the driver tells it; `None` where a clone rests in the cell again, refilled since
+  /// the member looked, and the mark stays owed in its place, to be told on that clone.
+  pub(crate) fn owe_mark<D>(
+    &self,
+    at: usize,
+    cell: &DownstreamCell<D, G::Origin>,
+    late: &LateMarks<G::Origin>,
+  ) -> Option<Moved<G::Origin>> {
     let mut book = lock(&self.book);
     let Book::Open(spots) = &mut *book else {
-      return Moved::Nothing;
+      return Some(Moved::Nothing);
     };
     let Some(spot) = spots.get_mut(at) else {
-      return Moved::Nothing;
+      return Some(Moved::Nothing);
     };
     match mem::replace(spot, Spot::Taken) {
-      Spot::Owed(owed) => match late.push(owed) {
-        Ok(()) => Moved::Late,
-        Err(owed) => Moved::Finished(owed),
+      Spot::Owed(owed) => match cell.owe(owed, late) {
+        Ok(moved) => Some(moved),
+        Err(owed) => {
+          *spot = Spot::Owed(owed);
+          None
+        }
       },
       other => {
         *spot = other;
-        Moved::Nothing
+        Some(Moved::Nothing)
       }
     }
   }

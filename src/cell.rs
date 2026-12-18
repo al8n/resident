@@ -242,8 +242,9 @@ impl<T> Drop for Slot<T> {
 /// holds that act's mark, the mark joins the team's late marks inside that same door, under the
 /// cell's lock. So no instant lies between the act's end and the mark's place among the late marks,
 /// and the flusher's last drain finds the mark of every act that ended before it. The lock order is
-/// fixed: a downstream cell's lock, then the late marks'. No door takes a cell's lock while it holds
-/// the late marks'.
+/// fixed: the claims' lock, where one is held, then a downstream cell's lock, then the late marks'.
+/// No door takes a cell's lock while it holds the late marks', nor the claims' while it holds a
+/// cell's.
 ///
 /// It keeps `Slot`'s rules: a clone that comes back to a closed cell is handed back, and whoever
 /// brought it lets it go, once the lock is let go; a closed cell stays closed; no clone, no waker
@@ -254,13 +255,17 @@ pub(crate) struct DownstreamCell<D, Origin> {
 
 /// A downstream cell's states.
 enum Down<D, Origin> {
-  /// No clone is here: with the waker of the member that waits for one, where one does; and
-  /// whether one was here, whose member let it go since its own code panicked.
+  /// No clone is here: with the waker of the member that waits for one, where one does; whether
+  /// one was here, whose member let it go since its own code panicked; and when its member last
+  /// owed the team's late marks a mark for want of a clone.
   Empty {
     /// The waker of the member that waits for a clone.
     waiting: Option<Waker>,
     /// Whether the cell was vacated: the driver's sample fills it again.
     vacated: bool,
+    /// The late marks' count of drains at the last mark that this generation pushed there while
+    /// the cell held no clone: the sample refills the cell only once a drain has passed it.
+    owed_at: Option<u64>,
   },
   /// The clone rests here: with the waker of a door's wait that is parked in it, where one is.
   Resting(D, Option<Waker>),
@@ -351,6 +356,9 @@ pub(crate) struct Word {
   pub(crate) parked: bool,
   /// The cell was vacated, and is not filled again yet.
   pub(crate) vacated: bool,
+  /// The cell is vacated, and may be refilled now: no mark its generation owed the late marks
+  /// waits there undrained.
+  pub(crate) refill: bool,
 }
 
 /// What a look into a downstream cell found.
@@ -372,6 +380,7 @@ impl<D, Origin> DownstreamCell<D, Origin> {
       state: Mutex::new(Down::Empty {
         waiting: None,
         vacated: false,
+        owed_at: None,
       }),
     }
   }
@@ -443,8 +452,16 @@ impl<D, Origin> DownstreamCell<D, Origin> {
         *state = Down::Out(out);
         Taken::Nothing
       }
-      Down::Empty { waiting, vacated } => {
-        *state = Down::Empty { waiting, vacated };
+      Down::Empty {
+        waiting,
+        vacated,
+        owed_at,
+      } => {
+        *state = Down::Empty {
+          waiting,
+          vacated,
+          owed_at,
+        };
         Taken::Nothing
       }
       Down::Closed(in_flight) => {
@@ -519,6 +536,7 @@ impl<D, Origin> DownstreamCell<D, Origin> {
       *state = Down::Empty {
         waiting: None,
         vacated: true,
+        owed_at: None,
       };
       return Ok(());
     }
@@ -532,6 +550,65 @@ impl<D, Origin> DownstreamCell<D, Origin> {
     Err(mark)
   }
 
+  /// Owes `owed`, a `settled` mark of this generation's that found no clone here, to `late`, whose
+  /// lock is taken inside this cell's. Where the cell holds no clone, the late marks' count of
+  /// drains at the push is kept here, and the sample refills the cell only once a drain has passed
+  /// it: so a generation never adds a batch to the late marks while its earlier batch waits there
+  /// undrained. Where a clone rests here again, the mark is handed back, to be told on that clone.
+  pub(crate) fn owe(
+    &self,
+    owed: Owed<Origin>,
+    late: &LateMarks<Origin>,
+  ) -> Result<Moved<Origin>, Owed<Origin>> {
+    let mut state = lock(&self.state);
+    match &mut *state {
+      Down::Resting(..) => Err(owed),
+      Down::Empty { owed_at, .. } => Ok(match late.push_counted(owed) {
+        Ok(drains) => {
+          *owed_at = Some(drains);
+          Moved::Late
+        }
+        Err(owed) => Moved::Finished(owed),
+      }),
+      Down::Out(_) | Down::Closed(_) => Ok(match late.push(owed) {
+        Ok(()) => Moved::Late,
+        Err(owed) => Moved::Finished(owed),
+      }),
+    }
+  }
+
+  /// The sample's refill of a vacated cell: as [`fill`](Self::fill), and only once a drain of
+  /// `late` has passed the last mark that this generation owed there while the cell held no clone.
+  /// A cell that is not vacated, or whose marks wait undrained, hands `clone` back.
+  pub(crate) fn refill(
+    &self,
+    clone: D,
+    late: &LateMarks<Origin>,
+    caught: &mut Vec<Caught>,
+  ) -> Result<(), D> {
+    let waiting = {
+      let mut state = lock(&self.state);
+      let Down::Empty {
+        waiting,
+        vacated: true,
+        owed_at,
+      } = &mut *state
+      else {
+        return Err(clone);
+      };
+      if owed_at.is_some_and(|at| !late.drained_past(at)) {
+        return Err(clone);
+      }
+      let waiting = waiting.take();
+      *state = Down::Resting(clone, None);
+      waiting
+    };
+    if let Some(waiting) = waiting {
+      wake_parked(waiting, caught);
+    }
+    Ok(())
+  }
+
   /// Whether the cell was vacated, and is not filled again yet: the word a sample reads.
   pub(crate) fn is_vacated(&self) -> bool {
     matches!(&*lock(&self.state), Down::Empty { vacated: true, .. })
@@ -543,13 +620,23 @@ impl<D, Origin> DownstreamCell<D, Origin> {
   }
 
   /// The cell's word, as a sample reads it, in one hold of the lock: whether a door's wait is
-  /// parked in the clone that rests here, and whether the cell was vacated, and is not filled again
-  /// yet.
-  pub(crate) fn word(&self) -> Word {
+  /// parked in the clone that rests here; whether the cell was vacated, and is not filled again
+  /// yet; and whether it may be refilled now, since a drain of `late` has passed the last mark its
+  /// generation owed there, which takes the late marks' lock inside this one.
+  pub(crate) fn word(&self, late: &LateMarks<Origin>) -> Word {
     let state = lock(&self.state);
+    let (vacated, refill) = match &*state {
+      Down::Empty {
+        vacated: true,
+        owed_at,
+        ..
+      } => (true, owed_at.is_none_or(|at| late.drained_past(at))),
+      Down::Empty { .. } | Down::Resting(..) | Down::Out(_) | Down::Closed(_) => (false, false),
+    };
     Word {
       parked: matches!(&*state, Down::Resting(_, Some(_))),
-      vacated: matches!(&*state, Down::Empty { vacated: true, .. }),
+      vacated,
+      refill,
     }
   }
 
@@ -676,47 +763,74 @@ impl<D, Origin> Drop for DownstreamCell<D, Origin> {
 /// `settled` it still owes is the team's to tell. A push that finds the list closed is handed back:
 /// the team has finished, and the pusher lets the mark's origin go under a catch.
 pub(crate) struct LateMarks<Origin> {
+  list: Mutex<Late<Origin>>,
+}
+
+/// The late marks' list, and its count of drains.
+struct Late<Origin> {
   /// `None` once closed.
-  list: Mutex<Option<Vec<Owed<Origin>>>>,
+  marks: Option<Vec<Owed<Origin>>>,
+  /// How many drains the list has had: a mark pushed when it read `n` is drained by the drain that
+  /// makes it `n + 1`.
+  drains: u64,
 }
 
 impl<Origin> LateMarks<Origin> {
   /// An open list, with no mark in it.
   pub(crate) fn new() -> Self {
     Self {
-      list: Mutex::new(Some(Vec::new())),
+      list: Mutex::new(Late {
+        marks: Some(Vec::new()),
+        drains: 0,
+      }),
     }
   }
 
   /// Owes `owed`: it waits in the list until a round of the flusher drains it. A closed list hands
   /// it back.
   pub(crate) fn push(&self, owed: Owed<Origin>) -> Result<(), Owed<Origin>> {
+    self.push_counted(owed).map(drop)
+  }
+
+  /// Owes `owed`, as [`push`](Self::push) does, and answers the list's count of drains at the push:
+  /// the mark is drained once the count has passed it.
+  pub(crate) fn push_counted(&self, owed: Owed<Origin>) -> Result<u64, Owed<Origin>> {
     let mut list = lock(&self.list);
-    match list.as_mut() {
-      Some(list) => {
-        list.push(owed);
-        Ok(())
+    let drains = list.drains;
+    match list.marks.as_mut() {
+      Some(marks) => {
+        marks.push(owed);
+        Ok(drains)
       }
       None => Err(owed),
     }
   }
 
+  /// Whether a drain has come since the list's count of drains read `at`.
+  pub(crate) fn drained_past(&self, at: u64) -> bool {
+    lock(&self.list).drains > at
+  }
+
   /// Swaps the list with `into`, which is empty: `into` takes every mark that is owed, and the list
-  /// keeps `into`'s room, so that both keep their room. A closed list leaves `into` as it is.
+  /// keeps `into`'s room, so that both keep their room; the count of drains moves. A closed list
+  /// leaves `into` as it is.
   pub(crate) fn drain(&self, into: &mut Vec<Owed<Origin>>) {
     debug_assert!(
       into.is_empty(),
       "the late marks are drained into an empty list"
     );
-    if let Some(list) = lock(&self.list).as_mut() {
-      mem::swap(list, into);
+    let mut list = lock(&self.list);
+    let list = &mut *list;
+    if let Some(marks) = list.marks.as_mut() {
+      mem::swap(marks, into);
+      list.drains = list.drains.saturating_add(1);
     }
   }
 
   /// Closes the list, and answers the marks that are left in it: they are told by nobody. A list
   /// that is closed already answers none.
   pub(crate) fn close(&self) -> Vec<Owed<Origin>> {
-    let left = lock(&self.list).take();
+    let left = lock(&self.list).marks.take();
     left.unwrap_or_default()
   }
 }
@@ -732,7 +846,7 @@ impl<Origin> Drop for LateMarks<Origin> {
   /// tell. Nobody shares the list by now, so it is read with no lock.
   fn drop(&mut self) {
     let list = self.list.get_mut().unwrap_or_else(PoisonError::into_inner);
-    for owed in list.take().into_iter().flatten() {
+    for owed in list.marks.take().into_iter().flatten() {
       discard(owed.origin);
     }
   }

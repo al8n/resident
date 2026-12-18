@@ -299,15 +299,52 @@ impl<D, Origin> Clone for Downward<'_, D, Origin> {
 
 impl<D, Origin> Copy for Downward<'_, D, Origin> {}
 
-/// Owes `owed` to the team: it is pushed to the late marks, and the flusher's waker is called after
-/// it, under a catch, and what that call panicked with goes into `caught`, as a `Waker`. A list
-/// that is closed hands it back: the team has finished, and its origin is let go under a catch, and
-/// what its drop panicked with goes into `caught`, as a `Drop`.
+/// Owes `owed` to the team: it joins the late marks through the generation's cell, which keeps when
+/// a generation with no clone last owed them a mark; then the flusher's waker is called, under a
+/// catch, and what that call panicked with goes into `caught`, as a `Waker`. A list that is closed
+/// hands it back: the team has finished, and its origin is let go under a catch, and what its drop
+/// panicked with goes into `caught`, as a `Drop`. Where a clone rests in the cell again, refilled
+/// since the mark found none, the mark is told on that clone instead.
 #[allow(dead_code, reason = "driven from step 2")]
-fn owe<D, Origin>(way: Downward<'_, D, Origin>, owed: Owed<Origin>, caught: &mut Vec<Caught>) {
-  match way.late.push(owed) {
-    Ok(()) => raise_flusher(way, caught),
-    Err(owed) => let_go(owed.origin, CallbackKind::Drop, caught),
+fn owe<Origin, O, D: Downstream<Origin, O>>(
+  way: Downward<'_, D, Origin>,
+  owed: Owed<Origin>,
+  caught: &mut Vec<Caught>,
+) {
+  let mut owed = owed;
+  // At most twice round: only the driver refills the cell, and only this member, which is here,
+  // could vacate it again.
+  loop {
+    match way.cell.owe(owed, way.late) {
+      Ok(mark) => return ended(way, mark, caught),
+      Err(back) => match tell_on_clone::<Origin, O, D>(way, back, caught) {
+        Ok(()) => return,
+        Err(back) => owed = back,
+      },
+    }
+  }
+}
+
+/// Tells `owed` on the clone that rests in `way`'s cell, for an act that names no item, and lets its
+/// origin go under a catch. Where the cell holds no clone, or is closed, the mark is handed back.
+fn tell_on_clone<Origin, O, D: Downstream<Origin, O>>(
+  way: Downward<'_, D, Origin>,
+  owed: Owed<Origin>,
+  caught: &mut Vec<Caught>,
+) -> Result<(), Owed<Origin>> {
+  let marked = mark::<Origin, O, D>(
+    way,
+    Mark::Settled(owed.fate),
+    None,
+    || Parent::filed(&owed.origin, owed.first),
+    caught,
+  );
+  match marked {
+    Marked::Told => {
+      let_go(owed.origin, CallbackKind::Drop, caught);
+      Ok(())
+    }
+    Marked::NoClone | Marked::Closed => Err(owed),
   }
 }
 
@@ -546,11 +583,17 @@ pub(crate) fn settled_mark<G: Claim, O, D: Downstream<G::Origin, O>>(
   };
   #[cfg(all(test, not(loom)))]
   tests::hook(tests::Hook::AfterTheSettlement);
-  let mut out = match Out::of(way, Some(first)) {
-    Taken::Held(out) => out,
-    Taken::Nothing | Taken::Closed => {
-      ended(way, claims.owe_mark(at, way.late), caught);
-      return false;
+  // At most twice round: only the driver refills the cell, between this member's look and its
+  // owe, and only this member could vacate it again.
+  let mut out = loop {
+    match Out::of(way, Some(first)) {
+      Taken::Held(out) => break out,
+      Taken::Nothing | Taken::Closed => {
+        if let Some(moved) = claims.owe_mark(at, way.cell, way.late) {
+          ended(way, moved, caught);
+          return false;
+        }
+      }
     }
   };
   #[cfg(all(test, not(loom)))]
@@ -584,32 +627,13 @@ fn held_mark<Origin, O, D: Downstream<Origin, O>>(
   owed: Owed<Origin>,
   caught: &mut Vec<Caught>,
 ) -> bool {
-  let Owed {
-    origin,
-    first,
-    fate,
-  } = owed;
-  let told = mark::<Origin, O, D>(
-    way,
-    Mark::Settled(fate),
-    None,
-    || Parent::filed(&origin, first),
-    caught,
-  ) == Marked::Told;
-  if told {
-    let_go(origin, CallbackKind::Drop, caught);
-  } else {
-    owe(
-      way,
-      Owed {
-        origin,
-        first,
-        fate,
-      },
-      caught,
-    );
+  match tell_on_clone::<Origin, O, D>(way, owed, caught) {
+    Ok(()) => true,
+    Err(owed) => {
+      owe::<Origin, O, D>(way, owed, caught);
+      false
+    }
   }
-  told
 }
 
 /// One poll of the downstream's `poll_flush`, with the flusher's waker, so that what a mark made
@@ -801,7 +825,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
   fn is_withdrawn(&self, at: usize) -> bool {
     // Empty, and so with nothing allocated, unless a call of the caller's panicked.
     let mut caught = Vec::new();
-    let answer = withdrawn(self.claims, self.way, at, &mut caught);
+    let answer = withdrawn::<G, O, D>(self.claims, self.way, at, &mut caught);
     if !caught.is_empty() {
       self.caught.borrow_mut().append(&mut caught);
     }
@@ -1148,7 +1172,7 @@ impl fmt::Debug for Unsealed {
 /// where the reading made one, each under its call's name. A claim that the reading settled, since
 /// it came back to closed claims, owes its `settled` mark to the team, through `way`.
 #[allow(dead_code, reason = "driven from step 2")]
-fn withdrawn<G: Claim, D>(
+fn withdrawn<G: Claim, O, D: Downstream<G::Origin, O>>(
   claims: &Claims<G>,
   way: Downward<'_, D, G::Origin>,
   at: usize,
@@ -1159,7 +1183,7 @@ fn withdrawn<G: Claim, D>(
     claims.read(
       at,
       caught,
-      |owed, caught| owe(way, owed, caught),
+      |owed, caught| owe::<G::Origin, O, D>(way, owed, caught),
       G::is_withdrawn,
     )
   }));
@@ -1281,7 +1305,7 @@ where
         first: first.unwrap_or_default(),
         fate,
       };
-      owe(way, owed, &mut self.caught);
+      owe::<G::Origin, O, D>(way, owed, &mut self.caught);
     }
     self.let_go_of_places();
     Lent::Closed
@@ -1294,14 +1318,15 @@ where
     let watched = !self.shares.quarantine.is_empty();
     let mut entries = Vec::with_capacity(self.places.len());
     for at in 0..self.places.len() {
-      let against = if withdrawn(&self.shares.claims, self.shares.way(), at, &mut self.caught) {
-        Some(OutcomeKind::Withdrawn)
-      } else if watched && let Some(loss) = self.blamed(at) {
-        self.quarantined.push_back((at, loss));
-        Some(OutcomeKind::Quarantined)
-      } else {
-        None
-      };
+      let against =
+        if withdrawn::<G, O, D>(&self.shares.claims, self.shares.way(), at, &mut self.caught) {
+          Some(OutcomeKind::Withdrawn)
+        } else if watched && let Some(loss) = self.blamed(at) {
+          self.quarantined.push_back((at, loss));
+          Some(OutcomeKind::Quarantined)
+        } else {
+          None
+        };
       entries.push(against);
     }
     self.handle(Input::Began {

@@ -185,7 +185,15 @@ fn d125_a_sample_reports_parked_only_between_two_equal_heartbeats() {
   );
 
   // Two equal readings: the wait reads parked.
-  let sampled = sample(member, &heartbeat, &run, &cell, &claims, 3);
+  let sampled = sample(
+    member,
+    &heartbeat,
+    &run,
+    &cell,
+    &LateMarks::new(),
+    &claims,
+    3,
+  );
   assert!(sampled.sample.parked);
   assert!(!sampled.vacated);
   assert_eq!(sampled.sample.heartbeat, heartbeat.read());
@@ -204,7 +212,15 @@ fn d125_a_sample_reports_parked_only_between_two_equal_heartbeats() {
     }));
   });
   let before: Reading = heartbeat.read();
-  let sampled = sample(member, &heartbeat, &run, &cell, &claims, 3);
+  let sampled = sample(
+    member,
+    &heartbeat,
+    &run,
+    &cell,
+    &LateMarks::new(),
+    &claims,
+    3,
+  );
   assert!(!sampled.sample.parked);
   assert_ne!(sampled.sample.heartbeat, before);
   assert_eq!(sampled.sample.heartbeat, heartbeat.read());
@@ -218,13 +234,29 @@ fn a_sample_reads_a_vacated_cell() {
   let claims = Claims::<Ticket>::new();
   let cell = DownstreamCell::<u32, u32>::new();
   // A cell that was never filled does not read vacated.
-  let sampled = sample(member, &heartbeat, &run, &cell, &claims, 0);
+  let sampled = sample(
+    member,
+    &heartbeat,
+    &run,
+    &cell,
+    &LateMarks::new(),
+    &claims,
+    0,
+  );
   assert!(!sampled.vacated && !sampled.sample.parked);
 
   assert_eq!(cell.fill(1, &mut Vec::new()), Ok(()));
   assert!(matches!(cell.take(None), Taken::Held(_)));
   assert!(cell.vacate(&LateMarks::new()).is_ok());
-  let sampled = sample(member, &heartbeat, &run, &cell, &claims, 0);
+  let sampled = sample(
+    member,
+    &heartbeat,
+    &run,
+    &cell,
+    &LateMarks::new(),
+    &claims,
+    0,
+  );
   assert!(sampled.vacated);
   assert!(!sampled.sample.parked);
 }
@@ -555,7 +587,14 @@ fn a_sample_refills_a_vacated_cell() {
   );
 
   // The sample refills it, and the fill wakes the member.
-  let sample = reach.sample(0, || below.edge(), &record, &mut letting, &mut caught);
+  let sample = reach.sample(
+    0,
+    || below.edge(),
+    &record,
+    &LateMarks::new(),
+    &mut letting,
+    &mut caught,
+  );
   assert!(!sample.parked);
   assert_eq!(wakes.wakes(), 1);
   assert!(!reach.downstream().is_vacated());
@@ -572,6 +611,7 @@ fn a_sample_refills_a_vacated_cell() {
     0,
     || -> crate::fixtures::Edge<u64> { panic!("a clone that panics") },
     &record,
+    &LateMarks::new(),
     &mut letting,
     &mut caught,
   );
@@ -726,4 +766,74 @@ fn a_guards_lists_left_whole_let_their_values_go_under_a_catch() {
     "the lists let what they hold go under a catch"
   );
   assert_eq!(below.clones(), 0);
+}
+
+#[test]
+fn a_vacated_generation_adds_no_late_batch_while_its_last_is_undrained() {
+  let log = crate::fixtures::Log::default();
+  let below = crate::fixtures::Below::new(8, &log);
+  let flusher = flusher_of(&below);
+  let resolved = crate::fixtures::resolved(1, 1);
+  let (_tx, rx) = crate::fixtures::channel(&resolved);
+  let reach = generation();
+  let (record, _input) = Record::new();
+  let late = LateMarks::new();
+  let mut letting = Letting::default();
+  let mut caught = Vec::new();
+  assert!(matches!(
+    reach.enlist(flusher.cell(), below.edge(), rx, &mut letting, &mut caught),
+    Enlisted::Done
+  ));
+  // Two cycles: in each, the member's clone panics, and is let go; with a batch of one, the
+  // member owes one mark for want of a clone; the flusher is held, and drains only when told.
+  for mark in [7_u64, 8] {
+    let crate::cell::Taken::Held((clone, _)) = reach.downstream().take(None) else {
+      panic!("the clone rests in its cell");
+    };
+    drop(clone);
+    assert!(reach.downstream().vacate(&late).is_ok());
+    let owed = Owed {
+      origin: mark,
+      first: (0, mark),
+      fate: Fate::Whole,
+    };
+    assert!(matches!(
+      reach.downstream().owe(owed, &late),
+      Ok(crate::cell::Moved::Late)
+    ));
+    // While that mark waits undrained, the sample does not refill the cell: the member can make
+    // no second batch.
+    let clones = below.clones();
+    let _ = reach.sample(
+      0,
+      || below.edge(),
+      &record,
+      &late,
+      &mut letting,
+      &mut caught,
+    );
+    assert!(reach.downstream().is_vacated());
+    assert_eq!(
+      below.clones(),
+      clones,
+      "no clone is made for a refill that waits"
+    );
+    // The flusher's round drains this generation's one batch; the next sample refills the cell.
+    let mut drained = Vec::new();
+    late.drain(&mut drained);
+    assert_eq!(
+      drained.iter().map(|owed| owed.origin).collect::<Vec<_>>(),
+      [mark]
+    );
+    let _ = reach.sample(
+      0,
+      || below.edge(),
+      &record,
+      &late,
+      &mut letting,
+      &mut caught,
+    );
+    assert!(!reach.downstream().is_vacated());
+  }
+  assert!(caught.is_empty());
 }
