@@ -153,6 +153,16 @@ impl MemberWaker {
   }
 }
 
+/// A wake of the member, through [`wake_member`](MemberWaker::wake_member). The crate's own wakes
+/// of it, on its driver's paths and its members', are made under a catch. A wake that a body or a
+/// node below keeps, and makes on its own thread after the crate's poll has returned, runs the
+/// runtime's waker inside that caller's own call: a panic of it goes to that caller, as a panic of
+/// any runtime's code in a call that the caller makes does.
+///
+/// The member's state is whole either way. The woken mark is set first; no lock of the crate's is
+/// held while the wake is handed on, since the handle and the runtime's waker are taken out under
+/// the place's lock, and woken after it is let go; and a task's place is left empty, for its next
+/// poll's waker, whether the runtime's wake returns or panics.
 impl Wake for MemberWaker {
   fn wake(self: std::sync::Arc<Self>) {
     self.wake_member();

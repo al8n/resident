@@ -324,6 +324,16 @@ impl FlusherWords {
   }
 }
 
+/// A wake of the flusher, through [`raise`](FlusherWords::raise). The crate's own raises, on its
+/// driver's paths and its members', are made under a catch. A wake that a node below keeps from
+/// its `poll_flush`, and makes on its own thread after the crate's poll has returned, runs the
+/// runtime's waker inside that caller's own call: a panic of it goes to that caller, as a panic of
+/// any runtime's code in a call that the caller makes does.
+///
+/// The team's words are whole either way. The flag is set first, then the woken mark of the
+/// generation that stands; no lock of the crate's is held while the wake is handed on, since the
+/// runtime's waker is taken out under the place's lock, and woken after it is let go; and the place
+/// is left empty, for the next poll's waker, whether the runtime's wake returns or panics.
 impl Wake for FlusherWords {
   fn wake(self: std::sync::Arc<Self>) {
     self.raise();
