@@ -1,0 +1,31 @@
+diff --git a/src/park.rs b/src/park.rs
+index d0951f9..1465fe6 100644
+--- a/src/park.rs
++++ b/src/park.rs
+@@ -333,7 +333,7 @@ pub(crate) fn attended<F: Future>(
+ /// caller takes it out, so that an answer dropped with it lets it go under a catch.
+ pub(crate) enum Called<T> {
+   /// It returned this.
+-  Returned(Held<T>),
++  Returned(T),
+   /// A poll of it panicked, with this.
+   Panicked(Held<Box<dyn Any + Send>>),
+   /// A write that begins a poll met the fence: the call's future was polled no more, and was let
+@@ -346,7 +346,7 @@ impl<T> Called<T> {
+   /// and what it panicked with is let go under a catch.
+   pub(crate) fn into_returned(self) -> Option<T> {
+     match self {
+-      Self::Returned(returned) => returned.into_inner(),
++      Self::Returned(returned) => Some(returned),
+       Self::Panicked(_) | Self::Fenced => None,
+     }
+   }
+@@ -395,7 +395,7 @@ pub(crate) fn in_call<F: Future>(
+         Ok(Poll::Ready(output)) => {
+           // The returned value is held here while the future goes: nothing unwinds beside it.
+           call.let_go();
+-          Poll::Ready(Called::Returned(Held::new(output)))
++          Poll::Ready(Called::Returned(output))
+         }
+         Ok(Poll::Pending) => Poll::Pending,
+         Err(payload) => {

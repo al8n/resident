@@ -1,5 +1,5 @@
 diff --git a/src/flusher.rs b/src/flusher.rs
-index 140b644..34fe33c 100644
+index 0bfff7b..c6a95f7 100644
 --- a/src/flusher.rs
 +++ b/src/flusher.rs
 @@ -618,26 +618,14 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
@@ -26,12 +26,12 @@ index 140b644..34fe33c 100644
 -      tell(&mut clone, &owed, record, caught);
 +  let drained = told.len();
 +  lends.settle_into(lent, told, caught);
-+  let open = !(told.len() > drained && flusher.cell.is_closed());
++  let mut open = !(told.len() > drained && flusher.cell.is_closed());
 +  if open {
 +    for owed in told.iter() {
 +      tell(&mut clone, owed, record, caught);
      }
 -    told.push(owed);
    }
-   let ready = if open {
-     // The closure holds the clone and the team's waker alone.
+   // The last mark's `settled` is a caller's code too: the cell is read again before the flush.
+   open = open && !flusher.cell.is_closed();

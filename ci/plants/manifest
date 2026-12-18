@@ -345,6 +345,12 @@ a-race-holds-raw-payloads.patch park::tests::a_race_answer_dropped_with_its_payl
 a-round-settles-every-lend-before-it-tells.patch flusher::tests::a_finish_inside_the_second_settle_leaves_every_mark_before_it_told
 a-parked-take-keeps-its-old-quota.patch cell::tests::a_parked_take_whose_quota_moved_takes_again_under_the_new_quota
 the-wrappers-answer-raw-payloads.patch park::tests::a_wrappers_answer_dropped_with_its_payload_unwinds_nothing
+a-round-flushes-after-a-finish-in-its-last-mark.patch flusher::tests::a_finish_inside_the_last_drained_marks_settled_polls_no_flush
+a-round-flushes-after-a-finish-in-its-last-mark.patch flusher::tests::a_finish_inside_the_last_lends_mark_polls_no_flush
+a-door-sends-after-a-reclaim-in-its-ready.patch member::tests::a_reclaim_inside_a_ready_poll_ready_sends_nothing
+a-calls-answer-holds-its-return-raw.patch park::tests::a_calls_answer_dropped_with_its_returned_fault_unwinds_nothing
+a-turns-end-holds-its-return-raw.patch member::tests::an_end_dropped_with_its_returned_fault_unwinds_nothing
+an-enlistment-put-off-hands-back-raw.patch driver::tests::an_enlistment_put_off_holds_nothing_of_the_callers
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
