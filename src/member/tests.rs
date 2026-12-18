@@ -3112,3 +3112,188 @@ fn an_end_dropped_with_its_returned_fault_unwinds_nothing() {
     assert!(dropped.is_ok(), "an end's drop unwinds");
   }
 }
+
+/// The parts of doors over the item `7`, by hand, whose node below has room, and whose flushes
+/// stay pending until a law lets them go.
+struct HeldFlushes {
+  below: Below<u64>,
+  ledger: Ledger,
+  claims: Arc<Claims<Ticket>>,
+  cell: Arc<DownstreamCell<Edge<u64>, u64>>,
+  filed: Vec<Filed<u64>>,
+  late: Arc<LateMarks<u64>>,
+  record: Arc<Record>,
+}
+
+impl HeldFlushes {
+  fn new(log: &Log) -> Self {
+    let below = Below::new(8, log);
+    let ByHand {
+      ledger,
+      claims,
+      filed,
+      record,
+      ..
+    } = by_hand(&[7], log);
+    let cell = Arc::new(filled(&below));
+    below.hold_flushes();
+    Self {
+      below,
+      ledger,
+      claims: Arc::new(claims),
+      cell,
+      filed,
+      late: Arc::new(LateMarks::new()),
+      record,
+    }
+  }
+}
+
+#[test]
+fn a_close_after_the_put_of_a_pending_flush_after_a_send_wakes_its_door() {
+  let log = Log::default();
+  let HeldFlushes {
+    below,
+    mut ledger,
+    claims,
+    cell,
+    filed,
+    late,
+    record,
+  } = HeldFlushes::new(&log);
+  let (wakes, waker) = Counter::waker();
+  let mut emit = Emit::new(0, 70);
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &cell,
+    &filed,
+    Waker::noop(),
+    &late,
+    &record,
+  );
+  // The send went below, and the door parks on its flush: the clone is back in its cell.
+  assert!(
+    doors
+      .poll_emit(&mut Context::from_waker(&waker), &mut emit)
+      .is_pending()
+  );
+  assert_eq!(below.sent().len(), 1);
+  // The reclaim lands right after that put, and nothing below wakes the door: the close does.
+  let _ = reclaim(&cell, &claims);
+  assert_eq!(wakes.wakes(), 1, "the close wakes the flush's waiter");
+  // Its next poll finds the cell closed: the emit is done.
+  assert!(matches!(
+    doors.poll_emit(&mut Context::from_waker(&waker), &mut emit),
+    Poll::Ready(Ok(()))
+  ));
+  assert_eq!(wakes.wakes(), 1);
+}
+
+#[test]
+fn a_close_after_the_put_of_a_pending_turn_flush_wakes_its_member() {
+  let bench = Bench::new(None);
+  let (mut hands, _) = bench.turn(&[Item::new(1)]);
+  hands.conclude(Ended::returned(Ok(())));
+  let _ = finish(&mut hands);
+  bench.below.hold_flushes();
+  // The member parks on the turn's flush, with a waker that is not its generation's own.
+  let (wakes, waker) = Counter::waker();
+  let cx = &mut Context::from_waker(&waker);
+  assert!(hands.poll_flush(cx).is_pending());
+  // The reclaim lands right after that put, and nothing below wakes the member: the close does.
+  let _ = reclaim(&bench.cell, &bench.claims);
+  assert_eq!(wakes.wakes(), 1, "the close wakes the turn flush's waiter");
+  // Its next poll finds the cell closed: the flush is done.
+  assert!(hands.poll_flush(cx).is_ready());
+  assert_eq!(wakes.wakes(), 1);
+}
+
+#[test]
+fn a_close_before_the_put_of_a_pending_flush_after_a_send_ends_the_emit() {
+  let log = Log::default();
+  let HeldFlushes {
+    below,
+    mut ledger,
+    claims,
+    cell,
+    filed,
+    late,
+    record,
+  } = HeldFlushes::new(&log);
+  {
+    let (cell, claims) = (Arc::clone(&cell), Arc::clone(&claims));
+    below.on_pending_flush(move || {
+      let _ = reclaim(&cell, &claims);
+    });
+  }
+  let (wakes, waker) = Counter::waker();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &cell,
+    &filed,
+    Waker::noop(),
+    &late,
+    &record,
+  );
+  // The reclaim lands inside the flush, before the put: the put finds the cell closed, and the
+  // door answers at once, and parks on nothing.
+  assert!(matches!(
+    doors.poll_emit(&mut Context::from_waker(&waker), &mut Emit::new(0, 70)),
+    Poll::Ready(Ok(()))
+  ));
+  assert_eq!(below.sent().len(), 1);
+  assert_eq!(wakes.wakes(), 0);
+}
+
+#[test]
+fn a_close_before_the_put_of_a_pending_turn_flush_ends_it() {
+  let bench = Bench::new(None);
+  let (mut hands, _) = bench.turn(&[Item::new(1)]);
+  hands.conclude(Ended::returned(Ok(())));
+  let _ = finish(&mut hands);
+  bench.below.hold_flushes();
+  {
+    let (cell, claims) = (Arc::clone(&bench.cell), Arc::clone(&bench.claims));
+    bench.below.on_pending_flush(move || {
+      let _ = reclaim(&cell, &claims);
+    });
+  }
+  // The reclaim lands inside the flush, before the put: the flush is done, and parks on nothing.
+  let (wakes, waker) = Counter::waker();
+  assert!(
+    hands
+      .poll_flush(&mut Context::from_waker(&waker))
+      .is_ready()
+  );
+  assert_eq!(wakes.wakes(), 0);
+}
+
+#[test]
+fn a_pending_flush_whose_wakers_clone_panics_reads_as_done() {
+  let bench = Bench::new(None);
+  let (mut hands, _) = bench.turn(&[Item::new(1)]);
+  hands.conclude(Ended::returned(Ok(())));
+  let _ = finish(&mut hands);
+  let _ = hands.caught();
+  bench.below.hold_flushes();
+  let (wakes, waker) = Counter::waker();
+  // The waker of the pending flush cannot rest in the cell: the member parks on nothing, and the
+  // flush reads as done, with the clone's panic kept.
+  crate::cell::tests::panic_at_the_next_clone();
+  assert!(
+    hands
+      .poll_flush(&mut Context::from_waker(&waker))
+      .is_ready()
+  );
+  assert_eq!(calls(&hands.caught()), [CallbackKind::Waker]);
+  // The next pending flush leaves its waker there, for a close to wake.
+  assert!(
+    hands
+      .poll_flush(&mut Context::from_waker(&waker))
+      .is_pending()
+  );
+  let _ = reclaim(&bench.cell, &bench.claims);
+  assert_eq!(wakes.wakes(), 1);
+}
