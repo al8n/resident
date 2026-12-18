@@ -2380,3 +2380,51 @@ fn a_reclaim_with_the_clone_out_leaves_the_mark_for_its_act() {
   assert_eq!(owed(&late), [(7, first, Fate::Whole)]);
   assert_eq!(raised.wakes(), 1);
 }
+
+#[test]
+fn a_waker_clone_that_panics_keeps_the_doors_parked_wait() {
+  let log = Log::default();
+  let below = Below::<Fragile>::new(0, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = DownstreamCell::new();
+  assert!(cell.fill(below.edge(), &mut Vec::new()).is_ok());
+  let drops = Arc::new(AtomicUsize::new(0));
+  let output = Fragile {
+    drops: Arc::clone(&drops),
+    panics: true,
+  };
+  let mut emit = Emit::new(0, output);
+  let mut doors = MemberDoors::new(
+    &mut turn.ledger,
+    &turn.claims,
+    &cell,
+    &turn.filed,
+    Waker::noop(),
+    &turn.late,
+    &turn.record,
+  );
+  let (_, first) = Counter::waker();
+
+  // The first poll waits for room below: its wait is parked in the clone.
+  assert!(
+    Doors::<Fragile, u64>::poll_emit(&mut doors, &mut Context::from_waker(&first), &mut emit)
+      .is_pending()
+  );
+  assert!(cell.is_parked());
+
+  // The next poll comes with another waker, whose clone panics. The panic goes on to the body; the
+  // clone goes back with the wait it held; and the output, which was not sent, was let go before
+  // the unwind, its own panic caught.
+  let (_, second) = Counter::waker();
+  crate::cell::tests::panic_at_the_next_clone();
+  let said = unwound(|| {
+    Doors::<Fragile, u64>::poll_emit(&mut doors, &mut Context::from_waker(&second), &mut emit)
+  });
+  assert_eq!(said.as_str(), "a waker's clone that panics");
+  assert!(cell.is_parked());
+  assert_eq!(below.clones(), 1);
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
+  assert!(emit.output.is_none());
+  assert_eq!(calls(&doors.caught()), [CallbackKind::Drop]);
+  assert!(log.entries().is_empty());
+}

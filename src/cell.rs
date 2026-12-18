@@ -19,7 +19,10 @@ use core::{
   pin::Pin,
   task::{Context, Poll, Waker},
 };
-use std::{panic::catch_unwind, sync::PoisonError};
+use std::{
+  panic::{catch_unwind, resume_unwind},
+  sync::PoisonError,
+};
 
 use fairlane::{Lane, Policy, Quota, Received, Receiver, RecvManyError};
 
@@ -43,19 +46,36 @@ fn wake_parked(waker: Waker, caught: &mut Vec<Caught>) {
   let_go(waker, CallbackKind::Waker, caught);
 }
 
+/// A clone of `waker`, which another party made: the one door through which the crate clones a
+/// waker it keeps for a wait that is not its own, so that a law can make that clone panic.
+pub(crate) fn clone_waker(waker: &Waker) -> Waker {
+  #[cfg(all(test, not(loom)))]
+  tests::a_clone_may_panic();
+  waker.clone()
+}
+
 /// The waker to keep beside a wait that a poll with `waker` parks: `kept`, where `will_wake` reads
-/// it as the same one, and else a clone of `waker`. A waker it replaces is let go, under a catch,
-/// and what its drop panicked with goes into `caught`, as a `Waker`. It is called with no lock of
-/// a cell's held.
-pub(crate) fn keep(kept: Option<Waker>, waker: &Waker, caught: &mut Vec<Caught>) -> Waker {
+/// it as the same one, and else a clone of `waker`. The clone is made under a catch BEFORE the
+/// waker it replaces is let go: where it panics, `kept` is handed back as it was, with what the
+/// clone panicked with. Else the waker it replaces is let go, under a catch, and what its drop
+/// panicked with goes into `caught`, as a `Waker`. It is called with no lock of a cell's held.
+pub(crate) fn keep(
+  kept: Option<Waker>,
+  waker: &Waker,
+  caught: &mut Vec<Caught>,
+) -> Result<Waker, (Option<Waker>, Box<dyn Any + Send>)> {
   match kept {
-    Some(kept) if kept.will_wake(waker) => kept,
-    kept => {
-      if let Some(replaced) = kept {
-        let_go(replaced, CallbackKind::Waker, caught);
+    Some(kept) if kept.will_wake(waker) => Ok(kept),
+    // The closure clones another party's waker alone, and touches nothing of the crate's.
+    kept => match catch_unwind(AssertUnwindSafe(|| clone_waker(waker))) {
+      Ok(fresh) => {
+        if let Some(replaced) = kept {
+          let_go(replaced, CallbackKind::Waker, caught);
+        }
+        Ok(fresh)
       }
-      waker.clone()
-    }
+      Err(payload) => Err((kept, payload)),
+    },
   }
 }
 
@@ -968,7 +988,24 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     };
     let polled = wait.as_mut().poll(cx);
     let Poll::Ready(waited) = polled else {
-      let waker = kept.unwrap_or_else(|| cx.waker().clone());
+      let waker = match kept {
+        Some(kept) => kept,
+        // The closure clones another party's waker alone, and touches nothing of the crate's.
+        None => match catch_unwind(AssertUnwindSafe(|| clone_waker(cx.waker()))) {
+          Ok(fresh) => fresh,
+          Err(payload) => {
+            // The wait rests here all the same, with a waker that wakes nobody: the clone's
+            // panic goes on to this poll's caller, and whoever ends that member lets the wait go.
+            let _ = self.rest(
+              Resting::Parked(wait, number, Waker::noop().clone()),
+              Poll::Pending,
+              batch,
+              caught,
+            );
+            resume_unwind(payload);
+          }
+        },
+      };
       return self.rest(
         Resting::Parked(wait, number, waker),
         Poll::Pending,
@@ -1190,4 +1227,4 @@ fn park<T: Send + 'static, L: Lane, Y: Policy<L>>(
 }
 
 #[cfg(all(test, not(loom)))]
-mod tests;
+pub(crate) mod tests;

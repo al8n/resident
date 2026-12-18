@@ -13,6 +13,23 @@ use fairlane::{DefaultPolicy, LaneOptions, Sender};
 use super::*;
 use crate::{OutcomeKind, Priority, claim::message, fixtures::Counter};
 
+std::thread_local! {
+  /// Whether a law asked that the next clone of another party's waker, on this thread, panic.
+  static PANIC_AT_THE_NEXT_CLONE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A law's hook: the next clone of another party's waker, on this thread, panics.
+pub(crate) fn panic_at_the_next_clone() {
+  PANIC_AT_THE_NEXT_CLONE.with(|panics| panics.set(true));
+}
+
+/// Panics where a law asked that this clone panic.
+pub(super) fn a_clone_may_panic() {
+  if PANIC_AT_THE_NEXT_CLONE.with(|panics| panics.replace(false)) {
+    panic!("a waker's clone that panics");
+  }
+}
+
 /// What a `take` found: the thing it holds, or the word for the state it met.
 fn took<T>(taken: Taken<T>) -> Result<T, &'static str> {
   match taken {
@@ -1171,4 +1188,49 @@ fn a_vacate_after_a_close_hands_back_the_withheld_mark() {
   assert!(matches!(cell.vacate(&late), Err(Moved::Nothing)));
   assert!(matches!(cell.take(None), Taken::Closed));
   assert!(caught.is_empty());
+}
+
+#[test]
+fn a_waker_clone_that_panics_leaves_the_wait_in_its_cell() {
+  let (_tx, rx) = channel(4);
+  let cell = filled(rx);
+  let mut batch = Vec::new();
+  let mut caught = Vec::new();
+
+  // The first poll of the wait clones its waker, and that clone panics: the panic goes on to the
+  // poll's caller, and the wait rests in the cell all the same, with its receiver.
+  let (_, waker) = Counter::waker();
+  panic_at_the_next_clone();
+  let unwound = catch_unwind(AssertUnwindSafe(|| {
+    poll(&cell, &waker, &mut batch, &mut caught)
+  }));
+  match unwound {
+    Ok(polled) => panic!("the clone's panic goes on: {polled:?}"),
+    Err(payload) => assert_eq!(message(&*payload), "a waker's clone that panics"),
+  }
+  assert!(cell.is_parked());
+  assert!(caught.is_empty());
+
+  // The next poll goes on from the wait that rests there, with a waker that it keeps.
+  let (_, waker) = Counter::waker();
+  assert_eq!(poll(&cell, &waker, &mut batch, &mut caught), Poll::Pending);
+  assert!(cell.is_parked());
+}
+
+#[test]
+fn a_kept_waker_stays_where_the_clone_of_its_replacement_panics() {
+  let mut caught = Vec::new();
+  let (kept_wakes, kept) = Counter::waker();
+  let (_, other) = Counter::waker();
+  panic_at_the_next_clone();
+  match keep(Some(kept.clone()), &other, &mut caught) {
+    Err((Some(back), payload)) => {
+      assert!(back.will_wake(&kept));
+      assert_eq!(message(&*payload), "a waker's clone that panics");
+    }
+    Err((None, _)) => panic!("the kept waker is handed back"),
+    Ok(_) => panic!("the clone panicked"),
+  }
+  assert!(caught.is_empty());
+  assert_eq!(kept_wakes.wakes(), 0);
 }

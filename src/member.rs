@@ -336,10 +336,21 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
 
   /// A door's poll is about to wait in the clone, with `waker`: the clone goes back with it,
   /// however that poll ends. The waker it came out with is kept where `will_wake` reads it as the
-  /// same one, and else `waker` is cloned; a waker it replaces is let go under a catch, and what its
-  /// drop panicked with goes into `caught`, as a `Waker`.
-  fn attend(&mut self, waker: &Waker, caught: &mut Vec<Caught>) {
-    self.parked = Some(keep(self.parked.take(), waker, caught));
+  /// same one, and else `waker` is cloned, under a catch, before the waker it replaces is let go
+  /// under a catch, and what that drop panicked with goes into `caught`, as a `Waker`. Where the
+  /// clone panics, the clone keeps the waker it came out with, and what the clone panicked with is
+  /// answered.
+  fn attend(&mut self, waker: &Waker, caught: &mut Vec<Caught>) -> Result<(), Box<dyn Any + Send>> {
+    match keep(self.parked.take(), waker, caught) {
+      Ok(kept) => {
+        self.parked = Some(kept);
+        Ok(())
+      }
+      Err((kept, payload)) => {
+        self.parked = kept;
+        Err(payload)
+      }
+    }
   }
 
   /// The door's wait in the clone was spent, or the clone is a fresh one: it goes back with no
@@ -832,7 +843,14 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
         let parent = filed[at].parent();
         // Should the downstream's own code unwind, the clone goes back as one that this door's wait
         // may be pending in.
-        out.attend(cx.waker(), caught);
+        if let Err(panic) = out.attend(cx.waker(), caught) {
+          // The clone of this poll's waker panicked: the clone goes back with the wait it held,
+          // and the output, which is not sent, is let go under a catch, so that no drop of the
+          // caller's runs inside the unwind. Then the panic goes on, as it was.
+          out.put(caught);
+          let_go(output, CallbackKind::Drop, caught);
+          resume_unwind(panic);
+        }
         // The closure holds the clone, which goes back on every path, and the door's context.
         let ready = catch_unwind(AssertUnwindSafe(|| out.downstream().poll_ready(cx, parent)));
         let ready = match ready {
