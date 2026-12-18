@@ -1,15 +1,13 @@
 diff --git a/src/cell.rs b/src/cell.rs
-index 5ef12fd..5ae6327 100644
+index 0edcf1a..9f4ec01 100644
 --- a/src/cell.rs
 +++ b/src/cell.rs
-@@ -49,10 +49,6 @@ fn wake_parked(waker: Waker, caught: &mut Vec<Caught>) {
- /// What a wake, or a waker's drop, panicked with goes into `caught`, as a `Waker`.
+@@ -50,7 +50,7 @@ fn wake_parked(waker: Waker, caught: &mut Vec<Caught>) {
+ /// unwoken, as a waker of the same waiter. What a wake, or a waker's drop, panicked with goes into
+ /// `caught`, as a `Waker`.
  fn wake_each(first: Option<Waker>, second: Option<Waker>, caught: &mut Vec<Caught>) {
-   match (first, second) {
--    (Some(first), Some(second)) if second.will_wake(&first) => {
--      wake_parked(first, caught);
--      let_go(second, CallbackKind::Waker, caught);
--    }
-     (first, second) => {
-       for waker in [first, second].into_iter().flatten() {
-         wake_parked(waker, caught);
+-  let same = matches!((&first, &second), (Some(first), Some(second)) if second.will_wake(first));
++  let same = false;
+   let woken = [first.as_ref(), second.as_ref().filter(|_| !same)];
+   for waker in woken.into_iter().flatten() {
+     wake_caught(waker, caught);
