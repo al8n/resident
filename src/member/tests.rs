@@ -2373,9 +2373,9 @@ fn a_withheld_mark_is_late_before_its_clone_is_let_go() {
 
 /// The road of an untold mark that an aborting stop adds. M's clone panics inside a send, and is
 /// let go: its cell reads vacated, and the flusher's round after it is its last. An aborting stop
-/// with a grace signals M; M answers Y, whose `settled` finds no clone, and goes to the team's late
-/// marks. M exits, and its fact is answered with its reclaim, the grace's end and `Finish`, together;
-/// the driver runs that answer before the flusher's task runs again.
+/// with a grace signals M; M answers Y, whose `settled` finds no clone, and goes to the team's
+/// late marks. M exits, and its fact is answered with its reclaim, the grace's end and `Finish`,
+/// together; the driver runs that answer before the flusher's task runs again.
 #[test]
 fn an_aborting_stops_finish_leaves_a_late_mark_untold() {
   let y = 1;

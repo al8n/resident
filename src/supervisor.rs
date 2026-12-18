@@ -156,9 +156,9 @@ pub(crate) enum Action {
   Staff,
   /// The launch is refused: the constructor answers `Unstaffed`, naming this member.
   Unstaff(MemberIndex),
-  /// The stop is over: the threads left behind. After an aborting stop no last flush comes before
-  /// it, and it waits for no flusher: a `settled` mark that reaches the team's late marks after the
-  /// flusher's last round is not told, and its item is offered again at the next start.
+  /// The stop is over: the threads left behind. After an aborting stop it waits for no last flush,
+  /// and for no flusher: a `settled` mark that reaches the team's late marks after the flusher's
+  /// last round is not told, and its item is offered again at the next start.
   Finish { detached: usize },
 }
 
