@@ -785,7 +785,9 @@ impl<D, Origin> Drop for DownstreamCell<D, Origin> {
 ///   made for that flush panics too: the downstream itself is broken at the team's end;
 /// - under an aborting stop, any mark that reaches the list after the flusher's last round, such
 ///   as that of a member's own settle while its cell is vacated: an abort asks for no last flush,
-///   and its finish waits for no flusher. Its item is offered again at the next start.
+///   and its finish waits for no flusher. At the node below its item stays begun and is never
+///   settled, as its producer-end accounting shows; an application that needs every item settled
+///   offers such items again itself, for example at its next start.
 ///
 /// The node below is told no `settled` for an item on these roads: once its producer has ended, it
 /// reads that item as given up.

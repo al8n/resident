@@ -158,7 +158,9 @@ pub(crate) enum Action {
   Unstaff(MemberIndex),
   /// The stop is over: the threads left behind. After an aborting stop it waits for no last flush,
   /// and for no flusher: a `settled` mark that reaches the team's late marks after the flusher's
-  /// last round is not told, and its item is offered again at the next start.
+  /// last round is not told, and at the node below its item stays begun and is never settled, as
+  /// its producer-end accounting shows. An application that needs every item settled offers such
+  /// items again itself, for example at its next start.
   Finish { detached: usize },
 }
 
@@ -1351,8 +1353,10 @@ impl Supervisor {
   /// no timer, and is not over at once: `after_stop` ends it, once nobody leaves or builds.
   ///
   /// It asks for no last flush, and its `Finish` waits for no flusher: a `settled` mark that
-  /// reaches the team's late marks after the flusher's last round is not told, and its item is
-  /// offered again at the next start.
+  /// reaches the team's late marks after the flusher's last round is not told, and at the node
+  /// below its item stays begun and is never settled, as its producer-end accounting shows. An
+  /// application that needs every item settled offers such items again itself, for example at its
+  /// next start.
   fn abort(&mut self, now: Moment, grace: Option<Duration>, actions: &mut Vec<Action>) {
     self.phase = Phase::Aborting;
     let stopped = Unanswered::Stopped(Stopping::Aborting);

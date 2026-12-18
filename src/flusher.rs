@@ -658,8 +658,10 @@ pub(crate) fn first_clone<D>(
 /// itself is broken at the team's end, and a mark owed then would go untold: the one road of an
 /// untold mark that the flusher's cell adds. An aborting stop asks for no last flush, and its
 /// `Finish` waits for no flusher: a mark that reaches the late marks after the flusher's last
-/// round goes untold, and its item is offered again at the next start. That is the road of an
-/// untold mark that an aborting stop adds; [`LateMarks`] lists every road.
+/// round is not told, and at the node below its item stays begun and is never settled, as its
+/// producer-end accounting shows. That is the road of an untold mark that an aborting stop adds;
+/// [`LateMarks`] lists every road. An application that needs every item settled offers such items
+/// again itself, for example at its next start.
 ///
 /// The last flush is done once a round's poll of `poll_flush` returns, and the flag reads clear
 /// after it ([`round`], step 7). So a node below whose `poll_flush` wakes the team's flusher waker

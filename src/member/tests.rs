@@ -2483,7 +2483,7 @@ fn an_aborting_stops_finish_leaves_a_late_mark_untold() {
   assert!(flusher.words().is_raised(), "no round ran after Y's settle");
 
   // Y reads `Answered`. The node below has Y's `begun`, and no `settled`: once the last clone goes,
-  // it sees its producer end, and reads Y as given up, so Y is offered again at the next start.
+  // it sees its producer end, and its producer-end accounting shows Y begun and never settled.
   assert_eq!(stubs[0].outcome(), Some(Ok(y)));
   assert_eq!(
     bench
