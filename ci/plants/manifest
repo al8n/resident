@@ -333,6 +333,7 @@ a-late-lend-settles-what-it-took.patch member::tests::a_batch_taken_after_its_re
 a-late-lend-settles-what-it-took.patch member::tests::a_lend_into_closed_claims_hands_them_to_the_team_unsettled
 a-round-settles-no-late-lend.patch flusher::tests::a_round_settles_each_late_lend_and_tells_its_mark
 a-round-settles-no-late-lend.patch member::tests::a_batch_taken_after_its_reclaim_is_no_claim_of_the_reclaimed_generation
+a-round-takes-the-flag-outside-the-cells-lock.patch flusher::tests::a_replaced_flusher_takes_no_raise_of_its_successors
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
@@ -368,3 +369,4 @@ s9d-a-pass-wakes-nobody.patch models::cell::r26_a_pass_wakes_the_member_it_passe
 a-flusher-generation-shares-one-run-word.patch models::flusher::r29_a_replaced_flushers_poll_against_its_successors_wake loom
 a-member-takes-its-mark-before-its-clone.patch models::claims::r19_a_settled_mark_against_a_reclaim_is_told_once loom
 a-late-lend-settles-what-it-took.patch models::flusher::r24_a_late_lend_against_the_last_flush loom
+a-round-takes-the-flag-outside-the-cells-lock.patch models::flusher::r29_a_replaced_flusher_against_its_successors_last_raise loom

@@ -1,0 +1,21 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index 788d4cb..1b0d305 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -539,12 +539,12 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+   told: &mut Vec<Owed<G::Origin>>,
+   caught: &mut Vec<Caught>,
+ ) -> Round {
++  if flusher.cell.standing() != Some(generation) {
++    return Round::Ended;
++  }
+   #[cfg(all(test, not(loom)))]
+   tests::before_the_flag();
+-  let Some(raised) = flusher.take_flag(generation) else {
+-    return Round::Ended;
+-  };
+-  if !raised {
++  if !flusher.words.take_flag() {
+     return Round::Rest;
+   }
+   let last = flusher.words.last.load(Ordering::SeqCst);
