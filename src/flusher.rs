@@ -117,6 +117,12 @@ impl<D> FlusherCell<D> {
     lock(&self.state).standing
   }
 
+  /// Whether the cell is closed: a round whose clone is out reads it after a caller's code ran,
+  /// before its next call of the downstream.
+  pub(crate) fn is_closed(&self) -> bool {
+    matches!(lock(&self.state).clone, Holding::Closed)
+  }
+
   /// Whether no clone was put here yet.
   pub(crate) fn is_never_filled(&self) -> bool {
     matches!(lock(&self.state).clone, Holding::Never)
@@ -562,10 +568,12 @@ impl<G: Claim> Drop for RoundLists<G> {
 ///    `Ready`;
 /// 5. with the clone in hand, it drains the late marks into the task's `told` list; settles each
 ///    claim that waits in the team's late `lends` with its outcome, and adds its mark to `told`;
-///    tells each mark with its fate, under a catch; then makes one poll of `poll_flush`, under a
-///    catch, with the team's flusher waker; then the clone goes back. Only then does the origin of
-///    each mark told move to the task's `spent` list, for its guard: no origin is let go inside a
-///    round, so a drop of one that blocks holds no other mark, and not the clone;
+///    where a `settle` ran and the cell reads closed after it, the team's finish landed inside
+///    that caller's code, and the round calls the downstream no more; else it tells each mark with
+///    its fate, under a catch, and makes one poll of `poll_flush`, under a catch, with the team's
+///    flusher waker; then the clone goes back. Only then does the origin of each mark told move to
+///    the task's `spent` list, for its guard: no origin is let go inside a round, so a drop of one
+///    that blocks holds no other mark, and not the clone;
 /// 6. where a later generation stands as the clone goes back, it calls the waker, and ends;
 /// 7. a poll that answered `Ready`, or panicked, with the last word set as step 3 read it, and the
 ///    flag read clear again once the clone is back: the last flush is done. A raise that came after
@@ -609,28 +617,36 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
   };
   let RoundLists { told, lent, spent } = lists;
   late.drain(told);
+  let drained = told.len();
   lends.settle_into(lent, told, caught);
-  for owed in told.iter() {
-    // The closure holds the clone, and reads the mark: the clone goes back below, whatever the
-    // mark did.
-    let marked = catch_unwind(AssertUnwindSafe(|| {
-      clone.settled(Parent::filed(&owed.origin, owed.first), owed.fate);
-    }));
-    if let Err(payload) = marked {
-      record.faulted();
-      caught.push(Caught::new(CallbackKind::Mark, payload));
+  // A late lend's `settle` is a caller's code, run with the clone out: where the team's finish
+  // closed the cell meanwhile, the round calls the downstream no more, and the clone goes back to
+  // that closed cell below.
+  let ready = if told.len() > drained && flusher.cell.is_closed() {
+    false
+  } else {
+    for owed in told.iter() {
+      // The closure holds the clone, and reads the mark: the clone goes back below, whatever the
+      // mark did.
+      let marked = catch_unwind(AssertUnwindSafe(|| {
+        clone.settled(Parent::filed(&owed.origin, owed.first), owed.fate);
+      }));
+      if let Err(payload) = marked {
+        record.faulted();
+        caught.push(Caught::new(CallbackKind::Mark, payload));
+      }
     }
-  }
-  // The closure holds the clone and the team's waker alone.
-  let polled = catch_unwind(AssertUnwindSafe(|| {
-    clone.poll_flush(&mut Context::from_waker(&flusher.waker))
-  }));
-  let ready = match polled {
-    Ok(poll) => poll.is_ready(),
-    Err(payload) => {
-      record.faulted();
-      caught.push(Caught::new(CallbackKind::PollFlush, payload));
-      true
+    // The closure holds the clone and the team's waker alone.
+    let polled = catch_unwind(AssertUnwindSafe(|| {
+      clone.poll_flush(&mut Context::from_waker(&flusher.waker))
+    }));
+    match polled {
+      Ok(poll) => poll.is_ready(),
+      Err(payload) => {
+        record.faulted();
+        caught.push(Caught::new(CallbackKind::PollFlush, payload));
+        true
+      }
     }
   };
   let put = flusher.cell.put(generation, clone);

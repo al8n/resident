@@ -1092,6 +1092,7 @@ fn a_last_flush_whose_flusher_ends_is_asked_of_the_next_one() {
 #[derive(Default)]
 struct Spent {
   told: std::sync::atomic::AtomicUsize,
+  flushes: std::sync::atomic::AtomicUsize,
   dropped: std::sync::Mutex<Vec<(u64, usize)>>,
 }
 
@@ -1158,6 +1159,14 @@ impl Downstream<Gate, ()> for Counting {
       .0
       .told
       .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+  }
+
+  fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<()> {
+    self
+      .0
+      .flushes
+      .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Poll::Ready(())
   }
 }
 
@@ -1273,4 +1282,67 @@ fn equal_late_batches_grow_no_list_after_two_rounds() {
   assert!(rooms[1..].iter().all(|room| room == &rooms[1]), "{rooms:?}");
   let (late_room, lends_room) = rooms[1].3;
   assert!(late_room >= 4 && lends_room >= 4, "{rooms:?}");
+}
+
+/// The claim of an item whose `settle` closes the flusher's cell, as the team's finish does where
+/// it lands inside that caller's code.
+struct Finishing {
+  id: u64,
+  spent: Arc<Spent>,
+  flusher: Arc<Flusher<Counting>>,
+}
+
+impl Claim for Finishing {
+  type Answer = ();
+  type Fault = ();
+  type Origin = Gate;
+
+  fn origin(&self) -> Gate {
+    Gate {
+      id: self.id,
+      spent: Arc::clone(&self.spent),
+    }
+  }
+
+  fn settle(self, _: crate::Outcome<(), ()>) {
+    drop(self.flusher.cell().close());
+  }
+}
+
+#[test]
+fn a_finish_inside_a_late_lends_settle_ends_the_round_before_its_marks() {
+  let spent = Arc::new(Spent::default());
+  let flusher = Arc::new(Flusher::new());
+  let generation = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
+  assert!(flusher.cell().fill(Counting(Arc::clone(&spent))).is_ok());
+  let (late, lends, record) = (LateMarks::new(), LateLends::new(), record());
+  let mut claims = vec![crate::claim::Guarded::new(Finishing {
+    id: 1,
+    spent: Arc::clone(&spent),
+    flusher: Arc::clone(&flusher),
+  })];
+  let stopped = crate::Unanswered::Stopped(crate::Stopping::Aborting);
+  assert!(lends.hand(&mut claims, &stopped));
+
+  let (mut lists, mut caught) = (RoundLists::new(), Vec::new());
+  assert_eq!(
+    round::<Finishing, (), _>(
+      &flusher,
+      generation,
+      &late,
+      &lends,
+      &record,
+      &mut lists,
+      &mut caught
+    ),
+    Round::Ended
+  );
+  // The round called the downstream no more: no mark, and no flush. Its clone came back to the
+  // closed cell, and was let go; the origin waits for the task's guard.
+  assert_eq!(spent.told.load(std::sync::atomic::Ordering::SeqCst), 0);
+  assert_eq!(spent.flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
+  assert_eq!(lists.spent().len(), 1);
+  assert!(caught.is_empty());
 }
