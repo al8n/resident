@@ -822,8 +822,10 @@ fn waits<F: Future>(reserve: core::pin::Pin<&mut F>, waker: &core::task::Waker) 
 
 #[test]
 fn an_unused_owned_permit_gives_its_room_back_under_a_catch() {
+  // The receiver is kept: its drop would close the channel, and refuse every reserve.
   let Inleted {
     inlet,
+    rx: _rx,
     record,
     input,
     ..
@@ -938,7 +940,13 @@ fn a_send_whose_claims_origin_panics_gives_its_permits_room_back_under_a_catch()
 
 #[test]
 fn a_granted_owned_reserve_that_is_dropped_passes_its_room_on_under_a_catch() {
-  let Inleted { inlet, input, .. } = inleted();
+  // The receiver is kept: its drop would close the channel, and refuse every reserve.
+  let Inleted {
+    inlet,
+    rx: _rx,
+    input,
+    ..
+  } = inleted();
   let inlet = Arc::new(inlet);
   let held: Vec<_> = (0..8)
     .map(|_| {
@@ -995,7 +1003,13 @@ impl std::task::Wake for PanicsWithTracked {
 
 #[test]
 fn a_close_leaves_what_a_waker_panicked_with_to_the_guard() {
-  let Inleted { inlet, hears, .. } = inleted();
+  // The receiver is kept: its drop would close the channel, and refuse every reserve.
+  let Inleted {
+    inlet,
+    rx: _rx,
+    hears,
+    ..
+  } = inleted();
   let held: Vec<_> = (0..8)
     .map(|_| {
       inlet
