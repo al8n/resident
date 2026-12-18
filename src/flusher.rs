@@ -248,8 +248,13 @@ impl FlusherWords {
   /// The raise: the flag first, then the woken mark of the generation that stands, under the
   /// place's lock; then the waker of that flusher is taken out under the same lock, and woken by
   /// value after it.
+  ///
+  /// The flag is set by a swap, as it is taken by one: every write of the flag reads the write
+  /// before it, so its writes stand in one order, the one each round's take reads. A model checker
+  /// that orders a plain store only by what its thread has seen, as loom does, could otherwise
+  /// read a take that came before a raise as one that came after it.
   fn raise(&self) {
-    self.flag.store(true, Ordering::SeqCst);
+    let _ = self.flag.swap(true, Ordering::SeqCst);
     let waker = {
       let mut place = lock(&self.place);
       place.run.wake();
