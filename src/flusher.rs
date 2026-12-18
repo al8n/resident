@@ -523,7 +523,9 @@ pub(crate) enum Round {
 ///    flag read clear again once the clone is back: the last flush is done. A raise that came after
 ///    the drain, such as the push of a mark that a member owed late, leaves the flag raised, and
 ///    the round rests, so that the next round drains what was pushed. Otherwise too it rests: a
-///    last flush asked for after step 3 is the next round's.
+///    last flush asked for after step 3 is the next round's. So a node below whose `poll_flush`
+///    wakes the team's flusher waker at every call raises the flag again inside every round: its
+///    last flush is not done, and waits for the stop's deadline.
 ///
 /// A mark or a `poll_flush` that panics goes into `caught`, under its call's name, and moves the
 /// team's count of the downstream's panics in `record`; so does a `settle` of a late lend's, under
@@ -654,7 +656,14 @@ pub(crate) fn first_clone<D>(
 /// flusher's cell holds its first clone: so a cell that holds no clone here was never filled, no
 /// member was ever enlisted, and no late mark is owed. Where this clone panics too, the downstream
 /// itself is broken at the team's end, and a mark owed then would go untold: the one road of an
-/// untold mark that the flusher's cell adds.
+/// untold mark that the flusher's cell adds. An aborting stop asks for no last flush, and its
+/// `Finish` waits for no flusher: a mark that reaches the late marks after the flusher's last
+/// round goes untold, and its item is offered again at the next start: the road of an untold mark
+/// that an aborting stop adds. Both are among those that [`LateMarks`] lists.
+///
+/// The last flush is done once a round's poll of `poll_flush` returns, and the flag reads clear
+/// after it ([`round`], step 7). So a node below whose `poll_flush` wakes the team's flusher waker
+/// at every call delays the last flush until the stop's deadline.
 pub(crate) fn last_flush<D>(
   flusher: &Flusher<D>,
   record: &Record,

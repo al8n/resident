@@ -156,7 +156,9 @@ pub(crate) enum Action {
   Staff,
   /// The launch is refused: the constructor answers `Unstaffed`, naming this member.
   Unstaff(MemberIndex),
-  /// The stop is over: the threads left behind.
+  /// The stop is over: the threads left behind. After an aborting stop no last flush comes before
+  /// it, and it waits for no flusher: a `settled` mark that reaches the team's late marks after the
+  /// flusher's last round is not told, and its item is offered again at the next start.
   Finish { detached: usize },
 }
 
@@ -1347,6 +1349,10 @@ impl Supervisor {
   /// where there is none, it is over at once. It waits for no fenced member: where nobody leaves or
   /// builds, the grace ends once this input is taken. A grace whose end the clock cannot read arms
   /// no timer, and is not over at once: `after_stop` ends it, once nobody leaves or builds.
+  ///
+  /// It asks for no last flush, and its `Finish` waits for no flusher: a `settled` mark that
+  /// reaches the team's late marks after the flusher's last round is not told, and its item is
+  /// offered again at the next start.
   fn abort(&mut self, now: Moment, grace: Option<Duration>, actions: &mut Vec<Action>) {
     self.phase = Phase::Aborting;
     let stopped = Unanswered::Stopped(Stopping::Aborting);

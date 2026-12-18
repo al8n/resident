@@ -774,6 +774,22 @@ impl<D, Origin> Drop for DownstreamCell<D, Origin> {
 /// `settled` it still owes is the team's to tell. A push that finds the list closed is handed back:
 /// the team has finished, and the pusher lets the mark's origin go under a catch.
 ///
+/// The team's finish closes the list, and what is left in it then is told by nobody. A mark is
+/// left so only where it reaches the list after the flusher's last round has drained it. These
+/// roads bring one there, and no other:
+/// - the mark that a reclaim withheld for an act still in flight on its member's clone, inside the
+///   node below's own code, where that act returns after that round;
+/// - the mark of a claim that a member held in its own hands when the team gave that member up,
+///   where the member comes back after that round;
+/// - a mark owed where the flusher's cell holds no clone at the team's last flush, and the clone
+///   made for that flush panics too: the downstream itself is broken at the team's end;
+/// - under an aborting stop, any mark that reaches the list after the flusher's last round, such
+///   as that of a member's own settle while its cell is vacated: an abort asks for no last flush,
+///   and its finish waits for no flusher. Its item is offered again at the next start.
+///
+/// The node below is told no `settled` for an item on these roads: once its producer has ended, it
+/// reads that item as given up.
+///
 /// Its count of drains is published beside the lock, and read with no lock: a sample reads it
 /// under a downstream cell's lock, and takes no lock of the team's for it.
 pub(crate) struct LateMarks<Origin> {
