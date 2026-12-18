@@ -2371,6 +2371,133 @@ fn a_withheld_mark_is_late_before_its_clone_is_let_go() {
   assert!(caught.is_empty());
 }
 
+/// The road of an untold mark that an aborting stop adds. M's clone panics inside a send, and is
+/// let go: its cell reads vacated, and the flusher's round after it is its last. An aborting stop
+/// with a grace signals M; M answers Y, whose `settled` finds no clone, and goes to the team's late
+/// marks. M exits, and its fact is answered with its reclaim, the grace's end and `Finish`, together;
+/// the driver runs that answer before the flusher's task runs again.
+#[test]
+fn an_aborting_stops_finish_leaves_a_late_mark_untold() {
+  let y = 1;
+  let at = |seconds: u64| Moment::from_nanos(seconds * 1_000_000_000);
+  let mut bench = Bench::new(None);
+  // The team's flusher holds its first clone, and the member raises it through its waker.
+  let flusher = crate::flusher::Flusher::new();
+  let generation = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
+  assert!(flusher.cell().fill(bench.below.edge()).is_ok());
+  bench.flusher = flusher.waker().clone();
+  let (mut hands, stubs) = bench.turn(&[Item::new(y)]);
+  // M's clone panics inside a send: it is let go, and the cell reads vacated.
+  let Taken::Held((clone, _)) = bench.cell.take(None) else {
+    panic!("the member's clone rests in its cell");
+  };
+  drop(clone);
+  assert!(bench.cell.vacate(&bench.late).is_ok());
+  // The flusher's round after it is its last: it tells nothing.
+  let (mut told, mut caught) = (Vec::new(), Vec::new());
+  let round = crate::flusher::round::<Ticket, u64, _>(
+    &flusher,
+    generation,
+    &bench.late,
+    &bench.lends,
+    &bench.record,
+    &mut told,
+    &mut caught,
+  );
+  assert_eq!(round, crate::flusher::Round::Rest);
+  assert!(told.is_empty() && caught.is_empty());
+
+  // The team's machine, whose member serves, stops with a grace: nothing is queued, M is
+  // signalled, and no last flush is asked.
+  let team = TeamOptions::new(
+    LABEL,
+    Width::Fixed(NonZeroUsize::MIN),
+    Limit::After(Duration::from_secs(60)),
+    Limit::Unlimited,
+  );
+  let (mut watch, _) = Supervisor::launch(&team, NonZeroUsize::MIN, MemberKind::Thread, at(0));
+  watch.handle(at(1), supervisor::Input::Fact(Fact::Built(member())));
+  assert_eq!(watch.phase(), Phase::Running);
+  let stopped = Unanswered::Stopped(Stopping::Aborting);
+  assert_eq!(
+    watch.handle(
+      at(2),
+      supervisor::Input::Stop {
+        stopping: Stopping::Aborting,
+        limit: Some(Duration::from_secs(5)),
+      }
+    ),
+    [
+      supervisor::Action::Refuse(stopped.clone()),
+      supervisor::Action::Close,
+      supervisor::Action::Sweep(stopped.clone()),
+      supervisor::Action::Signal(member()),
+      supervisor::Action::Arm(supervisor::Timer::Grace, at(7)),
+    ]
+  );
+
+  // M answers Y: its `settled` finds no clone, joins the team's late marks, and raises the flusher.
+  let answered = hands.with_doors(|_, doors| Doors::<u64, u64>::answer(doors, 0, y));
+  assert!(answered.is_ok());
+  assert!(flusher.words().is_raised());
+  hands.conclude(Ended::Returned(Ok(())));
+  let _ = finish(&mut hands);
+  drop(hands);
+
+  // M exits: its reclaim, the grace's end and `Finish` are one answer, with no last flush.
+  assert_eq!(
+    watch.handle(
+      at(3),
+      supervisor::Input::Fact(Fact::Exited {
+        member: member(),
+        stopping: Stopping::Aborting,
+      })
+    ),
+    [
+      supervisor::Action::Reclaim {
+        member: member(),
+        outcome: Some(stopped),
+      },
+      supervisor::Action::Disarm(supervisor::Timer::Sample),
+      supervisor::Action::Disarm(supervisor::Timer::Grace),
+      supervisor::Action::Finish { detached: 0 },
+    ]
+  );
+  // The driver runs it before the flusher's task runs again. The reclaim finds Y settled, and tells
+  // nothing; the finish closes the flusher's cell, the team's late lends and its late marks: Y's
+  // mark is left there, told by nobody.
+  let reclaimed = reclaim(&bench.cell, &bench.claims);
+  assert_eq!((reclaimed.found, reclaimed.told.len()), (0, 0));
+  let last_clone = flusher.cell().close();
+  assert!(last_clone.is_some());
+  assert!(bench.lends.close().is_empty());
+  let left: Vec<(u64, Fate)> = bench
+    .late
+    .close()
+    .iter()
+    .map(|owed| (owed.origin, owed.fate))
+    .collect();
+  assert_eq!(left, [(y, Fate::Whole)]);
+  assert!(flusher.words().is_raised(), "no round ran after Y's settle");
+
+  // Y reads `Answered`. The node below has Y's `begun`, and no `settled`: once the last clone goes,
+  // it sees its producer end, and reads Y as given up, so Y is offered again at the next start.
+  assert_eq!(stubs[0].outcome(), Some(Ok(y)));
+  assert_eq!(
+    bench
+      .marks()
+      .iter()
+      .map(|(mark, _)| *mark)
+      .collect::<Vec<_>>(),
+    [Mark::Begun]
+  );
+  assert!(!bench.below.ended());
+  drop(last_clone);
+  assert!(bench.below.ended());
+}
+
 #[test]
 fn a_reclaim_during_the_first_flush_after_a_send_tells_the_mark_at_once() {
   let log = Log::default();
