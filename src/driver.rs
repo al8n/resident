@@ -396,6 +396,35 @@ pub(crate) fn sample<D, Origin, G: Claim>(
   }
 }
 
+/// A generation's words that its member and its driver share, in ONE allocation: its heartbeat and
+/// its stop signal. Its waker, which holds its run word, is the generation's one other allocation
+/// of a fixed size: a clone of it may wait in a line or a cell after the generation, and it holds
+/// nothing else.
+pub(crate) struct Words {
+  heartbeat: Heartbeat,
+  stop: StopSignal,
+}
+
+impl Words {
+  /// The words of a generation that `member` wakes: a build's heartbeat, and a stop not raised.
+  pub(crate) fn new(member: Waker) -> Self {
+    Self {
+      heartbeat: Heartbeat::new(),
+      stop: StopSignal::new(member),
+    }
+  }
+
+  /// The generation's heartbeat.
+  pub(crate) const fn heartbeat(&self) -> &Heartbeat {
+    &self.heartbeat
+  }
+
+  /// The generation's stop signal.
+  pub(crate) const fn stop(&self) -> &StopSignal {
+    &self.stop
+  }
+}
+
 /// What the supervisor's driver reaches of one generation: its heartbeat; its waker, which holds
 /// its run word; its stop signal; its claims; and its two cells. Each act of the driver's on that
 /// generation is one door of it, which the `Sim`'s driver, the models and the team's driver all
@@ -406,9 +435,8 @@ pub(crate) fn sample<D, Origin, G: Claim>(
 /// hands it.
 pub(crate) struct Reach<T, L: Lane, Y: Policy<L>, G: Claim, D> {
   member: Member,
-  heartbeat: Arc<Heartbeat>,
+  words: Arc<Words>,
   waker: std::sync::Arc<MemberWaker>,
-  stop: Arc<StopSignal>,
   claims: Arc<Claims<G>>,
   receiver: Arc<ReceiverCell<T, L, Y>>,
   downstream: Arc<DownstreamCell<D, G::Origin>>,
@@ -481,12 +509,11 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
   /// so a thread's first park returns at once, whoever starts the thread.
   pub(crate) fn new(member: Member, waker: std::sync::Arc<MemberWaker>) -> Self {
     waker.run().wake();
-    let stop = Arc::new(StopSignal::new(Waker::from(std::sync::Arc::clone(&waker))));
+    let words = Arc::new(Words::new(Waker::from(std::sync::Arc::clone(&waker))));
     Self {
       member,
-      heartbeat: Arc::new(Heartbeat::new()),
+      words,
       waker,
-      stop,
       claims: Arc::new(Claims::new()),
       receiver: Arc::new(ReceiverCell::new()),
       downstream: Arc::new(DownstreamCell::new()),
@@ -498,9 +525,14 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
     self.member
   }
 
+  /// Its words, as its member shares them.
+  pub(crate) const fn words(&self) -> &Arc<Words> {
+    &self.words
+  }
+
   /// Its heartbeat.
-  pub(crate) const fn heartbeat(&self) -> &Arc<Heartbeat> {
-    &self.heartbeat
+  pub(crate) fn heartbeat(&self) -> &Heartbeat {
+    self.words.heartbeat()
   }
 
   /// Its waker, with its run word.
@@ -509,8 +541,8 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
   }
 
   /// Its stop signal.
-  pub(crate) const fn stop(&self) -> &Arc<StopSignal> {
-    &self.stop
+  pub(crate) fn stop(&self) -> &StopSignal {
+    self.words.stop()
   }
 
   /// Its claims.
@@ -701,7 +733,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
   ) -> Sample {
     let sampled = sample(
       self.member,
-      &self.heartbeat,
+      self.words.heartbeat(),
       self.waker.run(),
       &self.downstream,
       &self.claims,
@@ -729,13 +761,13 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
 
   /// The driver's fence: its swap of the heartbeat, from `from`. Answers whether it won.
   pub(crate) fn fence(&self, from: Reading) -> bool {
-    self.heartbeat.fence(from)
+    self.words.heartbeat().fence(from)
   }
 
   /// The driver's signal: the stop is raised, and then the member is woken. What a task's runtime
   /// waker panicked with goes into `caught`, as a `Waker`.
   pub(crate) fn signal(&self, caught: &mut Vec<Caught>) {
-    self.stop.raise(caught);
+    self.words.stop().raise(caught);
   }
 }
 

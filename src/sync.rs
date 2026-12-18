@@ -16,9 +16,23 @@ pub(crate) use loom::sync::{
 
 /// Locks `mutex`, reading through a poison: no code of a caller's runs under a lock of the crate's.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+  #[cfg(all(test, not(loom)))]
+  LOCKS.with(|locks| locks.set(locks.get() + 1));
   mutex
     .lock()
     .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(all(test, not(loom)))]
+std::thread_local! {
+  /// How many locks of the crate's own this thread took: what a law of the cost counts.
+  static LOCKS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// How many locks of the crate's own this thread took so far.
+#[cfg(all(test, not(loom)))]
+pub(crate) fn locks_taken() -> u64 {
+  LOCKS.with(core::cell::Cell::get)
 }
 
 /// A thread's handle, the handle of the thread that calls, and its park: std's own.

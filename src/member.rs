@@ -23,8 +23,7 @@ use crate::{
   EmitError, Fate, Fault, Fingerprint, Loss, Outcome, OutcomeKind, Parent, TeamLane, Unanswered,
   cell::{Back, DownstreamCell, LateMarks, Moved, Owed, Taken, keep},
   claim::{Claims, Guarded, Owing, Settlement, discard, dispose, let_go, message},
-  driver::{Fact, Record},
-  heartbeat::Heartbeat,
+  driver::{Fact, Record, Words},
   ledger::{Action, Input, Ledger, LostBatch, TurnKind},
   pooled::{Banded, Batch, Envelope, Suspects, Unsent},
   quarantine::Quarantine,
@@ -140,7 +139,7 @@ pub(crate) struct ExitGuard {
   facts: UnboundedSender<Fact>,
   member: Member,
   kind: MemberKind,
-  heartbeat: Arc<Heartbeat>,
+  words: Arc<Words>,
   told: Option<Told>,
 }
 
@@ -164,18 +163,18 @@ enum Told {
 )]
 impl ExitGuard {
   /// The exit guard of `member`, a member of `kind`, whose end fact goes to `facts`, and whose
-  /// heartbeat is `heartbeat`. It is told nothing yet.
+  /// heartbeat is among `words`. It is told nothing yet.
   pub(crate) fn new(
     facts: UnboundedSender<Fact>,
     member: Member,
     kind: MemberKind,
-    heartbeat: Arc<Heartbeat>,
+    words: Arc<Words>,
   ) -> Self {
     Self {
       facts,
       member,
       kind,
-      heartbeat,
+      words,
       told: None,
     }
   }
@@ -207,7 +206,7 @@ impl Drop for ExitGuard {
       Some(Told::Crash) => Some(crashed),
       None => match self.kind {
         MemberKind::Thread => Some(crashed),
-        MemberKind::Task => self.heartbeat.is_fenced().then_some(crashed),
+        MemberKind::Task => self.words.heartbeat().is_fenced().then_some(crashed),
       },
     };
     if let Some(fact) = fact {

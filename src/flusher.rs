@@ -25,7 +25,7 @@ use futures_channel::mpsc::UnboundedSender;
 
 use crate::{
   CallbackKind, Downstream, Parent,
-  cell::{LateMarks, Owed},
+  cell::{LateMarks, Owed, clone_waker},
   claim::{discard, let_go},
   driver::{Fact, Record},
   heartbeat::{Run, RunWord},
@@ -286,36 +286,37 @@ impl FlusherWords {
     self.flag.swap(false, Ordering::SeqCst)
   }
 
-  /// A poll of the flusher of `generation` begins: where that generation stands, `runtime`, the
-  /// waker its runtime polled it with, stands in the place, cloned with no lock held, and only
-  /// where the place is empty or holds one that `will_wake` reads as another; what it replaced is
-  /// dropped once the lock is let go. Answers that generation's own run word, where it stands.
-  fn attend(&self, generation: u64, runtime: &Waker) -> Option<std::sync::Arc<RunWord>> {
-    {
-      let place = lock(&self.place);
-      if place.standing != Some(generation) {
-        return None;
-      }
-      if place
-        .waker
-        .as_ref()
-        .is_some_and(|kept| kept.will_wake(runtime))
-      {
-        return Some(std::sync::Arc::clone(&place.run));
-      }
-    }
-    let fresh = runtime.clone();
-    let (own, replaced) = {
+  /// A poll of the flusher of `generation` begins: `runtime`, the waker its runtime polled it with,
+  /// is cloned FIRST, with no lock held, under a catch; then ONE hold of the place's lock reads
+  /// whether that generation stands. Where it does, the waker in the place stays where `will_wake`
+  /// reads it as the same one, and else the clone takes its place; and the generation's own run
+  /// word is answered. Whichever waker goes is let go once the lock is let go, under a catch, and
+  /// what its drop panicked with is disposed of. A clone that panics leaves the place as it was, and
+  /// its panic is answered.
+  fn attend(
+    &self,
+    generation: u64,
+    runtime: &Waker,
+  ) -> Result<Option<std::sync::Arc<RunWord>>, Box<dyn Any + Send>> {
+    // The closure clones the runtime's waker alone, and touches nothing of the crate's.
+    let fresh = catch_unwind(AssertUnwindSafe(|| clone_waker(runtime)))?;
+    let (own, gone) = {
       let mut place = lock(&self.place);
       if place.standing == Some(generation) {
         let own = std::sync::Arc::clone(&place.run);
-        (Some(own), place.waker.replace(fresh))
+        let gone = match place.waker.as_ref() {
+          Some(kept) if kept.will_wake(runtime) => Some(fresh),
+          _ => place.waker.replace(fresh),
+        };
+        (Some(own), gone)
       } else {
         (None, Some(fresh))
       }
     };
-    drop(replaced);
-    own
+    if let Some(gone) = gone {
+      discard(gone);
+    }
+    Ok(own)
   }
 }
 
@@ -640,7 +641,15 @@ pub(crate) async fn attended<F: Future>(
   let inner = pin!(Some(inner));
   let mut inner = Pinned::new(inner);
   poll_fn(|cx| {
-    let own = words.attend(generation, cx.waker());
+    let own = match words.attend(generation, cx.waker()) {
+      Ok(own) => own,
+      Err(payload) => {
+        // A runtime's waker that cannot be kept would leave the flusher with no wake: the clone's
+        // panic ends it, as a panic of a poll does.
+        inner.let_go();
+        return Poll::Ready(Err(payload));
+      }
+    };
     #[cfg(all(test, not(loom)))]
     tests::between_attend_and_enter();
     if let Some(own) = &own {

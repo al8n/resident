@@ -344,3 +344,24 @@ fn a_task_wrapper_lets_its_future_go_under_a_catch() {
   }));
   assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[test]
+fn a_task_poll_takes_its_places_lock_once() {
+  let member = MemberWaker::task();
+  let (_, runtime) = Counter::waker();
+  let mut task = pin!(attended(Arc::clone(&member), pending::<()>()));
+  let mut cx = Context::from_waker(&runtime);
+  // The first poll finds the place empty, and the next one finds its own waker there: each takes
+  // the place's lock once.
+  for _ in 0..2 {
+    let before = crate::sync::locks_taken();
+    assert!(task.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(crate::sync::locks_taken() - before, 1);
+  }
+  // After a wake, which takes the waker out, the next poll puts it back with one lock.
+  member.run().wake();
+  Wake::wake_by_ref(&member);
+  let before = crate::sync::locks_taken();
+  assert!(task.as_mut().poll(&mut cx).is_pending());
+  assert_eq!(crate::sync::locks_taken() - before, 1);
+}

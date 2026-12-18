@@ -22,7 +22,7 @@ use crate::{
   Activity, Claim, Generation, Member, MemberIndex, Outcome, Stopping, Unanswered,
   cell::{DownstreamCell, Taken},
   claim::{Claims, Guarded},
-  driver::Fact,
+  driver::{self, Fact},
   heartbeat::{Beat, Fenced, Heartbeat},
   ledger::Stage,
   member::ExitGuard,
@@ -335,19 +335,19 @@ fn r5_a_stop_reaches_a_member_that_waits_for_room_below() {
 /// races it. Answers whether the fence won, and the facts that the guard sent.
 fn r7(tell: fn(&mut ExitGuard)) -> (bool, Vec<Fact>) {
   let member = Member::new(MemberIndex::new(0), Generation::new(0));
-  let heartbeat = Arc::new(Heartbeat::new());
+  let words = Arc::new(driver::Words::new(Waker::noop().clone()));
   let (facts, mut heard) = mpsc::unbounded();
   let guard = {
-    let heartbeat = Arc::clone(&heartbeat);
+    let words = Arc::clone(&words);
     thread::spawn(move || {
-      let mut guard = ExitGuard::new(facts, member, MemberKind::Task, heartbeat);
+      let mut guard = ExitGuard::new(facts, member, MemberKind::Task, words);
       tell(&mut guard);
       drop(guard);
     })
   };
   let driver = {
-    let heartbeat = Arc::clone(&heartbeat);
-    thread::spawn(move || heartbeat.fence(crate::heartbeat::Reading::BUILD))
+    let words = Arc::clone(&words);
+    thread::spawn(move || words.heartbeat().fence(crate::heartbeat::Reading::BUILD))
   };
   guard.join().unwrap();
   let fenced = driver.join().unwrap();

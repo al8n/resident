@@ -1914,8 +1914,8 @@ fn a_claim_that_reads_its_siblings_withdrawal_through_the_same_doors_is_answered
 fn r7_an_exit_guard_sends_what_it_was_told() {
   let member = Member::new(MemberIndex::new(0), Generation::new(0));
   let (facts, mut heard) = futures_channel::mpsc::unbounded();
-  let heartbeat = Arc::new(crate::heartbeat::Heartbeat::new());
-  let guard = |kind| ExitGuard::new(facts.clone(), member, kind, Arc::clone(&heartbeat));
+  let words = Arc::new(crate::driver::Words::new(Waker::noop().clone()));
+  let guard = |kind| ExitGuard::new(facts.clone(), member, kind, Arc::clone(&words));
 
   let mut stated = guard(MemberKind::Thread);
   stated.stated(Fact::Late(member));
@@ -1930,7 +1930,7 @@ fn r7_an_exit_guard_sends_what_it_was_told() {
   drop(guard(MemberKind::Task));
   drop(guard(MemberKind::Thread));
   // Untold, with the mark: a task's guard sends `Crashed`.
-  assert!(heartbeat.fence(crate::heartbeat::Reading::BUILD));
+  assert!(words.heartbeat().fence(crate::heartbeat::Reading::BUILD));
   drop(guard(MemberKind::Task));
 
   let mut sent = Vec::new();

@@ -21,7 +21,8 @@ use std::{panic::catch_unwind, task::Wake};
 
 use crate::{
   Activity,
-  claim::dispose,
+  cell::clone_waker,
+  claim::{discard, dispose},
   heartbeat::{Beat, Heartbeat, RunWord},
   sync::{
     Mutex, lock,
@@ -122,21 +123,28 @@ impl MemberWaker {
   }
 
   /// A task's poll begins: `runtime`, the waker its runtime polled it with, stands in the task's
-  /// place. It is cloned with no lock held, and only where the place is empty or holds one that
-  /// `will_wake` reads as another; what it replaced is dropped once the lock is let go. A waker of
-  /// a thread, or under the `Stepper`, has no such place.
-  fn attend(&self, runtime: &Waker) {
+  /// place. It is cloned FIRST, with no lock held, under a catch; then ONE hold of the place's lock
+  /// keeps the waker there where `will_wake` reads it as the same one, and else puts the clone in
+  /// its place. Whichever of the two goes is let go once the lock is let go, under a catch, and what
+  /// its drop panicked with is disposed of. A clone that panics leaves the place as it was, and its
+  /// panic is answered. A waker of a thread, or under the `Stepper`, has no such place.
+  fn attend(&self, runtime: &Waker) -> Result<(), Box<dyn Any + Send>> {
     let Target::Task(place) = &self.target else {
-      return;
+      return Ok(());
     };
-    let stands = lock(place)
-      .as_ref()
-      .is_some_and(|kept| kept.will_wake(runtime));
-    if !stands {
-      let fresh = runtime.clone();
-      let replaced = lock(place).replace(fresh);
-      drop(replaced);
+    // The closure clones the runtime's waker alone, and touches nothing of the crate's.
+    let fresh = catch_unwind(AssertUnwindSafe(|| clone_waker(runtime)))?;
+    let gone = {
+      let mut place = lock(place);
+      match place.as_ref() {
+        Some(kept) if kept.will_wake(runtime) => Some(fresh),
+        _ => place.replace(fresh),
+      }
+    };
+    if let Some(gone) = gone {
+      discard(gone);
     }
+    Ok(())
   }
 }
 
@@ -261,7 +269,12 @@ pub(crate) async fn attended<F: Future>(
   let inner = pin!(Some(inner));
   let mut inner = Pinned::new(inner);
   poll_fn(|cx| {
-    member.attend(cx.waker());
+    if let Err(payload) = member.attend(cx.waker()) {
+      // A runtime's waker that cannot be kept would leave the task with no wake: the clone's panic
+      // ends it, as a panic of a poll does.
+      inner.let_go();
+      return Poll::Ready(Err(payload));
+    }
     member.run.enter();
     // The closure polls the pinned future alone: one that unwinds is let go below, whole or not.
     let polled = catch_unwind(AssertUnwindSafe(|| match inner.future() {

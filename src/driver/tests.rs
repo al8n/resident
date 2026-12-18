@@ -645,3 +645,42 @@ fn a_reclaim_whose_flusher_wake_panics_completes() {
   assert_eq!(caught.len(), 1);
   assert_eq!(caught[0].call, CallbackKind::Waker);
 }
+
+/// Whether `field`, `size` bytes long, lies wholly within the `whole` bytes that begin at `base`.
+fn within(base: usize, whole: usize, field: usize, size: usize) -> bool {
+  field >= base && field + size <= base + whole
+}
+
+#[test]
+fn a_generations_words_are_two_allocations() {
+  use core::mem::size_of;
+
+  let reach = generation();
+  // The heartbeat and the stop signal lie in one allocation, the words'.
+  let words = std::sync::Arc::as_ptr(reach.words()) as usize;
+  let whole = size_of::<Words>();
+  let heartbeat = core::ptr::from_ref(reach.heartbeat()) as usize;
+  let stop = core::ptr::from_ref(reach.stop()) as usize;
+  assert!(within(
+    words,
+    whole,
+    heartbeat,
+    size_of::<crate::heartbeat::Heartbeat>()
+  ));
+  assert!(within(
+    words,
+    whole,
+    stop,
+    size_of::<crate::stop::StopSignal>()
+  ));
+  // The run word lies in the other, the waker's, which holds nothing of the words'.
+  let waker = std::sync::Arc::as_ptr(reach.waker()) as usize;
+  let run = core::ptr::from_ref(reach.waker().run()) as usize;
+  assert!(within(
+    waker,
+    size_of::<crate::park::MemberWaker>(),
+    run,
+    size_of::<crate::heartbeat::RunWord>()
+  ));
+  assert!(!within(words, whole, run, 1));
+}

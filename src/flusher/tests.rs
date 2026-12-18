@@ -607,3 +607,19 @@ fn a_flushers_wrapper_lets_its_future_go_under_a_catch() {
     assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
   }
 }
+
+#[test]
+fn a_flushers_poll_takes_its_places_lock_once() {
+  let flusher = Flusher::<Edge<u64>>::new();
+  let first = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
+  let (_, runtime) = Counter::waker();
+  let mut task = pin!(attended(flusher.shared(), first, pending::<()>()));
+  let cx = &mut Context::from_waker(&runtime);
+  for _ in 0..2 {
+    let before = crate::sync::locks_taken();
+    assert!(task.as_mut().poll(cx).is_pending());
+    assert_eq!(crate::sync::locks_taken() - before, 1);
+  }
+}
