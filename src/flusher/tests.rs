@@ -687,3 +687,44 @@ fn a_flushers_end_fact_whose_wake_panics_is_sent_once() {
   }
   assert_eq!(sent, [Fact::Flushed(4)]);
 }
+
+#[test]
+fn a_last_flush_is_not_done_while_a_raise_waits_for_a_round() {
+  let log = Log::default();
+  let below = Node::new(8, &log);
+  let (flusher, generation) = standing(&below);
+  let (late, record) = (Arc::new(LateMarks::new()), record());
+  flusher.flush(true, &mut Vec::new());
+  // A mark is owed after the last round's drain, and its raise lands before that round ends: as a
+  // member's late settle lands inside the flush below.
+  let pushing = Arc::clone(&late);
+  let raising = flusher.waker().clone();
+  below.on_flush(move || {
+    assert!(pushing.push(owed(7)).is_ok());
+    raising.wake_by_ref();
+  });
+
+  // The round rests with its flag raised, its flush answered `Ready`: the last flush is not done.
+  assert_eq!(
+    one_round(&flusher, generation, &late, &record),
+    (Round::Rest, vec![])
+  );
+  assert!(flusher.words().is_raised());
+  assert!(below.marks().is_empty());
+  // The next round tells that mark, and its flush is the last.
+  assert_eq!(
+    one_round(&flusher, generation, &late, &record),
+    (Round::Flushed, vec![])
+  );
+  assert_eq!(
+    below.marks(),
+    [(
+      Mark::Settled(Fate::GivenUp(OutcomeKind::Stopped)),
+      Filing {
+        origin: 7,
+        lane: 0,
+        ordinal: 7
+      }
+    )]
+  );
+}

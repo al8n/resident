@@ -489,8 +489,11 @@ pub(crate) enum Round {
 ///    under a catch after it; then makes one poll of `poll_flush`, under a catch, with the team's
 ///    flusher waker; then the clone goes back;
 /// 6. where a later generation stands as the clone goes back, it calls the waker, and ends;
-/// 7. a poll that answered `Ready`, or panicked, with the last word set as step 3 read it: the last
-///    flush is done. Otherwise it rests: a last flush asked for after step 3 is the next round's.
+/// 7. a poll that answered `Ready`, or panicked, with the last word set as step 3 read it, and the
+///    flag read clear again once the clone is back: the last flush is done. A raise that came after
+///    the drain, such as the push of a mark that a member owed late, leaves the flag raised, and
+///    the round rests, so that the next round drains what was pushed. Otherwise too it rests: a
+///    last flush asked for after step 3 is the next round's.
 ///
 /// A mark or a `poll_flush` that panics goes into `caught`, under its call's name, and moves the
 /// team's count of the downstream's panics in `record`.
@@ -561,7 +564,9 @@ pub(crate) fn round<Origin, O, D: Downstream<Origin, O>>(
       return Round::Ended;
     }
   }
-  if ready && last {
+  // The flag is read again after the drain: a last flush is not done while a raise waits for a
+  // round, and the raise has already woken the flusher's task for it.
+  if ready && last && !flusher.words.is_raised() {
     Round::Flushed
   } else {
     Round::Rest
