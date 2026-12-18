@@ -320,6 +320,7 @@ impl std::task::Wake for Takes {
       &mut core::task::Context::from_waker(Waker::noop()),
       &mut batch,
       &fairlane::Quota::up_to(4),
+      0,
       &mut Vec::new(),
     );
     if let core::task::Poll::Ready(took) = polled {

@@ -409,15 +409,16 @@ impl<L: TeamLane> LiveQuota<L> {
     Self { version, quota }
   }
 
-  /// The quota of one take: made again over `caps` only where their version moved since it was
-  /// made, and kept with the version that the take read.
-  pub(crate) fn take(&mut self, caps: &Caps<L>) -> &Quota<Band<L>> {
+  /// The quota of one take, with its version: made again over `caps` only where their version
+  /// moved since it was made, and kept with the version that the take read. A take hands both to
+  /// its receiver cell, whose parked wait takes again where the version moved.
+  pub(crate) fn take(&mut self, caps: &Caps<L>) -> (u64, &Quota<Band<L>>) {
     if caps.version() != self.version {
       let (version, quota) = caps.read();
       self.version = version;
       self.quota = quota;
     }
-    &self.quota
+    (self.version, &self.quota)
   }
 }
 

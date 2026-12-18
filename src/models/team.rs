@@ -124,7 +124,7 @@ fn a_live_cap_against_a_take() {
         for _ in 0..3 {
           // A take that began after the set returned reads the new cap.
           let after = written.load(Ordering::SeqCst);
-          let limit = quota.take(&caps).limit_for(batch);
+          let limit = quota.take(&caps).1.limit_for(batch);
           if after {
             assert_eq!(limit, two.get());
           }
@@ -136,7 +136,7 @@ fn a_live_cap_against_a_take() {
     setter.join().unwrap();
     let mut quota = member.join().unwrap();
     // A quota made at the moved version holds the new cap.
-    assert_eq!(quota.take(&caps).limit_for(batch), two.get());
+    assert_eq!(quota.take(&caps).1.limit_for(batch), two.get());
   });
 }
 
@@ -259,6 +259,7 @@ fn r23_an_enlistment_against_a_member_that_waits_for_it() {
                 &mut Context::from_waker(Waker::noop()),
                 &mut batch,
                 &Quota::up_to(1),
+                0,
                 &mut Vec::new(),
               );
               if took == Poll::Ready(Took::Unfilled) {

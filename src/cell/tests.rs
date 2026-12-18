@@ -304,6 +304,7 @@ fn poll(
     &mut Context::from_waker(waker),
     batch,
     &Quota::up_to(4),
+    0,
     caught,
   )
 }
@@ -571,6 +572,7 @@ fn a_parked_wait_that_is_let_go_lets_its_receiver_go_outside_any_unwind() {
       &mut Context::from_waker(&queues),
       &mut batch,
       &Quota::up_to(4),
+      0,
       &mut caught,
     );
     assert_eq!(polled, Poll::Pending, "{how:?}");
@@ -1295,4 +1297,31 @@ fn a_kept_waker_stays_where_the_clone_of_its_replacement_panics() {
     Ok(_) => panic!("the clone panicked"),
   }
   assert!(caught.is_empty());
+}
+
+#[test]
+fn a_parked_take_whose_quota_moved_takes_again_under_the_new_quota() {
+  let (tx, rx) = channel(4);
+  let cell = filled(rx);
+  let (_, waker) = Counter::waker();
+  let cx = &mut Context::from_waker(&waker);
+  let (mut batch, mut caught) = (Vec::new(), Vec::new());
+  // The member parks under a cap of four, the quota's first version.
+  assert_eq!(
+    cell.poll_take(cx, &mut batch, &Quota::up_to(4), 0, &mut caught),
+    Poll::Pending
+  );
+  assert!(cell.is_parked());
+  // Four items come, and the cap is lowered to one: the quota's version moves.
+  for item in 1..=4 {
+    assert!(tx.try_send(Priority::Batch, item).is_ok());
+  }
+  // The next take reads the new quota: the parked wait ends, and the take receives one item.
+  assert_eq!(
+    cell.poll_take(cx, &mut batch, &Quota::up_to(1), 1, &mut caught),
+    Poll::Ready(Took::Work)
+  );
+  assert_eq!(items(&batch), [1]);
+  assert!(caught.is_empty());
+  assert!(!cell.is_parked());
 }

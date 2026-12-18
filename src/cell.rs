@@ -913,8 +913,9 @@ enum Resting<T, L: Lane, Y: Policy<L>> {
   /// The receiver, with no wait.
   Receiver(Receiver<T, L, Y>),
   /// A wait for work, parked: it owns the receiver. It was parked with this number, by which its
-  /// cell asks it to end, and its member's poll left this waker beside it.
-  Parked(Parked<T, L, Y>, u64, Waker),
+  /// cell asks it to end; its member's poll left this waker beside it; and it waits under the
+  /// quota of this version.
+  Parked(Parked<T, L, Y>, u64, Waker, u64),
 }
 
 /// A wait for work, parked: a future that owns its receiver, its batch and its quota, and answers
@@ -940,6 +941,26 @@ enum End {
   Panicked(Box<dyn Any + Send>),
   /// The wait's cell asked it to end: the receive was not polled again.
   Asked,
+}
+
+/// What a take answers for a wait that ended so, with `left`, what the drop of its receive panicked
+/// with, where it did: each payload goes into `caught`, as a `Waker`. `None` where the wait was
+/// asked to end, and its receive was not polled again.
+fn took(end: End, left: Option<Box<dyn Any + Send>>, caught: &mut Vec<Caught>) -> Option<Took> {
+  let took = match end {
+    End::Answered(Ok(_)) => Some(Took::Work),
+    End::Answered(Err(RecvManyError::Ended)) => Some(Took::Ended),
+    End::Answered(Err(RecvManyError::EmptyQuota)) => Some(Took::Defect),
+    End::Panicked(payload) => {
+      caught.push(Caught::new(CallbackKind::Waker, payload));
+      Some(Took::Work)
+    }
+    End::Asked => None,
+  };
+  if let Some(payload) = left {
+    caught.push(Caught::new(CallbackKind::Waker, payload));
+  }
+  took
 }
 
 /// How a receiver cell asks a wait that it lets go to end: made once, with the cell, and shared
@@ -1003,8 +1024,12 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
       })
   }
 
-  /// One poll of the wait for work, into `batch`, which is empty. A take that finds work never
-  /// parks; a wait that parks rests here, and is polled again by the next call.
+  /// One poll of the wait for work, into `batch`, which is empty, under `quota`, the quota of
+  /// `version`. A take that finds work never parks; a wait that parks rests here, with that
+  /// version, and is polled again by the next call. A next call under a quota of another version
+  /// asks that wait to end, as a wait that is let go is asked; takes its receiver and its batch
+  /// back; and takes again under the quota it was handed: so each take reads the quota of its own
+  /// call.
   ///
   /// What another party's waker panicked with, inside a take or where a wait is let go, goes into
   /// `caught`, as a `Waker`: no item is lost by it.
@@ -1013,13 +1038,20 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     cx: &mut Context<'_>,
     batch: &mut Vec<Received<T, L>>,
     quota: &Quota<L>,
+    version: u64,
     caught: &mut Vec<Caught>,
   ) -> Poll<Took> {
     debug_assert!(batch.is_empty(), "a take begins with an empty batch");
     match self.slot.take() {
-      Taken::Held(Resting::Receiver(receiver)) => self.try_take(cx, receiver, batch, quota, caught),
-      Taken::Held(Resting::Parked(wait, number, kept)) => {
-        self.poll_wait(cx, wait, number, Some(kept), batch, caught)
+      Taken::Held(Resting::Receiver(receiver)) => {
+        self.try_take(cx, receiver, batch, quota, version, caught)
+      }
+      Taken::Held(Resting::Parked(wait, number, kept, parked)) if parked == version => {
+        self.poll_wait(cx, wait, number, Some(kept), version, batch, caught)
+      }
+      Taken::Held(Resting::Parked(wait, number, kept, parked)) => {
+        let_go(kept, CallbackKind::Waker, caught);
+        self.take_again(cx, wait, number, parked, batch, quota, version, caught)
       }
       Taken::Nothing => Poll::Ready(Took::Unfilled),
       Taken::Closed => Poll::Ready(Took::Closed),
@@ -1081,6 +1113,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     receiver: Receiver<T, L, Y>,
     batch: &mut Vec<Received<T, L>>,
     quota: &Quota<L>,
+    version: u64,
     caught: &mut Vec<Caught>,
   ) -> Poll<Took> {
     #[cfg(all(test, not(loom)))]
@@ -1090,7 +1123,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     let took = match catch_unwind(AssertUnwindSafe(|| receiver.try_recv_many(batch, quota))) {
       Ok(Ok(0)) => {
         let (wait, number) = park(receiver, mem::take(batch), quota.clone(), &self.asks);
-        return self.poll_wait(cx, wait, number, None, batch, caught);
+        return self.poll_wait(cx, wait, number, None, version, batch, caught);
       }
       Ok(Ok(_)) => Took::Work,
       Ok(Err(RecvManyError::Ended)) => Took::Ended,
@@ -1115,12 +1148,17 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
   /// A kept waker that `will_wake` reads as another than this poll's is let go BEFORE the wait is
   /// polled: so the receive in the wait holds the last clone of the waker it is polled again with,
   /// and drops it there, as it would with no cell beside it.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "one poll of one wait, with what rests beside it, and the two lists"
+  )]
   fn poll_wait(
     &self,
     cx: &mut Context<'_>,
     mut wait: Parked<T, L, Y>,
     number: u64,
     kept: Option<Waker>,
+    version: u64,
     batch: &mut Vec<Received<T, L>>,
     caught: &mut Vec<Caught>,
   ) -> Poll<Took> {
@@ -1144,7 +1182,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
             // The wait rests here all the same, with a waker that wakes nobody: the clone's
             // panic goes on to this poll's caller, and whoever ends that member lets the wait go.
             let _ = self.rest(
-              Resting::Parked(wait, number, Waker::noop().clone()),
+              Resting::Parked(wait, number, Waker::noop().clone(), version),
               Poll::Pending,
               batch,
               caught,
@@ -1154,7 +1192,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
         },
       };
       return self.rest(
-        Resting::Parked(wait, number, waker),
+        Resting::Parked(wait, number, waker, version),
         Poll::Pending,
         batch,
         caught,
@@ -1172,27 +1210,74 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
       left,
     } = waited;
     *batch = taken;
-    let took = match end {
-      End::Answered(Ok(_)) => Took::Work,
-      End::Answered(Err(RecvManyError::Ended)) => Took::Ended,
-      End::Answered(Err(RecvManyError::EmptyQuota)) => Took::Defect,
-      End::Panicked(payload) => {
-        caught.push(Caught::new(CallbackKind::Waker, payload));
-        Took::Work
-      }
-      // A wait is asked to end only by whoever lets it go, and its member never polls it again.
-      // Were one polled, it reads as a take of nothing, which its caller looks at again.
-      End::Asked => Took::Work,
-    };
-    if let Some(payload) = left {
-      caught.push(Caught::new(CallbackKind::Waker, payload));
-    }
+    // A wait is asked to end only by whoever lets it go, or by a take under a new quota, and its
+    // member never polls it again. Were one polled, it reads as a take of nothing, which its caller
+    // looks at again.
+    let took = took(end, left, caught).unwrap_or(Took::Work);
     self.rest(
       Resting::Receiver(receiver),
       Poll::Ready(took),
       batch,
       caught,
     )
+  }
+
+  /// A take under a quota of `version`, where the wait that rests here was parked under the quota
+  /// of `parked`, another. The wait is asked to end, as [`finish`](Self::finish) asks one, and
+  /// polled once, here: its receive is let go inside it, under a catch of its own, and it hands its
+  /// receiver and its batch back. Then the take begins again, under `quota`: what the old wait's
+  /// receive took is this take's work, and else the receiver takes, or parks a wait of `version`.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "the old wait, the new quota, and the two lists"
+  )]
+  fn take_again(
+    &self,
+    cx: &mut Context<'_>,
+    mut wait: Parked<T, L, Y>,
+    number: u64,
+    parked: u64,
+    batch: &mut Vec<Received<T, L>>,
+    quota: &Quota<L>,
+    version: u64,
+    caught: &mut Vec<Caught>,
+  ) -> Poll<Took> {
+    // The wait is polled below, on this thread: it reads the floor this store raised.
+    self.asks.floor.fetch_max(number, Ordering::Relaxed);
+    let Poll::Ready(waited) = wait.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+      // A wait reads whether it is asked at the top of each of its polls, so none is pending once
+      // asked. Were one, it rests here again as it was, and this take waits on.
+      return self.rest(
+        Resting::Parked(wait, number, Waker::noop().clone(), parked),
+        Poll::Pending,
+        batch,
+        caught,
+      );
+    };
+    // What the wait owned has moved out of it: what is left of it holds nothing.
+    drop(wait);
+    let Waited {
+      receiver,
+      batch: taken,
+      end,
+      left,
+    } = waited;
+    *batch = taken;
+    match took(end, left, caught) {
+      Some(took) => self.rest(
+        Resting::Receiver(receiver),
+        Poll::Ready(took),
+        batch,
+        caught,
+      ),
+      None if !batch.is_empty() => self.rest(
+        Resting::Receiver(receiver),
+        Poll::Ready(Took::Work),
+        batch,
+        caught,
+      ),
+      None => self.try_take(cx, receiver, batch, quota, version, caught),
+    }
   }
 
   /// Rests `resting` here again, and answers `answer`. A cell that was closed meanwhile hands it
@@ -1226,7 +1311,7 @@ impl<T, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
   fn let_go_of(&self, resting: Resting<T, L, Y>, caught: &mut Vec<Caught>) {
     match resting {
       Resting::Receiver(receiver) => let_go(receiver, CallbackKind::Waker, caught),
-      Resting::Parked(wait, number, kept) => {
+      Resting::Parked(wait, number, kept, _) => {
         let_go(kept, CallbackKind::Waker, caught);
         self.finish(wait, number, caught);
       }
@@ -1239,7 +1324,7 @@ impl<T, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
   fn let_go_waking(&self, resting: Resting<T, L, Y>, caught: &mut Vec<Caught>) {
     match resting {
       Resting::Receiver(receiver) => let_go(receiver, CallbackKind::Waker, caught),
-      Resting::Parked(wait, number, kept) => {
+      Resting::Parked(wait, number, kept, _) => {
         wake_parked(kept, caught);
         self.finish(wait, number, caught);
       }

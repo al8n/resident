@@ -2162,6 +2162,7 @@ fn a_receive_out_of_its_cell_at_its_reclaim(
     &mut Context::from_waker(Waker::noop()),
     &mut batch,
     &bench.resolved.quota(),
+    0,
     &mut Vec::new(),
   );
   // The receive took `X` after the reclaim, and its cell, closed, let its receiver go.

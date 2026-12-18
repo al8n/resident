@@ -724,6 +724,7 @@ impl Gen {
       &mut Context::from_waker(&self.waker),
       &mut self.batch,
       ctx.quota,
+      0,
       &mut caught,
     );
     tell_caught(ctx, caught);
