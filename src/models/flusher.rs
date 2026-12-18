@@ -108,7 +108,12 @@ fn r24_the_last_flush_follows_a_late_mark() {
               Poll::Ready(Some(told.marks.load(Ordering::SeqCst)))
             }
             Round::Ended => Poll::Ready(None),
-            Round::Rest if done.load(Ordering::SeqCst) => Poll::Ready(None),
+            // The model's own stop ends the task only where no raise waits for a round: a round
+            // that rested on an earlier raise, while the last one came, leaves that raise for the
+            // next round, which flushes.
+            Round::Rest if done.load(Ordering::SeqCst) && !flusher.words().is_raised() => {
+              Poll::Ready(None)
+            }
             Round::Rest => Poll::Pending,
           }
         });
