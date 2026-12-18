@@ -872,9 +872,9 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   /// claim's origin; then the commit. An envelope that the channel refused is opened, and its guard
   /// hands the claim back unsettled, with the recorded refusal.
   ///
-  /// The permit is held while the envelope is made: a claim whose `origin`, or whose origin's
-  /// clone, panics sends that panic on to the producer, and the permit gives its room back under a
-  /// catch on that unwind, since that drop wakes the reserve its room is granted to.
+  /// A claim whose `origin`, or whose origin's clone, panics sends that panic on to the producer
+  /// once the permit has given its room back, under a catch: that drop wakes the reserve its room
+  /// is granted to, and so runs no other party's code on the panic's unwind.
   #[expect(
     clippy::result_large_err,
     reason = "a send handed back is the cold path, and its type is the public one"
@@ -895,11 +895,15 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
         refused: Refused::Quarantined(loss),
       });
     }
-    let held = Held::new(permit);
-    let envelope = Envelope::new(item, claim);
-    let permit = held
-      .into_inner()
-      .expect("a permit held while its envelope is made is still held");
+    // The closure makes the envelope alone, which lets go of what it was given before its panic
+    // goes on.
+    let envelope = match catch_unwind(AssertUnwindSafe(|| Envelope::new(item, claim))) {
+      Ok(envelope) => envelope,
+      Err(panic) => {
+        discard(permit);
+        resume_unwind(panic)
+      }
+    };
     commit(permit, envelope).map_err(|envelope| self.returned(envelope))
   }
 

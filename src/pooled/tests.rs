@@ -859,6 +859,27 @@ fn an_unused_owned_permit_gives_its_room_back_under_a_catch() {
   drop(held);
 }
 
+/// What a `Startles` waker counts: its wakes, and those that ran while the thread was unwinding.
+#[derive(Default)]
+struct Startled {
+  woken: AtomicUsize,
+  woken_unwinding: AtomicUsize,
+}
+
+/// A producer's waker whose wake panics, but never in a wake that an unwind runs.
+struct Startles(std::sync::Arc<Startled>);
+
+impl std::task::Wake for Startles {
+  fn wake(self: std::sync::Arc<Self>) {
+    self.0.woken.fetch_add(1, Ordering::SeqCst);
+    if std::thread::panicking() {
+      self.0.woken_unwinding.fetch_add(1, Ordering::SeqCst);
+    } else {
+      panic!("a producer's wake that panics");
+    }
+  }
+}
+
 #[test]
 fn a_send_whose_claims_origin_panics_gives_its_permits_room_back_under_a_catch() {
   let resolved = crate::fixtures::resolved(1, 4);
@@ -881,15 +902,19 @@ fn a_send_whose_claims_origin_panics_gives_its_permits_room_back_under_a_catch()
         .expect("the lane has room")
     })
     .collect();
-  // A producer waits for room, with a waker that panics when woken.
+  // A producer waits for room, with a waker that panics when woken, but not on an unwind.
+  let startled = std::sync::Arc::new(Startled::default());
   let mut waiting = core::pin::pin!(Inlet::reserve_owned(&inlet, Priority::Batch, input));
   waits(
     waiting.as_mut(),
-    &core::task::Waker::from(std::sync::Arc::new(PanicsAtWake)),
+    &core::task::Waker::from(std::sync::Arc::new(Startles(std::sync::Arc::clone(
+      &startled,
+    )))),
   );
 
-  // The send's claim panics in its `origin`: that panic goes on to the producer, and on that
-  // unwind the permit gives its room to the producer that waits, whose wake panics, under a catch.
+  // The send's claim panics in its `origin`: the permit gives its room to the producer that waits,
+  // whose wake panics, under a catch, and then the panic goes on to the producer. No wake runs on
+  // that panic's unwind.
   let counts = std::sync::Arc::new(LetGo::default());
   let claim = Unfiled(std::sync::Arc::clone(&counts));
   let unwound = catch_unwind(AssertUnwindSafe(|| inlet.send(permit, 1, claim).is_ok()));
@@ -898,6 +923,8 @@ fn a_send_whose_claims_origin_panics_gives_its_permits_room_back_under_a_catch()
   dispose(payload);
   assert_eq!(counts.claims.load(Ordering::SeqCst), 1);
   assert_eq!(counts.dropped_unwinding.load(Ordering::SeqCst), 0);
+  assert_eq!(startled.woken.load(Ordering::SeqCst), 1);
+  assert_eq!(startled.woken_unwinding.load(Ordering::SeqCst), 0);
   // The room went to the producer that waits.
   let granted = waiting.as_mut().poll(&mut core::task::Context::from_waker(
     core::task::Waker::noop(),
