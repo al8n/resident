@@ -1,0 +1,16 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 04d3ef7..941050d 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -1116,10 +1116,8 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Owned<I, G, L, Y> {
+     let permit = permit
+       .into_inner()
+       .expect("an owned permit holds its permit until its send");
+-    let sent = inlet.send_with(item, claim, permit, send_owned);
+-    // The token goes once the send has returned, and the inlet after it, both before a panic of
+-    // the claim's goes on.
+     drop(token);
++    let sent = inlet.send_with(item, claim, permit, send_owned);
+     drop(inlet);
+     match sent {
+       Ok(sent) => sent,

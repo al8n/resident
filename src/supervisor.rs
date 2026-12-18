@@ -156,7 +156,12 @@ pub(crate) enum Action {
   Staff,
   /// The launch is refused: the constructor answers `Unstaffed`, naming this member.
   Unstaff(MemberIndex),
-  /// The stop is over: the threads left behind.
+  /// The stop is over: the threads left behind. After an aborting stop it waits for no last flush,
+  /// and for no flusher: a `settled` mark that has not been told when it closes the flusher's cell
+  /// is not told, whether it reached the team's late marks after the flusher's last round, or that
+  /// round holds it untold. At the node below its item stays begun and is never settled, as its
+  /// producer-end accounting shows. An application that needs every item settled offers such items
+  /// again itself, for example at its next start.
   Finish { detached: usize },
 }
 
@@ -1347,6 +1352,13 @@ impl Supervisor {
   /// where there is none, it is over at once. It waits for no fenced member: where nobody leaves or
   /// builds, the grace ends once this input is taken. A grace whose end the clock cannot read arms
   /// no timer, and is not over at once: `after_stop` ends it, once nobody leaves or builds.
+  ///
+  /// It asks for no last flush, and its `Finish` waits for no flusher: a `settled` mark that has
+  /// not been told when the finish closes the flusher's cell is not told, whether it reached the
+  /// team's late marks after the flusher's last round, or that round holds it untold. At the node
+  /// below its item stays begun and is never settled, as its producer-end accounting shows. An
+  /// application that needs every item settled offers such items again itself, for example at its
+  /// next start.
   fn abort(&mut self, now: Moment, grace: Option<Duration>, actions: &mut Vec<Action>) {
     self.phase = Phase::Aborting;
     let stopped = Unanswered::Stopped(Stopping::Aborting);
@@ -1489,29 +1501,28 @@ impl Supervisor {
     }
   }
 
-  /// The flusher ended, and stated no end. Where every generation is spent, it is not replaced, and
-  /// the team stops.
+  /// The flusher ended, and stated no end. It is replaced, and the new one is asked for the last
+  /// flush where it was asked: an end is never read as the last flush done, since only a round that
+  /// answers `Flushed` has drained what was owed. A graceful stop waits for that flush up to its
+  /// deadline, as for any. Where every generation is spent, it is not replaced, and the team stops.
   fn flusher_ended(&mut self, now: Moment, generation: u64, actions: &mut Vec<Action>) {
     if self.flusher.generation != Some(generation) {
       return;
     }
     let defect = Action::Tell(Event::Defect(Defect::new(FLUSHER_ENDED)));
     match self.phase {
-      Phase::Running | Phase::Graceful | Phase::Dead if !self.last_flush => {
+      Phase::Running | Phase::Graceful | Phase::Dead => {
         if self.spawn_flusher(actions) {
-          actions.push(Action::Flush { last: false });
+          actions.push(Action::Flush {
+            last: self.last_flush,
+          });
           actions.push(defect);
         } else {
           actions.push(defect);
           self.flushers_spent(now, actions);
         }
       }
-      // That end is read as `Flushed`.
-      Phase::Graceful | Phase::Dead => {
-        actions.push(defect);
-        self.finish(actions);
-      }
-      Phase::Launching | Phase::Running | Phase::Aborting | Phase::Stopped => {}
+      Phase::Launching | Phase::Aborting | Phase::Stopped => {}
     }
   }
 

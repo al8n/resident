@@ -3,7 +3,7 @@ use std::{
   panic::resume_unwind,
   sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
   },
   task::Wake,
 };
@@ -11,7 +11,52 @@ use std::{
 use fairlane::{DefaultPolicy, LaneOptions, Sender};
 
 use super::*;
-use crate::{Priority, claim::message, fixtures::Counter};
+use crate::{
+  OutcomeKind, Priority,
+  claim::message,
+  fixtures::{Counter, DropsWith},
+};
+
+std::thread_local! {
+  /// Whether a law asked that the next clone of another party's waker, on this thread, panic.
+  static PANIC_AT_THE_NEXT_CLONE: Cell<bool> = const { Cell::new(false) };
+  /// A law's hook, which the next take of a receiver that rests runs on this thread, with the
+  /// receiver out of its cell, before its dequeue.
+  static BEFORE_A_DEQUEUE: core::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    const { core::cell::RefCell::new(None) };
+}
+
+/// A law's hook: the next take of a receiver that rests, on this thread, runs `hook` with the
+/// receiver out of its cell, before its dequeue.
+pub(crate) fn before_the_next_dequeue(hook: impl FnOnce() + 'static) {
+  BEFORE_A_DEQUEUE.with(|hooked| *hooked.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Runs the law's hook, where one was set on this thread.
+pub(super) fn before_a_dequeue() {
+  let hook = BEFORE_A_DEQUEUE.with(|hooked| hooked.borrow_mut().take());
+  if let Some(hook) = hook {
+    hook();
+  }
+}
+
+/// A law's hook: the next clone of another party's waker, on this thread, panics.
+pub(crate) fn panic_at_the_next_clone() {
+  PANIC_AT_THE_NEXT_CLONE.with(|panics| panics.set(true));
+}
+
+/// Whether the next clone of another party's waker, on this thread, was still to panic: no clone
+/// was made since a law asked for it. It panics no more.
+pub(crate) fn disarm_the_next_clone() -> bool {
+  PANIC_AT_THE_NEXT_CLONE.with(|panics| panics.replace(false))
+}
+
+/// Panics where a law asked that this clone panic.
+pub(super) fn a_clone_may_panic() {
+  if PANIC_AT_THE_NEXT_CLONE.with(|panics| panics.replace(false)) {
+    panic!("a waker's clone that panics");
+  }
+}
 
 /// What a `take` found: the thing it holds, or the word for the state it met.
 fn took<T>(taken: Taken<T>) -> Result<T, &'static str> {
@@ -121,60 +166,79 @@ fn a_swap_changes_what_rests_only_where_its_test_holds() {
   assert_eq!(slot.peek(|&thing| thing), Some(3));
 }
 
-#[test]
-fn a_downstream_cell_reads_the_word_of_the_clone_that_rests() {
-  let cell = DownstreamCell::new();
-  assert!(!cell.is_parked());
-  assert_eq!(cell.fill(1_u32), Ok(()));
-  assert!(!cell.is_parked());
-
-  assert_eq!(took(cell.take()), Ok((1, false)));
-  assert!(!cell.is_parked());
-  assert_eq!(cell.put(1, true), Ok(()));
-  assert!(cell.is_parked());
-
-  // The word comes out with its clone, and goes back with it.
-  assert_eq!(took(cell.take()), Ok((1, true)));
-  assert!(!cell.is_parked());
-  assert_eq!(cell.put(1, true), Ok(()));
-  assert_eq!(cell.close(), Some(1));
-  assert!(!cell.is_parked());
+/// The clone a downstream cell's `take` brought, and whether a waker came out with it: or the word
+/// for the state the take met.
+fn came_out(taken: Taken<(u32, Option<Waker>)>) -> Result<(u32, bool), &'static str> {
+  took(taken).map(|(clone, parked)| (clone, parked.is_some()))
 }
 
-/// A downstream cell whose clone `1` rests with a wait parked in it.
-fn parked() -> DownstreamCell<u32> {
+#[test]
+fn a_downstream_cell_reads_the_word_of_the_clone_that_rests() {
+  let mut caught = Vec::new();
+  let cell = DownstreamCell::<u32, u32>::new();
+  assert!(!cell.is_parked());
+  assert_eq!(cell.fill(1_u32, &mut caught), Ok(()));
+  assert!(!cell.is_parked());
+
+  let (_, waker) = Counter::waker();
+  assert_eq!(came_out(cell.take(None)), Ok((1, false)));
+  assert!(!cell.is_parked());
+  assert!(cell.put(1, Some(waker.clone()), &LateMarks::new()).is_ok());
+  assert!(cell.is_parked());
+
+  // The waker comes out with its clone, and goes back with it.
+  let Taken::Held((clone, parked)) = cell.take(None) else {
+    panic!("the clone rests in its cell");
+  };
+  assert_eq!(clone, 1);
+  #[cfg(not(miri))]
+  assert!(parked.as_ref().is_some_and(|kept| kept.will_wake(&waker)));
+  assert!(!cell.is_parked());
+  assert!(cell.put(clone, parked, &LateMarks::new()).is_ok());
+  assert_eq!(cell.close(&mut caught).rested, Some(1));
+  assert!(!cell.is_parked());
+  assert!(caught.is_empty());
+}
+
+/// A downstream cell whose clone `1` rests with a wait parked in it, with `waker`.
+fn parked(waker: &Waker) -> DownstreamCell<u32, u32> {
   let cell = DownstreamCell::new();
-  assert_eq!(cell.fill(1), Ok(()));
-  assert_eq!(took(cell.take()), Ok((1, false)));
-  assert_eq!(cell.put(1, true), Ok(()));
+  assert_eq!(cell.fill(1, &mut Vec::new()), Ok(()));
+  assert_eq!(came_out(cell.take(None)), Ok((1, false)));
+  assert!(cell.put(1, Some(waker.clone()), &LateMarks::new()).is_ok());
   cell
 }
 
 #[test]
 fn pass_on_changes_a_parked_clone_and_no_other() {
+  let mut caught = Vec::new();
+
   // Parked: the fresh clone rests in its place, with no wait, and the old one is answered.
-  let cell = parked();
-  assert_eq!(cell.pass_on(2), Ok(1));
+  let cell = parked(Waker::noop());
+  assert_eq!(cell.pass_on(2, &mut caught), Ok(1));
   assert!(!cell.is_parked());
-  assert_eq!(took(cell.take()), Ok((2, false)));
+  assert_eq!(came_out(cell.take(None)), Ok((2, false)));
 
   // At rest, with no wait parked in it.
-  let cell = DownstreamCell::new();
-  assert_eq!(cell.fill(1), Ok(()));
-  assert_eq!(cell.pass_on(2), Err(2));
-  assert_eq!(took(cell.take()), Ok((1, false)));
+  let cell = DownstreamCell::<u32, u32>::new();
+  assert_eq!(cell.fill(1, &mut caught), Ok(()));
+  assert_eq!(cell.pass_on(2, &mut caught), Err(2));
+  assert_eq!(came_out(cell.take(None)), Ok((1, false)));
 
   // Out.
-  let cell = parked();
-  assert_eq!(took(cell.take()), Ok((1, true)));
-  assert_eq!(cell.pass_on(2), Err(2));
-  assert_eq!(cell.put(1, true), Ok(()));
+  let cell = parked(Waker::noop());
+  let Taken::Held((clone, kept)) = cell.take(None) else {
+    panic!("the clone rests in its cell");
+  };
+  assert_eq!(cell.pass_on(2, &mut caught), Err(2));
+  assert!(cell.put(clone, kept, &LateMarks::new()).is_ok());
   assert!(cell.is_parked());
 
   // Closed.
-  let cell = parked();
-  assert_eq!(cell.close(), Some(1));
-  assert_eq!(cell.pass_on(2), Err(2));
+  let cell = parked(Waker::noop());
+  assert_eq!(cell.close(&mut caught).rested, Some(1));
+  assert_eq!(cell.pass_on(2, &mut caught), Err(2));
+  assert!(caught.is_empty());
 }
 
 /// A thing that counts its drops, and whose drop panics, but never in a drop that an unwind runs.
@@ -192,10 +256,19 @@ impl Drop for Shatters {
 #[test]
 fn a_cell_let_go_unclosed_lets_what_rests_there_go_under_a_catch() {
   let drops = Arc::new(AtomicUsize::new(0));
-  let cell = DownstreamCell::new();
-  assert!(cell.fill(Shatters(Arc::clone(&drops))).is_ok());
-  assert!(catch_unwind(AssertUnwindSafe(move || drop(cell))).is_ok());
+  let slot = Slot::new();
+  assert!(slot.fill(Shatters(Arc::clone(&drops))).is_ok());
+  assert!(catch_unwind(AssertUnwindSafe(move || drop(slot))).is_ok());
   assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+  let cell = DownstreamCell::<Shatters, u32>::new();
+  assert!(
+    cell
+      .fill(Shatters(Arc::clone(&drops)), &mut Vec::new())
+      .is_ok()
+  );
+  assert!(catch_unwind(AssertUnwindSafe(move || drop(cell))).is_ok());
+  assert_eq!(drops.load(Ordering::SeqCst), 2);
 }
 
 /// Compiles where `T` can be shared between threads.
@@ -205,7 +278,7 @@ fn shared<T: Send + Sync>() {}
 fn a_cell_is_shared_wherever_what_it_holds_is_sent() {
   // `Cell` is sent, and is never shared: a cell of one is shared all the same.
   shared::<Slot<Cell<u32>>>();
-  shared::<DownstreamCell<Cell<u32>>>();
+  shared::<DownstreamCell<Cell<u32>, u32>>();
   shared::<ReceiverCell<Cell<u32>, Priority, DefaultPolicy<Priority>>>();
 }
 
@@ -241,6 +314,7 @@ fn poll(
     &mut Context::from_waker(waker),
     batch,
     &Quota::up_to(4),
+    0,
     caught,
   )
 }
@@ -405,10 +479,10 @@ fn a_parked_receive_whose_drop_panics_gives_its_receiver_back() {
       .all(|caught| caught.call == CallbackKind::Waker)
   );
   assert_eq!(
-    message(&*caught[0].payload).as_str(),
+    message(caught[0].payload()).as_str(),
     "a waker whose drop panics"
   );
-  assert_eq!(message(&*caught[1].payload).as_str(), "a waker that panics");
+  assert_eq!(message(caught[1].payload()).as_str(), "a waker that panics");
 
   // The cell is whole: its receiver rests in it again, and takes the item.
   caught.clear();
@@ -508,6 +582,7 @@ fn a_parked_wait_that_is_let_go_lets_its_receiver_go_outside_any_unwind() {
       &mut Context::from_waker(&queues),
       &mut batch,
       &Quota::up_to(4),
+      0,
       &mut caught,
     );
     assert_eq!(polled, Poll::Pending, "{how:?}");
@@ -546,7 +621,7 @@ fn a_parked_wait_that_is_let_go_lets_its_receiver_go_outside_any_unwind() {
         assert_eq!(caught.len(), 1, "{how:?}");
         assert_eq!(caught[0].call, CallbackKind::Waker, "{how:?}");
         assert_eq!(
-          message(&*caught[0].payload).as_str(),
+          message(caught[0].payload()).as_str(),
           "a waker whose drop panics",
           "{how:?}"
         );
@@ -754,9 +829,745 @@ fn a_cell_closed_inside_a_take_that_brought_nothing_answers_closed() {
   assert_eq!(caught.len(), 1);
   assert_eq!(caught[0].call, CallbackKind::Waker);
   assert_eq!(
-    message(&*caught[0].payload).as_str(),
+    message(caught[0].payload()).as_str(),
     "a waker that closes its cell where it is dropped"
   );
   // The receiver that came back to the closed cell was let go at once: it was the channel's last.
   assert!(tx.is_closed());
+}
+
+/// A waker that counts its wakes, and reads at each one whether `reads` holds.
+struct Sees {
+  wakes: AtomicUsize,
+  saw: AtomicBool,
+  reads: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl Sees {
+  /// A waker that reads `reads` at each of its wakes; and what it counts and reads.
+  fn waker(reads: impl Fn() -> bool + Send + Sync + 'static) -> (Arc<Self>, Waker) {
+    let sees = Arc::new(Self {
+      wakes: AtomicUsize::new(0),
+      saw: AtomicBool::new(false),
+      reads: Box::new(reads),
+    });
+    let waker = Waker::from(Arc::clone(&sees));
+    (sees, waker)
+  }
+
+  /// How often it was woken, and whether its last wake read its reading true.
+  fn read(&self) -> (usize, bool) {
+    (
+      self.wakes.load(Ordering::SeqCst),
+      self.saw.load(Ordering::SeqCst),
+    )
+  }
+}
+
+impl Wake for Sees {
+  fn wake(self: Arc<Self>) {
+    self.wake_by_ref();
+  }
+
+  fn wake_by_ref(self: &Arc<Self>) {
+    self.saw.store((self.reads)(), Ordering::SeqCst);
+    self.wakes.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
+/// Whether a take of the downstream cell finds it closed, as a member that its wake runs reads it.
+fn downstream_closed(
+  cell: &Arc<DownstreamCell<u32, u32>>,
+) -> impl Fn() -> bool + Send + Sync + 'static {
+  let cell = Arc::downgrade(cell);
+  move || {
+    cell
+      .upgrade()
+      .is_some_and(|cell| matches!(cell.take(None), Taken::Closed))
+  }
+}
+
+/// Whether a take of the receiver cell finds it closed, as a member that its wake runs reads it.
+fn receiver_closed(cell: &Arc<Cells>) -> impl Fn() -> bool + Send + Sync + 'static {
+  let cell = Arc::downgrade(cell);
+  move || {
+    cell.upgrade().is_some_and(|cell| {
+      poll(&cell, Waker::noop(), &mut Vec::new(), &mut Vec::new()) == Poll::Ready(Took::Closed)
+    })
+  }
+}
+
+#[test]
+fn s9d_a_pass_wakes_the_waker_its_wait_was_parked_with() {
+  let mut caught = Vec::new();
+
+  // A receiver cell, with a wait for work parked in it.
+  let (_tx, rx) = channel(4);
+  let cell = filled(rx.clone());
+  let (wakes, waker) = Counter::waker();
+  let mut batch = Vec::new();
+  assert_eq!(poll(&cell, &waker, &mut batch, &mut caught), Poll::Pending);
+  assert!(cell.pass_on(rx, &mut caught));
+  assert_eq!(wakes.wakes(), 1);
+  assert!(!cell.is_parked());
+
+  // A downstream cell, with a door's wait parked in its clone.
+  let (wakes, waker) = Counter::waker();
+  let cell = parked(&waker);
+  assert_eq!(cell.pass_on(2, &mut caught), Ok(1));
+  assert_eq!(wakes.wakes(), 1);
+  assert!(!cell.is_parked());
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_fill_wakes_the_member_that_waits_for_it() {
+  let mut caught = Vec::new();
+  let cell = DownstreamCell::<u32, u32>::new();
+  let (wakes, waker) = Counter::waker();
+  assert_eq!(cell.look(&waker, &mut caught).ok(), Some(Looked::Empty));
+  // A second look through the same waker keeps the one that is kept.
+  assert_eq!(cell.look(&waker, &mut caught).ok(), Some(Looked::Empty));
+  assert_eq!(wakes.wakes(), 0);
+
+  assert_eq!(cell.fill(1_u32, &mut caught), Ok(()));
+  assert_eq!(wakes.wakes(), 1);
+  assert_eq!(cell.look(&waker, &mut caught).ok(), Some(Looked::Filled));
+  assert!(
+    !cell.is_parked(),
+    "a member that waits for its enlistment parks no door's wait"
+  );
+  // A filled cell takes no second fill, and wakes nobody for it.
+  assert_eq!(cell.fill(2, &mut caught), Err(2));
+  assert_eq!(wakes.wakes(), 1);
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_look_whose_waker_clone_panics_hands_the_panic_back_and_keeps_the_kept_waker() {
+  let mut caught = Vec::new();
+  let cell = DownstreamCell::<u32, u32>::new();
+  let (kept_wakes, kept) = Counter::waker();
+  assert_eq!(cell.look(&kept, &mut caught).ok(), Some(Looked::Empty));
+
+  // A look through another waker clones it, and that clone panics: the look does not unwind, and
+  // hands back what the clone panicked with; the cell keeps the waker it kept.
+  let (other_wakes, other) = Counter::waker();
+  panic_at_the_next_clone();
+  let looked = catch_unwind(AssertUnwindSafe(|| cell.look(&other, &mut caught)));
+  match looked {
+    Ok(Err(payload)) => {
+      let payload = payload
+        .into_inner()
+        .expect("a look holds the panic it hands back");
+      assert_eq!(message(&*payload), "a waker's clone that panics");
+    }
+    Ok(Ok(looked)) => panic!("the clone panicked, and the look answered {looked:?}"),
+    Err(_) => panic!("a look does not unwind"),
+  }
+  assert!(caught.is_empty());
+  assert_eq!(cell.fill(1, &mut caught), Ok(()));
+  assert_eq!(kept_wakes.wakes(), 1);
+  assert_eq!(other_wakes.wakes(), 0);
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_close_wakes_whatever_is_parked() {
+  let mut caught = Vec::new();
+
+  // A downstream cell, with a member that waits for its enlistment.
+  let cell = Arc::new(DownstreamCell::<u32, u32>::new());
+  let (sees, waker) = Sees::waker(downstream_closed(&cell));
+  assert_eq!(cell.look(&waker, &mut caught).ok(), Some(Looked::Empty));
+  assert_eq!(cell.close(&mut caught).rested, None);
+  assert_eq!(sees.read(), (1, true));
+  assert_eq!(cell.look(&waker, &mut caught).ok(), Some(Looked::Closed));
+
+  // A downstream cell, with a door's wait parked in its clone.
+  let cell = Arc::new(DownstreamCell::<u32, u32>::new());
+  let (sees, waker) = Sees::waker(downstream_closed(&cell));
+  assert_eq!(cell.fill(1, &mut caught), Ok(()));
+  assert_eq!(came_out(cell.take(None)), Ok((1, false)));
+  assert!(cell.put(1, Some(waker), &LateMarks::new()).is_ok());
+  assert_eq!(cell.close(&mut caught).rested, Some(1));
+  assert_eq!(sees.read(), (1, true));
+
+  // A receiver cell, with a wait for work parked in it.
+  let (_tx, rx) = channel(4);
+  let cell = Arc::new(filled(rx));
+  let (sees, waker) = Sees::waker(receiver_closed(&cell));
+  let mut batch = Vec::new();
+  assert_eq!(poll(&cell, &waker, &mut batch, &mut caught), Poll::Pending);
+  cell.close(&mut caught);
+  assert_eq!(sees.read(), (1, true));
+  assert!(caught.is_empty());
+}
+
+/// The mark of the item first received at `first`, given up at a stop, filed under `origin`.
+const fn owed(origin: u32, first: (usize, u64)) -> Owed<u32> {
+  Owed {
+    origin,
+    first,
+    fate: Fate::GivenUp(OutcomeKind::Stopped),
+  }
+}
+
+/// The origin, the place and the fate of a mark, for a law to compare.
+const fn read(owed: &Owed<u32>) -> (u32, (usize, u64), Fate) {
+  (owed.origin, owed.first, owed.fate)
+}
+
+#[test]
+fn a_reclaim_withholds_the_mark_of_the_act_in_flight() {
+  let mut caught = Vec::new();
+  let p = (1, 7);
+  let cell = DownstreamCell::<u32, u32>::new();
+  assert_eq!(cell.fill(1, &mut caught), Ok(()));
+  assert_eq!(came_out(cell.take(Some(p))), Ok((1, false)));
+
+  // The close names the act in flight: P's.
+  let closing = cell.close(&mut caught);
+  assert_eq!((closing.rested, closing.in_flight), (None, Some(p)));
+
+  // Another item's mark is handed back, and P's rests in the closed cell.
+  let other = cell.withhold(owed(8, (1, 8)));
+  assert_eq!(
+    other.as_ref().map_err(read),
+    Err((8, (1, 8), owed(8, (1, 8)).fate))
+  );
+  assert!(cell.withhold(owed(7, p)).is_ok());
+
+  // The clone comes back, and P's mark joins the late marks inside that door: the cell then reads
+  // closed, with nothing out.
+  let late = LateMarks::new();
+  let Err(back) = cell.put(1, None, &late) else {
+    panic!("a closed cell hands the clone back");
+  };
+  assert_eq!(back.clone, 1);
+  assert!(matches!(back.mark, Moved::Late));
+  let mut drained = Vec::new();
+  late.drain(&mut drained);
+  assert_eq!(
+    drained.iter().map(read).collect::<Vec<_>>(),
+    [read(&owed(7, p))]
+  );
+  assert!(cell.withhold(owed(7, p)).is_err());
+  assert_eq!(cell.close(&mut caught).in_flight, None);
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn r22_a_clone_brought_back_to_a_closed_downstream_cell_is_handed_back() {
+  let mut caught = Vec::new();
+  let cell = DownstreamCell::<u32, u32>::new();
+  assert_eq!(cell.fill(7, &mut caught), Ok(()));
+  assert_eq!(came_out(cell.take(None)), Ok((7, false)));
+  let closing = cell.close(&mut caught);
+  assert_eq!((closing.rested, closing.in_flight), (None, None));
+
+  let late = LateMarks::new();
+  let Err(back) = cell.put(7, None, &late) else {
+    panic!("a closed cell hands the clone back");
+  };
+  assert_eq!(back.clone, 7);
+  assert!(matches!(back.mark, Moved::Nothing));
+  assert!(late.close().is_empty());
+  assert_eq!(came_out(cell.take(None)), Err("closed"));
+  assert_eq!(cell.fill(8, &mut caught), Err(8));
+  assert_eq!(cell.close(&mut caught).rested, None);
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_downstream_cell_moves_between_its_states() {
+  let mut caught = Vec::new();
+  let empty = DownstreamCell::<u32, u32>::new;
+  let resting = || {
+    let cell = empty();
+    assert_eq!(cell.fill(1, &mut Vec::new()), Ok(()));
+    cell
+  };
+  let out = |place| {
+    let cell = resting();
+    assert_eq!(came_out(cell.take(place)), Ok((1, false)));
+    cell
+  };
+  let closed = || {
+    let cell = empty();
+    assert_eq!(cell.close(&mut Vec::new()).rested, None);
+    cell
+  };
+
+  // Empty.
+  assert_eq!(came_out(empty().take(None)), Err("nothing"));
+  assert_eq!(
+    empty().look(Waker::noop(), &mut caught).ok(),
+    Some(Looked::Empty)
+  );
+  assert_eq!(empty().pass_on(2, &mut caught), Err(2));
+  assert!(empty().withhold(owed(1, (0, 0))).is_err());
+  assert!(!empty().is_parked());
+  let cell = empty();
+  assert_eq!(cell.close(&mut caught).rested, None);
+  assert_eq!(came_out(cell.take(None)), Err("closed"));
+
+  // Resting.
+  assert_eq!(resting().fill(2, &mut caught), Err(2));
+  assert_eq!(
+    resting().look(Waker::noop(), &mut caught).ok(),
+    Some(Looked::Filled)
+  );
+  assert_eq!(resting().pass_on(2, &mut caught), Err(2));
+  assert!(resting().withhold(owed(1, (0, 0))).is_err());
+  let closing = resting().close(&mut caught);
+  assert_eq!((closing.rested, closing.in_flight), (Some(1), None));
+
+  // Out.
+  assert_eq!(out(None).fill(2, &mut caught), Err(2));
+  assert_eq!(
+    out(None).look(Waker::noop(), &mut caught).ok(),
+    Some(Looked::Filled)
+  );
+  assert_eq!(came_out(out(None).take(None)), Err("nothing"));
+  assert_eq!(out(None).pass_on(2, &mut caught), Err(2));
+  assert!(out(Some((0, 0))).withhold(owed(1, (0, 0))).is_err());
+  let cell = out(None);
+  assert!(cell.put(1, None, &LateMarks::new()).is_ok());
+  assert_eq!(came_out(cell.take(None)), Ok((1, false)));
+  let closing = out(Some((0, 3))).close(&mut caught);
+  assert_eq!((closing.rested, closing.in_flight), (None, Some((0, 3))));
+
+  // Closed.
+  assert_eq!(closed().fill(1, &mut caught), Err(1));
+  assert_eq!(
+    closed().look(Waker::noop(), &mut caught).ok(),
+    Some(Looked::Closed)
+  );
+  assert_eq!(closed().pass_on(1, &mut caught), Err(1));
+  assert!(closed().withhold(owed(1, (0, 0))).is_err());
+  assert!(closed().put(1, None, &LateMarks::new()).is_err());
+  let cell = closed();
+  let closing = cell.close(&mut caught);
+  assert_eq!((closing.rested, closing.in_flight), (None, None));
+  assert_eq!(came_out(cell.take(None)), Err("closed"));
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn late_marks_are_owed_until_they_are_drained() {
+  let late = LateMarks::<u32>::new();
+  assert!(late.push(owed(1, (0, 1))).is_ok());
+  assert!(late.push(owed(2, (0, 2))).is_ok());
+  let mut drained = Vec::new();
+  late.drain(&mut drained);
+  assert_eq!(
+    drained.iter().map(read).collect::<Vec<_>>(),
+    [read(&owed(1, (0, 1))), read(&owed(2, (0, 2)))]
+  );
+  // The list kept the room of the empty list it was swapped with, and owes nothing more.
+  let mut again = Vec::new();
+  late.drain(&mut again);
+  assert!(again.is_empty());
+
+  // A closed list answers what was left, and hands each later mark back.
+  assert!(late.push(owed(3, (0, 3))).is_ok());
+  assert_eq!(
+    late.close().iter().map(read).collect::<Vec<_>>(),
+    [read(&owed(3, (0, 3)))]
+  );
+  assert!(late.push(owed(4, (0, 4))).is_err());
+  assert!(late.close().is_empty());
+  let mut after = Vec::new();
+  late.drain(&mut after);
+  assert!(after.is_empty());
+}
+
+#[test]
+fn a_vacated_cell_waits_for_its_refill() {
+  let mut caught = Vec::new();
+  let cell = DownstreamCell::<u32, u32>::new();
+  assert!(!cell.is_vacated(), "a cell that was never filled");
+  assert_eq!(cell.fill(1, &mut caught), Ok(()));
+  assert_eq!(came_out(cell.take(Some((0, 1)))), Ok((1, false)));
+  // The member let its clone go, since its own code panicked.
+  assert!(cell.vacate(&LateMarks::new()).is_ok());
+  assert!(cell.is_vacated());
+
+  // Until its refill the cell holds no clone: a take finds none, a look waits, and no door's
+  // wait is parked.
+  assert!(matches!(cell.take(None), Taken::Nothing));
+  let (wakes, waker) = Counter::waker();
+  assert_eq!(cell.look(&waker, &mut caught).ok(), Some(Looked::Empty));
+  assert!(!cell.is_parked());
+  assert_eq!(wakes.wakes(), 0);
+
+  // The refill clears the word, and wakes the member that waits.
+  assert_eq!(cell.fill(2, &mut caught), Ok(()));
+  assert_eq!(wakes.wakes(), 1);
+  assert!(!cell.is_vacated());
+  assert_eq!(came_out(cell.take(None)), Ok((2, false)));
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_vacated_cell_is_closed_as_an_empty_one_is() {
+  let mut caught = Vec::new();
+  let cell = DownstreamCell::<u32, u32>::new();
+  assert_eq!(cell.fill(1, &mut caught), Ok(()));
+  assert_eq!(came_out(cell.take(None)), Ok((1, false)));
+  assert!(cell.vacate(&LateMarks::new()).is_ok());
+  let (wakes, waker) = Counter::waker();
+  assert_eq!(cell.look(&waker, &mut caught).ok(), Some(Looked::Empty));
+  // The close wakes the member that waits, and the cell stays closed.
+  assert!(cell.close(&mut caught).rested.is_none());
+  assert_eq!(wakes.wakes(), 1);
+  assert!(!cell.is_vacated());
+  assert!(matches!(cell.take(None), Taken::Closed));
+  assert_eq!(cell.fill(2, &mut caught), Err(2));
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_vacate_after_a_close_hands_back_the_withheld_mark() {
+  let mut caught = Vec::new();
+  let p = (1, 7);
+  let cell = DownstreamCell::<u32, u32>::new();
+  assert_eq!(cell.fill(1, &mut caught), Ok(()));
+  assert_eq!(came_out(cell.take(Some(p))), Ok((1, false)));
+  let closed = cell.close(&mut caught);
+  assert!(closed.rested.is_none());
+  assert_eq!(closed.in_flight, Some(p));
+  assert!(cell.withhold(owed(7, p)).is_ok());
+
+  // The clone was let go: the mark that the driver left for its act joins the late marks inside
+  // that door.
+  let late = LateMarks::new();
+  match cell.vacate(&late) {
+    Err(Moved::Late) => {}
+    Err(Moved::Nothing | Moved::Finished(_)) => panic!("the withheld mark joins the late marks"),
+    Ok(()) => panic!("a closed cell is not vacated"),
+  }
+  let mut drained = Vec::new();
+  late.drain(&mut drained);
+  assert_eq!(
+    drained.iter().map(read).collect::<Vec<_>>(),
+    [read(&owed(7, p))]
+  );
+  assert!(!cell.is_vacated());
+  // The cell reads closed, with nothing out: a second vacate finds no mark.
+  assert!(matches!(cell.vacate(&late), Err(Moved::Nothing)));
+  assert!(matches!(cell.take(None), Taken::Closed));
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_waker_clone_that_panics_leaves_the_wait_in_its_cell() {
+  let (_tx, rx) = channel(4);
+  let cell = filled(rx);
+  let mut batch = Vec::new();
+  let mut caught = Vec::new();
+
+  // The first poll of the wait clones its waker, and that clone panics: the panic goes on to the
+  // poll's caller, and the wait rests in the cell all the same, with its receiver.
+  let (_, waker) = Counter::waker();
+  panic_at_the_next_clone();
+  let unwound = catch_unwind(AssertUnwindSafe(|| {
+    poll(&cell, &waker, &mut batch, &mut caught)
+  }));
+  match unwound {
+    Ok(polled) => panic!("the clone's panic goes on: {polled:?}"),
+    Err(payload) => assert_eq!(message(&*payload), "a waker's clone that panics"),
+  }
+  assert!(cell.is_parked());
+  assert!(caught.is_empty());
+
+  // The next poll goes on from the wait that rests there, with a waker that it keeps.
+  let (_, waker) = Counter::waker();
+  assert_eq!(poll(&cell, &waker, &mut batch, &mut caught), Poll::Pending);
+  assert!(cell.is_parked());
+}
+
+#[test]
+fn a_kept_waker_stays_where_the_clone_of_its_replacement_panics() {
+  let mut caught = Vec::new();
+  let (kept_wakes, kept) = Counter::waker();
+  let (_, other) = Counter::waker();
+  panic_at_the_next_clone();
+  match keep(Some(kept.clone()), &other, &mut caught) {
+    Err((Some(back), payload)) => {
+      assert_eq!(message(&*payload), "a waker's clone that panics");
+      // The waker handed back is the kept one: its wake is the kept one's. `will_wake` would say
+      // so on most builds, but it only does its best, and reads a clone as another under Miri.
+      assert_eq!(kept_wakes.wakes(), 0);
+      back.wake();
+      assert_eq!(kept_wakes.wakes(), 1);
+    }
+    Err((None, _)) => panic!("the kept waker is handed back"),
+    Ok(_) => panic!("the clone panicked"),
+  }
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_parked_take_whose_quota_moved_takes_again_under_the_new_quota() {
+  let (tx, rx) = channel(4);
+  let cell = filled(rx);
+  let (_, waker) = Counter::waker();
+  let cx = &mut Context::from_waker(&waker);
+  let (mut batch, mut caught) = (Vec::new(), Vec::new());
+  // The member parks under a cap of four, the quota's first version.
+  assert_eq!(
+    cell.poll_take(cx, &mut batch, &Quota::up_to(4), 0, &mut caught),
+    Poll::Pending
+  );
+  assert!(cell.is_parked());
+  // Four items come, and the cap is lowered to one: the quota's version moves.
+  for item in 1..=4 {
+    assert!(tx.try_send(Priority::Batch, item).is_ok());
+  }
+  // The next take reads the new quota: the parked wait ends, and the take receives one item.
+  assert_eq!(
+    cell.poll_take(cx, &mut batch, &Quota::up_to(1), 1, &mut caught),
+    Poll::Ready(Took::Work)
+  );
+  assert_eq!(items(&batch), [1]);
+  assert!(caught.is_empty());
+  assert!(!cell.is_parked());
+}
+
+#[test]
+fn a_flushs_waiter_rests_apart_from_a_doors_wait_and_a_close_wakes_it() {
+  let mut caught = Vec::new();
+  let late = LateMarks::new();
+  let (wakes, waiter) = Counter::waker();
+
+  // A pending flush puts its clone back with its waiter, in the same hold. No door's wait reads
+  // parked, so a pass changes nothing; a mark takes the clone out and puts it back, and the waiter
+  // stays; and a close wakes it.
+  let cell = DownstreamCell::<u32, u32>::new();
+  assert_eq!(cell.fill(1, &mut caught), Ok(()));
+  assert_eq!(came_out(cell.take(None)), Ok((1, false)));
+  assert!(matches!(
+    cell.put_flushed(1, None, Some(waiter.clone()), &late),
+    Ok(None)
+  ));
+  assert!(!cell.is_parked());
+  assert_eq!(cell.pass_on(2, &mut caught), Err(2));
+  assert_eq!(came_out(cell.take(None)), Ok((1, false)));
+  assert!(cell.put(1, None, &late).is_ok());
+  assert_eq!(wakes.wakes(), 0);
+  assert_eq!(cell.close(&mut caught).rested, Some(1));
+  assert_eq!(wakes.wakes(), 1);
+
+  // A close while the clone is out for another act wakes it too.
+  let cell = DownstreamCell::<u32, u32>::new();
+  assert_eq!(cell.fill(1, &mut caught), Ok(()));
+  assert_eq!(came_out(cell.take(None)), Ok((1, false)));
+  assert!(
+    cell
+      .put_flushed(1, None, Some(waiter.clone()), &late)
+      .is_ok()
+  );
+  assert_eq!(came_out(cell.take(Some((0, 1)))), Ok((1, false)));
+  assert!(cell.close(&mut caught).rested.is_none());
+  assert_eq!(wakes.wakes(), 2);
+  assert!(cell.put(1, None, &late).is_err());
+
+  // A flush that is done takes the waiter away, and hands it back: a close then wakes nobody.
+  let cell = DownstreamCell::<u32, u32>::new();
+  assert_eq!(cell.fill(1, &mut caught), Ok(()));
+  assert_eq!(came_out(cell.take(None)), Ok((1, false)));
+  assert!(
+    cell
+      .put_flushed(1, None, Some(waiter.clone()), &late)
+      .is_ok()
+  );
+  assert_eq!(came_out(cell.take(None)), Ok((1, false)));
+  let Ok(Some(before)) = cell.put_flushed(1, None, None, &late) else {
+    panic!("the waiter that rested is handed back");
+  };
+  #[cfg(not(miri))]
+  assert!(before.will_wake(&waiter));
+  drop(before);
+  assert_eq!(cell.close(&mut caught).rested, Some(1));
+  assert_eq!(wakes.wakes(), 2);
+
+  // A closed cell hands the waiter back with the clone, unwoken.
+  let cell = DownstreamCell::<u32, u32>::new();
+  assert_eq!(cell.fill(1, &mut caught), Ok(()));
+  assert_eq!(came_out(cell.take(None)), Ok((1, false)));
+  assert!(cell.close(&mut caught).rested.is_none());
+  let Err((back, Some(_))) = cell.put_flushed(1, None, Some(waiter.clone()), &late) else {
+    panic!("a closed cell hands the clone and the waiter back");
+  };
+  assert_eq!(back.clone, 1);
+  assert_eq!(wakes.wakes(), 2);
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_pass_wakes_the_waiter_of_a_flush_of_the_clone_it_changes() {
+  let mut caught = Vec::new();
+  let late = LateMarks::new();
+  let (doors, door) = Counter::waker();
+  let (wakes, waiter) = Counter::waker();
+  // A door's wait is parked in the clone, and a member waits on a flush of it.
+  let cell = parked(&door);
+  let Taken::Held((clone, kept)) = cell.take(None) else {
+    panic!("the clone rests in its cell");
+  };
+  assert!(
+    cell
+      .put_flushed(clone, kept, Some(waiter.clone()), &late)
+      .is_ok()
+  );
+  assert!(cell.is_parked());
+  // The pass changes the clone, and wakes both: the flush's next poll flushes the fresh one.
+  assert_eq!(cell.pass_on(2, &mut caught), Ok(1));
+  assert_eq!(doors.wakes(), 1);
+  assert_eq!(wakes.wakes(), 1);
+  assert!(!cell.is_parked());
+  assert_eq!(cell.close(&mut caught).rested, Some(2));
+  assert_eq!(doors.wakes(), 1);
+  assert_eq!(wakes.wakes(), 1);
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_vacated_cell_keeps_a_flushs_waiter_for_its_refill_or_its_close() {
+  let mut caught = Vec::new();
+  let late = LateMarks::new();
+  let (wakes, waiter) = Counter::waker();
+  for close in [false, true] {
+    let cell = DownstreamCell::<u32, u32>::new();
+    assert_eq!(cell.fill(1, &mut caught), Ok(()));
+    assert_eq!(came_out(cell.take(None)), Ok((1, false)));
+    assert!(
+      cell
+        .put_flushed(1, None, Some(waiter.clone()), &late)
+        .is_ok()
+    );
+    // The clone is out for an act, and is let go: the cell is vacated, and the waiter waits on.
+    assert_eq!(came_out(cell.take(Some((0, 1)))), Ok((1, false)));
+    assert!(cell.vacate(&late).is_ok());
+    let before = wakes.wakes();
+    if close {
+      assert!(cell.close(&mut caught).rested.is_none());
+    } else {
+      assert_eq!(cell.fill(2, &mut caught), Ok(()));
+    }
+    assert_eq!(wakes.wakes(), before + 1);
+  }
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_flushs_take_reads_whether_its_waiter_wakes_the_polls_waker() {
+  let mut caught = Vec::new();
+  let late = LateMarks::new();
+  let (_, first) = Counter::waker();
+  let (_, second) = Counter::waker();
+  let cell = DownstreamCell::<u32, u32>::new();
+  assert_eq!(cell.fill(1, &mut caught), Ok(()));
+
+  // No waiter rests here yet.
+  let Taken::Held((clone, parked, kept)) = cell.take_flushing(&first) else {
+    panic!("the clone rests in its cell");
+  };
+  assert!(!kept);
+  assert!(
+    cell
+      .put_flushed(clone, parked, Some(first.clone()), &late)
+      .is_ok()
+  );
+  // The waiter that rests here wakes the same waker, and no other; either way it stays.
+  let Taken::Held((clone, parked, kept)) = cell.take_flushing(&first) else {
+    panic!("the clone rests in its cell");
+  };
+  #[cfg(not(miri))]
+  assert!(kept);
+  assert!(cell.put(clone, parked, &late).is_ok());
+  let Taken::Held((clone, parked, kept)) = cell.take_flushing(&second) else {
+    panic!("the clone rests in its cell");
+  };
+  assert!(!kept);
+  assert!(cell.put(clone, parked, &late).is_ok());
+
+  // A clone that is out, and a closed cell, answer as a take does.
+  let Taken::Held((clone, parked)) = cell.take(None) else {
+    panic!("the clone rests in its cell");
+  };
+  assert!(matches!(cell.take_flushing(&first), Taken::Nothing));
+  assert!(cell.put(clone, parked, &late).is_ok());
+  assert_eq!(cell.close(&mut caught).rested, Some(1));
+  assert!(matches!(cell.take_flushing(&first), Taken::Closed));
+  assert!(caught.is_empty());
+}
+
+// `will_wake` compares two wakers by their data and the address of their vtable, which Miri does
+// not keep the same from one clone to the next: the law reads that comparison, and runs natively.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_pass_and_a_close_wake_one_waiter_once() {
+  let mut caught = Vec::new();
+  let late = LateMarks::new();
+  let (wakes, waker) = Counter::waker();
+  for pass in [true, false] {
+    // A door's wait is parked in the clone, and a flush of it waits, both with the same waker.
+    let cell = parked(&waker);
+    let Taken::Held((clone, kept)) = cell.take(None) else {
+      panic!("the clone rests in its cell");
+    };
+    assert!(
+      cell
+        .put_flushed(clone, kept, Some(waker.clone()), &late)
+        .is_ok()
+    );
+    let before = wakes.wakes();
+    if pass {
+      assert_eq!(cell.pass_on(2, &mut caught), Ok(1));
+    } else {
+      assert_eq!(cell.close(&mut caught).rested, Some(1));
+    }
+    assert_eq!(wakes.wakes(), before + 1, "one wake for one waiter");
+  }
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_close_and_a_pass_wake_every_waiter_before_a_waker_goes() {
+  let mut caught = Vec::new();
+  let late = LateMarks::new();
+  for pass in [true, false] {
+    let (wakes, waiter) = Counter::waker();
+    // How often the flush's waiter was woken when the door's waker went.
+    let seen = Arc::new(AtomicUsize::new(usize::MAX));
+    let cell = DownstreamCell::<u32, u32>::new();
+    assert_eq!(cell.fill(1, &mut caught), Ok(()));
+    {
+      // A door's wait is parked in the clone, with a waker whose last copy the cell keeps; and a
+      // member waits on a flush of it, with another.
+      let (wakes, seen) = (Arc::clone(&wakes), Arc::clone(&seen));
+      let door = DropsWith::waker(move || seen.store(wakes.wakes(), Ordering::SeqCst));
+      assert_eq!(came_out(cell.take(None)), Ok((1, false)));
+      assert!(
+        cell
+          .put_flushed(1, Some(door.clone()), Some(waiter.clone()), &late)
+          .is_ok()
+      );
+    }
+    if pass {
+      assert_eq!(cell.pass_on(2, &mut caught), Ok(1));
+    } else {
+      assert_eq!(cell.close(&mut caught).rested, Some(1));
+    }
+    assert_eq!(wakes.wakes(), 1);
+    assert_eq!(
+      seen.load(Ordering::SeqCst),
+      1,
+      "every waiter was woken before the door's waker went"
+    );
+  }
+  assert!(caught.is_empty());
 }

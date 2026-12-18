@@ -13,7 +13,7 @@ pub use ::fairlane;
 
 pub use build::{AsyncBuild, Build, Unbuilt};
 pub use claim::Claim;
-pub use downstream::{Downstream, DownstreamClosed, Parent};
+pub use downstream::{Downstream, DownstreamClosed, Fate, Parent};
 pub use event::{
   Built, CallbackKind, CallbackPanic, Death, DeathCause, Defect, Event, Loss, LossKind, LossReport,
   Observer, Reassignment, Retirement, RetirementCause, ShutdownReport, Stall, Stopping, Watch,
@@ -46,14 +46,18 @@ mod claim;
 mod downstream;
 mod driver;
 mod event;
+mod flusher;
 mod heartbeat;
+mod held;
 mod ledger;
 mod member;
 mod options;
 mod outcome;
+mod park;
 mod permit;
 mod quarantine;
 mod requests;
+mod stop;
 mod streams;
 mod supervisor;
 mod sync;

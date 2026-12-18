@@ -1,0 +1,15 @@
+diff --git a/src/park.rs b/src/park.rs
+index 59e599f..a8fa4a4 100644
+--- a/src/park.rs
++++ b/src/park.rs
+@@ -475,9 +475,7 @@
+   let mut cx = Context::from_waker(&waker);
+   loop {
+     // The closure polls the pinned future alone: a poll that unwinds leaves it in its place.
+-    let polled = catch_unwind(AssertUnwindSafe(|| {
+-      future.future().map(|future| future.poll(&mut cx))
+-    }));
++    let polled = Ok::<_, Box<dyn Any + Send>>(future.future().map(|future| future.poll(&mut cx)));
+     match polled {
+       Ok(Some(Poll::Ready(output))) => {
+         future.let_go();

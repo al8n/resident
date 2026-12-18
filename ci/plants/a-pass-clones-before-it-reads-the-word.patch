@@ -1,0 +1,16 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index fa7c7be..538698d 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -589,9 +589,10 @@
+       self.receiver.pass_on(fresh_receiver(), caught);
+     }
+     let mut changed = false;
++    let made = catch_unwind(AssertUnwindSafe(make_clone));
+     if self.downstream.is_parked() {
+       // The closure runs the caller's clone alone, and touches nothing of the crate's.
+-      match catch_unwind(AssertUnwindSafe(make_clone)) {
++      match made {
+         Ok(fresh) => match self.downstream.pass_on(fresh, caught) {
+           Ok(old) => {
+             letting.clones.push(old);

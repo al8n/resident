@@ -1,0 +1,29 @@
+diff --git a/src/park.rs b/src/park.rs
+index 59e599f..ccf109c 100644
+--- a/src/park.rs
++++ b/src/park.rs
+@@ -430,15 +430,16 @@
+     poll_fn(|cx| {
+       // The closure polls the two pinned futures alone: a poll that unwinds leaves them in their
+       // places, and they are let go below, once the catch is left.
+-      let polled = catch_unwind(AssertUnwindSafe(|| {
++      let polled = Ok::<_, Box<dyn Any + Send>>({
+         if let Some(Poll::Ready(output)) = first.future().map(|future| future.poll(cx)) {
+-          return Poll::Ready(Raced::First(output));
+-        }
+-        match second.future().map(|future| future.poll(cx)) {
+-          Some(Poll::Ready(output)) => Poll::Ready(Raced::Second(output)),
+-          Some(Poll::Pending) | None => Poll::Pending,
+-        }
+-      }));
++          Poll::Ready(Raced::First(output))
++        } else {
++          match second.future().map(|future| future.poll(cx)) {
++            Some(Poll::Ready(output)) => Poll::Ready(Raced::Second(output)),
++            Some(Poll::Pending) | None => Poll::Pending,
++          }
++        }
++      });
+       let raced = match polled {
+         Ok(Poll::Pending) => return Poll::Pending,
+         Ok(Poll::Ready(raced)) => Ok(raced),

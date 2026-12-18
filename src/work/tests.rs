@@ -8,8 +8,9 @@ use std::{
 use super::*;
 use crate::{
   CallbackKind, Claim, Generation, Member, MemberIndex, Outcome, OutcomeKind, Stopping, Unanswered,
-  cell::DownstreamCell,
+  cell::{DownstreamCell, LateMarks},
   claim::{Claims, Guarded, message},
+  driver::Record,
   ledger::{Action, Input, Ledger, TurnKind},
   member::{Caught, MemberDoors},
 };
@@ -63,7 +64,7 @@ impl Claim for Kept {
       // lock fails the law, and hangs nothing.
       let (closed, answered) = mpsc::channel();
       thread::spawn(move || {
-        for claim in cell.close(Unanswered::Stopped(Stopping::Aborting)) {
+        for claim in cell.close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new()) {
           claim.settle(
             Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
             &mut Vec::new(),
@@ -77,7 +78,7 @@ impl Claim for Kept {
     if let Some(cell) = self.closes_on_its_thread.as_ref().and_then(Weak::upgrade) {
       // The cell is closed while this claim is out for its reading: the close answers no claim,
       // and the reading settles this one once it is back.
-      for claim in cell.close(Unanswered::Stopped(Stopping::Aborting)) {
+      for claim in cell.close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new()) {
         claim.settle(
           Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
           &mut Vec::new(),
@@ -153,8 +154,18 @@ fn an_answer_settles_at_once_and_the_end_forgets_the_rest() {
   let (mut ledger, claims) = lent(vec![first, second]);
   let items = [1_u32, 2];
   {
-    let below = DownstreamCell::<()>::new();
-    let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
+    let below = DownstreamCell::<(), ()>::new();
+    let late = LateMarks::new();
+    let (record, _input) = Record::new();
+    let mut doors = MemberDoors::new(
+      &mut ledger,
+      &claims,
+      &below,
+      &[],
+      Waker::noop(),
+      &late,
+      &record,
+    );
     let mut turn = Turn::<Body>::new(&items, false, &mut doors);
     assert!(turn.answer(0, 10).is_ok());
     assert_eq!(names(&first_log), [OutcomeKind::Answered]);
@@ -171,8 +182,18 @@ fn a_second_answer_is_handed_back() {
   let (only, log) = kept(Kept::default());
   let (mut ledger, claims) = lent(vec![only]);
   let items = [1_u32];
-  let below = DownstreamCell::<()>::new();
-  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
+  let below = DownstreamCell::<(), ()>::new();
+  let late = LateMarks::new();
+  let (record, _input) = Record::new();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &below,
+    &[],
+    Waker::noop(),
+    &late,
+    &record,
+  );
   let mut turn = Turn::<Body>::new(&items, false, &mut doors);
   assert!(turn.answer(0, 10).is_ok());
   assert!(turn.is_answered(0));
@@ -185,15 +206,25 @@ fn a_second_answer_is_handed_back() {
 fn an_answer_after_a_settlement_by_the_supervisor_is_handed_back() {
   let (only, log) = kept(Kept::default());
   let (mut ledger, claims) = lent(vec![only]);
-  for claim in claims.close(Unanswered::Stopped(Stopping::Aborting)) {
+  for claim in claims.close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new()) {
     claim.settle(
       Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
       &mut Vec::new(),
     );
   }
   let items = [1_u32];
-  let below = DownstreamCell::<()>::new();
-  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
+  let below = DownstreamCell::<(), ()>::new();
+  let late = LateMarks::new();
+  let (record, _input) = Record::new();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &below,
+    &[],
+    Waker::noop(),
+    &late,
+    &record,
+  );
   let mut turn = Turn::<Body>::new(&items, false, &mut doors);
   assert!(turn.is_answered(0));
   let answered = turn.answer(0, 10).map_err(AlreadySettled::into_inner);
@@ -209,8 +240,18 @@ fn a_settle_that_panics_at_an_answer_leaves_the_call_whole_and_is_caught() {
   });
   let (mut ledger, claims) = lent(vec![only]);
   let items = [1_u32];
-  let below = DownstreamCell::<()>::new();
-  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
+  let below = DownstreamCell::<(), ()>::new();
+  let late = LateMarks::new();
+  let (record, _input) = Record::new();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &below,
+    &[],
+    Waker::noop(),
+    &late,
+    &record,
+  );
   {
     let mut turn = Turn::<Body>::new(&items, false, &mut doors);
     assert!(turn.answer(0, 10).is_ok());
@@ -232,8 +273,18 @@ fn an_is_withdrawn_that_panics_reads_false_and_is_caught() {
   });
   let (mut ledger, claims) = lent(vec![panics, withdrawn]);
   let items = [1_u32, 2];
-  let below = DownstreamCell::<()>::new();
-  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
+  let below = DownstreamCell::<(), ()>::new();
+  let late = LateMarks::new();
+  let (record, _input) = Record::new();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &below,
+    &[],
+    Waker::noop(),
+    &late,
+    &record,
+  );
   {
     let turn = Turn::<Body>::new(&items, false, &mut doors);
     assert!(!turn.is_withdrawn(0));
@@ -249,8 +300,18 @@ fn a_position_past_the_end_panics() {
   let (only, _) = kept(Kept::default());
   let (mut ledger, claims) = lent(vec![only]);
   let items = [1_u32];
-  let below = DownstreamCell::<()>::new();
-  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
+  let below = DownstreamCell::<(), ()>::new();
+  let late = LateMarks::new();
+  let (record, _input) = Record::new();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &below,
+    &[],
+    Waker::noop(),
+    &late,
+    &record,
+  );
   let mut turn = Turn::<Body>::new(&items, false, &mut doors);
   assert!(catch_unwind(AssertUnwindSafe(|| turn.is_answered(1))).is_err());
   assert!(catch_unwind(AssertUnwindSafe(|| turn.is_withdrawn(1))).is_err());
@@ -279,8 +340,18 @@ fn a_withdrawal_after_a_settlement_during_the_reading_reads_false() {
   assert!(claims.lend(&mut vec![claim]).is_none());
   claims.compact();
   let items = [1_u32];
-  let below = DownstreamCell::<()>::new();
-  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
+  let below = DownstreamCell::<(), ()>::new();
+  let late = LateMarks::new();
+  let (record, _input) = Record::new();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &below,
+    &[],
+    Waker::noop(),
+    &late,
+    &record,
+  );
   {
     let turn = Turn::<Body>::new(&items, false, &mut doors);
     assert!(!turn.is_withdrawn(0));
@@ -304,13 +375,23 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
     ..Kept::default()
   });
   let (mut ledger, claims) = lent(vec![reading]);
-  let below = DownstreamCell::<()>::new();
-  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
+  let below = DownstreamCell::<(), ()>::new();
+  let late = LateMarks::new();
+  let (record, _input) = Record::new();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &below,
+    &[],
+    Waker::noop(),
+    &late,
+    &record,
+  );
   assert!(!Turn::<Body>::new(&items, false, &mut doors).is_withdrawn(0));
   let caught = doors.caught();
   assert_eq!(calls(&caught), [CallbackKind::IsWithdrawn]);
   assert_eq!(
-    message(&*caught[0].payload).as_str(),
+    message(caught[0].payload()).as_str(),
     "an `is_withdrawn` that panics"
   );
 
@@ -319,8 +400,18 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
     ..Kept::default()
   });
   let (mut ledger, claims) = lent(vec![settling]);
-  let below = DownstreamCell::<()>::new();
-  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
+  let below = DownstreamCell::<(), ()>::new();
+  let late = LateMarks::new();
+  let (record, _input) = Record::new();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &below,
+    &[],
+    Waker::noop(),
+    &late,
+    &record,
+  );
   assert!(
     Turn::<Body>::new(&items, false, &mut doors)
       .answer(0, 10)
@@ -329,7 +420,7 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
   let caught = doors.caught();
   assert_eq!(calls(&caught), [CallbackKind::Settle]);
   assert_eq!(
-    message(&*caught[0].payload).as_str(),
+    message(caught[0].payload()).as_str(),
     "a `settle` that panics"
   );
   assert_eq!(names(&log), [OutcomeKind::Answered]);
@@ -354,8 +445,18 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
   assert_eq!(began, [Action::Lend]);
   assert!(claims.lend(&mut vec![closing]).is_none());
   claims.compact();
-  let below = DownstreamCell::<()>::new();
-  let mut doors = MemberDoors::new(&mut ledger, &claims, &below, &[], Waker::noop());
+  let below = DownstreamCell::<(), ()>::new();
+  let late = LateMarks::new();
+  let (record, _input) = Record::new();
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &below,
+    &[],
+    Waker::noop(),
+    &late,
+    &record,
+  );
   {
     let turn = Turn::<Body>::new(&items, false, &mut doors);
     assert!(!turn.is_withdrawn(0));
@@ -363,4 +464,77 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
   }
   assert_eq!(calls(&doors.caught()), [CallbackKind::Settle]);
   assert_eq!(names(&log), [OutcomeKind::Stopped]);
+}
+
+/// An answer that notes, at its drop, whether its thread was unwinding; and whose drop panics,
+/// but never in a drop that an unwind runs.
+struct Breaks(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Breaks {
+  fn drop(&mut self) {
+    let unwinding = thread::panicking();
+    self.0.store(unwinding, std::sync::atomic::Ordering::SeqCst);
+    if !unwinding {
+      panic!("an answer whose drop panics");
+    }
+  }
+}
+
+/// A body whose answers are [`Breaks`].
+struct Breaking;
+
+impl Work for Breaking {
+  type Item = u32;
+  type Output = Infallible;
+  type Answer = Breaks;
+  type Fault = ();
+  type Stream = ();
+
+  fn work(&mut self, _: &mut (), _: &mut Turn<'_, Self>) -> Result<(), Fault<()>> {
+    Ok(())
+  }
+}
+
+/// Doors that a door's misused position never reaches.
+struct Unreached;
+
+impl Doors<Infallible, Breaks> for Unreached {
+  fn is_answered(&self, _: usize) -> bool {
+    unreachable!("a misused position reaches no door")
+  }
+
+  fn is_withdrawn(&self, _: usize) -> bool {
+    unreachable!("a misused position reaches no door")
+  }
+
+  fn answer(&mut self, _: usize, answer: Breaks) -> Result<(), AlreadySettled<Breaks>> {
+    Err(AlreadySettled::new(answer))
+  }
+
+  fn poll_emit(
+    &mut self,
+    _: &mut Context<'_>,
+    _: &mut Emit<Infallible>,
+  ) -> Poll<Result<(), EmitError<Infallible>>> {
+    unreachable!("a misused position reaches no door")
+  }
+}
+
+#[test]
+fn an_answer_at_no_position_is_let_go_before_the_panic() {
+  let items = [1_u32];
+  let mut doors = Unreached;
+  let mut turn = Turn::<Breaking>::new(&items, false, &mut doors);
+  let unwinding = Arc::new(std::sync::atomic::AtomicBool::new(true));
+  let answer = Breaks(Arc::clone(&unwinding));
+  let unwound = catch_unwind(AssertUnwindSafe(|| turn.answer(1, answer)));
+  // The position's panic is the one that goes on; the answer went before it, with no unwind.
+  let Err(payload) = unwound else {
+    panic!("a position past the turn's end panics");
+  };
+  assert_eq!(
+    message(&*payload),
+    "the turn lends 1 items, and has none at position 1"
+  );
+  assert!(!unwinding.load(std::sync::atomic::Ordering::SeqCst));
 }

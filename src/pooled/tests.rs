@@ -543,3 +543,886 @@ fn a_work_send_whose_receivers_waker_panics_answers_ok_with_its_item_queued_once
     assert!(names(&log).is_empty());
   }
 }
+
+#[test]
+fn a_cap_is_read_by_the_take_after_its_set() {
+  let resolved = crate::fixtures::resolved(1, 4);
+  let caps = Caps::new(&resolved);
+  let mut quota = LiveQuota::new(&caps);
+  assert_eq!(*quota.take(&caps).1, resolved.quota());
+  // A take with no set between keeps the quota it made.
+  let version = quota.version;
+  assert_eq!(*quota.take(&caps).1, resolved.quota());
+  assert_eq!(quota.version, version);
+
+  // The quota made before the set is made again at the next take, with the new cap.
+  let two = NonZeroUsize::new(2).expect("two");
+  caps.set(Priority::Batch, two);
+  let expected = quota_over(&PerLane::from_fn(|lane| match lane {
+    Priority::Batch => two,
+    Priority::Interactive => resolved.batch(Priority::Interactive),
+  }));
+  assert_ne!(expected, resolved.quota());
+  assert_eq!(*quota.take(&caps).1, expected);
+  assert_ne!(quota.version, version);
+
+  // A quota made after the set has that cap.
+  assert_eq!(*LiveQuota::new(&caps).take(&caps).1, expected);
+}
+
+/// What a test's observer heard.
+#[derive(Default)]
+struct Hears(std::sync::Mutex<Vec<Event>>);
+
+impl Hears {
+  /// The calls that each `CallbackPanicked` it heard names.
+  fn panicked(&self) -> Vec<CallbackKind> {
+    self
+      .0
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .iter()
+      .filter_map(|event| match event {
+        Event::CallbackPanicked(panicked) => Some(panicked.call()),
+        _ => None,
+      })
+      .collect()
+  }
+}
+
+impl Observer for Hears {
+  fn observe(&self, event: &Event) {
+    self
+      .0
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .push(event.clone());
+  }
+}
+
+type Tested = Inlet<
+  crate::fixtures::Item,
+  crate::fixtures::Ticket,
+  Priority,
+  fairlane::DefaultPolicy<Band<Priority>>,
+>;
+
+/// A team's inlet over a channel of the tests', with its receiver; its record, and the team's first
+/// token of input; its quarantine, which keeps eight fingerprints; and what its observer heard.
+struct Inleted {
+  inlet: Tested,
+  rx: crate::fixtures::Rx,
+  record: Arc<Record>,
+  input: crate::driver::Counted,
+  quarantine: Arc<Quarantine>,
+  hears: std::sync::Arc<Hears>,
+}
+
+fn inleted() -> Inleted {
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (tx, rx) = crate::fixtures::channel(&resolved);
+  let (record, input) = Record::new();
+  let quarantine = Arc::new(Quarantine::new(8));
+  let hears = std::sync::Arc::new(Hears::default());
+  let observer: std::sync::Arc<dyn Observer> = hears.clone();
+  let inlet = Inlet::new(
+    tx,
+    Arc::clone(&record),
+    Arc::clone(&quarantine),
+    crate::fixtures::fingerprint,
+    observer,
+  );
+  Inleted {
+    inlet,
+    rx,
+    record,
+    input,
+    quarantine,
+    hears,
+  }
+}
+
+/// How many messages wait in the channel of `rx`, taken out.
+fn queued(rx: &crate::fixtures::Rx) -> usize {
+  let mut batch = Vec::new();
+  let taken = rx.try_recv_many(&mut batch, Quota::up_to(16)).unwrap_or(0);
+  assert_eq!(taken, batch.len());
+  taken
+}
+
+/// A loss of the tests'.
+fn blamed() -> Loss {
+  Loss::new(
+    smol_bytes::Utf8Bytes::from(crate::fixtures::LABEL),
+    crate::Member::new(crate::MemberIndex::new(0), crate::Generation::new(0)),
+    crate::LossKind::Panicked,
+    1,
+    smol_bytes::Utf8Bytes::from("a loss"),
+  )
+}
+
+#[test]
+fn a_send_into_a_refusing_team_hands_back_the_item_and_the_claim() {
+  let Inleted { inlet, rx, .. } = inleted();
+  let log = crate::fixtures::Log::default();
+  let (ticket, stub) = crate::fixtures::Ticket::new(7, &log);
+  let permit = inlet
+    .try_reserve(Priority::Batch)
+    .expect("the lane has room");
+  inlet.refuse(Unanswered::Stopped(Stopping::Graceful));
+  inlet.close(&mut Vec::new());
+
+  match inlet.send(permit, crate::fixtures::Item::new(7), ticket) {
+    Err(Returned {
+      item,
+      claim,
+      refused: Refused::Stopped(Stopping::Graceful),
+    }) => {
+      assert_eq!(item.id, 7);
+      drop(claim);
+    }
+    other => panic!("the item and its claim come back with the refusal: {other:?}"),
+  }
+  // The claim came back unsettled, and nothing was queued.
+  assert_eq!(stub.outcome(), None);
+  assert_eq!(queued(&rx), 0);
+  // A reserve after the refusal is refused at once.
+  assert!(matches!(
+    inlet.try_reserve(Priority::Batch),
+    Err(TryRefused::Refused(Refused::Stopped(Stopping::Graceful)))
+  ));
+}
+
+#[test]
+fn a_quarantined_item_is_refused_at_the_send() {
+  let Inleted {
+    inlet,
+    rx,
+    quarantine,
+    ..
+  } = inleted();
+  let log = crate::fixtures::Log::default();
+  quarantine.add(Fingerprint::new([3; 32]), blamed());
+
+  let (ticket, stub) = crate::fixtures::Ticket::new(1, &log);
+  let permit = inlet
+    .try_reserve(Priority::Batch)
+    .expect("the lane has room");
+  let item = crate::fixtures::Item::new(1).with_fingerprint(3);
+  match inlet.send(permit, item, ticket) {
+    Err(Returned {
+      refused: Refused::Quarantined(loss),
+      ..
+    }) => assert_eq!(loss, blamed()),
+    other => panic!("a quarantined item is refused: {other:?}"),
+  }
+  assert_eq!(stub.outcome(), None);
+  assert_eq!(queued(&rx), 0);
+
+  // An item of another fingerprint goes in.
+  let (ticket, _stub) = crate::fixtures::Ticket::new(2, &log);
+  let permit = inlet
+    .try_reserve(Priority::Batch)
+    .expect("the room was given back");
+  let item = crate::fixtures::Item::new(2).with_fingerprint(4);
+  assert!(inlet.send(permit, item, ticket).is_ok());
+  assert_eq!(queued(&rx), 1);
+}
+
+#[test]
+fn a_fingerprint_that_panics_at_a_send_refuses_nothing() {
+  let Inleted {
+    inlet,
+    rx,
+    quarantine,
+    hears,
+    ..
+  } = inleted();
+  let log = crate::fixtures::Log::default();
+  quarantine.add(Fingerprint::new([3; 32]), blamed());
+
+  let (ticket, _stub) = crate::fixtures::Ticket::new(1, &log);
+  let permit = inlet
+    .try_reserve(Priority::Batch)
+    .expect("the lane has room");
+  let item = crate::fixtures::Item::new(1).whose_fingerprint_panics();
+  assert!(inlet.send(permit, item, ticket).is_ok());
+  assert_eq!(queued(&rx), 1);
+  assert_eq!(hears.panicked(), [CallbackKind::Fingerprint]);
+}
+
+#[test]
+fn a_close_records_a_refusal_where_none_stands() {
+  let Inleted { inlet, record, .. } = inleted();
+  assert!(!record.is_refusing());
+  inlet.close(&mut Vec::new());
+  assert!(record.is_refusing());
+  assert_eq!(
+    record.refusal(),
+    Some(Unanswered::Stopped(Stopping::Aborting))
+  );
+  assert!(matches!(
+    inlet.try_reserve(Priority::Batch),
+    Err(TryRefused::Refused(Refused::Stopped(Stopping::Aborting)))
+  ));
+
+  // A refusal recorded before the close stands.
+  let Inleted { inlet, record, .. } = inleted();
+  inlet.refuse(Unanswered::Stopped(Stopping::Graceful));
+  inlet.close(&mut Vec::new());
+  assert_eq!(
+    record.refusal(),
+    Some(Unanswered::Stopped(Stopping::Graceful))
+  );
+}
+
+#[test]
+fn an_owned_permit_sends_and_then_lets_its_token_go() {
+  let Inleted {
+    inlet,
+    rx,
+    record,
+    input,
+    ..
+  } = inleted();
+  let inlet = Arc::new(inlet);
+  let log = crate::fixtures::Log::default();
+  // The owned permit carries the team's last token of input.
+  let reserve = Inlet::reserve_owned(&inlet, Priority::Batch, input);
+  let owned = crate::park::park_on(reserve).expect("the lane has room");
+  assert_eq!(record.stop.take(), None, "the token still lives");
+
+  let (ticket, _stub) = crate::fixtures::Ticket::new(1, &log);
+  assert!(owned.send(crate::fixtures::Item::new(1), ticket).is_ok());
+  assert_eq!(queued(&rx), 1);
+  // Its send has returned: the token was let go, and the input ended.
+  assert_eq!(
+    record.stop.take(),
+    Some(crate::driver::Raised {
+      stopping: Stopping::Graceful,
+      limit: None,
+    })
+  );
+}
+
+/// A producer's waker whose wake panics.
+struct PanicsAtWake;
+
+impl std::task::Wake for PanicsAtWake {
+  fn wake(self: std::sync::Arc<Self>) {
+    panic!("a producer's wake that panics");
+  }
+}
+
+/// Polls `reserve` once with `waker`: it waits, for the lane is full.
+fn waits<F: Future>(reserve: core::pin::Pin<&mut F>, waker: &core::task::Waker) {
+  let polled = reserve.poll(&mut core::task::Context::from_waker(waker));
+  assert!(polled.is_pending(), "the lane is full");
+}
+
+#[test]
+fn an_unused_owned_permit_gives_its_room_back_under_a_catch() {
+  // The receiver is kept: its drop would close the channel, and refuse every reserve.
+  let Inleted {
+    inlet,
+    rx: _rx,
+    record,
+    input,
+    ..
+  } = inleted();
+  let inlet = Arc::new(inlet);
+  // The owned permit holds one unit of the lane's room, and carries the last token of input;
+  // seven permits hold the rest.
+  let reserve = Inlet::reserve_owned(&inlet, Priority::Batch, input.clone());
+  let owned = crate::park::park_on(reserve).expect("the lane has room");
+  let held: Vec<_> = (0..7)
+    .map(|_| {
+      inlet
+        .try_reserve(Priority::Batch)
+        .expect("the lane has room")
+    })
+    .collect();
+  // A producer waits for room, with a waker that panics when woken.
+  let mut waiting = core::pin::pin!(Inlet::reserve_owned(&inlet, Priority::Batch, input));
+  waits(
+    waiting.as_mut(),
+    &core::task::Waker::from(std::sync::Arc::new(PanicsAtWake)),
+  );
+
+  // The owned permit is dropped unsent: its room goes to the producer that waits, whose wake
+  // panics. The drop does not unwind, and the token goes after it.
+  let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| drop(owned)));
+  assert!(unwound.is_ok(), "an unused permit's drop never unwinds");
+  assert_eq!(
+    record.stop.take(),
+    None,
+    "the waiting reserve keeps a token"
+  );
+  drop(held);
+}
+
+/// What a `Startles` waker counts: its wakes, and those that ran while the thread was unwinding.
+#[derive(Default)]
+struct Startled {
+  woken: AtomicUsize,
+  woken_unwinding: AtomicUsize,
+}
+
+/// A producer's waker whose wake panics, but never in a wake that an unwind runs.
+struct Startles(std::sync::Arc<Startled>);
+
+impl std::task::Wake for Startles {
+  fn wake(self: std::sync::Arc<Self>) {
+    self.0.woken.fetch_add(1, Ordering::SeqCst);
+    if std::thread::panicking() {
+      self.0.woken_unwinding.fetch_add(1, Ordering::SeqCst);
+    } else {
+      panic!("a producer's wake that panics");
+    }
+  }
+}
+
+#[test]
+fn a_send_whose_claims_origin_panics_gives_its_permits_room_back_under_a_catch() {
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (tx, _rx) =
+    fairlane::channel::<Banded<u32, Unfiled, Priority>, Band<Priority>>(resolved.bands().clone())
+      .expect("a resolved team's channel is made");
+  let (record, input) = Record::new();
+  let observer: std::sync::Arc<dyn Observer> = std::sync::Arc::new(());
+  let inlet: Inlet<u32, Unfiled, Priority, fairlane::DefaultPolicy<Band<Priority>>> =
+    Inlet::new(tx, record, Arc::new(Quarantine::new(8)), |_| None, observer);
+  let inlet = Arc::new(inlet);
+  // The send's permit holds one unit of the lane's room; seven permits hold the rest.
+  let permit = inlet
+    .try_reserve(Priority::Batch)
+    .expect("the lane has room");
+  let held: Vec<_> = (0..7)
+    .map(|_| {
+      inlet
+        .try_reserve(Priority::Batch)
+        .expect("the lane has room")
+    })
+    .collect();
+  // A producer waits for room, with a waker that panics when woken, but not on an unwind.
+  let startled = std::sync::Arc::new(Startled::default());
+  let mut waiting = core::pin::pin!(Inlet::reserve_owned(&inlet, Priority::Batch, input));
+  waits(
+    waiting.as_mut(),
+    &core::task::Waker::from(std::sync::Arc::new(Startles(std::sync::Arc::clone(
+      &startled,
+    )))),
+  );
+
+  // The send's claim panics in its `origin`: the permit gives its room to the producer that waits,
+  // whose wake panics, under a catch, and then the panic goes on to the producer. No wake runs on
+  // that panic's unwind.
+  let counts = std::sync::Arc::new(LetGo::default());
+  let claim = Unfiled(std::sync::Arc::clone(&counts));
+  let unwound = catch_unwind(AssertUnwindSafe(|| inlet.send(permit, 1, claim).is_ok()));
+  let payload = unwound.expect_err("an origin that panics unwinds its producer's send");
+  assert_eq!(message(&*payload).as_str(), "an origin that panics");
+  dispose(payload);
+  assert_eq!(counts.claims.load(Ordering::SeqCst), 1);
+  assert_eq!(counts.dropped_unwinding.load(Ordering::SeqCst), 0);
+  assert_eq!(startled.woken.load(Ordering::SeqCst), 1);
+  assert_eq!(startled.woken_unwinding.load(Ordering::SeqCst), 0);
+  // The room went to the producer that waits.
+  let granted = waiting.as_mut().poll(&mut core::task::Context::from_waker(
+    core::task::Waker::noop(),
+  ));
+  assert!(
+    matches!(granted, core::task::Poll::Ready(Ok(_))),
+    "the room went to the reserve that waits"
+  );
+  drop(held);
+}
+
+#[test]
+fn an_unsent_borrowed_permit_gives_its_room_back_under_a_catch() {
+  // The abandoned permit comes from `try_reserve` in one arm, and from `reserve` in the other.
+  for from_try in [true, false] {
+    // The receiver is kept: its drop would close the channel, and refuse every reserve.
+    let Inleted {
+      inlet,
+      rx: _rx,
+      input,
+      ..
+    } = inleted();
+    let inlet = Arc::new(inlet);
+    // The abandoned permit holds one unit of the lane's room; seven permits hold the rest.
+    let abandoned = if from_try {
+      inlet
+        .try_reserve(Priority::Batch)
+        .expect("the lane has room")
+    } else {
+      crate::park::park_on(inlet.reserve(Priority::Batch)).expect("the lane has room")
+    };
+    let held: Vec<_> = (0..7)
+      .map(|_| {
+        inlet
+          .try_reserve(Priority::Batch)
+          .expect("the lane has room")
+      })
+      .collect();
+    // A producer waits for room, with a waker that panics when woken.
+    let mut waiting = core::pin::pin!(Inlet::reserve_owned(&inlet, Priority::Batch, input));
+    waits(
+      waiting.as_mut(),
+      &core::task::Waker::from(std::sync::Arc::new(PanicsAtWake)),
+    );
+
+    // The permit is let go unsent: its room goes to the producer that waits, whose wake panics.
+    // The drop does not unwind.
+    let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(abandoned)));
+    assert!(unwound.is_ok(), "an unsent permit's drop never unwinds");
+    let granted = waiting.as_mut().poll(&mut core::task::Context::from_waker(
+      core::task::Waker::noop(),
+    ));
+    assert!(
+      matches!(granted, core::task::Poll::Ready(Ok(_))),
+      "the room went to the reserve that waits"
+    );
+    drop(held);
+  }
+}
+
+#[test]
+fn a_granted_owned_reserve_that_is_dropped_passes_its_room_on_under_a_catch() {
+  // The receiver is kept: its drop would close the channel, and refuse every reserve.
+  let Inleted {
+    inlet,
+    rx: _rx,
+    input,
+    ..
+  } = inleted();
+  let inlet = Arc::new(inlet);
+  let held: Vec<_> = (0..8)
+    .map(|_| {
+      inlet
+        .try_reserve(Priority::Batch)
+        .expect("the lane has room")
+    })
+    .collect();
+  // Two producers wait for room: the first with a waker that counts, the second with one that
+  // panics when woken.
+  let mut first = core::pin::pin!(Inlet::reserve_owned(&inlet, Priority::Batch, input.clone()));
+  let (wakes, waker) = crate::fixtures::Counter::waker();
+  waits(first.as_mut(), &waker);
+  let mut second = core::pin::pin!(Inlet::reserve_owned(&inlet, Priority::Batch, input));
+  waits(
+    second.as_mut(),
+    &core::task::Waker::from(std::sync::Arc::new(PanicsAtWake)),
+  );
+
+  // One unit of room comes back, and is granted to the first.
+  let mut held = held;
+  drop(held.pop());
+  assert_eq!(wakes.wakes(), 1);
+  // The first is dropped before it answers: its room passes on to the second, whose wake panics.
+  // The drop does not unwind.
+  let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+    first.set(Inlet::reserve_owned(
+      &inlet,
+      Priority::Batch,
+      crate::driver::Record::new().1,
+    ));
+  }));
+  assert!(unwound.is_ok(), "a reserve that is let go never unwinds");
+  drop(held);
+}
+
+/// A panic's payload that counts its drops.
+struct Tracked(std::sync::Arc<AtomicUsize>);
+
+impl Drop for Tracked {
+  fn drop(&mut self) {
+    self.0.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
+/// A producer's waker whose wake panics with a payload that counts its drops.
+struct PanicsWithTracked(std::sync::Arc<AtomicUsize>);
+
+impl std::task::Wake for PanicsWithTracked {
+  fn wake(self: std::sync::Arc<Self>) {
+    std::panic::panic_any(Tracked(std::sync::Arc::clone(&self.0)));
+  }
+}
+
+#[test]
+fn a_close_leaves_what_a_waker_panicked_with_to_the_guard() {
+  // The receiver is kept: its drop would close the channel, and refuse every reserve.
+  let Inleted {
+    inlet,
+    rx: _rx,
+    hears,
+    ..
+  } = inleted();
+  let held: Vec<_> = (0..8)
+    .map(|_| {
+      inlet
+        .try_reserve(Priority::Batch)
+        .expect("the lane has room")
+    })
+    .collect();
+  // A producer waits for room, with a waker that panics when woken.
+  let drops = std::sync::Arc::new(AtomicUsize::new(0));
+  let waker = core::task::Waker::from(std::sync::Arc::new(PanicsWithTracked(
+    std::sync::Arc::clone(&drops),
+  )));
+  let mut waiting = core::pin::pin!(inlet.reserve(Priority::Batch));
+  waits(waiting.as_mut(), &waker);
+
+  // The close wakes it: the observer hears the waker's panic, and its payload is the guard's, not
+  // dropped on the supervisor's task.
+  let mut payloads = Vec::new();
+  inlet.close(&mut payloads);
+  assert_eq!(hears.panicked(), [CallbackKind::Waker]);
+  assert_eq!(payloads.len(), 1);
+  assert_eq!(drops.load(Ordering::SeqCst), 0);
+  drop(payloads);
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
+  drop(held);
+}
+
+/// An observer whose drop panics.
+struct ShatteringObserver;
+
+impl Observer for ShatteringObserver {}
+
+impl Drop for ShatteringObserver {
+  fn drop(&mut self) {
+    if !std::thread::panicking() {
+      panic!("an observer whose drop panics");
+    }
+  }
+}
+
+/// An inlet whose observer's drop panics, the team's first token of input, and the channel's
+/// receiver: the inlet holds the observer's one reference.
+fn shattering_inlet() -> (Arc<Tested>, crate::driver::Counted, crate::fixtures::Rx) {
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (tx, rx) = crate::fixtures::channel(&resolved);
+  let (record, input) = Record::new();
+  let observer: std::sync::Arc<dyn Observer> = std::sync::Arc::new(ShatteringObserver);
+  let inlet = Inlet::new(
+    tx,
+    record,
+    Arc::new(Quarantine::new(8)),
+    crate::fixtures::fingerprint,
+    observer,
+  );
+  (Arc::new(inlet), input, rx)
+}
+
+#[test]
+fn an_owned_permit_that_outlives_its_team_lets_the_inlet_go_under_a_catch() {
+  let (inlet, input, _rx) = shattering_inlet();
+  let owned = crate::park::park_on(Inlet::reserve_owned(&inlet, Priority::Batch, input))
+    .expect("the lane has room");
+  // The team goes: the owned permit holds the last of the inlet, and of its observer.
+  drop(inlet);
+  let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(owned)));
+  assert!(
+    unwound.is_ok(),
+    "the inlet's observer is let go under a catch"
+  );
+}
+
+#[test]
+fn an_unpolled_owned_reserve_that_outlives_its_team_lets_the_inlet_go_under_a_catch() {
+  let (inlet, input, _rx) = shattering_inlet();
+  let reserve = Inlet::reserve_owned(&inlet, Priority::Batch, input);
+  drop(inlet);
+  let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(reserve)));
+  assert!(
+    unwound.is_ok(),
+    "the inlet's observer is let go under a catch"
+  );
+}
+
+/// An observer whose every `observe` panics, with a payload that counts its drops.
+struct PanicsObserving {
+  calls: AtomicUsize,
+  drops: std::sync::Arc<AtomicUsize>,
+}
+
+impl Observer for PanicsObserving {
+  fn observe(&self, _: &Event) {
+    self.calls.fetch_add(1, Ordering::SeqCst);
+    std::panic::panic_any(Tracked(std::sync::Arc::clone(&self.drops)));
+  }
+}
+
+#[test]
+fn a_close_keeps_the_observers_own_panics_for_the_guard() {
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (tx, _rx) = crate::fixtures::channel(&resolved);
+  let (record, _input) = Record::new();
+  let drops = std::sync::Arc::new(AtomicUsize::new(0));
+  let observer = std::sync::Arc::new(PanicsObserving {
+    calls: AtomicUsize::new(0),
+    drops: std::sync::Arc::clone(&drops),
+  });
+  let inlet = Inlet::new(
+    tx,
+    record,
+    Arc::new(Quarantine::new(8)),
+    crate::fixtures::fingerprint,
+    observer.clone(),
+  );
+  let held: Vec<_> = (0..8)
+    .map(|_| {
+      inlet
+        .try_reserve(Priority::Batch)
+        .expect("the lane has room")
+    })
+    .collect();
+  // A producer waits for room, with a waker that panics when woken.
+  let waker = core::task::Waker::from(std::sync::Arc::new(PanicsWithTracked(
+    std::sync::Arc::clone(&drops),
+  )));
+  let mut waiting = core::pin::pin!(inlet.reserve(Priority::Batch));
+  waits(waiting.as_mut(), &waker);
+
+  // The close wakes it, and the observer that hears of that panic panics too, and again as it hears
+  // of its own: each payload is the guard's, and none is dropped on the supervisor's task.
+  let mut payloads = Vec::new();
+  inlet.close(&mut payloads);
+  assert_eq!(observer.calls.load(Ordering::SeqCst), 2);
+  assert_eq!(payloads.len(), 3);
+  assert_eq!(drops.load(Ordering::SeqCst), 0);
+  drop(payloads);
+  assert_eq!(drops.load(Ordering::SeqCst), 3);
+  drop(held);
+}
+
+/// What a `Watched` waker counts: its drops, and those that ran while the thread was unwinding.
+#[cfg(not(loom))]
+#[derive(Default)]
+struct Watch {
+  dropped: AtomicUsize,
+  dropped_unwinding: AtomicUsize,
+}
+
+/// A producer's waker whose last drop is counted.
+#[cfg(not(loom))]
+struct Watched(std::sync::Arc<Watch>);
+
+#[cfg(not(loom))]
+#[allow(
+  clippy::manual_noop_waker,
+  reason = "the waker is made for its drop, and is never woken"
+)]
+impl std::task::Wake for Watched {
+  fn wake(self: std::sync::Arc<Self>) {}
+}
+
+#[cfg(not(loom))]
+impl Drop for Watched {
+  fn drop(&mut self) {
+    self.0.dropped.fetch_add(1, Ordering::SeqCst);
+    if std::thread::panicking() {
+      self.0.dropped_unwinding.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+}
+
+/// A reserve on a full lane, as the channel's is: its first poll keeps a clone of its waker, and a
+/// later poll with another waker clones that one through the crate's clone, keeping the first
+/// until the clone is made.
+#[cfg(not(loom))]
+struct Reregisters {
+  kept: Option<core::task::Waker>,
+}
+
+#[cfg(not(loom))]
+impl Future for Reregisters {
+  type Output = ();
+
+  fn poll(
+    mut self: core::pin::Pin<&mut Self>,
+    cx: &mut core::task::Context<'_>,
+  ) -> core::task::Poll<()> {
+    let fresh = match &self.kept {
+      Some(kept) if kept.will_wake(cx.waker()) => return core::task::Poll::Pending,
+      Some(_) => crate::cell::clone_waker(cx.waker()),
+      None => cx.waker().clone(),
+    };
+    self.kept = Some(fresh);
+    core::task::Poll::Pending
+  }
+}
+
+#[cfg(not(loom))]
+#[test]
+fn a_reserve_whose_new_wakers_clone_panics_lets_its_first_waker_go_before_the_panic_goes_on() {
+  let watch = std::sync::Arc::new(Watch::default());
+  let first = core::task::Waker::from(std::sync::Arc::new(Watched(std::sync::Arc::clone(&watch))));
+  let mut reserve = Box::pin(reserved(Reregisters { kept: None }));
+  assert!(
+    reserve
+      .as_mut()
+      .poll(&mut core::task::Context::from_waker(&first))
+      .is_pending()
+  );
+  // The reserve keeps the one clone of the first waker that is left.
+  drop(first);
+  let (_, second) = crate::fixtures::Counter::waker();
+  crate::cell::tests::panic_at_the_next_clone();
+  // The reserve goes with the poll, which answers the clone's panic for its caller to send on: a
+  // reserve whose poll unwound would let the first waker go on that unwind.
+  let unwound = catch_unwind(AssertUnwindSafe(move || {
+    let mut reserve = reserve;
+    let polled = reserve
+      .as_mut()
+      .poll(&mut core::task::Context::from_waker(&second));
+    match polled {
+      core::task::Poll::Ready(Err(payload)) => payload,
+      core::task::Poll::Ready(Ok(())) | core::task::Poll::Pending => {
+        panic!("the poll answers the clone's panic")
+      }
+    }
+  }));
+  let payload = unwound.expect("the poll answers the clone's panic, once the reserve is let go");
+  assert_eq!(message(&*payload).as_str(), "a waker's clone that panics");
+  dispose(payload);
+  // The first waker went with its reserve before the panic went on, with no unwind in progress.
+  assert_eq!(watch.dropped.load(Ordering::SeqCst), 1);
+  assert_eq!(watch.dropped_unwinding.load(Ordering::SeqCst), 0);
+}
+
+/// An observer whose drop is counted, and whose drops that ran while the thread was unwinding are
+/// counted apart.
+#[cfg(not(loom))]
+struct WatchedObserver(std::sync::Arc<Watch>);
+
+#[cfg(not(loom))]
+impl Observer for WatchedObserver {}
+
+#[cfg(not(loom))]
+impl Drop for WatchedObserver {
+  fn drop(&mut self) {
+    self.0.dropped.fetch_add(1, Ordering::SeqCst);
+    if std::thread::panicking() {
+      self.0.dropped_unwinding.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+}
+
+/// A producer's waker whose last drop panics, but never in a drop that an unwind runs.
+#[cfg(not(loom))]
+struct ShattersAtItsDrop;
+
+#[cfg(not(loom))]
+#[allow(
+  clippy::manual_noop_waker,
+  reason = "the waker is made for its drop, and is never woken"
+)]
+impl std::task::Wake for ShattersAtItsDrop {
+  fn wake(self: std::sync::Arc<Self>) {}
+}
+
+#[cfg(not(loom))]
+impl Drop for ShattersAtItsDrop {
+  fn drop(&mut self) {
+    if !std::thread::panicking() {
+      panic!("a waker whose drop panics");
+    }
+  }
+}
+
+#[cfg(not(loom))]
+#[test]
+fn an_owned_send_whose_origin_panics_lets_its_inlet_go_before_the_panic_goes_on() {
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (tx, _rx) =
+    fairlane::channel::<Banded<u32, Unfiled, Priority>, Band<Priority>>(resolved.bands().clone())
+      .expect("a resolved team's channel is made");
+  let (record, input) = Record::new();
+  let watch = std::sync::Arc::new(Watch::default());
+  let observer: std::sync::Arc<dyn Observer> =
+    std::sync::Arc::new(WatchedObserver(std::sync::Arc::clone(&watch)));
+  let inlet = Arc::new(Inlet::new(
+    tx,
+    record,
+    Arc::new(Quarantine::new(8)),
+    |_| None,
+    observer,
+  ));
+  let owned = crate::park::park_on(Inlet::reserve_owned(&inlet, Priority::Batch, input))
+    .expect("the lane has room");
+  // The team goes: the owned permit holds the last of the inlet, and of its observer.
+  drop(inlet);
+
+  // The send's claim panics in its `origin`: the permit gives its room back, the token and the
+  // inlet go, the observer with it, and only then does the panic go on.
+  let counts = std::sync::Arc::new(LetGo::default());
+  let claim = Unfiled(std::sync::Arc::clone(&counts));
+  let unwound = catch_unwind(AssertUnwindSafe(move || owned.send(1, claim).is_ok()));
+  let payload = unwound.expect_err("an origin that panics unwinds the owned send");
+  assert_eq!(message(&*payload).as_str(), "an origin that panics");
+  dispose(payload);
+  assert_eq!(watch.dropped.load(Ordering::SeqCst), 1);
+  assert_eq!(
+    watch.dropped_unwinding.load(Ordering::SeqCst),
+    0,
+    "the observer went on the origin's unwind"
+  );
+  assert_eq!(counts.dropped_unwinding.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(not(loom))]
+#[test]
+fn an_owned_reserve_whose_poll_panics_lets_its_inlet_go_before_the_panic_goes_on() {
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (tx, _rx) = crate::fixtures::channel(&resolved);
+  // A sender of the test's own holds every unit of the lane's room, apart from the inlet.
+  let holder = tx.clone();
+  let mut held = Vec::new();
+  while let Ok(permit) = holder.try_reserve(Band::Work(Priority::Batch)) {
+    held.push(permit);
+  }
+  assert!(!held.is_empty(), "the lane had room to hold");
+  let (record, input) = Record::new();
+  let watch = std::sync::Arc::new(Watch::default());
+  let observer: std::sync::Arc<dyn Observer> =
+    std::sync::Arc::new(WatchedObserver(std::sync::Arc::clone(&watch)));
+  let inlet: Arc<Tested> = Arc::new(Inlet::new(
+    tx,
+    record,
+    Arc::new(Quarantine::new(8)),
+    crate::fixtures::fingerprint,
+    observer,
+  ));
+  // The owned reserve waits for room, in line with a waker whose last drop panics; the line keeps
+  // the one clone of it that is left. Then the team goes: the reserve holds the last of the inlet.
+  let mut reserve = Box::pin(Inlet::reserve_owned(&inlet, Priority::Batch, input));
+  {
+    let first = core::task::Waker::from(std::sync::Arc::new(ShattersAtItsDrop));
+    waits(reserve.as_mut(), &first);
+  }
+  drop(inlet);
+
+  // A poll with another waker replaces the first, whose drop panics inside the channel's poll. The
+  // reserve is dropped inside that unwind, as a runtime drops a task whose poll panicked: by then
+  // it holds neither the token nor the inlet.
+  let (_, second) = crate::fixtures::Counter::waker();
+  let unwound = catch_unwind(AssertUnwindSafe(move || {
+    let mut reserve = reserve;
+    let _ = reserve
+      .as_mut()
+      .poll(&mut core::task::Context::from_waker(&second));
+  }));
+  let payload = unwound.expect_err("the waker's panic goes on through the owned reserve");
+  assert_eq!(message(&*payload).as_str(), "a waker whose drop panics");
+  dispose(payload);
+  assert_eq!(watch.dropped.load(Ordering::SeqCst), 1);
+  assert_eq!(
+    watch.dropped_unwinding.load(Ordering::SeqCst),
+    0,
+    "the observer went on the reserve's unwind"
+  );
+  drop(held);
+}

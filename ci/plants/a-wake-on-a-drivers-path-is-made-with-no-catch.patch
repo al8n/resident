@@ -1,0 +1,17 @@
+diff --git a/src/claim.rs b/src/claim.rs
+index 92b2f46..5180607 100644
+--- a/src/claim.rs
++++ b/src/claim.rs
+@@ -70,10 +70,8 @@
+ /// what the wake panicked with goes into `caught`, as a `Waker`.
+ #[allow(dead_code, reason = "driven from step 2")]
+ pub(crate) fn wake_caught(waker: &core::task::Waker, caught: &mut Vec<Caught>) {
+-  // The closure wakes the waker alone, and touches nothing of the crate's.
+-  if let Err(payload) = catch_unwind(AssertUnwindSafe(|| waker.wake_by_ref())) {
+-    caught.push(Caught::new(CallbackKind::Waker, payload));
+-  }
++  let _ = caught;
++  waker.wake_by_ref();
+ }
+ 
+ /// Drops `value` under a catch, where nobody is there to be told: what its drop panicked with is

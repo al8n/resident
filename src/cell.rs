@@ -4,6 +4,11 @@
 //!
 //! A cell holds one thing of the member's, which the member takes out for one poll, or one mark,
 //! and puts back; the driver can pass it on, and close the cell, whatever the member is doing.
+//!
+//! A cell keeps the waker of the poll that left a wait in it, and each door that changes what a
+//! waiting member looks at wakes that waker itself: a pass, a fill and a close. The wake comes
+//! after the door's change, outside the cell's lock, under a catch; then the waker is let go, under
+//! a catch. No driver wakes a member for a cell's change.
 
 use core::{
   any::Any,
@@ -14,16 +19,79 @@ use core::{
   pin::Pin,
   task::{Context, Poll, Waker},
 };
-use std::{panic::catch_unwind, sync::PoisonError};
+use std::{
+  panic::{catch_unwind, resume_unwind},
+  sync::PoisonError,
+};
 
 use fairlane::{Lane, Policy, Quota, Received, Receiver, RecvManyError};
 
 use crate::{
-  CallbackKind,
-  claim::{discard, dispose, let_go},
+  CallbackKind, Fate,
+  claim::{discard, dispose, let_go, wake_caught},
+  held::Held,
   member::Caught,
   sync::{Arc, AtomicU64, Mutex, Ordering, lock},
 };
+
+/// Wakes `waker`, with which a wait was parked in a cell, and then lets it go, each under a catch:
+/// what either panicked with goes into `caught`, as a `Waker`.
+fn wake_parked(waker: Waker, caught: &mut Vec<Caught>) {
+  // The closure wakes another party's waker alone, and touches nothing of the crate's.
+  if let Err(payload) = catch_unwind(AssertUnwindSafe(|| waker.wake_by_ref())) {
+    caught.push(Caught::new(CallbackKind::Waker, payload));
+  }
+  let_go(waker, CallbackKind::Waker, caught);
+}
+
+/// Wakes `first` and `second`, with no lock of the crate's held: one wake for each waiter, and
+/// every wake before either waker is let go, since a waker's drop is another party's code, which
+/// may wait for what a wake leads to. A `second` that `will_wake` reads as `first` is let go
+/// unwoken, as a waker of the same waiter. What a wake, or a waker's drop, panicked with goes into
+/// `caught`, as a `Waker`.
+fn wake_each(first: Option<Waker>, second: Option<Waker>, caught: &mut Vec<Caught>) {
+  let same = matches!((&first, &second), (Some(first), Some(second)) if second.will_wake(first));
+  let woken = [first.as_ref(), second.as_ref().filter(|_| !same)];
+  for waker in woken.into_iter().flatten() {
+    wake_caught(waker, caught);
+  }
+  for waker in [first, second].into_iter().flatten() {
+    let_go(waker, CallbackKind::Waker, caught);
+  }
+}
+
+/// A clone of `waker`, which another party made: the one door through which the crate clones a
+/// waker it keeps for a wait that is not its own, so that a law can make that clone panic.
+pub(crate) fn clone_waker(waker: &Waker) -> Waker {
+  #[cfg(all(test, not(loom)))]
+  tests::a_clone_may_panic();
+  waker.clone()
+}
+
+/// The waker to keep beside a wait that a poll with `waker` parks: `kept`, where `will_wake` reads
+/// it as the same one, and else a clone of `waker`. The clone is made under a catch BEFORE the
+/// waker it replaces is let go: where it panics, `kept` is handed back as it was, with what the
+/// clone panicked with. Else the waker it replaces is let go, under a catch, and what its drop
+/// panicked with goes into `caught`, as a `Waker`. It is called with no lock of a cell's held.
+pub(crate) fn keep(
+  kept: Option<Waker>,
+  waker: &Waker,
+  caught: &mut Vec<Caught>,
+) -> Result<Waker, (Option<Waker>, Box<dyn Any + Send>)> {
+  match kept {
+    Some(kept) if kept.will_wake(waker) => Ok(kept),
+    // The closure clones another party's waker alone, and touches nothing of the crate's.
+    kept => match catch_unwind(AssertUnwindSafe(|| clone_waker(waker))) {
+      Ok(fresh) => {
+        if let Some(replaced) = kept {
+          let_go(replaced, CallbackKind::Waker, caught);
+        }
+        Ok(fresh)
+      }
+      Err(payload) => Err((kept, payload)),
+    },
+  }
+}
 
 /// A cell's protocol: a lock of the crate's own around one of four states, empty, resting with a
 /// thing, out, and closed.
@@ -57,7 +125,8 @@ enum State<T> {
 pub(crate) enum Taken<T> {
   /// It rested here, and is out now.
   Held(T),
-  /// Nothing rests here: the cell was never filled, or its thing is out.
+  /// Nothing rests here: the cell was never filled, or its thing is out; or, for a downstream
+  /// cell, its member let its clone go.
   Nothing,
   /// The cell is closed.
   Closed,
@@ -168,66 +237,766 @@ impl<T> Drop for Slot<T> {
 }
 
 /// Where a generation's clone of the downstream rests while no poll of a door, and no mark, has it
-/// out; with the word a sample reads, whether a door's wait is parked in that clone.
+/// out; with the waker of a door's wait that is parked in that clone, which a sample reads.
 ///
-/// The word comes out with the clone, and goes back with it: a mark, or a flush, puts the clone
-/// back with the word it found, since neither lets a wait go; and a door's poll with `true` where
-/// its `poll_ready` answered `Pending`. A clone that is out, a cell that is empty, and a cell that
-/// is closed all read `false`.
-pub(crate) struct DownstreamCell<D> {
-  slot: Slot<(D, bool)>,
+/// The waker comes out with the clone, and goes back with it: a mark, and a flush, put the clone
+/// back with the waker it came out with, since neither lets a wait go; and a door's poll puts it
+/// back with the waker of that poll where its `poll_ready` answered `Pending`. A clone that is out,
+/// a cell that is empty, and a cell that is closed read no wait parked.
+///
+/// A member that parks on a pending flush leaves the waker of that poll here, apart from any
+/// door's wait, in the same hold as its put, and it stays while the clone is out for another act.
+/// A flush's take reads whether it wakes the poll's waker already: where it does, it stays, and no
+/// waker is cloned.
+/// A close wakes it, and so does a pass that changes the clone; a vacated cell keeps it as the
+/// waker of the member that waits for a clone; and the flush's next poll that is done takes it
+/// away. A sample reads no wait parked for it.
+///
+/// While the cell is empty, it keeps the waker of the member that waits for its clone: the member
+/// looks through [`look`](Self::look), and the enlistment's [`fill`](Self::fill) wakes it.
+///
+/// A clone that is out names the item its act is for, by the item's first place: an emit's poll
+/// until its send returns, a `begun`, a `requeued`, and a member's own `settled` whose mark waited
+/// in its claim's place, name one; a flush, and a `settled` whose mark its member held, name none.
+/// A close answers the place that an act in flight names, and the driver may leave that one item's
+/// `settled` mark here, [`withhold`](Self::withhold): it leaves the cell as that act ends, for the
+/// team's late marks. So the node below is told that item's `settled` after the act that was in
+/// flight.
+///
+/// An act ends where its clone comes back, or is let go: where the cell was closed meanwhile, and
+/// holds that act's mark, the mark joins the team's late marks inside that same door, under the
+/// cell's lock. So no instant lies between the act's end and the mark's place among the late marks,
+/// and the flusher's last drain finds the mark of every act that ended before it. The lock order is
+/// fixed: the claims' lock, where one is held, then a downstream cell's lock, then the late marks'.
+/// No door takes a cell's lock while it holds the late marks', nor the claims' while it holds a
+/// cell's.
+///
+/// It keeps `Slot`'s rules: a clone that comes back to a closed cell is handed back, and whoever
+/// brought it lets it go, once the lock is let go; a closed cell stays closed; no clone, no waker
+/// and no mark is dropped, and no code of a caller's runs, under its lock.
+pub(crate) struct DownstreamCell<D, Origin> {
+  state: Mutex<Down<D, Origin>>,
 }
 
-impl<D> DownstreamCell<D> {
+/// A downstream cell's states.
+enum Down<D, Origin> {
+  /// No clone is here: with the waker of the member that waits for one, where one does; whether
+  /// one was here, whose member let it go since its own code panicked; and when its member last
+  /// owed the team's late marks a mark for want of a clone.
+  Empty {
+    /// The waker of the member that waits for a clone.
+    waiting: Option<Waker>,
+    /// Whether the cell was vacated: the driver's sample fills it again.
+    vacated: bool,
+    /// The late marks' count of drains at the last mark that this generation pushed there while
+    /// the cell held no clone: the sample refills the cell only once a drain has passed it.
+    owed_at: Option<u64>,
+  },
+  /// The clone rests here: with the waker of a door's wait that is parked in it, where one is; and
+  /// the waker of a member that waits on a flush of it, where one does.
+  Resting(D, Option<Waker>, Option<Waker>),
+  /// The clone is out, for one act: with the first place of the item that act is for, where it
+  /// names one; and the waker of a member that waited on a flush of it, which stays here while the
+  /// clone is out.
+  Out(Option<(usize, u64)>, Option<Waker>),
+  /// Closed: no clone rests here again. Where the clone was out for an act that names an item,
+  /// that act is still in flight.
+  Closed(InFlight<Origin>),
+}
+
+/// What a closed downstream cell holds of an act that was in flight at its close.
+enum InFlight<Origin> {
+  /// Nothing is out, or the clone is out for an act that names no item.
+  Nothing,
+  /// The clone is out for an act that names the item first received at this place.
+  Act((usize, u64)),
+  /// The same, with that item's `settled` mark, which the driver left here.
+  Withheld(Owed<Origin>),
+}
+
+/// A `settled` mark that is owed: what the item's outputs are filed under, its first place, and
+/// its fate. Whoever lets one go lets its origin go under a catch.
+pub(crate) struct Owed<Origin> {
+  /// What the item's outputs are filed under.
+  pub(crate) origin: Origin,
+  /// Where the item was first received: its lane's index, and its ordinal there.
+  pub(crate) first: (usize, u64),
+  /// What became of the item.
+  pub(crate) fate: Fate,
+}
+
+/// What a closed downstream cell hands back to whoever brought its clone: the clone, the waker it
+/// came back with, and what became of the mark that the driver left for the act that was in
+/// flight. Whoever is handed it does what the mark calls for FIRST, and only then lets the clone
+/// and the waker go: their drops are callers' code, which may wait for what the mark's raise leads
+/// to.
+pub(crate) struct Back<D, Origin> {
+  /// The clone, which never rests in a closed cell.
+  pub(crate) clone: D,
+  /// The waker it came back with.
+  pub(crate) parked: Option<Waker>,
+  /// What became of the mark left for the act it was out for.
+  pub(crate) mark: Moved<Origin>,
+}
+
+/// What a closed downstream cell hands back to the put of a flush's poll: what it hands back to a
+/// put, and the waker of the member that would have waited on that flush.
+pub(crate) type FlushedBack<D, Origin> = (Back<D, Origin>, Option<Waker>);
+
+/// What became of the mark that a closed downstream cell held for the act in flight, once that act
+/// ended.
+pub(crate) enum Moved<Origin> {
+  /// The cell held none.
+  Nothing,
+  /// It joined the team's late marks, under the cell's lock: whoever ended the act calls the
+  /// flusher's waker after it, before it lets go of anything of a caller's.
+  Late,
+  /// The late marks were closed: the team has finished, and whoever ended the act lets the mark's
+  /// origin go, under a catch.
+  Finished(Owed<Origin>),
+}
+
+/// Ends the act in flight of a cell whose lock its caller holds: where the cell is closed, and
+/// holds the mark that the driver left for that act, the mark joins `late`, whose lock is taken
+/// inside the cell's. The cell then reads closed, with nothing out.
+fn end_act<D, Origin>(state: &mut Down<D, Origin>, late: &LateMarks<Origin>) -> Moved<Origin> {
+  let Down::Closed(in_flight) = state else {
+    return Moved::Nothing;
+  };
+  match mem::replace(in_flight, InFlight::Nothing) {
+    InFlight::Withheld(owed) => match late.push(owed) {
+      Ok(()) => Moved::Late,
+      Err(owed) => Moved::Finished(owed),
+    },
+    InFlight::Nothing | InFlight::Act(_) => Moved::Nothing,
+  }
+}
+
+/// What a close of a downstream cell answers: the clone that rested there, and the first place of
+/// the item that an act in flight names, where one does.
+pub(crate) struct Closing<D> {
+  /// The clone that rested there: its caller's to let go.
+  pub(crate) rested: Option<D>,
+  /// The first place of the item that the act in flight names.
+  pub(crate) in_flight: Option<(usize, u64)>,
+}
+
+/// A downstream cell's word, as one sample reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Word {
+  /// A door's wait is parked in the clone that rests there.
+  pub(crate) parked: bool,
+  /// The cell was vacated, and is not filled again yet.
+  pub(crate) vacated: bool,
+  /// The cell is vacated, and may be refilled now: no mark its generation owed the late marks
+  /// waits there undrained.
+  pub(crate) refill: bool,
+}
+
+/// What a look into a downstream cell found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Looked {
+  /// A clone is here: it rests, or is out with its member.
+  Filled,
+  /// No clone is here: none was put here yet, or the cell was vacated. The waker of the look is
+  /// kept, and the fill wakes it.
+  Empty,
+  /// The cell is closed.
+  Closed,
+}
+
+impl<D, Origin> DownstreamCell<D, Origin> {
   /// An empty cell.
   pub(crate) fn new() -> Self {
-    Self { slot: Slot::new() }
+    Self {
+      state: Mutex::new(Down::Empty {
+        waiting: None,
+        vacated: false,
+        owed_at: None,
+      }),
+    }
   }
 
-  /// The enlistment: `clone` rests here, with no wait parked in it.
-  pub(crate) fn fill(&self, clone: D) -> Result<(), D> {
-    self.slot.fill((clone, false)).map_err(|(clone, _)| clone)
+  /// The enlistment, or the refill of a vacated cell: `clone` rests here, with no wait parked in
+  /// it, the word "vacated" is cleared, and the member that waits for it is woken, outside the
+  /// lock. A cell that is not empty hands `clone` back. What the wake, or the waker's drop,
+  /// panicked with goes into `caught`, as a `Waker`.
+  pub(crate) fn fill(&self, clone: D, caught: &mut Vec<Caught>) -> Result<(), D> {
+    let waiting = {
+      let mut state = lock(&self.state);
+      let Down::Empty { waiting, .. } = &mut *state else {
+        return Err(clone);
+      };
+      let waiting = waiting.take();
+      *state = Down::Resting(clone, None, None);
+      waiting
+    };
+    if let Some(waiting) = waiting {
+      wake_parked(waiting, caught);
+    }
+    Ok(())
   }
 
-  /// The clone, out for one poll of a door, or for one mark; and whether a wait was parked in it.
-  pub(crate) fn take(&self) -> Taken<(D, bool)> {
-    self.slot.take()
+  /// Whether a clone is here: a member that waits for its enlistment, or for the refill of a
+  /// vacated cell, looks through this door. Where it answers [`Looked::Empty`], it keeps `waker`,
+  /// which the fill wakes: cloned with no lock held, under a catch, and only where `will_wake`
+  /// reads another than the one kept. What it replaced is let go once the lock is let go, under a
+  /// catch, and what its drop panicked with goes into `caught`, as a `Waker`.
+  ///
+  /// The waker is the door's, and so may be any party's: a clone of it that panics leaves the cell
+  /// as it was, and what it panicked with is handed back, held, for the door to answer for.
+  pub(crate) fn look(
+    &self,
+    waker: &Waker,
+    caught: &mut Vec<Caught>,
+  ) -> Result<Looked, Held<Box<dyn Any + Send>>> {
+    {
+      let state = lock(&self.state);
+      match &*state {
+        Down::Resting(..) | Down::Out(..) => return Ok(Looked::Filled),
+        Down::Closed(_) => return Ok(Looked::Closed),
+        Down::Empty {
+          waiting: Some(kept),
+          ..
+        } if kept.will_wake(waker) => return Ok(Looked::Empty),
+        Down::Empty { .. } => {}
+      }
+    }
+    let fresh = catch_unwind(AssertUnwindSafe(|| clone_waker(waker))).map_err(Held::new)?;
+    let (looked, replaced) = {
+      let mut state = lock(&self.state);
+      match &mut *state {
+        Down::Empty { waiting, .. } => (Looked::Empty, waiting.replace(fresh)),
+        Down::Resting(..) | Down::Out(..) => (Looked::Filled, Some(fresh)),
+        Down::Closed(_) => (Looked::Closed, Some(fresh)),
+      }
+    };
+    if let Some(replaced) = replaced {
+      let_go(replaced, CallbackKind::Waker, caught);
+    }
+    Ok(looked)
   }
 
-  /// The clone comes back. `parked`: a door's wait is pending in it.
-  pub(crate) fn put(&self, clone: D, parked: bool) -> Result<(), D> {
-    self.slot.put((clone, parked)).map_err(|(clone, _)| clone)
+  /// The clone, out for one act: one poll of a door, or one mark. `place` is the first place of
+  /// the item that act is for, where it names one: an emit's poll, a `begun`, a `requeued`, and a
+  /// member's own `settled` whose mark waited in its claim's place, name one; a flush, and a
+  /// `settled` whose mark its member held, name none. It answers the clone with the waker of the
+  /// door's wait that is parked in it, where one is. The waker of a member that waits on a flush of
+  /// it stays in the cell, where a close finds it.
+  pub(crate) fn take(&self, place: Option<(usize, u64)>) -> Taken<(D, Option<Waker>)> {
+    let mut state = lock(&self.state);
+    match mem::replace(&mut *state, Down::Out(place, None)) {
+      Down::Resting(clone, parked, waiter) => {
+        *state = Down::Out(place, waiter);
+        Taken::Held((clone, parked))
+      }
+      Down::Out(out, waiter) => {
+        *state = Down::Out(out, waiter);
+        Taken::Nothing
+      }
+      Down::Empty {
+        waiting,
+        vacated,
+        owed_at,
+      } => {
+        *state = Down::Empty {
+          waiting,
+          vacated,
+          owed_at,
+        };
+        Taken::Nothing
+      }
+      Down::Closed(in_flight) => {
+        *state = Down::Closed(in_flight);
+        Taken::Closed
+      }
+    }
+  }
+
+  /// The clone, out for one poll of its flush, which names no item, as [`take`](Self::take) takes
+  /// it out; and whether the waker of a member that waits on a flush of it, which stays in the
+  /// cell, wakes `waker` already. That is read in the same hold, with `will_wake`, which compares
+  /// the two wakers and calls neither: so a poll that waits again with the same waker clones
+  /// nothing.
+  pub(crate) fn take_flushing(&self, waker: &Waker) -> Taken<(D, Option<Waker>, bool)> {
+    let mut state = lock(&self.state);
+    match mem::replace(&mut *state, Down::Out(None, None)) {
+      Down::Resting(clone, parked, waiter) => {
+        let kept = waiter
+          .as_ref()
+          .is_some_and(|waiter| waiter.will_wake(waker));
+        *state = Down::Out(None, waiter);
+        Taken::Held((clone, parked, kept))
+      }
+      was => {
+        let taken = if matches!(was, Down::Closed(_)) {
+          Taken::Closed
+        } else {
+          Taken::Nothing
+        };
+        *state = was;
+        taken
+      }
+    }
+  }
+
+  /// The clone comes back, with the waker of a door's wait that is pending in it, where one is; and
+  /// the waker of a member that waits on a flush of it, which stayed in the cell, rests with it
+  /// again.
+  ///
+  /// A closed cell hands both back: whoever brought them lets the clone and the waker go. The mark
+  /// that the driver left there for the act the clone was out for, where it left one, joins `late`
+  /// in this door, under the cell's lock, before the clone is handed back. The cell then reads
+  /// closed, with nothing out. A cell whose clone is not out hands them back too: its caller's
+  /// defect.
+  pub(crate) fn put(
+    &self,
+    clone: D,
+    parked: Option<Waker>,
+    late: &LateMarks<Origin>,
+  ) -> Result<(), Back<D, Origin>> {
+    let mut state = lock(&self.state);
+    if let Down::Out(_, waiter) = &mut *state {
+      let waiter = waiter.take();
+      *state = Down::Resting(clone, parked, waiter);
+      return Ok(());
+    }
+    let mark = end_act(&mut state, late);
+    let closed = matches!(*state, Down::Closed(_));
+    drop(state);
+    debug_assert!(
+      closed,
+      "a clone comes back only to the cell it was taken out of"
+    );
+    Err(Back {
+      clone,
+      parked,
+      mark,
+    })
+  }
+
+  /// The clone comes back from a poll of its flush, as [`put`](Self::put) brings it back, and with
+  /// the waiter of that flush, in the same hold: `Some`, its member parks on that flush, and the
+  /// waker rests here with the clone, so that a close finds it and wakes it; `None`, the flush is
+  /// done, and no waiter rests here. Answers the waiter that rested here before, for its caller to
+  /// let go once the lock is let go. A closed cell hands back what `put` hands back, and the waiter
+  /// with it.
+  pub(crate) fn put_flushed(
+    &self,
+    clone: D,
+    parked: Option<Waker>,
+    waiter: Option<Waker>,
+    late: &LateMarks<Origin>,
+  ) -> Result<Option<Waker>, FlushedBack<D, Origin>> {
+    let mut state = lock(&self.state);
+    if let Down::Out(_, before) = &mut *state {
+      let before = before.take();
+      *state = Down::Resting(clone, parked, waiter);
+      return Ok(before);
+    }
+    let mark = end_act(&mut state, late);
+    let closed = matches!(*state, Down::Closed(_));
+    drop(state);
+    debug_assert!(
+      closed,
+      "a clone comes back only to the cell it was taken out of"
+    );
+    Err((
+      Back {
+        clone,
+        parked,
+        mark,
+      },
+      waiter,
+    ))
+  }
+
+  /// The act that the clone is out for has ended, and the clone stays out for one that names no
+  /// item: from now on a close names no act in flight. A cell that was closed meanwhile answers as
+  /// [`put`](Self::put) does: the mark that the driver left there for that act, where it left one,
+  /// joins `late` under the cell's lock, and the cell reads closed, with nothing out; its member
+  /// lets the clone go. A cell whose clone is not out answers so too: its caller's defect.
+  pub(crate) fn end_named_act(&self, late: &LateMarks<Origin>) -> Result<(), Moved<Origin>> {
+    let mut state = lock(&self.state);
+    if let Down::Out(place, _) = &mut *state {
+      *place = None;
+      return Ok(());
+    }
+    let mark = end_act(&mut state, late);
+    let closed = matches!(*state, Down::Closed(_));
+    drop(state);
+    debug_assert!(
+      closed,
+      "an act ends only in the cell whose clone is out for it"
+    );
+    Err(mark)
+  }
+
+  /// The member's clone, out for an act, was let go, since its own code panicked: it does not come
+  /// back. From out, the cell reads empty again, with the word "vacated", until the driver's sample
+  /// fills it with a fresh clone. A cell that was closed meanwhile answers as [`put`](Self::put)
+  /// does: it reads closed, with nothing out, and the mark that the driver left there for the act
+  /// the clone was out for, where it left one, joins `late` under the cell's lock. A cell whose
+  /// clone is not out answers so too: its caller's defect.
+  pub(crate) fn vacate(&self, late: &LateMarks<Origin>) -> Result<(), Moved<Origin>> {
+    let mut state = lock(&self.state);
+    if let Down::Out(_, waiter) = &mut *state {
+      // A member that waited on a flush waits on in the empty cell: a refill, or a close, wakes it.
+      let waiting = waiter.take();
+      *state = Down::Empty {
+        waiting,
+        vacated: true,
+        owed_at: None,
+      };
+      return Ok(());
+    }
+    let mark = end_act(&mut state, late);
+    let closed = matches!(*state, Down::Closed(_));
+    drop(state);
+    debug_assert!(
+      closed,
+      "a cell is vacated only by the member whose clone was out"
+    );
+    Err(mark)
+  }
+
+  /// Owes `owed`, a `settled` mark of this generation's that found no clone here, to `late`, whose
+  /// lock is taken inside this cell's. Where the cell holds no clone, the late marks' count of
+  /// drains at the push is kept here, and the sample refills the cell only once a drain has passed
+  /// it: so a generation never adds a batch to the late marks while its earlier batch waits there
+  /// undrained. Where a clone rests here again, the mark is handed back, to be told on that clone.
+  pub(crate) fn owe(
+    &self,
+    owed: Owed<Origin>,
+    late: &LateMarks<Origin>,
+  ) -> Result<Moved<Origin>, Owed<Origin>> {
+    let mut state = lock(&self.state);
+    match &mut *state {
+      Down::Resting(..) => Err(owed),
+      Down::Empty { owed_at, .. } => Ok(match late.push_counted(owed) {
+        Ok(drains) => {
+          *owed_at = Some(drains);
+          Moved::Late
+        }
+        Err(owed) => Moved::Finished(owed),
+      }),
+      Down::Out(..) | Down::Closed(_) => Ok(match late.push(owed) {
+        Ok(()) => Moved::Late,
+        Err(owed) => Moved::Finished(owed),
+      }),
+    }
+  }
+
+  /// The sample's refill of a vacated cell: as [`fill`](Self::fill), and only once a drain of
+  /// `late` has passed the last mark that this generation owed there while the cell held no clone.
+  /// A cell that is not vacated, or whose marks wait undrained, hands `clone` back.
+  ///
+  /// The check reads the cell's own last owed count under its lock, which every owe of the
+  /// generation takes, against the late marks' published count of drains, which takes no lock: so a
+  /// mark owed meanwhile holds the refill back, and the refill takes one lock.
+  pub(crate) fn refill(
+    &self,
+    clone: D,
+    late: &LateMarks<Origin>,
+    caught: &mut Vec<Caught>,
+  ) -> Result<(), D> {
+    let waiting = {
+      let mut state = lock(&self.state);
+      let Down::Empty {
+        waiting,
+        vacated: true,
+        owed_at,
+      } = &mut *state
+      else {
+        return Err(clone);
+      };
+      if owed_at.is_some_and(|at| !late.drained_past(at)) {
+        return Err(clone);
+      }
+      let waiting = waiting.take();
+      *state = Down::Resting(clone, None, None);
+      waiting
+    };
+    if let Some(waiting) = waiting {
+      wake_parked(waiting, caught);
+    }
+    Ok(())
+  }
+
+  /// Whether the cell was vacated, and is not filled again yet: the word a sample reads.
+  pub(crate) fn is_vacated(&self) -> bool {
+    matches!(&*lock(&self.state), Down::Empty { vacated: true, .. })
+  }
+
+  /// Whether the cell is closed: a member whose clone is out reads it after another party's code
+  /// ran, before its next call of the downstream.
+  pub(crate) fn is_closed(&self) -> bool {
+    matches!(&*lock(&self.state), Down::Closed(_))
   }
 
   /// Whether a door's wait is parked in the clone that rests here: the word a sample reads.
   pub(crate) fn is_parked(&self) -> bool {
-    self.slot.peek(|&(_, parked)| parked).unwrap_or(false)
+    matches!(&*lock(&self.state), Down::Resting(_, Some(_), _))
   }
 
-  /// Where a clone rests with a wait parked in it: `fresh` rests in its place, with none, and the
-  /// old one is answered. Otherwise `fresh` is handed back. Either way, what it answers is its
-  /// caller's to let go. Where it answers `Ok`, its caller wakes the member, which may have parked
-  /// that wait after the reading that called for the pass.
+  /// The cell's word, as a sample reads it, in one hold of the lock: whether a door's wait is
+  /// parked in the clone that rests here; whether the cell was vacated, and is not filled again
+  /// yet; and whether it may be refilled now, since a drain of `late` has passed the last mark its
+  /// generation owed there, read from the late marks' published count of drains, with no lock of
+  /// theirs.
+  pub(crate) fn word(&self, late: &LateMarks<Origin>) -> Word {
+    let state = lock(&self.state);
+    let (vacated, refill) = match &*state {
+      Down::Empty {
+        vacated: true,
+        owed_at,
+        ..
+      } => (true, owed_at.is_none_or(|at| late.drained_past(at))),
+      Down::Empty { .. } | Down::Resting(..) | Down::Out(..) | Down::Closed(_) => (false, false),
+    };
+    Word {
+      parked: matches!(&*state, Down::Resting(_, Some(_), _)),
+      vacated,
+      refill,
+    }
+  }
+
+  /// Leaves `owed`, the `settled` mark of the item that the act in flight names, in this closed
+  /// cell: the clone brings it back after that act, to be told then. Where the cell does not read
+  /// closed with an act in flight for that item's place, `owed` is handed back, and its caller tells
+  /// it at once.
+  pub(crate) fn withhold(&self, owed: Owed<Origin>) -> Result<(), Owed<Origin>> {
+    let mut state = lock(&self.state);
+    match &mut *state {
+      Down::Closed(in_flight @ InFlight::Act(_)) => {
+        if matches!(in_flight, InFlight::Act(place) if *place == owed.first) {
+          *in_flight = InFlight::Withheld(owed);
+          Ok(())
+        } else {
+          Err(owed)
+        }
+      }
+      Down::Closed(InFlight::Nothing | InFlight::Withheld(_))
+      | Down::Empty { .. }
+      | Down::Resting(..)
+      | Down::Out(..) => Err(owed),
+    }
+  }
+
+  /// Where a clone rests with a door's wait parked in it: `fresh` rests in its place, with none,
+  /// and the old one is answered; then the member is woken, outside the lock, through the waker
+  /// that its wait was parked with; and so is a member that waits on a flush of the old clone,
+  /// whose next poll flushes the fresh one, where its waker is another: one wake for each waiter.
+  /// Otherwise `fresh` is handed back. Either way, what it answers is its caller's to let go. What
+  /// a wake, or a waker's drop, panicked with goes into `caught`, as a `Waker`.
   ///
   /// Its caller makes `fresh` only where [`is_parked`](Self::is_parked) read `true`: so a pass that
   /// finds nothing clones nothing, and no code of the downstream's runs under the cell's lock.
-  pub(crate) fn pass_on(&self, fresh: D) -> Result<D, D> {
-    self
-      .slot
-      .swap_where((fresh, false), |&(_, parked)| parked)
-      .map(|(old, _)| old)
-      .map_err(|(fresh, _)| fresh)
+  pub(crate) fn pass_on(&self, fresh: D, caught: &mut Vec<Caught>) -> Result<D, D> {
+    let (old, parked, waiter) = {
+      let mut state = lock(&self.state);
+      let Down::Resting(clone, parked, waiter) = &mut *state else {
+        return Err(fresh);
+      };
+      let Some(parked) = parked.take() else {
+        return Err(fresh);
+      };
+      (mem::replace(clone, fresh), parked, waiter.take())
+    };
+    wake_each(Some(parked), waiter, caught);
+    Ok(old)
   }
 
-  /// Takes the clone that rests, and closes the cell.
-  pub(crate) fn close(&self) -> Option<D> {
-    self.slot.close().map(|(clone, _)| clone)
+  /// Closes the cell, and answers the clone that rested here, and the first place of the item that
+  /// an act in flight names, where the clone is out for one. Whatever waited here is woken, outside
+  /// the lock: a member that waits for its enlistment, a door's wait that is parked in the clone,
+  /// and a member that waits on a flush of it, one wake for each waiter.
+  /// What the wake, or the waker's drop, panicked with goes into `caught`, as a `Waker`. A cell that
+  /// is closed already stays as it is, and answers nothing.
+  pub(crate) fn close(&self, caught: &mut Vec<Caught>) -> Closing<D> {
+    let was = {
+      let mut state = lock(&self.state);
+      if matches!(*state, Down::Closed(_)) {
+        return Closing {
+          rested: None,
+          in_flight: None,
+        };
+      }
+      let place = match &*state {
+        Down::Out(place, _) => *place,
+        Down::Empty { .. } | Down::Resting(..) | Down::Closed(_) => None,
+      };
+      let in_flight = place.map_or(InFlight::Nothing, InFlight::Act);
+      mem::replace(&mut *state, Down::Closed(in_flight))
+    };
+    let (rested, waiting, waiter, in_flight) = match was {
+      Down::Empty { waiting, .. } => (None, waiting, None, None),
+      Down::Resting(clone, parked, waiter) => (Some(clone), parked, waiter, None),
+      Down::Out(place, waiter) => (None, None, waiter, place),
+      Down::Closed(_) => (None, None, None, None),
+    };
+    wake_each(waiting, waiter, caught);
+    Closing { rested, in_flight }
   }
 }
 
-impl<D> Default for DownstreamCell<D> {
+impl<D, Origin> Default for DownstreamCell<D, Origin> {
   fn default() -> Self {
     Self::new()
+  }
+}
+
+impl<D, Origin> Drop for DownstreamCell<D, Origin> {
+  /// Never unwinds: a clone that still rests here, a waker that is kept here, and a mark that was
+  /// left here, are let go under a catch, with nobody to tell. Nobody shares the cell by now, so its
+  /// state is read with no lock.
+  fn drop(&mut self) {
+    let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+    match mem::replace(state, Down::Closed(InFlight::Nothing)) {
+      Down::Resting(clone, parked, waiter) => {
+        discard(clone);
+        if let Some(parked) = parked {
+          discard(parked);
+        }
+        if let Some(waiter) = waiter {
+          discard(waiter);
+        }
+      }
+      Down::Out(_, Some(waiter)) => discard(waiter),
+      Down::Empty {
+        waiting: Some(waiting),
+        ..
+      } => discard(waiting),
+      Down::Closed(InFlight::Withheld(owed)) => discard(owed.origin),
+      Down::Empty { waiting: None, .. }
+      | Down::Out(_, None)
+      | Down::Closed(InFlight::Nothing | InFlight::Act(_)) => {}
+    }
+  }
+}
+
+/// The team's late marks: each `settled` mark that a generation owes once its downstream cell
+/// holds no clone to tell it on. One lock around a list that is open, or closed.
+///
+/// Its lock is the last that any door takes: a downstream cell's door, and the claims' door, may
+/// push a mark while they hold their own lock, and no door takes another lock while it holds this
+/// one.
+///
+/// Whoever pushes a mark calls the team's flusher's waker after it, and the flusher tells each mark
+/// in its next round that has its clone, on that clone, with the fate it was pushed with. So once a
+/// generation's downstream cell is closed, that generation calls the downstream no more: every
+/// `settled` it still owes is the team's to tell. A push that finds the list closed is handed back:
+/// the team has finished, and the pusher lets the mark's origin go under a catch.
+///
+/// The team's finish closes the list, and what is left in it then is told by nobody; and so is a
+/// mark that the flusher's last round holds untold when the finish closes the flusher's cell. A
+/// mark is left so only on these roads, and no other:
+/// - the mark that a reclaim withheld for an act still in flight on its member's clone, inside the
+///   node below's own code, where that act returns after that round;
+/// - the mark of a claim that a member held in its own hands when the team gave that member up,
+///   where the member comes back after that round;
+/// - a mark owed where the flusher's cell holds no clone at the team's last flush, and the clone
+///   made for that flush panics too: the downstream itself is broken at the team's end;
+/// - under an aborting stop, any mark that has not been told when the finish closes the flusher's
+///   cell: one that reaches the list after the flusher's last round, such as that of a member's
+///   own settle while its cell is vacated, and one that a round already holds, drained from here
+///   or settled from a late lend, but has not told. An abort asks for no last flush, its finish
+///   waits for no flusher, and a round tells nothing once that cell reads closed. At the node
+///   below its item stays begun and is never settled, as its producer-end accounting shows; an
+///   application that needs every item settled offers such items again itself, for example at its
+///   next start.
+///
+/// The node below is told no `settled` for an item on these roads: once its producer has ended, it
+/// reads that item as given up.
+///
+/// Its count of drains is published beside the lock, and read with no lock: a sample reads it
+/// under a downstream cell's lock, and takes no lock of the team's for it.
+pub(crate) struct LateMarks<Origin> {
+  /// `None` once closed.
+  list: Mutex<Option<Vec<Owed<Origin>>>>,
+  /// How many drains the list has had. It moves under the list's lock, once a drain has swapped
+  /// the list out, and a push reads it under that lock: so a mark pushed when it read `n` is taken
+  /// by the drain that makes it `n + 1`, and a reading past `n` comes after that drain's swap.
+  /// Every ordering of it is `SeqCst`.
+  drains: AtomicU64,
+}
+
+impl<Origin> LateMarks<Origin> {
+  /// An open list, with no mark in it.
+  pub(crate) fn new() -> Self {
+    Self {
+      list: Mutex::new(Some(Vec::new())),
+      drains: AtomicU64::new(0),
+    }
+  }
+
+  /// Owes `owed`: it waits in the list until a round of the flusher drains it. A closed list hands
+  /// it back.
+  pub(crate) fn push(&self, owed: Owed<Origin>) -> Result<(), Owed<Origin>> {
+    self.push_counted(owed).map(drop)
+  }
+
+  /// Owes `owed`, as [`push`](Self::push) does, and answers the list's count of drains at the push:
+  /// the mark is drained once the count has passed it.
+  pub(crate) fn push_counted(&self, owed: Owed<Origin>) -> Result<u64, Owed<Origin>> {
+    let mut list = lock(&self.list);
+    match list.as_mut() {
+      Some(marks) => {
+        marks.push(owed);
+        Ok(self.drains.load(Ordering::SeqCst))
+      }
+      None => Err(owed),
+    }
+  }
+
+  /// Whether a drain has come since the list's count of drains read `at`: one load, and no lock.
+  pub(crate) fn drained_past(&self, at: u64) -> bool {
+    self.drains.load(Ordering::SeqCst) > at
+  }
+
+  /// Swaps the list with `into`, which is empty: `into` takes every mark that is owed, and the list
+  /// keeps `into`'s room, so that both keep their room; the count of drains moves. A closed list
+  /// leaves `into` as it is.
+  pub(crate) fn drain(&self, into: &mut Vec<Owed<Origin>>) {
+    debug_assert!(
+      into.is_empty(),
+      "the late marks are drained into an empty list"
+    );
+    let mut list = lock(&self.list);
+    if let Some(marks) = list.as_mut() {
+      mem::swap(marks, into);
+      self.drains.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  /// The room of the list's buffer, for a law that reads that equal batches grow it no more.
+  #[cfg(all(test, not(loom)))]
+  pub(crate) fn room(&self) -> usize {
+    lock(&self.list).as_ref().map_or(0, Vec::capacity)
+  }
+
+  /// Closes the list, and answers the marks that are left in it: they are told by nobody. A list
+  /// that is closed already answers none.
+  pub(crate) fn close(&self) -> Vec<Owed<Origin>> {
+    let left = lock(&self.list).take();
+    left.unwrap_or_default()
+  }
+}
+
+impl<Origin> Default for LateMarks<Origin> {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl<Origin> Drop for LateMarks<Origin> {
+  /// Never unwinds: the origin of each mark that is left is let go under a catch, with nobody to
+  /// tell. Nobody shares the list by now, so it is read with no lock.
+  fn drop(&mut self) {
+    let list = self.list.get_mut().unwrap_or_else(PoisonError::into_inner);
+    for owed in list.take().into_iter().flatten() {
+      discard(owed.origin);
+    }
   }
 }
 
@@ -254,8 +1023,9 @@ enum Resting<T, L: Lane, Y: Policy<L>> {
   /// The receiver, with no wait.
   Receiver(Receiver<T, L, Y>),
   /// A wait for work, parked: it owns the receiver. It was parked with this number, by which its
-  /// cell asks it to end.
-  Parked(Parked<T, L, Y>, u64),
+  /// cell asks it to end; its member's poll left this waker beside it; and it waits under the
+  /// quota of this version.
+  Parked(Parked<T, L, Y>, u64, Waker, u64),
 }
 
 /// A wait for work, parked: a future that owns its receiver, its batch and its quota, and answers
@@ -281,6 +1051,26 @@ enum End {
   Panicked(Box<dyn Any + Send>),
   /// The wait's cell asked it to end: the receive was not polled again.
   Asked,
+}
+
+/// What a take answers for a wait that ended so, with `left`, what the drop of its receive panicked
+/// with, where it did: each payload goes into `caught`, as a `Waker`. `None` where the wait was
+/// asked to end, and its receive was not polled again.
+fn took(end: End, left: Option<Box<dyn Any + Send>>, caught: &mut Vec<Caught>) -> Option<Took> {
+  let took = match end {
+    End::Answered(Ok(_)) => Some(Took::Work),
+    End::Answered(Err(RecvManyError::Ended)) => Some(Took::Ended),
+    End::Answered(Err(RecvManyError::EmptyQuota)) => Some(Took::Defect),
+    End::Panicked(payload) => {
+      caught.push(Caught::new(CallbackKind::Waker, payload));
+      Some(Took::Work)
+    }
+    End::Asked => None,
+  };
+  if let Some(payload) = left {
+    caught.push(Caught::new(CallbackKind::Waker, payload));
+  }
+  took
 }
 
 /// How a receiver cell asks a wait that it lets go to end: made once, with the cell, and shared
@@ -344,8 +1134,12 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
       })
   }
 
-  /// One poll of the wait for work, into `batch`, which is empty. A take that finds work never
-  /// parks; a wait that parks rests here, and is polled again by the next call.
+  /// One poll of the wait for work, into `batch`, which is empty, under `quota`, the quota of
+  /// `version`. A take that finds work never parks; a wait that parks rests here, with that
+  /// version, and is polled again by the next call. A next call under a quota of another version
+  /// asks that wait to end, as a wait that is let go is asked; takes its receiver and its batch
+  /// back; and takes again under the quota it was handed: so each take reads the quota of its own
+  /// call.
   ///
   /// What another party's waker panicked with, inside a take or where a wait is let go, goes into
   /// `caught`, as a `Waker`: no item is lost by it.
@@ -354,31 +1148,42 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     cx: &mut Context<'_>,
     batch: &mut Vec<Received<T, L>>,
     quota: &Quota<L>,
+    version: u64,
     caught: &mut Vec<Caught>,
   ) -> Poll<Took> {
     debug_assert!(batch.is_empty(), "a take begins with an empty batch");
     match self.slot.take() {
-      Taken::Held(Resting::Receiver(receiver)) => self.try_take(cx, receiver, batch, quota, caught),
-      Taken::Held(Resting::Parked(wait, number)) => self.poll_wait(cx, wait, number, batch, caught),
+      Taken::Held(Resting::Receiver(receiver)) => {
+        self.try_take(cx, receiver, batch, quota, version, caught)
+      }
+      Taken::Held(Resting::Parked(wait, number, kept, parked)) if parked == version => {
+        self.poll_wait(cx, wait, number, Some(kept), version, batch, caught)
+      }
+      Taken::Held(Resting::Parked(wait, number, kept, parked)) => {
+        let_go(kept, CallbackKind::Waker, caught);
+        self.take_again(cx, wait, number, parked, batch, quota, version, caught)
+      }
       Taken::Nothing => Poll::Ready(Took::Unfilled),
       Taken::Closed => Poll::Ready(Took::Closed),
     }
   }
 
   /// Lets a parked wait go, and rests `fresh` in its place: the wait's notice, where it held one,
-  /// goes to the next receive in line. Answers whether a wait was parked. Where a receiver rests,
-  /// or nothing does, `fresh` is let go, and nothing changes. Where it answers `true`, its caller
-  /// wakes the member, which may have parked that wait after the reading that called for the pass.
+  /// goes to the next receive in line. Then the member is woken, through the waker its wait was
+  /// parked with: it may have parked that wait after the reading that called for the pass. Answers
+  /// whether a wait was parked. Where a receiver rests, or nothing does, `fresh` is let go, and
+  /// nothing changes.
   ///
   /// The wait is let go as [`close`](Self::close) lets it go, and its caller receives the same:
-  /// what the receive's drop, or the receiver's, panicked with goes into `caught`, as a `Waker`.
+  /// what the receive's drop, the receiver's, the wake or the waker's drop panicked with goes into
+  /// `caught`, as a `Waker`.
   pub(crate) fn pass_on(&self, fresh: Receiver<T, L, Y>, caught: &mut Vec<Caught>) -> bool {
     let swapped = self.slot.swap_where(Resting::Receiver(fresh), |resting| {
       matches!(resting, Resting::Parked(..))
     });
     match swapped {
       Ok(wait) => {
-        self.let_go_of(wait, caught);
+        self.let_go_waking(wait, caught);
         true
       }
       Err(fresh) => {
@@ -388,17 +1193,18 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     }
   }
 
-  /// Lets go of what rests, and closes the cell.
+  /// Lets go of what rests, and closes the cell; then the member whose wait was parked here is
+  /// woken, through the waker it was parked with.
   ///
   /// A parked wait is not dropped: it is asked to end, and polled once, here, outside the cell's
   /// lock, so that it ends as a wait that completes does. Its receive is let go under a catch of
   /// its own, inside the wait; then its receiver, and each item of its batch, each under a catch of
-  /// its own, outside any unwind. What the receive's drop, or the receiver's, panicked with goes
-  /// into `caught`, as a `Waker`, as when a wait completes; what an item's drop panicked with, as
-  /// a `Drop`.
+  /// its own, outside any unwind. What the receive's drop, the receiver's, the wake or the waker's
+  /// drop panicked with goes into `caught`, as a `Waker`, as when a wait completes; what an item's
+  /// drop panicked with, as a `Drop`.
   pub(crate) fn close(&self, caught: &mut Vec<Caught>) {
     if let Some(resting) = self.slot.close() {
-      self.let_go_of(resting, caught);
+      self.let_go_waking(resting, caught);
     }
   }
 
@@ -417,23 +1223,23 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     receiver: Receiver<T, L, Y>,
     batch: &mut Vec<Received<T, L>>,
     quota: &Quota<L>,
+    version: u64,
     caught: &mut Vec<Caught>,
   ) -> Poll<Took> {
+    #[cfg(all(test, not(loom)))]
+    tests::before_a_dequeue();
     // A take runs the wakers of the producers it made room for, and raises the first panic of one
     // once all have run: the items it took are in `batch` by then, and the receiver is whole.
     let took = match catch_unwind(AssertUnwindSafe(|| receiver.try_recv_many(batch, quota))) {
       Ok(Ok(0)) => {
         let (wait, number) = park(receiver, mem::take(batch), quota.clone(), &self.asks);
-        return self.poll_wait(cx, wait, number, batch, caught);
+        return self.poll_wait(cx, wait, number, None, version, batch, caught);
       }
       Ok(Ok(_)) => Took::Work,
       Ok(Err(RecvManyError::Ended)) => Took::Ended,
       Ok(Err(RecvManyError::EmptyQuota)) => Took::Defect,
       Err(payload) => {
-        caught.push(Caught {
-          call: CallbackKind::Waker,
-          payload,
-        });
+        caught.push(Caught::new(CallbackKind::Waker, payload));
         Took::Work
       }
     };
@@ -445,19 +1251,118 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     )
   }
 
-  /// One poll of a parked wait, which was parked with `number`. `Ready`: its receiver rests here
-  /// again, and its batch is the caller's.
+  /// One poll of a parked wait, which was parked with `number`, and beside which its member's last
+  /// poll kept `kept`. `Pending`: it rests here again, beside the waker of this poll. `Ready`: its
+  /// receiver rests here again, and its batch is the caller's.
+  ///
+  /// A kept waker that `will_wake` reads as another than this poll's is let go BEFORE the wait is
+  /// polled: so the receive in the wait holds the last clone of the waker it is polled again with,
+  /// and drops it there, as it would with no cell beside it.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "one poll of one wait, with what rests beside it, and the two lists"
+  )]
   fn poll_wait(
     &self,
     cx: &mut Context<'_>,
     mut wait: Parked<T, L, Y>,
     number: u64,
+    kept: Option<Waker>,
+    version: u64,
     batch: &mut Vec<Received<T, L>>,
     caught: &mut Vec<Caught>,
   ) -> Poll<Took> {
+    let kept = match kept {
+      Some(kept) if kept.will_wake(cx.waker()) => Some(kept),
+      replaced => {
+        if let Some(replaced) = replaced {
+          let_go(replaced, CallbackKind::Waker, caught);
+        }
+        None
+      }
+    };
     let polled = wait.as_mut().poll(cx);
     let Poll::Ready(waited) = polled else {
-      return self.rest(Resting::Parked(wait, number), Poll::Pending, batch, caught);
+      let waker = match kept {
+        Some(kept) => kept,
+        // The closure clones another party's waker alone, and touches nothing of the crate's.
+        None => match catch_unwind(AssertUnwindSafe(|| clone_waker(cx.waker()))) {
+          Ok(fresh) => fresh,
+          Err(payload) => {
+            // The wait rests here all the same, with a waker that wakes nobody: the clone's
+            // panic goes on to this poll's caller, and whoever ends that member lets the wait go.
+            let _ = self.rest(
+              Resting::Parked(wait, number, Waker::noop().clone(), version),
+              Poll::Pending,
+              batch,
+              caught,
+            );
+            resume_unwind(payload);
+          }
+        },
+      };
+      return self.rest(
+        Resting::Parked(wait, number, waker, version),
+        Poll::Pending,
+        batch,
+        caught,
+      );
+    };
+    // What the wait owned has moved out of it: what is left of it holds nothing.
+    drop(wait);
+    if let Some(kept) = kept {
+      let_go(kept, CallbackKind::Waker, caught);
+    }
+    let Waited {
+      receiver,
+      batch: taken,
+      end,
+      left,
+    } = waited;
+    *batch = taken;
+    // A wait is asked to end only by whoever lets it go, or by a take under a new quota, and its
+    // member never polls it again. Were one polled, it reads as a take of nothing, which its caller
+    // looks at again.
+    let took = took(end, left, caught).unwrap_or(Took::Work);
+    self.rest(
+      Resting::Receiver(receiver),
+      Poll::Ready(took),
+      batch,
+      caught,
+    )
+  }
+
+  /// A take under a quota of `version`, where the wait that rests here was parked under the quota
+  /// of `parked`, another. The wait is asked to end, as [`finish`](Self::finish) asks one, and
+  /// polled once, here: its receive is let go inside it, under a catch of its own, and it hands its
+  /// receiver and its batch back. Then the take begins again, under `quota`: what the old wait's
+  /// receive took is this take's work, and else the receiver takes, or parks a wait of `version`.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "the old wait, the new quota, and the two lists"
+  )]
+  fn take_again(
+    &self,
+    cx: &mut Context<'_>,
+    mut wait: Parked<T, L, Y>,
+    number: u64,
+    parked: u64,
+    batch: &mut Vec<Received<T, L>>,
+    quota: &Quota<L>,
+    version: u64,
+    caught: &mut Vec<Caught>,
+  ) -> Poll<Took> {
+    // The wait is polled below, on this thread: it reads the floor this store raised.
+    self.asks.floor.fetch_max(number, Ordering::Relaxed);
+    let Poll::Ready(waited) = wait.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+      // A wait reads whether it is asked at the top of each of its polls, so none is pending once
+      // asked. Were one, it rests here again as it was, and this take waits on.
+      return self.rest(
+        Resting::Parked(wait, number, Waker::noop().clone(), parked),
+        Poll::Pending,
+        batch,
+        caught,
+      );
     };
     // What the wait owned has moved out of it: what is left of it holds nothing.
     drop(wait);
@@ -468,33 +1373,21 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
       left,
     } = waited;
     *batch = taken;
-    let took = match end {
-      End::Answered(Ok(_)) => Took::Work,
-      End::Answered(Err(RecvManyError::Ended)) => Took::Ended,
-      End::Answered(Err(RecvManyError::EmptyQuota)) => Took::Defect,
-      End::Panicked(payload) => {
-        caught.push(Caught {
-          call: CallbackKind::Waker,
-          payload,
-        });
-        Took::Work
-      }
-      // A wait is asked to end only by whoever lets it go, and its member never polls it again.
-      // Were one polled, it reads as a take of nothing, which its caller looks at again.
-      End::Asked => Took::Work,
-    };
-    if let Some(payload) = left {
-      caught.push(Caught {
-        call: CallbackKind::Waker,
-        payload,
-      });
+    match took(end, left, caught) {
+      Some(took) => self.rest(
+        Resting::Receiver(receiver),
+        Poll::Ready(took),
+        batch,
+        caught,
+      ),
+      None if !batch.is_empty() => self.rest(
+        Resting::Receiver(receiver),
+        Poll::Ready(Took::Work),
+        batch,
+        caught,
+      ),
+      None => self.try_take(cx, receiver, batch, quota, version, caught),
     }
-    self.rest(
-      Resting::Receiver(receiver),
-      Poll::Ready(took),
-      batch,
-      caught,
-    )
   }
 
   /// Rests `resting` here again, and answers `answer`. A cell that was closed meanwhile hands it
@@ -521,12 +1414,30 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
 }
 
 impl<T, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
-  /// Lets go of what rested here, outside the cell's lock: a receiver under a catch, and a parked
-  /// wait as [`finish`](Self::finish) lets it go. What either panicked with goes into `caught`.
+  /// Lets go of what rested here, outside the cell's lock: a receiver under a catch; and a parked
+  /// wait's kept waker, under a catch, and then the wait, as [`finish`](Self::finish) lets it go.
+  /// The waker goes first, so that the receive in the wait holds the last clone of its waker, and
+  /// drops it inside the wait's own catch. What any of them panicked with goes into `caught`.
   fn let_go_of(&self, resting: Resting<T, L, Y>, caught: &mut Vec<Caught>) {
     match resting {
       Resting::Receiver(receiver) => let_go(receiver, CallbackKind::Waker, caught),
-      Resting::Parked(wait, number) => self.finish(wait, number, caught),
+      Resting::Parked(wait, number, kept, _) => {
+        let_go(kept, CallbackKind::Waker, caught);
+        self.finish(wait, number, caught);
+      }
+    }
+  }
+
+  /// Lets go of what rested here, as [`let_go_of`](Self::let_go_of) does; but where a wait was
+  /// parked, its member is woken first, through the waker its wait was parked with, before that
+  /// waker is let go and the wait after it.
+  fn let_go_waking(&self, resting: Resting<T, L, Y>, caught: &mut Vec<Caught>) {
+    match resting {
+      Resting::Receiver(receiver) => let_go(receiver, CallbackKind::Waker, caught),
+      Resting::Parked(wait, number, kept, _) => {
+        wake_parked(kept, caught);
+        self.finish(wait, number, caught);
+      }
     }
   }
 
@@ -563,16 +1474,10 @@ impl<T, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     // An asked wait ends `Asked`, with nothing to answer; were its end a panic's, that payload is
     // kept all the same.
     if let End::Panicked(payload) = end {
-      caught.push(Caught {
-        call: CallbackKind::Waker,
-        payload,
-      });
+      caught.push(Caught::new(CallbackKind::Waker, payload));
     }
     if let Some(payload) = left {
-      caught.push(Caught {
-        call: CallbackKind::Waker,
-        payload,
-      });
+      caught.push(Caught::new(CallbackKind::Waker, payload));
     }
   }
 }
@@ -592,7 +1497,7 @@ impl<T, L: Lane, Y: Policy<L>> Drop for ReceiverCell<T, L, Y> {
       let mut caught = Vec::new();
       self.let_go_of(resting, &mut caught);
       for caught in caught {
-        dispose(caught.payload);
+        dispose(caught.into_payload());
       }
     }
   }
@@ -652,4 +1557,4 @@ fn park<T: Send + 'static, L: Lane, Y: Policy<L>>(
 }
 
 #[cfg(all(test, not(loom)))]
-mod tests;
+pub(crate) mod tests;

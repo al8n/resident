@@ -224,6 +224,7 @@ a-door-back-in-a-closed-cell-answers-pending.patch member::tests::a_door_whose_c
 a-door-back-in-a-closed-cell-answers-pending.patch member::tests::a_flush_whose_clone_meets_a_closed_cell_answers_ok
 s9d-a-pass-wakes-nobody.patch sim::tests::s9d_a_pass_wakes_a_member_that_parked_again
 s9d-a-pass-wakes-nobody.patch sim::tests::s9d_a_pass_wakes_a_member_that_parked_its_door_again
+s9d-a-pass-wakes-nobody.patch cell::tests::s9d_a_pass_wakes_the_waker_its_wait_was_parked_with
 a-send-that-panics-is-not-recorded-as-emitted.patch member::tests::a_send_that_takes_its_output_in_and_panics_counts_it_as_sent
 the-turns-flush-puts-its-clone-back-unparked.patch member::tests::a_clone_parked_at_the_turns_flush_is_changed_at_the_next_items_first_door
 a-sent-doors-flush-puts-its-clone-back-unparked.patch member::tests::a_doors_flush_after_its_send_keeps_the_word_its_clone_came_out_with
@@ -249,7 +250,156 @@ covered-lets-its-scopes-go-whole.patch streams::tests::covered_lets_each_scope_g
 removed-lets-its-keys-and-scopes-go-whole.patch streams::tests::removed_lets_each_key_and_scope_go_under_a_catch_of_its_own
 a-table-lets-its-keys-and-scopes-go-whole.patch streams::tests::a_table_lets_each_key_and_scope_go_under_a_catch_of_its_own
 a-closed-cell-keeps-work-for-an-empty-batch.patch cell::tests::a_cell_closed_inside_a_take_that_brought_nothing_answers_closed
+r17-a-heartbeat-is-written-with-a-plain-store.patch heartbeat::tests::r17_a_write_that_meets_the_fence_writes_nothing
+r25-a-polls-end-clears-the-woken-mark.patch heartbeat::tests::r25_a_poll_clears_the_woken_mark_before_it_looks
+a-wake-with-no-target-sets-no-mark.patch park::tests::a_wake_before_the_thread_attends_is_kept
+a-park-registers-no-thread.patch park::tests::a_door_moved_to_another_thread_parks_that_thread
+p33-a-poll-inside-a-call-writes-nothing.patch park::tests::inside_a_call_a_poll_begins_as_the_bodys
+r5-a-stop-wakes-before-it-raises.patch stop::tests::r5_a_raise_is_read_by_the_wake_it_makes
+r7-an-exit-guard-reads-every-drop-by-the-mark.patch member::tests::r7_an_exit_guard_sends_what_it_was_told
+a-fill-wakes-nobody.patch cell::tests::a_fill_wakes_the_member_that_waits_for_it
+a-close-wakes-nobody.patch cell::tests::a_close_wakes_whatever_is_parked
+a-close-names-no-act-in-flight.patch cell::tests::a_reclaim_withholds_the_mark_of_the_act_in_flight
+r22-a-clone-comes-back-to-rest-in-a-closed-downstream-cell.patch cell::tests::r22_a_clone_brought_back_to_a_closed_downstream_cell_is_handed_back
+a-sample-reads-the-cells-after-both-heartbeats.patch driver::tests::d125_a_sample_reports_parked_only_between_two_equal_heartbeats
+r24-the-flag-is-cleared-after-the-flush.patch flusher::tests::a_round_clears_its_flag_before_it_flushes
+a-panicked-last-flush-waits-for-a-wake.patch flusher::tests::a_last_flush_is_done_whatever_it_returns
+r29-a-cell-keeps-no-generation.patch flusher::tests::a_replaced_flusher_gives_back_the_raise_it_spent
+r29-a-round-drains-before-it-takes.patch flusher::tests::a_round_takes_its_clone_before_it_drains
+a-replaced-flusher-keeps-the-raise-it-spent.patch flusher::tests::a_replaced_flusher_gives_back_the_raise_it_spent
+a-replaced-flusher-enters-its-poll.patch flusher::tests::a_replaced_flushers_poll_leaves_the_run_word_as_it_was
+r31-a-raise-overwrites.patch driver::tests::two_stops_merge
+a-refused-send-drops-its-claim.patch pooled::tests::a_send_into_a_refusing_team_hands_back_the_item_and_the_claim
+a-send-reads-no-quarantine.patch pooled::tests::a_quarantined_item_is_refused_at_the_send
+a-close-records-nothing.patch pooled::tests::a_close_records_a_refusal_where_none_stands
+r23-an-enlistment-fills-the-downstream-cell-first.patch driver::tests::an_enlistment_fills_the_receiver_cell_first
+a-reclaim-leaves-the-downstream-cell-open.patch driver::tests::a_reclaim_closes_the_downstream_cell_first
+a-pass-clones-before-it-reads-the-word.patch driver::tests::a_pass_that_finds_nothing_clones_nothing
+an-enlistment-waits-for-nothing.patch driver::tests::an_enlistment_waits_for_the_flushers_first_clone
+a-late-answer-settles-as-answered.patch claim::tests::a_claim_taken_before_its_close_reads_the_closing_outcome
+a-settle-reads-the-flag-twice.patch claim::tests::one_reading_decides_the_blame_and_the_outcome
+a-returned-send-clears-nothing.patch driver::tests::a_downstreams_panics_are_counted_in_a_row
+an-isolate-ignores-its-requeued.patch member::tests::an_item_is_asked_again_only_where_requeued_was_told
+a-closed-cell-swallows-a-settled-mark.patch member::tests::a_settled_mark_that_finds_no_clone_is_owed_to_the_team
+r6-the-close-follows-the-sweep.patch supervisor::tests::t4_a_deadline_that_fires_aborts_the_stop_with_no_grace_left
+a-flusher-generation-shares-one-run-word.patch flusher::tests::a_replacement_between_attend_and_enter_leaves_the_new_word_woken
+a-flusher-generation-shares-one-run-word.patch flusher::tests::a_replacement_inside_a_poll_leaves_the_new_polls_word_alone
+a-member-takes-its-mark-before-its-clone.patch member::tests::a_reclaim_with_the_clone_out_leaves_the_mark_for_its_act
+a-withheld-mark-is-pushed-after-its-clone-goes.patch member::tests::a_withheld_mark_is_late_before_its_clone_is_let_go
+the-first-flush-keeps-its-sends-name.patch member::tests::a_reclaim_during_the_first_flush_after_a_send_tells_the_mark_at_once
+a-kept-waker-goes-before-its-replacement-is-cloned.patch cell::tests::a_kept_waker_stays_where_the_clone_of_its_replacement_panics
+a-kept-waker-goes-before-its-replacement-is-cloned.patch member::tests::a_waker_clone_that_panics_keeps_the_doors_parked_wait
+a-wake-on-a-drivers-path-is-made-with-no-catch.patch driver::tests::a_signal_whose_runtime_wake_panics_keeps_the_panic
+a-wake-on-a-drivers-path-is-made-with-no-catch.patch driver::tests::a_reclaim_whose_flusher_wake_panics_completes
+a-wrapper-lets-its-future-go-with-no-catch.patch park::tests::a_call_whose_wrapper_is_dropped_lets_its_future_go_under_a_catch
+a-wrapper-lets-its-future-go-with-no-catch.patch flusher::tests::a_flushers_wrapper_lets_its_future_go_under_a_catch
+a-close-lets-a-caught-payload-go-itself.patch pooled::tests::a_close_leaves_what_a_waker_panicked_with_to_the_guard
+a-task-poll-locks-its-place-twice.patch park::tests::a_task_poll_takes_its_places_lock_once
+an-emits-spent-waker-goes-before-its-act-ends.patch member::tests::a_reclaim_while_a_sends_spent_waker_goes_tells_its_mark_at_once
+a-failed-waker-clone-gives-nothing-up.patch member::tests::a_caught_waker_clone_panic_gives_its_item_up
+a-sample-refills-a-cell-whose-late-batch-waits.patch driver::tests::a_vacated_generation_adds_no_late_batch_while_its_last_is_undrained
+a-wrapper-takes-its-future-at-its-first-poll.patch park::tests::a_wrapper_dropped_before_its_first_poll_lets_its_future_go_under_a_catch
+a-held-value-is-dropped-with-no-catch.patch held::tests::a_held_value_is_let_go_under_a_catch_however_its_place_goes
+a-held-value-is-dropped-with-no-catch.patch park::tests::a_tasks_last_runtime_waker_is_let_go_under_a_catch
+a-held-value-is-dropped-with-no-catch.patch flusher::tests::a_flushers_last_runtime_waker_is_let_go_under_a_catch
+a-held-value-is-dropped-with-no-catch.patch pooled::tests::an_unused_owned_permit_gives_its_room_back_under_a_catch
+a-held-value-is-dropped-with-no-catch.patch pooled::tests::an_owned_permit_that_outlives_its_team_lets_the_inlet_go_under_a_catch
+a-held-value-is-dropped-with-no-catch.patch pooled::tests::an_unpolled_owned_reserve_that_outlives_its_team_lets_the_inlet_go_under_a_catch
+an-end-fact-is-sent-with-no-catch.patch member::tests::an_exit_guards_end_fact_whose_wake_panics_is_sent_once
+an-end-fact-is-sent-with-no-catch.patch flusher::tests::a_flushers_end_fact_whose_wake_panics_is_sent_once
+a-close-lets-the-observers-panics-go-itself.patch pooled::tests::a_close_keeps_the_observers_own_panics_for_the_guard
+claims-drop-an-owed-origin-with-no-catch.patch claim::tests::claims_that_go_let_an_owed_marks_origin_go_under_a_catch
+the-guards-lists-drop-with-no-catch.patch driver::tests::a_guards_lists_left_whole_let_their_values_go_under_a_catch
+the-hands-drop-their-members-sender-with-no-catch.patch member::tests::shares_that_never_reach_their_hands_let_their_sender_and_waker_go_under_a_catch
+the-hands-drop-their-flushers-waker-with-no-catch.patch member::tests::shares_that_never_reach_their_hands_let_their_sender_and_waker_go_under_a_catch
+a-look-clones-its-waker-with-no-catch.patch cell::tests::a_look_whose_waker_clone_panics_hands_the_panic_back_and_keeps_the_kept_waker
+a-send-lets-its-permit-go-on-its-envelopes-unwind.patch pooled::tests::a_send_whose_claims_origin_panics_gives_its_permits_room_back_under_a_catch
+a-refused-ready-spends-its-waker-before-its-act-ends.patch member::tests::a_reclaim_while_a_refused_readys_spent_waker_goes_tells_its_mark_at_once
+a-refused-send-spends-its-waker-before-its-act-ends.patch member::tests::a_reclaim_while_a_refused_sends_spent_waker_goes_tells_its_mark_at_once
+a-race-polls-with-no-catch.patch park::tests::a_race_whose_poll_panics_answers_the_panic_and_lets_both_go_after_the_catch
+a-reserve-is-polled-with-no-catch.patch pooled::tests::a_reserve_whose_new_wakers_clone_panics_lets_its_first_waker_go_before_the_panic_goes_on
+park-on-polls-with-no-catch.patch park::tests::park_on_lets_a_future_whose_poll_panics_go_before_the_panic_goes_on
+park-on-keeps-no-wake-of-its-own.patch park::tests::park_on_keeps_a_wake_whose_park_token_its_future_took
+a-flushs-panic-is-counted-after-its-clone-goes.patch member::tests::a_flushs_panic_is_counted_before_a_send_that_its_clones_drop_leads_to
+a-borrowed-permit-is-held-raw.patch pooled::tests::an_unsent_borrowed_permit_gives_its_room_back_under_a_catch
+a-race-disposes-its-futures-drop-payloads.patch park::tests::a_race_hands_back_its_polls_panic_and_its_futures_drop_panics_together
+a-sample-reads-the-drains-under-the-late-lock.patch driver::tests::a_samples_refill_takes_three_locks
+a-sample-walks-the-last-batch.patch claim::tests::a_samples_reading_of_the_claims_walks_no_place_of_the_last_batch
+a-take-leaves-the-count-in-hand.patch claim::tests::the_count_in_hand_follows_each_move_of_a_claim
+an-owned-send-lets-its-inlet-go-on-its-origins-unwind.patch pooled::tests::an_owned_send_whose_origin_panics_lets_its_inlet_go_before_the_panic_goes_on
+an-owned-reserve-holds-its-inlet-through-its-panic.patch pooled::tests::an_owned_reserve_whose_poll_panics_lets_its_inlet_go_before_the_panic_goes_on
+a-last-round-answers-flushed-over-a-raise.patch flusher::tests::a_last_flush_is_not_done_while_a_raise_waits_for_a_round
+a-late-lend-settles-what-it-took.patch member::tests::a_batch_taken_after_its_reclaim_is_no_claim_of_the_reclaimed_generation
+a-late-lend-settles-what-it-took.patch member::tests::a_lend_into_closed_claims_hands_them_to_the_team_unsettled
+a-round-settles-no-late-lend.patch flusher::tests::a_round_settles_each_late_lend_and_tells_its_mark
+a-round-settles-no-late-lend.patch member::tests::a_batch_taken_after_its_reclaim_is_no_claim_of_the_reclaimed_generation
+a-round-takes-the-flag-outside-the-cells-lock.patch flusher::tests::a_replaced_flusher_takes_no_raise_of_its_successors
+a-flusher-end-reads-as-the-last-flush.patch supervisor::tests::f2_a_flusher_that_ends_after_the_last_flush_was_asked_is_replaced
+a-flusher-end-reads-as-the-last-flush.patch flusher::tests::a_last_flush_whose_flusher_ends_is_asked_of_the_next_one
+a-round-lets-each-origin-go-inline.patch flusher::tests::a_round_lets_no_origin_go_before_its_clone_is_back
+the-late-lends-are-taken-with-no-spare.patch flusher::tests::equal_late_batches_grow_no_list_after_two_rounds
+the-flush-polls-the-clone-the-send-held.patch member::tests::a_reclaim_while_a_sends_spent_waker_goes_tells_its_mark_at_once
+a-door-calls-below-after-anothers-code.patch member::tests::a_reclaim_inside_a_changed_clones_drop_ends_the_door_before_its_poll
+a-round-reads-its-cell-before-the-settles.patch flusher::tests::a_finish_inside_a_late_lends_settle_ends_the_round_before_its_marks
+a-race-holds-raw-payloads.patch park::tests::a_race_answer_dropped_with_its_payloads_unwinds_nothing
+a-round-settles-every-lend-before-it-tells.patch flusher::tests::a_finish_inside_the_second_settle_leaves_every_mark_before_it_told
+a-parked-take-keeps-its-old-quota.patch cell::tests::a_parked_take_whose_quota_moved_takes_again_under_the_new_quota
+the-wrappers-answer-raw-payloads.patch park::tests::a_wrappers_answer_dropped_with_its_payload_unwinds_nothing
+a-round-flushes-after-a-finish-in-its-last-mark.patch flusher::tests::a_finish_inside_the_last_drained_marks_settled_polls_no_flush
+a-round-flushes-after-a-finish-in-its-last-mark.patch flusher::tests::a_finish_inside_the_last_lends_mark_polls_no_flush
+a-door-sends-after-a-reclaim-in-its-ready.patch member::tests::a_reclaim_inside_a_ready_poll_ready_sends_nothing
+a-calls-answer-holds-its-return-raw.patch park::tests::a_calls_answer_dropped_with_its_returned_fault_unwinds_nothing
+a-turns-end-holds-its-return-raw.patch member::tests::an_end_dropped_with_its_returned_fault_unwinds_nothing
+an-enlistment-put-off-hands-back-raw.patch driver::tests::an_enlistment_put_off_holds_nothing_of_the_callers
+a-round-tells-its-drained-marks-unread.patch flusher::tests::a_finish_inside_the_first_drained_marks_settled_tells_the_second_nothing
+an-answer-at-no-position-unwinds-with-its-answer.patch work::tests::an_answer_at_no_position_is_let_go_before_the_panic
+a-pending-flush-is-put-back-with-no-waker.patch member::tests::a_close_after_the_put_of_a_pending_flush_after_a_send_wakes_its_door
+a-pending-flush-is-put-back-with-no-waker.patch member::tests::a_close_after_the_put_of_a_pending_turn_flush_wakes_its_member
+a-door-back-in-a-closed-cell-answers-pending.patch member::tests::a_close_before_the_put_of_a_pending_flush_after_a_send_ends_the_emit
+a-door-back-in-a-closed-cell-answers-pending.patch member::tests::a_close_before_the_put_of_a_pending_turn_flush_ends_it
+a-flush-parks-past-a-waker-clone-that-panicked.patch member::tests::a_pending_flush_whose_wakers_clone_panics_reads_as_done
+a-close-wakes-nobody.patch cell::tests::a_flushs_waiter_rests_apart_from_a_doors_wait_and_a_close_wakes_it
+a-pass-leaves-a-flushs-waiter-asleep.patch cell::tests::a_pass_wakes_the_waiter_of_a_flush_of_the_clone_it_changes
+a-vacate-lets-a-flushs-waiter-go.patch cell::tests::a_vacated_cell_keeps_a_flushs_waiter_for_its_refill_or_its_close
+a-repeated-flush-clones-its-waker-again.patch member::tests::a_door_that_waits_on_its_flush_again_with_the_same_waker_clones_nothing
+a-repeated-flush-clones-its-waker-again.patch member::tests::a_turn_flush_that_waits_again_with_the_same_waker_clones_nothing
+a-pass-and-a-close-wake-one-waiter-twice.patch cell::tests::a_pass_and_a_close_wake_one_waiter_once
+a-returned-act-raises-after-its-clone-and-waker-go.patch member::tests::a_returned_act_raises_the_flusher_before_its_wakers_drop
+a-waker-goes-before-the-next-waiter-is-woken.patch cell::tests::a_close_and_a_pass_wake_every_waiter_before_a_waker_goes
+a-started-flusher-is-raised-after-the-old-waker-goes.patch flusher::tests::a_started_flusher_is_raised_before_its_predecessors_waker_goes
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
+r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
 r19-a-lend-does-not-read-closed.patch models::claims::r19_a_lend_against_a_settlement_settles_each_claim_once loom
 r22-a-thing-comes-back-to-rest-in-a-closed-cell.patch models::cell::r22_a_poll_of_a_door_against_the_close_of_its_cell loom
+r31-a-take-empties-in-a-second-hold.patch models::team::r31_two_stops_raised_beside_two_takes loom
+r31-a-raise-overwrites.patch models::team::r31_two_stops_raised_beside_two_takes loom
+a-cap-is-set-after-its-version.patch models::team::a_live_cap_against_a_take loom
+a-late-answer-settles-as-answered.patch models::claims::r19_a_late_answer_reads_the_closing_outcome loom
+a-settle-reads-the-flag-twice.patch models::claims::r19_a_blame_stands_only_beside_its_outcome loom
+r17-a-heartbeat-is-written-with-a-plain-store.patch models::words::r17_a_calls_return loom
+r17-a-heartbeat-is-written-with-a-plain-store.patch models::words::r17_the_last_write_before_a_report loom
+r17-a-heartbeat-is-written-with-a-plain-store.patch models::words::r17_a_builds_end loom
+r17-a-heartbeat-is-written-with-a-plain-store.patch models::words::r17_the_write_that_begins_a_poll_of_a_wait loom
+r25-a-polls-end-clears-the-woken-mark.patch models::words::r25_a_parked_thread_sees_the_news loom
+r25-a-polls-end-clears-the-woken-mark.patch models::words::r25_a_task_sees_the_news loom
+r25-a-park-reads-the-mark-before-it-registers.patch models::words::r25_a_door_moved_to_another_thread_sees_the_news loom
+r5-a-stop-wakes-before-it-raises.patch models::words::r5_a_stop_reaches_a_member_that_waits_for_its_enlistment loom
+r5-a-stop-wakes-before-it-raises.patch models::words::r5_a_stop_reaches_a_member_that_waits_for_room_below loom
+r7-an-exit-guard-reads-every-drop-by-the-mark.patch models::words::r7_a_crash_that_the_catch_tells_is_sent loom
+r22-a-clone-comes-back-to-rest-in-a-closed-downstream-cell.patch models::cell::r22_a_clone_against_the_close_of_its_downstream_cell loom
+a-close-names-no-act-in-flight.patch models::cell::r22_a_mark_follows_the_act_in_flight loom
+r24-the-flag-is-cleared-after-the-flush.patch models::flusher::r24_the_last_flush_follows_a_late_mark loom
+r24-the-raise-comes-before-the-last-word.patch models::flusher::r24_the_last_flush_follows_a_late_mark loom
+r29-an-old-flusher-ends-without-a-wake.patch models::flusher::r29_a_second_flusher_against_the_first loom
+r29-a-round-drains-before-it-takes.patch models::flusher::r29_a_late_mark_against_a_second_flusher loom
+r16-a-permit-lets-its-count-go-before-its-send.patch models::team::r16_the_last_owned_permit_against_the_end_of_input loom
+r6-the-close-closes-nothing.patch models::team::r6_an_abort_through_the_inlets_doors loom
+r23-an-enlistment-fills-the-downstream-cell-first.patch models::team::r23_an_enlistment_against_a_member_that_waits_for_it loom
+pass-on-leaves-a-parked-wait-for-work.patch models::cell::r26_a_starved_waiter_is_passed_on loom
+pass-on-leaves-a-clone-with-a-wait-parked.patch models::cell::r26_a_starved_reserve_is_passed_on loom
+s9d-a-pass-wakes-nobody.patch models::cell::r26_a_pass_wakes_the_member_it_passed_over loom
+a-flusher-generation-shares-one-run-word.patch models::flusher::r29_a_replaced_flushers_poll_against_its_successors_wake loom
+a-member-takes-its-mark-before-its-clone.patch models::claims::r19_a_settled_mark_against_a_reclaim_is_told_once loom
+a-late-lend-settles-what-it-took.patch models::flusher::r24_a_late_lend_against_the_last_flush loom
+a-round-takes-the-flag-outside-the-cells-lock.patch models::flusher::r29_a_replaced_flusher_against_its_successors_last_raise loom

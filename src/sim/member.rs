@@ -8,6 +8,7 @@ use core::{
 };
 use std::{
   collections::{BTreeSet, VecDeque},
+  panic::resume_unwind,
   sync::Arc,
   task::Waker,
 };
@@ -22,7 +23,7 @@ use super::{
 };
 use crate::{
   Activity, CallbackKind, CallbackPanic, Defect, Event, Fault, Member, Priority, Stopping, Unbuilt,
-  cell::{DownstreamCell, ReceiverCell, Taken, Took},
+  cell::{DownstreamCell, Looked, ReceiverCell, Took},
   claim::{Claims, let_go},
   driver::Fact,
   fixtures::{Edge, Item, Ticket},
@@ -182,7 +183,7 @@ pub(super) struct Gen {
   pub(super) member: Member,
   kind: MemberKind,
   pub(super) claims: Arc<Claims<Ticket>>,
-  pub(super) downstream: Arc<DownstreamCell<Edge<Out>>>,
+  pub(super) downstream: Arc<DownstreamCell<Edge<Out>, u64>>,
   pub(super) receiver: SimReceiver,
   /// Whether the driver closed its cells.
   pub(super) closed: bool,
@@ -229,7 +230,7 @@ impl Gen {
     kind: MemberKind,
     hands: SimHands,
     claims: Arc<Claims<Ticket>>,
-    downstream: Arc<DownstreamCell<Edge<Out>>>,
+    downstream: Arc<DownstreamCell<Edge<Out>, u64>>,
   ) -> Self {
     let run = Arc::new(RunWord::default());
     let waker = MemberWaker::waker(&run);
@@ -461,15 +462,26 @@ impl Gen {
       }
       Step::BuildFact(built) => self.built(built, ctx),
       Step::EnlistWrite => self.write(Activity::Idle, None, false, false, Step::EnlistPoll),
-      Step::EnlistPoll => match self.downstream.take() {
-        Taken::Held((clone, parked)) => {
-          // It reads that its cell is filled: the clone goes back as it came out.
-          let _ = self.downstream.put(clone, parked);
-          Step::TakeWrite
+      Step::EnlistPoll => {
+        // The look keeps the member's waker where the cell is empty: the fill wakes it.
+        let mut caught = Vec::new();
+        let looked = self.downstream.look(&self.waker, &mut caught);
+        tell_caught(ctx, caught);
+        let looked = match looked {
+          Ok(looked) => looked,
+          // The member's own waker clones with no panic.
+          Err(payload) => resume_unwind(
+            payload
+              .into_inner()
+              .expect("a look holds the panic it hands back"),
+          ),
+        };
+        match looked {
+          Looked::Filled => Step::TakeWrite,
+          Looked::Empty => self.park(Wait::Enlist, Step::EnlistWrite),
+          Looked::Closed => Step::LetGo,
         }
-        Taken::Nothing => self.park(Wait::Enlist, Step::EnlistWrite),
-        Taken::Closed => Step::LetGo,
-      },
+      }
       Step::TakeWrite => {
         if self.stop.is_raised() {
           self.aborting = true;
@@ -712,6 +724,7 @@ impl Gen {
       &mut Context::from_waker(&self.waker),
       &mut self.batch,
       ctx.quota,
+      0,
       &mut caught,
     );
     tell_caught(ctx, caught);
@@ -771,7 +784,7 @@ impl Gen {
       if call.at < call.items.len() {
         return Step::Act;
       }
-      call.ended = Some(Ended::Returned(Ok(())));
+      call.ended = Some(Ended::returned(Ok(())));
       return Step::CallEnd;
     };
     call.act += 1;
@@ -802,17 +815,17 @@ impl Gen {
         Step::Act
       }
       Act::Panic => {
-        call.ended = Some(Ended::Panicked(Box::new(PANIC)));
+        call.ended = Some(Ended::panicked(Box::new(PANIC)));
         self.lost = true;
         Step::CallEnd
       }
       Act::Lose => {
-        call.ended = Some(Ended::Returned(Err(Fault::Fatal(LOSE))));
+        call.ended = Some(Ended::returned(Err(Fault::Fatal(LOSE))));
         self.lost = true;
         Step::CallEnd
       }
       Act::Fail => {
-        call.ended = Some(Ended::Returned(Err(Fault::Recoverable(FAIL))));
+        call.ended = Some(Ended::returned(Err(Fault::Recoverable(FAIL))));
         ctx.faulted.extend(call.items.iter().map(|item| item.id));
         Step::CallEnd
       }
@@ -908,9 +921,8 @@ fn drain(hands: &mut SimHands, ctx: &mut Ctx<'_>) {
 
 /// Tells each caught panic, with the name of its call.
 fn tell_caught(ctx: &mut Ctx<'_>, caught: Vec<Caught>) {
-  ctx.told.extend(
-    caught
-      .into_iter()
-      .map(|caught| Event::CallbackPanicked(CallbackPanic::caught(caught.call, caught.payload))),
-  );
+  ctx.told.extend(caught.into_iter().map(|caught| {
+    let call = caught.call;
+    Event::CallbackPanicked(CallbackPanic::caught(call, caught.into_payload()))
+  }));
 }

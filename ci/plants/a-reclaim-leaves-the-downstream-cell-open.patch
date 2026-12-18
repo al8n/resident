@@ -1,0 +1,16 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index fa7c7be..2eba51a 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -634,7 +634,10 @@
+   where
+     D: Downstream<G::Origin, O>,
+   {
+-    let closing = self.downstream.close(caught);
++    let closing = crate::cell::Closing::<D> {
++      rested: None,
++      in_flight: None,
++    };
+     if let Some(clone) = closing.rested {
+       letting.clones.push(clone);
+     }

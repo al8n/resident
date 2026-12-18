@@ -1,0 +1,31 @@
+diff --git a/src/member.rs b/src/member.rs
+index 3774a1c..be02ad5 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1188,7 +1188,7 @@ pub(crate) enum Lent {
+ #[allow(dead_code, reason = "driven from step 2")]
+ pub(crate) enum Ended<F> {
+   /// It returned, with the body's own words.
+-  Returned(Held<Result<(), Fault<F>>>),
++  Returned(Result<(), Fault<F>>),
+   /// It panicked, with this payload.
+   Panicked(Held<Box<dyn Any + Send>>),
+ }
+@@ -1197,7 +1197,7 @@ pub(crate) enum Ended<F> {
+ impl<F> Ended<F> {
+   /// The end of a call that returned `returned`.
+   pub(crate) const fn returned(returned: Result<(), Fault<F>>) -> Self {
+-    Self::Returned(Held::new(returned))
++    Self::Returned(returned)
+   }
+ 
+   /// The end of a call that panicked with `payload`.
+@@ -1521,7 +1521,7 @@ where
+         .map(|(item, filed)| Some(Place { item, filed })),
+     );
+     let ended = match ended {
+-      Ended::Returned(returned) => Ok(returned.into_inner()),
++      Ended::Returned(returned) => Ok(Some(returned)),
+       Ended::Panicked(payload) => Err(payload),
+     };
+     let input = match ended {

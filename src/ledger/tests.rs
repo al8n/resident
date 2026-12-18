@@ -802,3 +802,31 @@ fn p12_an_item_that_emitted_is_never_asked_again() {
     }
   });
 }
+
+#[test]
+fn an_entry_given_up_is_left_by_nobody() {
+  // An entry answered and an entry given up: the call's return leaves the third alone.
+  let mut ledger = turn(
+    TurnKind::Fresh,
+    false,
+    3,
+    [Input::Answered(0), Input::GivenUp(1)],
+  );
+  assert_eq!(
+    handle(&mut ledger, OK),
+    [Settle(2, Forgotten), recovered(Stage::Work)]
+  );
+
+  // At a loss, an entry given up is neither blamed nor asked again.
+  let mut ledger = turn(TurnKind::Fresh, false, 2, [Input::GivenUp(0)]);
+  assert_eq!(
+    handle(&mut ledger, Input::Panicked),
+    [
+      Quarantine(1),
+      Settle(1, Blamed),
+      DropState,
+      lost(LossKind::Panicked, TurnKind::Fresh, 1, true),
+      Exit,
+    ]
+  );
+}

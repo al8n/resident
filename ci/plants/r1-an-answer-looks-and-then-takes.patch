@@ -1,21 +1,17 @@
 diff --git a/src/member.rs b/src/member.rs
-index a50d5d7..5e26d7c 100644
+index a747c34..fcfdd89 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -402,11 +402,13 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
-   /// then its `settled` mark is told; then one poll of the flush follows, so that what the mark
-   /// made ready below does not wait for the turn's end.
+@@ -767,8 +767,11 @@
+   /// handed back, and the ledger is told that the team gave the item up, and not that it was
+   /// answered.
    fn answer(&mut self, at: usize, answer: G::Answer) -> Result<(), AlreadySettled<G::Answer>> {
--    let Some(claim) = self.claims.take(at) else {
 +    if !self.claims.holds(at) {
-       return Err(AlreadySettled::new(answer));
--    };
++      return Err(AlreadySettled::new(answer));
 +    }
+     let Some(claim) = self.claims.take(at) else {
+-      return Err(AlreadySettled::new(answer));
++      return Ok(());
+     };
      let caught = self.caught.get_mut();
--    claim.settle(Outcome::Answered(answer), caught);
-+    if let Some(claim) = self.claims.take(at) {
-+      claim.settle(Outcome::Answered(answer), caught);
-+    }
-     let filed = self.filed;
-     mark::<G::Origin, O, D>(
-       self.downstream,
+     let Settlement { mark, own, .. } =

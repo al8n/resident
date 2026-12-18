@@ -1,0 +1,28 @@
+diff --git a/src/member.rs b/src/member.rs
+index 91397f5..5fcff41 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1075,11 +1075,18 @@ pub(crate) fn hand_back<G: Claim, D>(
+   outcome: &Unanswered<core::convert::Infallible>,
+   caught: &mut Vec<Caught>,
+ ) {
+-  if lends.hand(guards, outcome) {
+-    raise_flusher(way, caught);
+-  } else {
+-    for guard in guards.drain(..) {
+-      guard.settle(Outcome::Unanswered(outcome.cast()), caught);
++  let _ = lends;
++  let fate = Fate::of(outcome.kind());
++  for guard in guards.drain(..) {
++    let (origin, first) = guard.settle_for_mark(Outcome::Unanswered(outcome.cast()), caught);
++    let owed = Owed {
++      origin,
++      first: first.unwrap_or_default(),
++      fate,
++    };
++    match way.cell.owe(owed, way.late) {
++      Ok(moved) => ended(way, moved, caught),
++      Err(owed) => let_go(owed.origin, CallbackKind::Drop, caught),
+     }
+   }
+ }

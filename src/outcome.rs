@@ -22,7 +22,8 @@ pub enum Unanswered<F> {
   Blamed(Loss),
   /// Its fingerprint was blamed before: it was refused with no call.
   Quarantined(Loss),
-  /// It was let go with a member's state or a stream's end. Nothing is known against it.
+  /// It was let go with a member's state or a stream's end, or because an output of it did not go
+  /// below. Nothing is known against it.
   Displaced(Displacement),
   /// The body failed the call as a whole, and kept its state.
   Faulted(Arc<F>),
@@ -58,6 +59,9 @@ pub enum Displacement {
   Capped,
   /// Its stream could not be opened: its queue or its state could not be made.
   Unopened,
+  /// An output of it did not go below as its door made it: the team gave the item up at that
+  /// door.
+  Undelivered,
 }
 
 /// One outcome's name: [`Outcome::Answered`], and each way of [`Unanswered`].

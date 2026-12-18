@@ -1,0 +1,14 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index a67b8b4..9321cd8 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1351,8 +1351,8 @@
+     self.phase = Phase::Aborting;
+     let stopped = Unanswered::Stopped(Stopping::Aborting);
+     actions.push(Action::Refuse(stopped.clone()));
++    actions.push(Action::Sweep(stopped));
+     actions.push(Action::Close);
+-    actions.push(Action::Sweep(stopped));
+     self.leave(true, actions);
+     match grace {
+       Some(grace) => {

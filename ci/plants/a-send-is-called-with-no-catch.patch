@@ -1,24 +1,23 @@
 diff --git a/src/member.rs b/src/member.rs
-index a571d40..6dce126 100644
+index 5c59b32..3c8f452 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -490,16 +490,9 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
-           }
-           Poll::Ready(Ok(())) => {}
+@@ -979,15 +979,9 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
          }
--        // The closure holds the clone, which goes back on every path, and the output, which the
--        // send takes.
+         // The closure holds the clone, which goes back on every path, and the output, which the
+         // send takes.
 -        let sent = catch_unwind(AssertUnwindSafe(|| out.downstream().send(parent, output)));
 -        match sent {
--          Ok(Ok(())) => {}
+-          Ok(Ok(())) => self.way.record.sent(),
 -          Ok(Err(DownstreamClosed(output))) => {
--            out.put(false, caught);
+-            self.way.record.sent();
+-            out.refused(caught);
 -            return Poll::Ready(Err(EmitError::Closed(output)));
 -          }
 -          Err(panic) => unwound_send(panic, self.ledger, at, out, caught),
 +        if let Err(DownstreamClosed(output)) = out.downstream().send(parent, output) {
-+          out.put(false, caught);
++          out.refused(caught);
 +          return Poll::Ready(Err(EmitError::Closed(output)));
          }
          emitted(self.ledger, at);
-         // The wait that this door's `poll_ready` answered `Ready` from is spent: none is pending in
+         // The send has ended, and the wait that this door's `poll_ready` answered `Ready` from is

@@ -1,0 +1,16 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 2c99321..7e1a1a7 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -596,9 +596,9 @@ impl<D, Origin> DownstreamCell<D, Origin> {
+     let mut state = lock(&self.state);
+     if let Down::Out(_, waiter) = &mut *state {
+       // A member that waited on a flush waits on in the empty cell: a refill, or a close, wakes it.
+-      let waiting = waiter.take();
++      drop(waiter.take());
+       *state = Down::Empty {
+-        waiting,
++        waiting: None,
+         vacated: true,
+         owed_at: None,
+       };

@@ -1,0 +1,19 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 8fd20cd..ce0ab9f 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -33,12 +33,12 @@
+ pub(crate) fn send_end(facts: &Held<UnboundedSender<Fact>>, fact: Fact) {
+   if let Some(facts) = facts.get() {
+     // The closure sends the crate's own fact alone; the wake that may panic runs inside the send.
+-    let sent = catch_unwind(AssertUnwindSafe(|| {
++    let sent = Ok::<(), Box<dyn core::any::Any + Send>>({
+       let sent = facts.unbounded_send(fact);
+       #[cfg(all(test, not(loom)))]
+       tests::after_an_end_fact_is_queued();
+       drop(sent);
+-    }));
++    });
+     if let Err(payload) = sent {
+       release(payload);
+     }

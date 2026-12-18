@@ -1,0 +1,15 @@
+diff --git a/src/member.rs b/src/member.rs
+index 5c59b32..f8000ec 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -950,10 +950,6 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+         // a changed clone above, and the clone of this poll's waker. A reclaim that landed inside
+         // it closed the cell: the door calls the downstream no more, and hands its output back, as
+         // a door that finds its cell closed does.
+-        if out.way.cell.is_closed() {
+-          out.put(caught);
+-          return Poll::Ready(Err(EmitError::Stopping(output)));
+-        }
+         // The closure holds the clone, which goes back on every path, and the door's context.
+         let ready = catch_unwind(AssertUnwindSafe(|| out.downstream().poll_ready(cx, parent)));
+         let ready = match ready {

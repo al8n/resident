@@ -42,10 +42,11 @@ use self::{
   stand::{FlusherFlag, FlusherWaker, Heard, SimClock},
 };
 use crate::{
-  CallbackKind, CallbackPanic, Downstream, Event, Member, MemberIndex, MemberState, Outcome,
+  CallbackKind, CallbackPanic, Downstream, Event, Fate, Member, MemberIndex, MemberState, Outcome,
   Parent, Priority, ShutdownReport, Stopping, Unanswered,
-  claim::{Claims, Guarded, let_go},
-  driver::Fact,
+  cell::{LateMarks, Owed},
+  claim::{Claims, Guarded, LateLends, let_go},
+  driver::{Counted, Fact, Raised, Record},
   event::tell,
   fixtures::{Below, Edge, LABEL, Log, Stub, Ticket, fingerprint},
   heartbeat::Standing,
@@ -126,6 +127,10 @@ struct Sim {
   /// The driver's own clone of the downstream.
   driver: Option<Edge<Out>>,
   quarantine: Arc<Quarantine>,
+  /// The team's late marks.
+  late: Arc<LateMarks<u64>>,
+  /// The team's late lends.
+  lends: Arc<LateLends<Ticket>>,
   heard: Heard,
   events: Vec<(Moment, Event)>,
   // The driver.
@@ -138,7 +143,10 @@ struct Sim {
   letting: Letting,
   armed: Vec<(Timer, Moment, u64)>,
   arming: u64,
-  stop: Option<(Stopping, Option<Duration>)>,
+  /// The team's record: its stop's flag, and its count of the downstream's panics.
+  record: Arc<Record>,
+  /// The `Sim`'s token of the team's input, until the input ends.
+  input: Option<Counted>,
   refused: bool,
   staffed: bool,
   done: bool,
@@ -205,6 +213,7 @@ impl Sim {
     let (tx, rx) = fairlane::channel_with(resolved.bands().clone(), policy)
       .expect("a resolved team's channel is made");
     let quarantine = Arc::new(Quarantine::new(resolved.team().quarantine()));
+    let (record, input) = Record::new();
     let flag = Arc::new(FlusherFlag::default());
     let flusher = Flusher {
       waker: FlusherWaker::waker(&flag),
@@ -227,6 +236,8 @@ impl Sim {
       rx: Some(rx),
       driver: Some(driver),
       quarantine,
+      late: Arc::new(LateMarks::new()),
+      lends: Arc::new(LateLends::new()),
       heard: Heard::default(),
       events: Vec::new(),
       answer: VecDeque::new(),
@@ -238,7 +249,8 @@ impl Sim {
       letting: Letting::default(),
       armed: Vec::new(),
       arming: 0,
-      stop: None,
+      record,
+      input: Some(input),
       refused: false,
       staffed: false,
       done: false,
@@ -455,37 +467,27 @@ impl Sim {
   }
 
   /// Member `index`'s generation's downstream cell.
-  fn downstream(&self, index: MemberIndex) -> &crate::cell::DownstreamCell<Edge<Out>> {
+  fn downstream(&self, index: MemberIndex) -> &crate::cell::DownstreamCell<Edge<Out>, u64> {
     &self.gens[self.current(index)].downstream
   }
 
   /// Raises the stop's flag. Two stops raised before one sample merge in it: an abort over a
   /// graceful stop, the shortest grace, the earliest deadline.
   fn stop(&mut self, stopping: Stopping, limit: Option<Duration>) {
-    let merged = match (self.stop.take(), stopping) {
-      (None, _) => (stopping, limit),
-      (Some((Stopping::Graceful, _)), Stopping::Aborting) => (Stopping::Aborting, limit),
-      (Some((Stopping::Aborting, grace)), Stopping::Graceful) => (Stopping::Aborting, grace),
-      // No grace at all is the shortest.
-      (Some((Stopping::Aborting, grace)), Stopping::Aborting) => {
-        (Stopping::Aborting, grace.zip(limit).map(|(a, b)| a.min(b)))
-      }
-      // No deadline is the latest.
-      (Some((Stopping::Graceful, deadline)), Stopping::Graceful) => {
-        let earliest = match (deadline, limit) {
-          (Some(a), Some(b)) => Some(a.min(b)),
-          (a, b) => a.or(b),
-        };
-        (Stopping::Graceful, earliest)
-      }
-    };
-    self.stop = Some(merged);
+    self.record.stop.raise(Raised { stopping, limit });
     self.stop_at.get_or_insert(self.steps);
   }
 
-  /// The input ends: a graceful stop, with no deadline.
+  /// The input ends: a graceful stop, with no deadline. The first end lets the `Sim`'s token of
+  /// input go, the last one, whose drop raises it; a later end raises it again by hand.
   fn end_input(&mut self) {
-    self.stop(Stopping::Graceful, None);
+    match self.input.take() {
+      Some(last) => {
+        drop(last);
+        self.stop_at.get_or_insert(self.steps);
+      }
+      None => self.stop(Stopping::Graceful, None),
+    }
   }
 
   /// Opens `gate`: whatever waits on it goes on.
@@ -640,7 +642,7 @@ impl Sim {
     while let Some(link) = self.chain.pop_front() {
       match link {
         Link::Stop => {
-          if let Some((stopping, limit)) = self.stop.take() {
+          if let Some(Raised { stopping, limit }) = self.record.stop.take() {
             self.stop_read_at.get_or_insert(self.now);
             return Some(Input::Stop { stopping, limit });
           }
@@ -785,6 +787,9 @@ impl Sim {
       quarantine: Arc::clone(&self.quarantine),
       suspects: Box::new(tx.clone()),
       flusher: self.flusher.waker.clone(),
+      late: Arc::clone(&self.late),
+      lends: Arc::clone(&self.lends),
+      record: Arc::clone(&self.record),
       fingerprint,
     };
     let hands = Hands::new(member, Utf8Bytes::from_static(LABEL), shares);
@@ -793,27 +798,28 @@ impl Sim {
       .push(Gen::new(member, self.plan.kind, hands, claims, downstream));
   }
 
-  /// Fills both cells: a clone of the driver's own clone of the downstream, and a clone of its
-  /// own receiver. Then wakes the member.
+  /// Fills both cells: a clone of its own receiver, first; and a clone of the driver's own clone of
+  /// the downstream, last, whose fill wakes the member that waits for it.
   fn enlist(&mut self, member: Member) {
     let Some(g) = self.find(member) else {
       return;
     };
     let clone = self.driver.as_ref().cloned();
     let receiver = self.rx.as_ref().cloned();
+    let mut caught = Vec::new();
     let generation = &mut self.gens[g];
-    if let Some(clone) = clone
-      && let Err(clone) = generation.downstream.fill(clone)
-    {
-      self.letting.clones.push(clone);
-    }
     if let Some(receiver) = receiver
       && let Err(receiver) = generation.receiver.fill(receiver)
     {
       self.letting.rest.push(Box::new(receiver));
     }
+    if let Some(clone) = clone
+      && let Err(clone) = generation.downstream.fill(clone, &mut caught)
+    {
+      self.letting.clones.push(clone);
+    }
     generation.enlisted = true;
-    generation.wake();
+    self.tell_caught(caught);
   }
 
   /// Closes every cell of one generation, in this order: its claims, each that the close answers
@@ -825,21 +831,26 @@ impl Sim {
     };
     let mut caught = Vec::new();
     let claims = Arc::clone(&self.gens[g].claims);
+    let mut owed = Vec::new();
     match outcome {
       Some(outcome) => {
-        for claim in claims.close(outcome.clone()) {
+        for claim in claims.close(outcome.clone(), &mut owed) {
           self.settle_and_mark(claim, Outcome::Unanswered(outcome.cast()), &mut caught);
         }
       }
       None => {
-        for claim in claims.close(Unanswered::Dropped) {
+        for claim in claims.close(Unanswered::Dropped, &mut owed) {
           self.letting.rest.push(Box::new(claim));
         }
       }
     }
+    // A mark that a member's settle left owed in its place is told on the driver's own clone.
+    for owed in owed {
+      self.tell_owed(owed, &mut caught);
+    }
     let generation = &mut self.gens[g];
     generation.receiver.close(&mut caught);
-    if let Some(clone) = generation.downstream.close() {
+    if let Some(clone) = generation.downstream.close(&mut caught).rested {
       self.letting.clones.push(clone);
     }
     generation.closed = true;
@@ -848,35 +859,29 @@ impl Sim {
   }
 
   /// Passes on what one generation's waits had parked: its parked wait for work, for `Woken`; and,
-  /// for every standing, a clone with a door's wait parked in it, for a fresh one.
-  ///
-  /// Where either cell let a wait go, the generation is woken once, after both: a member that
-  /// parked again since the sample polls once more, and finds its cell at rest. A wake before the
-  /// swaps could be spent on a poll that parks a wait anew, which the swaps would then let go.
+  /// for every standing, a clone with a door's wait parked in it, for a fresh one. Each cell that
+  /// lets a wait go wakes the member through the waker that wait was parked with: a member that
+  /// parked again since the sample polls once more, and finds its cell at rest.
   fn pass_on(&mut self, member: Member, standing: Standing) {
     let Some(g) = self.find(member) else {
       return;
     };
     let mut caught = Vec::new();
     let woken = standing == Standing::Woken;
-    let mut parked = false;
     if woken && let Some(rx) = &self.rx {
-      parked = self.gens[g].receiver.pass_on(rx.clone(), &mut caught);
+      self.gens[g].receiver.pass_on(rx.clone(), &mut caught);
     }
     let mut changed = false;
     if self.gens[g].downstream.is_parked()
       && let Some(fresh) = self.driver.as_ref().cloned()
     {
-      match self.gens[g].downstream.pass_on(fresh) {
+      match self.gens[g].downstream.pass_on(fresh, &mut caught) {
         Ok(old) => {
           self.letting.clones.push(old);
           changed = true;
         }
         Err(fresh) => self.letting.clones.push(fresh),
       }
-    }
-    if parked || changed {
-      self.gens[g].wake();
     }
     if woken || changed {
       self.flusher.flag.raise();
@@ -927,21 +932,37 @@ impl Sim {
     outcome: Outcome<u64, &'static str>,
     caught: &mut Vec<Caught>,
   ) {
+    let fate = Fate::of(outcome.kind());
     let (origin, first) = claim.settle_for_mark(outcome, caught);
+    self.tell_owed(
+      Owed {
+        origin,
+        first: first.unwrap_or_default(),
+        fate,
+      },
+      caught,
+    );
+  }
+
+  /// Tells `owed` on the driver's own clone, and lets its origin go.
+  fn tell_owed(&mut self, owed: Owed<u64>, caught: &mut Vec<Caught>) {
+    let Owed {
+      origin,
+      first,
+      fate,
+    } = owed;
     if let Some(clone) = self.driver.as_mut() {
-      let parent = Parent::filed(&origin, first.unwrap_or_default());
-      if let Err(payload) = catch_unwind(AssertUnwindSafe(|| clone.settled(parent))) {
-        caught.push(Caught {
-          call: CallbackKind::Mark,
-          payload,
-        });
+      let parent = Parent::filed(&origin, first);
+      if let Err(payload) = catch_unwind(AssertUnwindSafe(|| clone.settled(parent, fate))) {
+        caught.push(Caught::new(CallbackKind::Mark, payload));
       }
     }
     let_go(origin, CallbackKind::Drop, caught);
   }
 
-  /// The stop is over: every cell is closed; the driver's own clone and the flusher's go to the
-  /// guard; its sender and its receiver go; and `Stopped` is told.
+  /// The stop is over: every cell is closed; the team's late lends are closed, and what waits in
+  /// them goes to the guard, which settles each with its outcome; the driver's own clone and the
+  /// flusher's go to the guard; its sender and its receiver go; and `Stopped` is told.
   fn finish(&mut self, detached: usize) {
     for generation in &self.gens {
       assert!(
@@ -949,6 +970,10 @@ impl Sim {
         "the finish finds {:?}'s cells open",
         generation.member
       );
+    }
+    let lends = self.lends.close();
+    if !lends.is_empty() {
+      self.letting.rest.push(Box::new(lends));
     }
     if let Some(clone) = self.driver.take() {
       self.letting.clones.push(clone);
@@ -985,9 +1010,10 @@ impl Sim {
   /// Tells each caught panic, with the name of its call.
   fn tell_caught(&mut self, caught: Vec<Caught>) {
     for caught in caught {
+      let call = caught.call;
       self.tell(Event::CallbackPanicked(CallbackPanic::caught(
-        caught.call,
-        caught.payload,
+        call,
+        caught.into_payload(),
       )));
     }
   }
@@ -1057,13 +1083,35 @@ impl Sim {
     }
   }
 
-  /// One step of the flusher: its flag is cleared, and its clone is polled once, under a catch.
-  /// `Ready`, or a panic: where the flush was the last, `Flushed` is sent.
+  /// One step of the flusher: its flag is cleared; with its clone, each claim that waits in the
+  /// team's late lends is settled, and its `settled` mark told on that clone; and the clone is
+  /// polled once, under a catch. `Ready`, or a panic: where the flush was the last, `Flushed` is
+  /// sent.
   fn flusher_step(&mut self) -> bool {
     let flusher = &mut self.flusher;
     if flusher.ended || flusher.generation.is_none() || !flusher.flag.take() {
       return false;
     }
+    if let Some(clone) = flusher.clone.as_mut() {
+      let (mut told, mut caught) = (Vec::new(), Vec::new());
+      self
+        .lends
+        .settle_into(&mut Vec::new(), &mut told, &mut caught);
+      for Owed {
+        origin,
+        first,
+        fate,
+      } in told
+      {
+        let parent = Parent::filed(&origin, first);
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| clone.settled(parent, fate))) {
+          caught.push(Caught::new(CallbackKind::Mark, payload));
+        }
+        let_go(origin, CallbackKind::Drop, &mut caught);
+      }
+      self.tell_caught(caught);
+    }
+    let flusher = &mut self.flusher;
     flusher.flag.run.enter();
     let waker = flusher.waker.clone();
     let polled = match flusher.clone.as_mut() {
@@ -1089,6 +1137,7 @@ impl Sim {
       self.flusher.ended = true;
     }
     self.steps += 1;
+    self.settled_by(None);
     true
   }
 

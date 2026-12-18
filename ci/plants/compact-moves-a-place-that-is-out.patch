@@ -1,15 +1,13 @@
 diff --git a/src/claim.rs b/src/claim.rs
-index a87bf02..5c3350d 100644
+index 7f4dbc9..327779d 100644
 --- a/src/claim.rs
 +++ b/src/claim.rs
-@@ -254,9 +254,7 @@ impl<G: Claim> Claims<G> {
-       match &mut *book {
-         Book::Open(spots) => {
-           let out = spots.iter().any(|spot| matches!(spot, Spot::Out));
+@@ -515,7 +515,7 @@ impl<G: Claim> Claims<G> {
+         Book::Open { spots, .. } => {
+           let out = walk(spots).any(|spot| matches!(spot, Spot::Out));
+           let mut gone = Vec::new();
 -          if !out {
--            spots.retain(|spot| !matches!(spot, Spot::Taken));
--          }
-+          spots.retain(|spot| !matches!(spot, Spot::Taken));
-           out
-         }
-         Book::Closed(_) => false,
++          {
+             if walk(spots).any(|spot| matches!(spot, Spot::Owed(_))) {
+               // A caller's defect: moved out under the lock, and let go after it, so that nothing
+               // of a caller's is dropped here.

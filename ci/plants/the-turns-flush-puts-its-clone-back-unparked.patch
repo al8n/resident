@@ -1,13 +1,16 @@
 diff --git a/src/member.rs b/src/member.rs
-index a571d40..b04b65d 100644
+index 3f0fef4..bec535a 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -959,7 +959,7 @@ where
-     match Out::of(&self.shares.downstream) {
-       Some(out) => {
-         let parked = out.parked;
--        flush::<G::Origin, O, D>(out, cx, parked, &mut self.caught)
-+        flush::<G::Origin, O, D>(out, cx, false, &mut self.caught)
-       }
-       None => Poll::Ready(()),
+@@ -1679,7 +1679,10 @@ where
+   /// that wakes it already stays, and nothing is cloned.
+   pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+     match Out::flushing(self.shares.way(), cx.waker()) {
+-      Taken::Held((out, parks)) => flush::<G::Origin, O, D>(out, cx, parks, &mut self.caught),
++      Taken::Held((mut out, parks)) => {
++        out.spent(&mut self.caught);
++        flush::<G::Origin, O, D>(out, cx, parks, &mut self.caught)
++      }
+       Taken::Nothing | Taken::Closed => Poll::Ready(()),
      }
+   }

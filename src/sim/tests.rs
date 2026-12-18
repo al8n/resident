@@ -13,8 +13,8 @@ use super::{
   run::{Script, Timed},
 };
 use crate::{
-  Displacement, Event, Generation, Loss, LossKind, LossReport, Member, MemberIndex, MemberState,
-  Priority, RetirementCause, ShutdownReport, Stall, Stopping, Unanswered,
+  Displacement, Event, Fate, Generation, Loss, LossKind, LossReport, Member, MemberIndex,
+  MemberState, OutcomeKind, Priority, RetirementCause, ShutdownReport, Stall, Stopping, Unanswered,
   cell::Taken,
   fixtures::LABEL,
   member::Mark,
@@ -212,7 +212,10 @@ fn a_withdrawn_item_is_never_handed_to_its_body() {
     sim.settle();
     assert_eq!(sim.outcome(x), Some(Err(Unanswered::Withdrawn)));
     assert!(losses(&sim).is_empty(), "{kind:?}");
-    assert_eq!(marks_of(&sim, x), [Mark::Settled]);
+    assert_eq!(
+      marks_of(&sim, x),
+      [Mark::Settled(Fate::GivenUp(OutcomeKind::Withdrawn))]
+    );
     end(&mut sim);
   });
 }
@@ -737,9 +740,20 @@ fn a_culprit_is_found_alone_among_its_batch() {
       .collect();
     assert_eq!(counts, [1, 0], "{kind:?}");
     assert_eq!(sim.explained(), [false, true], "{kind:?}");
-    let asked_again = [Mark::Begun, Mark::Requeued, Mark::Begun, Mark::Settled];
-    assert_eq!(marks_of(&sim, b), asked_again, "{kind:?}");
-    assert_eq!(marks_of(&sim, c), asked_again, "{kind:?}");
+    let asked_again = |fate| {
+      [
+        Mark::Begun,
+        Mark::Requeued,
+        Mark::Begun,
+        Mark::Settled(fate),
+      ]
+    };
+    assert_eq!(
+      marks_of(&sim, b),
+      asked_again(Fate::GivenUp(OutcomeKind::Blamed)),
+      "{kind:?}"
+    );
+    assert_eq!(marks_of(&sim, c), asked_again(Fate::Whole), "{kind:?}");
     end(&mut sim);
   });
 }
@@ -918,7 +932,7 @@ fn p32_a_clone_out_in_its_own_poll_is_the_one_end_left_out() {
   let m = holder(&sim, 2);
   // The law holds `M`'s clone, as `M` would inside the node below's own door, until the run's
   // last readings are made.
-  let Taken::Held((clone, _)) = sim.downstream(m).take() else {
+  let Taken::Held((clone, _)) = sim.downstream(m).take(None) else {
     panic!("the member's clone rests in its cell");
   };
   sim.leave_out_a_clone();

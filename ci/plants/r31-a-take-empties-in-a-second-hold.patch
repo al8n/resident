@@ -1,0 +1,15 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index fa7c7be..b69caaa 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -235,7 +235,9 @@
+   /// The stop that was raised since the last take, if any: it is answered, and the flag emptied,
+   /// in ONE hold of the lock, so that no raise falls between the two.
+   pub(crate) fn take(&self) -> Option<Raised> {
+-    lock(&self.raised).take()
++    let raised = *lock(&self.raised);
++    *lock(&self.raised) = None;
++    raised
+   }
+ }
+ 

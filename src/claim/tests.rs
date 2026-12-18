@@ -10,7 +10,9 @@ use std::{
 };
 
 use super::*;
-use crate::{OutcomeKind, Priority, Stopping};
+use crate::{
+  Displacement, Generation, Loss, LossKind, Member, MemberIndex, OutcomeKind, Priority, Stopping,
+};
 
 /// The name of each outcome a claim was settled with, in order.
 type Log = Arc<std::sync::Mutex<Vec<OutcomeKind>>>;
@@ -69,6 +71,9 @@ fn names(log: &Log) -> Vec<OutcomeKind> {
   log.lock().unwrap().clone()
 }
 
+/// Where a law has no use for the mark that a reading owes: it is let go.
+fn unowed(_: Owed<()>, _: &mut Vec<Caught>) {}
+
 /// Settles `claim` with `outcome`, and answers the names of the calls that panicked there.
 fn settled(claim: Guarded<Kept>, outcome: Outcome<(), ()>) -> Vec<CallbackKind> {
   let mut caught = Vec::new();
@@ -78,7 +83,7 @@ fn settled(claim: Guarded<Kept>, outcome: Outcome<(), ()>) -> Vec<CallbackKind> 
 
 /// Closes `claims` as an aborting stop does, settles what it took, and answers how many it took.
 fn close(claims: &Claims<Kept>) -> usize {
-  let taken = claims.close(Unanswered::Stopped(Stopping::Aborting));
+  let taken = claims.close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new());
   let count = taken.len();
   for claim in taken {
     claim.settle(
@@ -87,6 +92,22 @@ fn close(claims: &Claims<Kept>) -> usize {
     );
   }
   count
+}
+
+std::thread_local! {
+  /// How many places the claims' doors walked on this thread: what a law of the cost counts.
+  static WALKED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// A door of the claims walks `places` places.
+#[cfg(not(loom))]
+pub(super) fn walking(places: usize) {
+  WALKED.with(|walked| walked.set(walked.get().saturating_add(places)));
+}
+
+/// How many places the claims' doors walked on this thread so far.
+fn walked() -> usize {
+  WALKED.with(core::cell::Cell::get)
 }
 
 /// Calls `door` on another thread, which is not joined, and waits ten seconds at most for its
@@ -219,7 +240,7 @@ fn an_origin_is_let_go_under_a_catch() {
   assert_eq!(caught.len(), 1);
   assert_eq!(caught[0].call, CallbackKind::Drop);
   assert_eq!(
-    message(&*caught[0].payload).as_str(),
+    message(caught[0].payload()).as_str(),
     "an origin whose drop panics"
   );
 
@@ -401,7 +422,11 @@ fn a_closed_cell_takes_every_claim_at_rest_and_leaves_a_later_lend_with_its_brin
   let taken = claims.take(1);
   assert_eq!(close(&claims), 1);
   assert_eq!(names(&first_log), [OutcomeKind::Stopped]);
-  assert!(claims.close(Unanswered::Dropped).is_empty());
+  assert!(
+    claims
+      .close(Unanswered::Dropped, &mut Vec::new())
+      .is_empty()
+  );
 
   let (third, third_log) = kept(false);
   let mut later = vec![third];
@@ -424,7 +449,7 @@ fn a_lend_into_a_closed_cell_leaves_every_claim_as_it_was() {
   let claims = Claims::new();
   assert!(
     claims
-      .close(Unanswered::Stopped(Stopping::Aborting))
+      .close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new())
       .is_empty()
   );
   let mut lent = Vec::new();
@@ -460,7 +485,9 @@ fn a_reading_runs_outside_the_lock() {
   let (claim, log) = kept(false);
   assert!(claims.lend(&mut vec![claim]).is_none());
   let mut caught = Vec::new();
-  let in_hand = claims.read(0, &mut caught, |_| elsewhere(&claims, Claims::in_hand));
+  let in_hand = claims.read(0, &mut caught, unowed, |_| {
+    elsewhere(&claims, Claims::in_hand)
+  });
   assert_eq!(in_hand, Some(Ok(1)));
   assert!(caught.is_empty());
   assert!(claims.holds(0));
@@ -473,9 +500,17 @@ fn a_claim_read_across_a_settlement_is_settled_by_its_outcome() {
   let (claim, log) = kept(false);
   assert!(claims.lend(&mut vec![claim]).is_none());
   let mut caught = Vec::new();
-  let closed = claims.read(0, &mut caught, |_| elsewhere(&claims, close));
+  let mut owed = None;
+  let closed = claims.read(
+    0,
+    &mut caught,
+    |mark, _| owed = Some((mark.first, mark.fate)),
+    |_| elsewhere(&claims, close),
+  );
   assert_eq!(closed, Some(Ok(0)));
   assert_eq!(names(&log), [OutcomeKind::Stopped]);
+  // Its `settled` mark is owed, with the fate it was settled with.
+  assert_eq!(owed, Some(((0, 0), Fate::GivenUp(OutcomeKind::Stopped))));
   assert!(!claims.holds(0));
   assert_eq!(claims.in_hand(), 0);
   assert!(caught.is_empty());
@@ -488,7 +523,7 @@ fn a_reading_that_panics_raises_its_panic_again_with_the_claim_back() {
   assert!(claims.lend(&mut vec![claim]).is_none());
   let mut caught = Vec::new();
   let raised = catch_unwind(AssertUnwindSafe(|| {
-    claims.read(0, &mut caught, |_| -> bool {
+    claims.read(0, &mut caught, unowed, |_| -> bool {
       panic!("a reading that panics")
     })
   }));
@@ -505,7 +540,7 @@ fn a_settle_that_panics_at_a_claims_return_to_a_closed_cell_is_caught() {
   let (claim, log) = kept(true);
   assert!(claims.lend(&mut vec![claim]).is_none());
   let mut caught = Vec::new();
-  let closed = claims.read(0, &mut caught, |_| elsewhere(&claims, close));
+  let closed = claims.read(0, &mut caught, unowed, |_| elsewhere(&claims, close));
   assert_eq!(closed, Some(Ok(0)));
   assert_eq!(caught.len(), 1);
   assert_eq!(caught[0].call, CallbackKind::Settle);
@@ -540,7 +575,7 @@ fn a_claim_that_a_reading_settles_reads_its_cell_with_the_lock_let_go() {
   let (claim, log) = reading_its_cell(&claims);
   assert!(claims.lend(&mut vec![claim]).is_none());
   let mut caught = Vec::new();
-  let closed = claims.read(0, &mut caught, |_| elsewhere(&claims, close));
+  let closed = claims.read(0, &mut caught, unowed, |_| elsewhere(&claims, close));
   assert_eq!(closed, Some(Ok(0)));
   assert!(caught.is_empty());
   assert_eq!(names(&log), [OutcomeKind::Stopped]);
@@ -560,7 +595,9 @@ fn compact_leaves_every_place_as_it_is_while_a_claim_is_out() {
   assert!(claims.lend(&mut vec![first, second]).is_none());
   let first = claims.take(0).expect("the first claim rests");
   let mut caught = Vec::new();
-  let refused = claims.read(1, &mut caught, |_| elsewhere(&claims, compact_or_refuse));
+  let refused = claims.read(1, &mut caught, unowed, |_| {
+    elsewhere(&claims, compact_or_refuse)
+  });
   assert_eq!(refused, Some(Ok(cfg!(debug_assertions))));
   assert!(caught.is_empty());
   assert!(!claims.holds(0));
@@ -572,4 +609,170 @@ fn compact_leaves_every_place_as_it_is_while_a_claim_is_out() {
   assert!(!claims.holds(1));
   assert!(settled(first, Outcome::Answered(())).is_empty());
   assert_eq!(names(&first_log), [OutcomeKind::Answered]);
+}
+
+/// A loss of member 0's first state: what a stall's close settles the claims with.
+fn lost() -> Loss {
+  Loss::new(
+    Utf8Bytes::from("decode"),
+    Member::new(MemberIndex::new(0), Generation::new(0)),
+    LossKind::Stalled,
+    1,
+    Utf8Bytes::new(),
+  )
+}
+
+/// Claims that lent `claim`, with the claim taken back out by its member.
+fn taken(claim: Guarded<Kept>) -> (Claims<Kept>, Guarded<Kept>) {
+  let claims = Claims::new();
+  assert!(claims.lend(&mut vec![claim]).is_none());
+  let taken = claims.take(0).expect("the claim rests at its place");
+  (claims, taken)
+}
+
+#[test]
+fn a_claim_taken_before_its_close_reads_the_closing_outcome() {
+  let closing: Unanswered<Infallible> = Unanswered::Displaced(Displacement::Lost(lost()));
+
+  // Taken, and then the claims are closed: the member's own answer is handed back.
+  let (claim, log) = kept(false);
+  let (claims, claim) = taken(claim);
+  assert!(claims.close(closing.clone(), &mut Vec::new()).is_empty());
+  let mut caught = Vec::new();
+  let settlement = claims.settle_taken(0, claim, (), Outcome::Answered, |_| {}, &mut caught);
+  assert_eq!(names(&log), [OutcomeKind::Displaced]);
+  assert_eq!(settlement.fate, Fate::GivenUp(OutcomeKind::Displaced));
+  assert_eq!(settlement.own, Some(()));
+  assert!(caught.is_empty());
+
+  // Taken, with no close: the member's own outcome, and nothing comes back.
+  let (claim, log) = kept(false);
+  let (claims, claim) = taken(claim);
+  let settlement = claims.settle_taken(0, claim, (), Outcome::Answered, |_| {}, &mut caught);
+  assert_eq!(names(&log), [OutcomeKind::Answered]);
+  assert_eq!(settlement.fate, Fate::Whole);
+  assert_eq!(settlement.own, None);
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn one_reading_decides_the_blame_and_the_outcome() {
+  let closing: Unanswered<Infallible> = Unanswered::Displaced(Displacement::Lost(lost()));
+  let blamed: Unanswered<()> = Unanswered::Blamed(lost());
+
+  // After a close: the blame step is not run, and the claim reads the outcome that closed it.
+  let (claim, log) = kept(false);
+  let (claims, claim) = taken(claim);
+  assert!(claims.close(closing.clone(), &mut Vec::new()).is_empty());
+  let mut ran = 0;
+  let settlement = claims.settle_taken(
+    0,
+    claim,
+    blamed.clone(),
+    Outcome::Unanswered,
+    |_| ran += 1,
+    &mut Vec::new(),
+  );
+  assert_eq!(ran, 0);
+  assert_eq!(names(&log), [OutcomeKind::Displaced]);
+  assert_eq!(settlement.own, Some(blamed.clone()));
+
+  // With no close before it, and a blame step that itself closes the claims: the step runs once,
+  // and the claim reads its blame, since the one reading came before the step.
+  let (claim, log) = kept(false);
+  let (claims, claim) = taken(claim);
+  let mut ran = 0;
+  let settlement = claims.settle_taken(
+    0,
+    claim,
+    blamed,
+    Outcome::Unanswered,
+    |_| {
+      ran += 1;
+      assert!(claims.close(closing.clone(), &mut Vec::new()).is_empty());
+    },
+    &mut Vec::new(),
+  );
+  assert_eq!(ran, 1);
+  assert_eq!(names(&log), [OutcomeKind::Blamed]);
+  assert_eq!(settlement.fate, Fate::GivenUp(OutcomeKind::Blamed));
+  assert!(settlement.own.is_none());
+}
+
+#[test]
+fn claims_that_go_let_an_owed_marks_origin_go_under_a_catch() {
+  let claims = Claims::new();
+  assert!(claims.lend(&mut vec![Guarded::new(Brittle)]).is_none());
+  let claim = claims.take(0).expect("the claim rests at its place");
+  let settled = claims.settle_taken(0, claim, (), Outcome::Answered, |_| {}, &mut Vec::new());
+  assert!(matches!(settled.mark, Owing::InPlace(_)));
+  // The claims go while the mark is still owed in its place: its origin's drop panics, under a
+  // catch.
+  assert!(catch_unwind(AssertUnwindSafe(move || drop(claims))).is_ok());
+}
+
+#[test]
+fn a_samples_reading_of_the_claims_walks_no_place_of_the_last_batch() {
+  // However large the turn before was, the reading costs the same: it walks none of its places.
+  for size in [1, 64] {
+    let claims = Claims::new();
+    let mut lent: Vec<_> = (0..size).map(|_| kept(false).0).collect();
+    assert!(claims.lend(&mut lent).is_none());
+    for at in 0..size {
+      let claim = claims.take(at).expect("each claim rests at its place");
+      claim.settle(Outcome::Answered(()), &mut Vec::new());
+    }
+    let before = walked();
+    assert_eq!(claims.in_hand(), 0);
+    assert_eq!(
+      walked() - before,
+      0,
+      "the reading walked the places of a batch of {size}"
+    );
+  }
+}
+
+#[test]
+fn the_count_in_hand_follows_each_move_of_a_claim() {
+  let claims = Claims::new();
+  assert_eq!(claims.in_hand(), 0);
+  let mut lent: Vec<_> = (0..4).map(|_| kept(false).0).collect();
+  assert!(claims.lend(&mut lent).is_none());
+  assert_eq!(claims.in_hand(), 4);
+
+  // A reading keeps its claim in hand while it is out, and once it is back.
+  let during = claims.read(1, &mut Vec::new(), unowed, |_| claims.in_hand());
+  assert_eq!(during, Some(4));
+  assert_eq!(claims.in_hand(), 4);
+
+  // A take moves it out of hand; the mark its settle owes in that place, and that mark's take,
+  // move nothing; nor does a second take of the same place.
+  let claim = claims.take(0).expect("the claim rests at its place");
+  assert_eq!(claims.in_hand(), 3);
+  let settled = claims.settle_taken(0, claim, (), Outcome::Answered, |_| {}, &mut Vec::new());
+  assert!(matches!(settled.mark, Owing::InPlace(_)));
+  assert_eq!(claims.in_hand(), 3);
+  assert!(claims.take_mark(0).is_some());
+  assert!(claims.take(0).is_none());
+  assert_eq!(claims.in_hand(), 3);
+
+  // A compaction renumbers what is left, and keeps the count.
+  claims.compact();
+  assert_eq!(claims.in_hand(), 3);
+  for at in 0..3 {
+    let claim = claims
+      .take(at)
+      .expect("each claim left rests at its new place");
+    claim.settle(Outcome::Answered(()), &mut Vec::new());
+  }
+  assert_eq!(claims.in_hand(), 0);
+
+  // The next lend sets the count again; the reclaim's close leaves none in hand, and a reading
+  // that the close lands inside brings its claim back to a closed cell, and counts nothing.
+  let mut next: Vec<_> = (0..2).map(|_| kept(false).0).collect();
+  assert!(claims.lend(&mut next).is_none());
+  assert_eq!(claims.in_hand(), 2);
+  let across = claims.read(0, &mut Vec::new(), unowed, |_| close(&claims));
+  assert_eq!(across, Some(1));
+  assert_eq!(claims.in_hand(), 0);
 }

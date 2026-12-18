@@ -1,23 +1,34 @@
 //! A pooled team: interchangeable members over one shared queue.
 
 use core::{
+  any::Any,
+  convert::Infallible,
+  future::{Future, poll_fn},
   num::{NonZeroU32, NonZeroUsize},
   panic::AssertUnwindSafe,
+  pin::pin,
+  task::Poll,
   time::Duration,
 };
 use std::panic::{catch_unwind, resume_unwind};
 
 use fairlane::{
   Lane, LaneOptions, Malformed, OwnedPermit, PerLane, Permit, Policy, Quota, SendError, Sender,
-  TrySendError,
+  TryReserveError, TrySendError,
 };
 
 use crate::{
-  AboveCeiling, Claim, DEFAULT_BATCH, Effective, Limit, Machine, ResolveError, TeamLane,
-  TeamOptions,
+  AboveCeiling, CallbackKind, CallbackPanic, Claim, DEFAULT_BATCH, Effective, Event, Fingerprint,
+  Limit, Loss, Machine, Observer, Refused, ResolveError, Returned, Stopping, TeamLane, TeamOptions,
+  TryRefused, Unanswered,
   claim::{Guarded, discard, dispose},
+  driver::{Counted, Record},
+  event::{tell, tell_keeping},
+  held::Held,
   ledger::LostBatch,
-  sync::Arc,
+  park::Pinned,
+  quarantine::Quarantine,
+  sync::{Arc, AtomicU64, AtomicUsize, Ordering},
 };
 
 /// A pooled team's options: what every team has, the lanes of its queue, and each lane's batch cap
@@ -307,28 +318,107 @@ impl<L: TeamLane> Resolved<L> {
     &self.bands
   }
 
-  /// What one take of a member's may bring: up to the largest of the caller's lanes' batch caps;
-  /// a lane's batch cap at most, where the batch holds an item of that lane; and a suspect, or a
-  /// wake token, alone. It reads the caps as they were resolved.
+  /// What one take of a member's may bring, as [`quota_over`] makes it over the caps as they were
+  /// resolved.
   #[allow(dead_code, reason = "driven from step 2")]
   pub(crate) fn quota(&self) -> Quota<Band<L>> {
-    let largest = self
-      .options
-      .batch
-      .iter()
-      .map(|(_, &cap)| cap)
-      .max()
-      .unwrap_or(NonZeroUsize::MIN);
-    let bands = Quota::up_to(largest.get())
-      .limit_with(Band::Wake, 1)
-      .limit_with(Band::Suspect, 1);
+    quota_over(&self.options.batch)
+  }
+}
+
+/// What one take of a member's may bring, over `caps`, one batch cap for each of the caller's
+/// lanes: up to the largest of them; a lane's cap at most, where the batch holds an item of that
+/// lane; and a suspect, or a wake token, alone.
+fn quota_over<L: TeamLane>(caps: &PerLane<NonZeroUsize, L>) -> Quota<Band<L>> {
+  let largest = caps
+    .iter()
+    .map(|(_, &cap)| cap)
+    .max()
+    .unwrap_or(NonZeroUsize::MIN);
+  let bands = Quota::up_to(largest.get())
+    .limit_with(Band::Wake, 1)
+    .limit_with(Band::Suspect, 1);
+  caps.iter().fold(bands, |quota, (lane, &cap)| {
+    quota.limit_with(Band::Work(lane), cap.get())
+  })
+}
+
+/// The team's live batch caps: one cap for each of the caller's lanes, and one version.
+///
+/// A [`set`](Self::set) writes its cap, and THEN moves the version. A take reads the version, and
+/// THEN the caps, and keeps the version that it read. So a take that begins after a set has
+/// returned reads that cap; and a take that read the caps beside a set finds the version moved at
+/// its next take, and reads them again. The version is written and read `SeqCst`: with a `Relaxed`
+/// version, a take could read the moved version beside an old cap, and keep both.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) struct Caps<L: TeamLane> {
+  caps: PerLane<AtomicUsize, L>,
+  version: AtomicU64,
+}
+
+#[allow(dead_code, reason = "driven from step 2")]
+impl<L: TeamLane> Caps<L> {
+  /// The caps as `resolved` resolved them, at the first version.
+  pub(crate) fn new(resolved: &Resolved<L>) -> Self {
+    Self {
+      caps: PerLane::from_fn(|lane| AtomicUsize::new(resolved.batch(lane).get())),
+      version: AtomicU64::new(0),
+    }
+  }
+
+  /// `lane`'s cap is `cap` from now on, which its caller has read against the lane's ceiling. The
+  /// cap is written FIRST, and then the version moves.
+  pub(crate) fn set(&self, lane: L, cap: NonZeroUsize) {
+    self.caps.get(lane).store(cap.get(), Ordering::SeqCst);
+    // A set is a caller's call: the version never reaches its top.
     self
-      .options
-      .batch
-      .iter()
-      .fold(bands, |quota, (lane, &cap)| {
-        quota.limit_with(Band::Work(lane), cap.get())
-      })
+      .version
+      .update(Ordering::SeqCst, Ordering::SeqCst, |version| {
+        version.saturating_add(1)
+      });
+  }
+
+  /// The version: what a take reads first.
+  pub(crate) fn version(&self) -> u64 {
+    self.version.load(Ordering::SeqCst)
+  }
+
+  /// A take's reading: the version first, and then the caps. Answers the version it read, and the
+  /// quota made over those caps.
+  pub(crate) fn read(&self) -> (u64, Quota<Band<L>>) {
+    let version = self.version();
+    let caps = PerLane::from_fn(|lane| {
+      NonZeroUsize::new(self.caps.get(lane).load(Ordering::SeqCst)).unwrap_or(NonZeroUsize::MIN)
+    });
+    (version, quota_over(&caps))
+  }
+}
+
+/// A member's quota over the team's live caps, with the version it was made at.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) struct LiveQuota<L: TeamLane> {
+  version: u64,
+  quota: Quota<Band<L>>,
+}
+
+#[allow(dead_code, reason = "driven from step 2")]
+impl<L: TeamLane> LiveQuota<L> {
+  /// A quota made over `caps` as they read now.
+  pub(crate) fn new(caps: &Caps<L>) -> Self {
+    let (version, quota) = caps.read();
+    Self { version, quota }
+  }
+
+  /// The quota of one take, with its version: made again over `caps` only where their version
+  /// moved since it was made, and kept with the version that the take read. A take hands both to
+  /// its receiver cell, whose parked wait takes again where the version moved.
+  pub(crate) fn take(&mut self, caps: &Caps<L>) -> (u64, &Quota<Band<L>>) {
+    if caps.version() != self.version {
+      let (version, quota) = caps.read();
+      self.version = version;
+      self.quota = quota;
+    }
+    (self.version, &self.quota)
   }
 }
 
@@ -631,6 +721,412 @@ fn handed_back<I, G: Claim, L>(message: Banded<I, G, L>) -> Envelope<I, G> {
   message
     .into_envelope()
     .expect("a message handed back carries the envelope it was made with")
+}
+
+/// The one way a caller's item enters a team's channel: the channel's sender, the team's record,
+/// its quarantine, the body's `fingerprint`, and the team's observer, which hears what panicked at
+/// a send, on the sender's own thread. A producer, a permit and an owned permit are thin handles
+/// over it.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) struct Inlet<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
+  /// Held: the last sender's release closes the channel, which wakes whoever waits on it.
+  tx: Held<InletSender<I, G, L, Y>>,
+  record: Arc<Record>,
+  quarantine: Arc<Quarantine>,
+  fingerprint: fn(&I) -> Option<Fingerprint>,
+  /// Held: the last reference's release runs the observer's own drop.
+  observer: Held<std::sync::Arc<dyn Observer>>,
+}
+
+/// A team's channel's permit, as the inlet hands it out: room held in one lane, borrowed from the
+/// inlet, for one send. The permit is held in its place, and taken out only for its send. A permit
+/// that is let go unsent gives its room back, which wakes the reserve that the room is granted to:
+/// that drop is another party's code, and its place lets it go under a catch, whoever lets the
+/// permit go, and however.
+pub(crate) struct InletPermit<'a, I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
+  Held<ChannelPermit<'a, I, G, L, Y>>,
+);
+
+/// A team's channel's permit, as the channel grants it.
+pub(crate) type ChannelPermit<'a, I, G, L, Y> = Permit<'a, Banded<I, G, L>, Band<L>, Y>;
+
+#[allow(dead_code, reason = "driven from step 2")]
+impl<'a, I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> InletPermit<'a, I, G, L, Y> {
+  /// The permit the channel granted, held in its place.
+  const fn new(permit: ChannelPermit<'a, I, G, L, Y>) -> Self {
+    Self(Held::new(permit))
+  }
+
+  /// The permit, out of its place, for its send.
+  fn into_permit(self) -> ChannelPermit<'a, I, G, L, Y> {
+    self
+      .0
+      .into_inner()
+      .expect("a borrowed permit holds its permit until its send")
+  }
+}
+
+/// A team's channel's sender, as the inlet keeps it.
+pub(crate) type InletSender<I, G, L, Y> = Sender<Banded<I, G, L>, Band<L>, Y>;
+
+/// A team's channel's owned permit, as the inlet's owned reserve holds it.
+pub(crate) type InletOwnedPermit<I, G, L, Y> = OwnedPermit<Banded<I, G, L>, Band<L>, Y>;
+
+#[allow(dead_code, reason = "driven from step 2")]
+impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
+  /// The inlet of a team, over its channel's sender `tx`, its `record`, its `quarantine`, the
+  /// body's `fingerprint` and its `observer`.
+  pub(crate) fn new(
+    tx: Sender<Banded<I, G, L>, Band<L>, Y>,
+    record: Arc<Record>,
+    quarantine: Arc<Quarantine>,
+    fingerprint: fn(&I) -> Option<Fingerprint>,
+    observer: std::sync::Arc<dyn Observer>,
+  ) -> Self {
+    Self {
+      tx: Held::new(tx),
+      record,
+      quarantine,
+      fingerprint,
+      observer: Held::new(observer),
+    }
+  }
+
+  /// The channel's sender, which the inlet keeps until it goes.
+  fn tx(&self) -> &InletSender<I, G, L, Y> {
+    self
+      .tx
+      .get()
+      .expect("an inlet keeps its sender until it goes")
+  }
+
+  /// The team's observer, which the inlet keeps until it goes.
+  fn observer(&self) -> &dyn Observer {
+    &**self
+      .observer
+      .get()
+      .expect("an inlet keeps its observer until it goes")
+  }
+
+  /// A reserve of room in `lane`. The refusing flag is read first: a team that refuses answers
+  /// its recorded refusal at once. Otherwise it is the channel's reserve, and a channel that
+  /// answers closed answers the recorded refusal.
+  ///
+  /// Dropped before it answers, the channel's reserve is let go under a catch: a reserve that was
+  /// granted room passes it on, and wakes the reserve it passes it to, whose waker is not the
+  /// crate's own code. What that wake panicked with is discarded, with nobody to tell.
+  ///
+  /// A poll of the channel's reserve that panics goes on through this one, once that reserve is let
+  /// go: this future holds nothing else of its own.
+  #[expect(
+    clippy::result_large_err,
+    reason = "the refusal is the cold path, and its type is the public refusal"
+  )]
+  pub(crate) async fn reserve(&self, lane: L) -> Result<InletPermit<'_, I, G, L, Y>, Refused> {
+    if self.record.is_refusing() {
+      return Err(self.refused());
+    }
+    match reserved(self.tx().reserve(Band::Work(lane))).await {
+      Ok(Ok(permit)) => Ok(InletPermit::new(permit)),
+      Ok(Err(fairlane::Closed)) => Err(self.refused()),
+      Err(panic) => resume_unwind(panic),
+    }
+  }
+
+  /// A reserve of room in `lane` that never waits, read as [`reserve`](Self::reserve) reads it.
+  #[expect(
+    clippy::result_large_err,
+    reason = "the refusal is the cold path, and its type is the public refusal"
+  )]
+  pub(crate) fn try_reserve(&self, lane: L) -> Result<InletPermit<'_, I, G, L, Y>, TryRefused> {
+    if self.record.is_refusing() {
+      return Err(TryRefused::Refused(self.refused()));
+    }
+    self
+      .tx()
+      .try_reserve(Band::Work(lane))
+      .map(InletPermit::new)
+      .map_err(|refused| match refused {
+        TryReserveError::Full => TryRefused::Full,
+        TryReserveError::Closed => TryRefused::Refused(self.refused()),
+      })
+  }
+
+  /// An owned reserve of room in `lane`, read as [`reserve`](Self::reserve) reads it, and let go
+  /// as it lets its reserve go. The permit it answers carries `token`, a token of the team's input,
+  /// which it lets go only after its send has returned, or its unused room was given back. It
+  /// borrows nothing of its caller's.
+  ///
+  /// A poll of the channel's reserve that panics goes on through this one only once that reserve,
+  /// the token and the inlet are let go, in that order, with no unwind in progress. This future may
+  /// hold the last of the inlet, whose release lets the team's observer go: a future that is
+  /// dropped inside the panic's unwind, as a runtime drops a task whose poll panicked, then holds
+  /// none of them.
+  #[expect(
+    clippy::result_large_err,
+    reason = "the refusal is the cold path, and its type is the public refusal"
+  )]
+  pub(crate) fn reserve_owned(
+    inlet: &Arc<Self>,
+    lane: L,
+    token: Counted,
+  ) -> impl Future<Output = Result<Owned<I, G, L, Y>, Refused>> + use<I, G, L, Y> {
+    let inlet = Arc::clone(inlet);
+    async move {
+      if inlet.record.is_refusing() {
+        return Err(inlet.refused());
+      }
+      let reserve = inlet.tx().reserve_owned(Band::Work(lane));
+      match reserved(reserve).await {
+        Ok(Ok(permit)) => Ok(Owned {
+          permit: Held::new(permit),
+          inlet,
+          token,
+        }),
+        Ok(Err(fairlane::Closed)) => Err(inlet.refused()),
+        Err(panic) => {
+          drop(token);
+          drop(inlet);
+          resume_unwind(panic)
+        }
+      }
+    }
+  }
+
+  /// Sends `item`, with `claim`, through `permit`: as [`send_with`](Self::send_with) sends it.
+  #[expect(
+    clippy::result_large_err,
+    reason = "a send handed back is the cold path, and its type is the public one"
+  )]
+  pub(crate) fn send(
+    &self,
+    permit: InletPermit<'_, I, G, L, Y>,
+    item: I,
+    claim: G,
+  ) -> Result<(), Returned<I, G>> {
+    match self.send_with(item, claim, permit.into_permit(), send) {
+      Ok(sent) => sent,
+      // The permit gave its room back already, and this door holds nothing else of its own.
+      Err(panic) => resume_unwind(panic),
+    }
+  }
+
+  /// One send, through `permit`, by `commit`, which is `send` or `send_owned`. In order: where
+  /// the quarantine is not empty, the body's fingerprint of `item`, under a catch, and the loss that
+  /// blamed it, which refuses the item, and gives its room back; then the envelope, which reads the
+  /// claim's origin; then the commit. An envelope that the channel refused is opened, and its guard
+  /// hands the claim back unsettled, with the recorded refusal.
+  ///
+  /// A claim whose `origin`, or whose origin's clone, panics: the permit gives its room back,
+  /// under a catch, since that drop wakes the reserve its room is granted to; and the panic is
+  /// answered, for the caller to send on to the producer once it has let go of what it holds
+  /// itself. So no other party's code runs on that panic's unwind.
+  fn send_with<P>(
+    &self,
+    item: I,
+    claim: G,
+    permit: P,
+    commit: impl FnOnce(P, Envelope<I, G>) -> Result<(), Envelope<I, G>>,
+  ) -> Result<Result<(), Returned<I, G>>, Box<dyn Any + Send>> {
+    if let Some(loss) = self.quarantined(&item) {
+      // A permit's drop gives its room back, and wakes the reserve that room is granted to.
+      discard(permit);
+      return Ok(Err(Returned {
+        item,
+        claim,
+        refused: Refused::Quarantined(loss),
+      }));
+    }
+    // The closure makes the envelope alone, which lets go of what it was given before its panic
+    // comes back here.
+    let envelope = match catch_unwind(AssertUnwindSafe(|| Envelope::new(item, claim))) {
+      Ok(envelope) => envelope,
+      Err(panic) => {
+        discard(permit);
+        return Err(panic);
+      }
+    };
+    Ok(commit(permit, envelope).map_err(|envelope| self.returned(envelope)))
+  }
+
+  /// The loss that blamed `item`'s fingerprint, where the quarantine holds one. The quarantine is
+  /// read only where it is not empty. A fingerprint that panics is told to the observer, as a
+  /// `Fingerprint`, and the item reads as one with no fingerprint.
+  fn quarantined(&self, item: &I) -> Option<Loss> {
+    if self.quarantine.is_empty() {
+      return None;
+    }
+    // The closure reads the item alone, through the body's own code.
+    match catch_unwind(AssertUnwindSafe(|| (self.fingerprint)(item))) {
+      Ok(fingerprint) => fingerprint.and_then(|fingerprint| self.quarantine.blamed(&fingerprint)),
+      Err(payload) => {
+        let panicked = CallbackPanic::caught(CallbackKind::Fingerprint, payload);
+        tell(self.observer(), &Event::CallbackPanicked(panicked));
+        None
+      }
+    }
+  }
+
+  /// An envelope that the channel refused, opened: its item, and its claim, which its guard hands
+  /// back unsettled, with the recorded refusal. What the guard's copy of the origin, or the
+  /// member's, panicked with as it was let go is told to the observer.
+  fn returned(&self, envelope: Envelope<I, G>) -> Returned<I, G> {
+    let (item, guard, origin) = envelope.open();
+    let mut caught = Vec::new();
+    let claim = guard.into_claim(&mut caught);
+    crate::claim::let_go(origin, CallbackKind::Drop, &mut caught);
+    for caught in caught {
+      let call = caught.call;
+      let panicked = CallbackPanic::caught(call, caught.into_payload());
+      tell(self.observer(), &Event::CallbackPanicked(panicked));
+    }
+    Returned {
+      item,
+      claim,
+      refused: self.refused(),
+    }
+  }
+
+  /// The recorded refusal, as a producer reads it. Where none is recorded, which no road of a team
+  /// reaches, an aborting stop, and a debug build asserts.
+  fn refused(&self) -> Refused {
+    let refusal = self.record.refusal();
+    debug_assert!(
+      refusal.is_some(),
+      "a team refuses a producer only once its refusal is recorded"
+    );
+    match refusal {
+      Some(Unanswered::Stranded(death)) => Refused::Stranded(death),
+      Some(Unanswered::Stopped(stopping)) => Refused::Stopped(stopping),
+      Some(Unanswered::Displaced(displacement)) => Refused::Displaced(displacement),
+      Some(Unanswered::Quarantined(loss)) => Refused::Quarantined(loss),
+      Some(
+        Unanswered::Blamed(_)
+        | Unanswered::Faulted(_)
+        | Unanswered::Forgotten
+        | Unanswered::Withdrawn
+        | Unanswered::Dropped,
+      )
+      | None => Refused::Stopped(Stopping::Aborting),
+    }
+  }
+
+  /// The driver's `Refuse`: every producer answers `outcome` from now on.
+  pub(crate) fn refuse(&self, outcome: Unanswered<Infallible>) {
+    self.record.refuse(outcome);
+  }
+
+  /// The driver's `Close`, and its frame guard's: one door for the record and the channel. Where no
+  /// refusal is recorded, it records an aborting stop FIRST; then it closes the channel, under a
+  /// catch, since the close wakes every reserve and receive that waits. What a waker panicked with
+  /// is told to the observer, as a `Waker`, and its payload goes into `payloads`, for the guard to
+  /// let go: its drop is the caller's code, and may block. So does what the observer itself
+  /// panicked with, as it heard that, and as it heard of its own panic.
+  ///
+  /// The channel's close runs every waker it owes, each under a catch of its own, and raises the
+  /// first panic again once all have run: that payload alone reaches this door. Each later panic's
+  /// payload the channel disposes of itself, as it catches it: its drop runs under a catch of its
+  /// own, and so does the drop of each payload that a drop panics with in turn. So a later payload
+  /// whose drop panics cannot unwind out of this door. A payload whose drop blocks holds this
+  /// thread: that wait is the panicking code's own, and a waker that panics is outside its contract
+  /// already.
+  pub(crate) fn close(&self, payloads: &mut Vec<Box<dyn Any + Send>>) {
+    self
+      .record
+      .refuse_where_none(Unanswered::Stopped(Stopping::Aborting));
+    // The closure closes the channel alone: a waker that unwinds leaves its close done.
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.tx().close())) {
+      let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+      payloads.push(payload);
+      tell_keeping(
+        self.observer(),
+        &Event::CallbackPanicked(panicked),
+        payloads,
+      );
+    }
+  }
+}
+
+/// One of the channel's reserves, driven to its answer, and held from the moment this is made.
+/// Dropped before it answers, polled or not, the reserve is let go in its place, under a catch, and
+/// what its drop panicked with is discarded.
+///
+/// Each poll of it is made under a catch. A poll that panics, as one does where the clone of the
+/// producer's new waker panics while the reserve registers it, leaves the reserve in its place,
+/// still holding the waker it registered before: the reserve, and that waker with it, are let go
+/// once the catch is left, with no unwind in progress, and then the poll answers that panic. Its
+/// caller lets go of what it holds itself, and only then sends the panic on.
+fn reserved<F: Future>(reserve: F) -> impl Future<Output = Result<F::Output, Box<dyn Any + Send>>> {
+  let reserve = Held::new(reserve);
+  async move {
+    let reserve = pin!(reserve.into_inner());
+    let mut reserve = Pinned::new(reserve);
+    poll_fn(|cx| {
+      // The closure polls the pinned reserve alone: a poll that unwinds leaves it in its place.
+      let polled = catch_unwind(AssertUnwindSafe(|| {
+        reserve.future().map(|future| future.poll(cx))
+      }));
+      match polled {
+        Ok(Some(poll)) => poll.map(Ok),
+        Ok(None) => Poll::Pending,
+        Err(payload) => {
+          reserve.let_go();
+          Poll::Ready(Err(payload))
+        }
+      }
+    })
+    .await
+  }
+}
+
+/// An owned permit of a team's channel, which carries a token of the team's input: the token is
+/// let go only after the permit's send has returned, so that the end of input cannot close the
+/// channel under that send.
+///
+/// A permit that is dropped unsent gives its room back under a catch, as a quarantined item's
+/// permit does: its drop wakes the reserve that the room is granted to, whose waker is not the
+/// crate's own code. Then the inlet goes, whose own sender and observer are held so that their
+/// release never unwinds; then the token. What a drop panicked with is let go inline.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) struct Owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
+  /// The permit, until its send takes it.
+  permit: Held<InletOwnedPermit<I, G, L, Y>>,
+  inlet: Arc<Inlet<I, G, L, Y>>,
+  token: Counted,
+}
+
+#[allow(dead_code, reason = "driven from step 2")]
+impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Owned<I, G, L, Y> {
+  /// Sends `item`, with `claim`, as the inlet's send does; then lets the token go, and then the
+  /// inlet.
+  ///
+  /// Where the claim's `origin`, or its clone, panics, the permit gives its room back, and then the
+  /// token and the inlet go, with no unwind in progress; only then does the panic go on. The inlet
+  /// may be the last, and its release lets the team's observer go: no drop of a caller's runs
+  /// inside that unwind.
+  #[expect(
+    clippy::result_large_err,
+    reason = "a send handed back is the cold path, and its type is the public one"
+  )]
+  pub(crate) fn send(self, item: I, claim: G) -> Result<(), Returned<I, G>> {
+    let Self {
+      permit,
+      inlet,
+      token,
+    } = self;
+    let permit = permit
+      .into_inner()
+      .expect("an owned permit holds its permit until its send");
+    let sent = inlet.send_with(item, claim, permit, send_owned);
+    // The token goes once the send has returned, and the inlet after it, both before a panic of
+    // the claim's goes on.
+    drop(token);
+    drop(inlet);
+    match sent {
+      Ok(sent) => sent,
+      Err(panic) => resume_unwind(panic),
+    }
+  }
 }
 
 #[cfg(feature = "serde")]

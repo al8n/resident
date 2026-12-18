@@ -1,12 +1,12 @@
 diff --git a/src/member.rs b/src/member.rs
-index 6cc0c29..a09c28f 100644
+index a747c34..b33c765 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -349,7 +349,6 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
-       || filed[at].parent(),
-       caught,
-     );
--    flush_once::<G::Origin, O, D>(self.downstream, self.flusher, caught);
-     // Empty, and so with nothing allocated: an answer calls for nothing.
+@@ -776,7 +776,6 @@
+         .claims
+         .settle_taken(at, claim, answer, Outcome::Answered, |_| {}, caught);
+     settled_mark::<G, O, D>(self.way, self.claims, at, mark, caught);
+-    flush_once::<G::Origin, O, D>(self.way, caught);
+     // Empty, and so with nothing allocated: an answer, and an item given up, call for nothing.
      let mut recorded = Vec::new();
-     self.ledger.handle(Input::Answered(at), &mut recorded);
+     let reply = match own {

@@ -1,0 +1,13 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 5e5f09a..b07b773 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -506,7 +506,7 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Drop for Letting<T, L, Y, G, D> {
+   /// `Dropped`, through its own guard; a claim that a late lend handed to the team reads its own
+   /// outcome.
+   fn drop(&mut self) {
+-    self.clones.drain(..).for_each(discard);
++    self.clones.drain(..).for_each(drop);
+     self.receivers.drain(..).for_each(discard);
+     self.origins.drain(..).for_each(discard);
+     self.claims.drain(..).for_each(drop);

@@ -1,12 +1,12 @@
 diff --git a/src/member.rs b/src/member.rs
-index a571d40..60e2393 100644
+index 7647c8a..11e8337 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -307,7 +307,6 @@ fn unwound_send<D>(
-   out: Out<'_, D>,
+@@ -568,7 +568,6 @@
    caught: &mut Vec<Caught>,
  ) -> ! {
+   out.way.record.faulted();
 -  emitted(ledger, at);
-   out.put(true, caught);
+   out.put(caught);
    resume_unwind(panic)
  }

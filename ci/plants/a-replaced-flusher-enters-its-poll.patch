@@ -1,0 +1,13 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index d4f23d2..3cc5e36 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -310,7 +310,7 @@
+         };
+         (Some(own), gone)
+       } else {
+-        (None, Some(fresh))
++        (Some(std::sync::Arc::clone(&place.run)), Some(fresh))
+       }
+     };
+     if let Some(gone) = gone {

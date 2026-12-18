@@ -1,0 +1,14 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 2c99321..dab681c 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -780,8 +780,7 @@ impl<D, Origin> DownstreamCell<D, Origin> {
+         };
+       }
+       let place = match &*state {
+-        Down::Out(place, _) => *place,
+-        Down::Empty { .. } | Down::Resting(..) | Down::Closed(_) => None,
++        Down::Out(..) | Down::Empty { .. } | Down::Resting(..) | Down::Closed(_) => None,
+       };
+       let in_flight = place.map_or(InFlight::Nothing, InFlight::Act);
+       mem::replace(&mut *state, Down::Closed(in_flight))

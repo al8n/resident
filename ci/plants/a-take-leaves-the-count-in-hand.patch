@@ -1,0 +1,12 @@
+diff --git a/src/claim.rs b/src/claim.rs
+index 7f4dbc9..4a83e8f 100644
+--- a/src/claim.rs
++++ b/src/claim.rs
+@@ -415,7 +415,6 @@ impl<G: Claim> Claims<G> {
+     match mem::replace(spot, Spot::Taken) {
+       Spot::Resting(claim) => {
+         debug_assert!(*unsettled > 0, "a claim at rest is counted unsettled");
+-        *unsettled = unsettled.saturating_sub(1);
+         Some(claim)
+       }
+       other => {

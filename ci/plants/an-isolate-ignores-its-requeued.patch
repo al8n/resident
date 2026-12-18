@@ -1,0 +1,20 @@
+diff --git a/src/member.rs b/src/member.rs
+index 7647c8a..703d697 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1521,14 +1521,7 @@
+       // No payload rests at `at`: the take below reads it again, as the defect it is.
+       Some(None) | None => Marked::Told,
+     };
+-    match marked {
+-      Marked::Told => {}
+-      Marked::Closed => return,
+-      Marked::NoClone => {
+-        self.settle(at, OutcomeKind::Displaced);
+-        return;
+-      }
+-    }
++    let _ = marked;
+     let Some(claim) = self.shares.claims.take(at) else {
+       return;
+     };

@@ -1,0 +1,13 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 04d3ef7..3fee8b2 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -927,7 +927,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
+     permit: P,
+     commit: impl FnOnce(P, Envelope<I, G>) -> Result<(), Envelope<I, G>>,
+   ) -> Result<Result<(), Returned<I, G>>, Box<dyn Any + Send>> {
+-    if let Some(loss) = self.quarantined(&item) {
++    if let Some(loss) = None::<Loss> {
+       // A permit's drop gives its room back, and wakes the reserve that room is granted to.
+       discard(permit);
+       return Ok(Err(Returned {

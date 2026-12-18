@@ -91,9 +91,11 @@ impl Sim {
           supervisor.state(index),
           MemberState::Building | MemberState::Serving | MemberState::Leaving
         );
-      let full = match generation.downstream.take() {
+      let full = match generation.downstream.take(None) {
         Taken::Held((clone, parked)) => {
-          let _ = generation.downstream.put(clone, parked);
+          let _ = generation
+            .downstream
+            .put(clone, parked, &crate::cell::LateMarks::new());
           true
         }
         Taken::Nothing | Taken::Closed => false,
@@ -114,8 +116,8 @@ impl Sim {
   }
 
   /// Every ticket that was committed and is not settled is in exactly one place: the channel, a
-  /// member's hands between its take and its lend, or a generation's claims. No ticket is settled
-  /// twice.
+  /// member's hands between its take and its lend, a generation's claims, or the team's late lends.
+  /// No ticket is settled twice.
   fn every_item_is_in_one_place(&self, here: &Here<'_>) {
     let mut unsettled = 0;
     for (id, stub) in &self.stubs {
@@ -139,10 +141,12 @@ impl Sim {
       .iter()
       .map(|generation| generation.claims.in_hand())
       .sum();
+    let lent = self.lends.waiting();
     assert_eq!(
       unsettled,
-      queued + taken + in_hand,
-      "every ticket is in one place, {here}: {queued} queued, {taken} taken, {in_hand} in hand"
+      queued + taken + in_hand + lent,
+      "every ticket is in one place, {here}: {queued} queued, {taken} taken, {in_hand} in hand, \
+       {lent} lent late"
     );
   }
 
@@ -153,8 +157,10 @@ impl Sim {
     let mut counted =
       usize::from(self.driver.is_some()) + usize::from(self.flusher.clone.is_some());
     for generation in &self.gens {
-      if let Taken::Held((clone, parked)) = generation.downstream.take() {
-        let _ = generation.downstream.put(clone, parked);
+      if let Taken::Held((clone, parked)) = generation.downstream.take(None) {
+        let _ = generation
+          .downstream
+          .put(clone, parked, &crate::cell::LateMarks::new());
         counted += 1;
       }
     }
@@ -241,7 +247,7 @@ impl Sim {
           );
           marked.begun = false;
         }
-        Mark::Settled => {
+        Mark::Settled(_) => {
           assert!(
             !marked.settled,
             "item {} is told settled once, {here}",

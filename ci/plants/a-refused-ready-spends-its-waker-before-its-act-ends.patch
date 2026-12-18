@@ -1,0 +1,14 @@
+diff --git a/src/member.rs b/src/member.rs
+index 6d05e92..2bb99dc 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -957,7 +957,8 @@
+             return Poll::Pending;
+           }
+           Poll::Ready(Err(fairlane::Closed)) => {
+-            out.refused(caught);
++            out.spent(caught);
++            out.put(caught);
+             return Poll::Ready(Err(EmitError::Closed(output)));
+           }
+           Poll::Ready(Ok(())) => {}

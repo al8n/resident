@@ -1,0 +1,18 @@
+diff --git a/src/member.rs b/src/member.rs
+index 5c59b32..c3f21c0 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -996,12 +996,12 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+         // reclaim that lands inside it finds no act in flight, and tells that item's mark at once.
+         // The flush takes the clone again, and a cell closed by then is called no more.
+         let spent = out.parked.take();
+-        let back = out.put(caught);
+         if let Some(spent) = spent {
+           #[cfg(all(test, not(loom)))]
+           tests::hook(tests::Hook::WhileTheSpentWakerGoes);
+           let_go(spent, CallbackKind::Waker, caught);
+         }
++        let back = out.put(caught);
+         if !back {
+           return Poll::Ready(Ok(()));
+         }
