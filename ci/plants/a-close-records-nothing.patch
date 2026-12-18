@@ -1,10 +1,10 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index bbd7e1f..521ce7d 100644
+index 04d3ef7..2e80720 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -968,9 +968,6 @@
-   /// let go: its drop is the caller's code, and may block. So does what the observer itself
-   /// panicked with, as it heard that, and as it heard of its own panic.
+@@ -1030,9 +1030,6 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
+   /// thread: that wait is the panicking code's own, and a waker that panics is outside its contract
+   /// already.
    pub(crate) fn close(&self, payloads: &mut Vec<Box<dyn Any + Send>>) {
 -    self
 -      .record

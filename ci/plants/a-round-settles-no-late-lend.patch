@@ -1,0 +1,12 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index 0ac8308..f8ef2ba 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -527,7 +527,6 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+     FlusherTaken::Never => return if last { Round::Flushed } else { Round::Rest },
+   };
+   late.drain(told);
+-  lends.settle_into(told, caught);
+   for Owed {
+     origin,
+     first,

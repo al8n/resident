@@ -1,10 +1,10 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 8fd20cd..f3fc4e7 100644
+index 5e5f09a..b07b773 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -500,7 +500,7 @@
-   /// Never unwinds: what the lists still hold, where no guard took it first, is let go here, each
-   /// under a catch, with nobody to tell. A claim reads `Dropped`, through its own guard.
+@@ -506,7 +506,7 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Drop for Letting<T, L, Y, G, D> {
+   /// `Dropped`, through its own guard; a claim that a late lend handed to the team reads its own
+   /// outcome.
    fn drop(&mut self) {
 -    self.clones.drain(..).for_each(discard);
 +    self.clones.drain(..).for_each(drop);

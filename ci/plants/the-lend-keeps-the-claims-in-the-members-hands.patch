@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index d245d1e..33f96fe 100644
+index 91397f5..84e6983 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1082,7 +1082,8 @@
+@@ -1355,7 +1355,8 @@ where
      if self.guards.is_empty() {
        return Lent::Nothing;
      }
@@ -11,4 +11,4 @@ index d245d1e..33f96fe 100644
 +    let Some(outcome) = None::<Unanswered<core::convert::Infallible>> else {
        return Lent::Turn;
      };
-     let fate = Fate::of(outcome.kind());
+     hand_back(

@@ -1,8 +1,8 @@
 diff --git a/src/flusher.rs b/src/flusher.rs
-index ca3db70..df86a05 100644
+index 0ac8308..317f074 100644
 --- a/src/flusher.rs
 +++ b/src/flusher.rs
-@@ -464,6 +464,7 @@
+@@ -516,6 +516,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
    }
    let last = flusher.words.last.load(Ordering::SeqCst);
    flusher.run_before_take();
@@ -10,11 +10,11 @@ index ca3db70..df86a05 100644
    let mut clone = match flusher.cell.take(generation) {
      FlusherTaken::Held(clone) => clone,
      FlusherTaken::Out => return Round::Rest,
-@@ -474,7 +475,6 @@
+@@ -526,7 +527,6 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
      FlusherTaken::Closed => return Round::Ended,
      FlusherTaken::Never => return if last { Round::Flushed } else { Round::Rest },
    };
 -  late.drain(told);
+   lends.settle_into(told, caught);
    for Owed {
      origin,
-     first,

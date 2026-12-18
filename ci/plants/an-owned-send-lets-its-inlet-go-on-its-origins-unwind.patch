@@ -1,0 +1,22 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 04d3ef7..93a2031 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -1119,12 +1119,13 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Owned<I, G, L, Y> {
+     let sent = inlet.send_with(item, claim, permit, send_owned);
+     // The token goes once the send has returned, and the inlet after it, both before a panic of
+     // the claim's goes on.
+-    drop(token);
+-    drop(inlet);
+-    match sent {
++    let sent = match sent {
+       Ok(sent) => sent,
+       Err(panic) => resume_unwind(panic),
+-    }
++    };
++    drop(token);
++    drop(inlet);
++    sent
+   }
+ }
+ 

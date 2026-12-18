@@ -1,11 +1,11 @@
 diff --git a/src/claim.rs b/src/claim.rs
-index 92b2f46..e3c4ed0 100644
+index 7f4dbc9..52ea6f6 100644
 --- a/src/claim.rs
 +++ b/src/claim.rs
-@@ -729,7 +729,7 @@
+@@ -752,7 +752,7 @@ impl<G: Claim> Drop for Claims<G> {
        .get_mut()
        .unwrap_or_else(std::sync::PoisonError::into_inner);
-     if let Book::Open(spots) = book {
+     if let Book::Open { spots, .. } = book {
 -      let_go_of_spots(mem::take(spots));
 +      drop(mem::take(spots));
      }

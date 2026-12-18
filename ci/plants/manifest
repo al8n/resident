@@ -324,6 +324,15 @@ a-flushs-panic-is-counted-after-its-clone-goes.patch member::tests::a_flushs_pan
 a-borrowed-permit-is-held-raw.patch pooled::tests::an_unsent_borrowed_permit_gives_its_room_back_under_a_catch
 a-race-disposes-its-futures-drop-payloads.patch park::tests::a_race_hands_back_its_polls_panic_and_its_futures_drop_panics_together
 a-sample-reads-the-drains-under-the-late-lock.patch driver::tests::a_samples_refill_takes_three_locks
+a-sample-walks-the-last-batch.patch claim::tests::a_samples_reading_of_the_claims_walks_no_place_of_the_last_batch
+a-take-leaves-the-count-in-hand.patch claim::tests::the_count_in_hand_follows_each_move_of_a_claim
+an-owned-send-lets-its-inlet-go-on-its-origins-unwind.patch pooled::tests::an_owned_send_whose_origin_panics_lets_its_inlet_go_before_the_panic_goes_on
+an-owned-reserve-holds-its-inlet-through-its-panic.patch pooled::tests::an_owned_reserve_whose_poll_panics_lets_its_inlet_go_before_the_panic_goes_on
+a-last-round-answers-flushed-over-a-raise.patch flusher::tests::a_last_flush_is_not_done_while_a_raise_waits_for_a_round
+a-late-lend-settles-what-it-took.patch member::tests::a_batch_taken_after_its_reclaim_is_no_claim_of_the_reclaimed_generation
+a-late-lend-settles-what-it-took.patch member::tests::a_lend_into_closed_claims_hands_them_to_the_team_unsettled
+a-round-settles-no-late-lend.patch flusher::tests::a_round_settles_each_late_lend_and_tells_its_mark
+a-round-settles-no-late-lend.patch member::tests::a_batch_taken_after_its_reclaim_is_no_claim_of_the_reclaimed_generation
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
@@ -358,3 +367,4 @@ pass-on-leaves-a-clone-with-a-wait-parked.patch models::cell::r26_a_starved_rese
 s9d-a-pass-wakes-nobody.patch models::cell::r26_a_pass_wakes_the_member_it_passed_over loom
 a-flusher-generation-shares-one-run-word.patch models::flusher::r29_a_replaced_flushers_poll_against_its_successors_wake loom
 a-member-takes-its-mark-before-its-clone.patch models::claims::r19_a_settled_mark_against_a_reclaim_is_told_once loom
+a-late-lend-settles-what-it-took.patch models::flusher::r24_a_late_lend_against_the_last_flush loom
