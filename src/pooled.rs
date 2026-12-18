@@ -866,11 +866,15 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
     self.send_with(item, claim, permit, send)
   }
 
-  /// One send, through `permit`, by `commit`, part 1e's `send` or `send_owned`. In order: where the
-  /// quarantine is not empty, the body's fingerprint of `item`, under a catch, and the loss that
+  /// One send, through `permit`, by `commit`, which is `send` or `send_owned`. In order: where
+  /// the quarantine is not empty, the body's fingerprint of `item`, under a catch, and the loss that
   /// blamed it, which refuses the item, and gives its room back; then the envelope, which reads the
   /// claim's origin; then the commit. An envelope that the channel refused is opened, and its guard
   /// hands the claim back unsettled, with the recorded refusal.
+  ///
+  /// The permit is held while the envelope is made: a claim whose `origin`, or whose origin's
+  /// clone, panics sends that panic on to the producer, and the permit gives its room back under a
+  /// catch on that unwind, since that drop wakes the reserve its room is granted to.
   #[expect(
     clippy::result_large_err,
     reason = "a send handed back is the cold path, and its type is the public one"
@@ -891,7 +895,12 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
         refused: Refused::Quarantined(loss),
       });
     }
-    commit(permit, Envelope::new(item, claim)).map_err(|envelope| self.returned(envelope))
+    let held = Held::new(permit);
+    let envelope = Envelope::new(item, claim);
+    let permit = held
+      .into_inner()
+      .expect("a permit held while its envelope is made is still held");
+    commit(permit, envelope).map_err(|envelope| self.returned(envelope))
   }
 
   /// The loss that blamed `item`'s fingerprint, where the quarantine holds one. The quarantine is
