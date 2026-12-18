@@ -1181,8 +1181,9 @@ pub(crate) enum Lent {
 pub(crate) enum Ended<F> {
   /// It returned, with the body's own words.
   Returned(Result<(), Fault<F>>),
-  /// It panicked, with this payload.
-  Panicked(Box<dyn Any + Send>),
+  /// It panicked, with this payload: held until the hands take it in, so that an end dropped with
+  /// it lets it go under a catch.
+  Panicked(Held<Box<dyn Any + Send>>),
 }
 
 /// What one run of the hands did.
@@ -1521,8 +1522,10 @@ where
         Input::CallReturned(Err(Fault::Fatal(())))
       }
       Ended::Panicked(payload) => {
-        self.reason = message(&*payload);
-        self.panic = Held::new(payload);
+        self.reason = payload
+          .get()
+          .map_or_else(Utf8Bytes::default, |payload| message(&**payload));
+        self.panic = payload;
         Input::Panicked
       }
     };

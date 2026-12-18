@@ -815,7 +815,7 @@ impl Gen {
         Step::Act
       }
       Act::Panic => {
-        call.ended = Some(Ended::Panicked(Box::new(PANIC)));
+        call.ended = Some(Ended::Panicked(crate::held::Held::new(Box::new(PANIC))));
         self.lost = true;
         Step::CallEnd
       }

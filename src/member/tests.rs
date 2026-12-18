@@ -856,7 +856,7 @@ where
 
 /// A payload of a panic that says nothing.
 fn silent() -> Ended<&'static str> {
-  Ended::Panicked(Box::new(()))
+  Ended::Panicked(Held::new(Box::new(())))
 }
 
 #[test]
@@ -1043,7 +1043,7 @@ fn a_members_own_loss_is_the_one_its_supervisor_tells() {
     (answered.is_ok(), matches!(emitted, Poll::Ready(Ok(()))))
   });
   assert_eq!(called, (true, true));
-  hands.conclude(Ended::Panicked(Box::new("boom")));
+  hands.conclude(Ended::Panicked(Held::new(Box::new("boom"))));
   let (_, fact) = finish(&mut hands);
 
   let Some(Err(Unanswered::Displaced(Displacement::Lost(lost)))) = stubs[1].outcome() else {
@@ -1655,7 +1655,7 @@ fn a_send_that_takes_its_output_in_and_panics_counts_it_as_sent() {
 
   // The output counts as sent. At the turn's loss, the item that emitted is displaced, and is never
   // asked again; the other is asked again alone.
-  hands.conclude(Ended::Panicked(payload));
+  hands.conclude(Ended::Panicked(Held::new(payload)));
   let (ran, _) = finish(&mut hands);
   assert_eq!(ran, ["More", "More", "DropState", "Report", "Exit"]);
   let lost = loss(LossKind::Panicked, 2, "a send that panics");
