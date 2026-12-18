@@ -1,0 +1,80 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index 140b644..c0aa043 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -783,7 +783,7 @@ pub(crate) fn attended<F: Future>(
+   words: std::sync::Arc<FlusherWords>,
+   generation: u64,
+   inner: F,
+-) -> impl Future<Output = Result<F::Output, Held<Box<dyn Any + Send>>>> {
++) -> impl Future<Output = Result<F::Output, Box<dyn Any + Send>>> {
+   let inner = Held::new(inner);
+   async move {
+     let inner = pin!(inner.into_inner());
+@@ -796,7 +796,7 @@ pub(crate) fn attended<F: Future>(
+           // A runtime's waker that cannot be kept would leave the flusher with no wake: the clone's
+           // panic ends it, as a panic of a poll does.
+           inner.let_go();
+-          return Poll::Ready(Err(Held::new(payload)));
++          return Poll::Ready(Err(payload));
+         }
+       };
+       #[cfg(all(test, not(loom)))]
+@@ -821,7 +821,7 @@ pub(crate) fn attended<F: Future>(
+         Ok(Poll::Pending) => Poll::Pending,
+         Err(payload) => {
+           inner.let_go();
+-          Poll::Ready(Err(Held::new(payload)))
++          Poll::Ready(Err(payload))
+         }
+       }
+     })
+diff --git a/src/park.rs b/src/park.rs
+index 73e3046..11062ce 100644
+--- a/src/park.rs
++++ b/src/park.rs
+@@ -292,7 +292,7 @@ impl<F> Drop for Pinned<'_, F> {
+ pub(crate) fn attended<F: Future>(
+   member: std::sync::Arc<MemberWaker>,
+   inner: F,
+-) -> impl Future<Output = Result<F::Output, Held<Box<dyn Any + Send>>>> {
++) -> impl Future<Output = Result<F::Output, Box<dyn Any + Send>>> {
+   let inner = Held::new(inner);
+   async move {
+     let inner = pin!(inner.into_inner());
+@@ -303,7 +303,7 @@ pub(crate) fn attended<F: Future>(
+         // A runtime's waker that cannot be kept would leave the task with no wake: the clone's panic
+         // ends it, as a panic of a poll does.
+         inner.let_go();
+-        return Poll::Ready(Err(Held::new(payload)));
++        return Poll::Ready(Err(payload));
+       }
+       member.run.enter();
+       // The closure polls the pinned future alone: one that unwinds is let go below, whole or not.
+@@ -321,7 +321,7 @@ pub(crate) fn attended<F: Future>(
+         Ok(Poll::Pending) => Poll::Pending,
+         Err(payload) => {
+           inner.let_go();
+-          Poll::Ready(Err(Held::new(payload)))
++          Poll::Ready(Err(payload))
+         }
+       }
+     })
+@@ -335,7 +335,7 @@ pub(crate) enum Called<T> {
+   Returned(T),
+   /// A poll of it panicked, with this: held until its caller takes it out for its guard, so that
+   /// an answer dropped with it lets it go under a catch.
+-  Panicked(Held<Box<dyn Any + Send>>),
++  Panicked(Box<dyn Any + Send>),
+   /// A write that begins a poll met the fence: the call's future was polled no more, and was let
+   /// go.
+   Fenced,
+@@ -389,7 +389,7 @@ pub(crate) fn in_call<F: Future>(
+         Ok(Poll::Pending) => Poll::Pending,
+         Err(payload) => {
+           call.let_go();
+-          Poll::Ready(Called::Panicked(Held::new(payload)))
++          Poll::Ready(Called::Panicked(payload))
+         }
+       }
+     })

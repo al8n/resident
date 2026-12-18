@@ -1,18 +1,20 @@
 diff --git a/src/flusher.rs b/src/flusher.rs
-index 5786dcb..cb229b2 100644
+index 140b644..7eecc99 100644
 --- a/src/flusher.rs
 +++ b/src/flusher.rs
-@@ -618,11 +618,12 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
-   let RoundLists { told, lent, spent } = lists;
-   late.drain(told);
-   let drained = told.len();
-+  let finished = flusher.cell.is_closed();
-   lends.settle_into(lent, told, caught);
-   // A late lend's `settle` is a caller's code, run with the clone out: where the team's finish
-   // closed the cell meanwhile, the round calls the downstream no more, and the clone goes back to
-   // that closed cell below.
--  let ready = if told.len() > drained && flusher.cell.is_closed() {
-+  let ready = if told.len() > drained && finished {
-     false
-   } else {
-     for owed in told.iter() {
+@@ -627,13 +627,14 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+   // caller's code that runs with the clone out. Open, its mark is told before the next settle.
+   // Closed, the team's finish landed inside that code: the round calls the downstream no more,
+   // and what is left is settled with no mark, as a finish settles what it finds.
++  let closed = flusher.cell.is_closed();
+   lends.take_into(lent);
+   let mut open = true;
+   for unlent in lent.drain(..) {
+     let Some(owed) = unlent.settle(caught) else {
+       continue;
+     };
+-    open = open && !flusher.cell.is_closed();
++    open = open && !closed;
+     if open {
+       tell(&mut clone, &owed, record, caught);
+     }

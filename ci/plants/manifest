@@ -342,6 +342,9 @@ the-flush-polls-the-clone-the-send-held.patch member::tests::a_reclaim_while_a_s
 a-door-calls-below-after-anothers-code.patch member::tests::a_reclaim_inside_a_changed_clones_drop_ends_the_door_before_its_poll
 a-round-reads-its-cell-before-the-settles.patch flusher::tests::a_finish_inside_a_late_lends_settle_ends_the_round_before_its_marks
 a-race-holds-raw-payloads.patch park::tests::a_race_answer_dropped_with_its_payloads_unwinds_nothing
+a-round-settles-every-lend-before-it-tells.patch flusher::tests::a_finish_inside_the_second_settle_leaves_every_mark_before_it_told
+a-parked-take-keeps-its-old-quota.patch cell::tests::a_parked_take_whose_quota_moved_takes_again_under_the_new_quota
+the-wrappers-answer-raw-payloads.patch park::tests::a_wrappers_answer_dropped_with_its_payload_unwinds_nothing
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
