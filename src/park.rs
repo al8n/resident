@@ -17,7 +17,10 @@ use core::{
   pin::{Pin, pin},
   task::{Context, Poll, Waker},
 };
-use std::{panic::catch_unwind, task::Wake};
+use std::{
+  panic::{catch_unwind, resume_unwind},
+  task::Wake,
+};
 
 use crate::{
   Activity,
@@ -26,7 +29,7 @@ use crate::{
   heartbeat::{Beat, Heartbeat, RunWord},
   held::Held,
   sync::{
-    Mutex, lock,
+    AtomicBool, Mutex, Ordering, lock,
     thread::{self, Thread},
   },
 };
@@ -454,31 +457,59 @@ pub(crate) fn race<A: Future, B: Future>(
 /// [`park`].
 ///
 /// The future is held in its place from the start, and let go under a catch before its output is
-/// handed back, or where a poll of it unwinds.
+/// handed back. Each poll of it is made under a catch: a poll that panics leaves the future in its
+/// place, which is let go once the catch is left, and only then does the panic go on.
+///
+/// Its waker notes each wake in a flag of its own before it unparks the thread: after a poll that
+/// answers `Pending`, the flag is taken, and the future is polled again where it was set, and the
+/// thread parks only until it is set. So a wake is kept even where the future's poll took the
+/// thread's park token itself, as code that parks with a timeout does.
 pub(crate) fn park_on<F: Future>(future: F) -> F::Output {
   let future = pin!(Some(future));
   let mut future = Pinned::new(future);
-  let waker = Waker::from(std::sync::Arc::new(Unparker(thread::current())));
+  let unparker = std::sync::Arc::new(Unparker {
+    thread: thread::current(),
+    woken: AtomicBool::new(false),
+  });
+  let waker = Waker::from(std::sync::Arc::clone(&unparker));
   let mut cx = Context::from_waker(&waker);
   loop {
-    if let Some(Poll::Ready(output)) = future.future().map(|future| future.poll(&mut cx)) {
-      future.let_go();
-      return output;
+    // The closure polls the pinned future alone: a poll that unwinds leaves it in its place.
+    let polled = catch_unwind(AssertUnwindSafe(|| {
+      future.future().map(|future| future.poll(&mut cx))
+    }));
+    match polled {
+      Ok(Some(Poll::Ready(output))) => {
+        future.let_go();
+        return output;
+      }
+      Ok(Some(Poll::Pending) | None) => {}
+      Err(payload) => {
+        future.let_go();
+        resume_unwind(payload);
+      }
     }
-    thread::park();
+    while !unparker.woken.swap(false, Ordering::SeqCst) {
+      thread::park();
+    }
   }
 }
 
-/// `park_on`'s waker: it unparks the thread that drives the future.
-struct Unparker(Thread);
+/// `park_on`'s waker: it notes the wake, and then unparks the thread that drives the future.
+struct Unparker {
+  thread: Thread,
+  /// Set by each wake, before its unpark; taken by the thread before it parks.
+  woken: AtomicBool,
+}
 
 impl Wake for Unparker {
   fn wake(self: std::sync::Arc<Self>) {
-    self.0.unpark();
+    self.wake_by_ref();
   }
 
   fn wake_by_ref(self: &std::sync::Arc<Self>) {
-    self.0.unpark();
+    self.woken.store(true, Ordering::SeqCst);
+    self.thread.unpark();
   }
 }
 

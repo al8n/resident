@@ -524,3 +524,39 @@ fn a_race_whose_poll_panics_answers_the_panic_and_lets_both_go_after_the_catch()
     );
   }
 }
+
+/// A future whose first poll wakes it, and then takes the thread's park token itself, as code
+/// that parks with a timeout of zero does, before it answers `Pending`; its second poll answers.
+struct TakesItsWake {
+  polled: bool,
+}
+
+impl Future for TakesItsWake {
+  type Output = ();
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    if mem::replace(&mut self.polled, true) {
+      return Poll::Ready(());
+    }
+    cx.waker().wake_by_ref();
+    thread::park_timeout(Duration::ZERO);
+    Poll::Pending
+  }
+}
+
+#[test]
+fn park_on_keeps_a_wake_whose_park_token_its_future_took() {
+  let (done, finished) = mpsc::channel();
+  let driving = thread::spawn(move || {
+    park_on(TakesItsWake { polled: false });
+    let _ = done.send(());
+  });
+  let answered = finished.recv_timeout(LIMIT).is_ok();
+  // A park that lost the wake would sleep on: the thread is unparked, so that it ends either way.
+  driving.thread().unpark();
+  assert!(
+    answered,
+    "the future is polled again after a wake whose park token it took"
+  );
+  assert!(driving.join().is_ok());
+}
