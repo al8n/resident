@@ -310,6 +310,10 @@ an-end-fact-is-sent-with-no-catch.patch flusher::tests::a_flushers_end_fact_whos
 a-close-lets-the-observers-panics-go-itself.patch pooled::tests::a_close_keeps_the_observers_own_panics_for_the_guard
 claims-drop-an-owed-origin-with-no-catch.patch claim::tests::claims_that_go_let_an_owed_marks_origin_go_under_a_catch
 the-guards-lists-drop-with-no-catch.patch driver::tests::a_guards_lists_left_whole_let_their_values_go_under_a_catch
+the-hands-drop-their-members-sender-with-no-catch.patch member::tests::shares_that_never_reach_their_hands_let_their_sender_and_waker_go_under_a_catch
+the-hands-drop-their-flushers-waker-with-no-catch.patch member::tests::shares_that_never_reach_their_hands_let_their_sender_and_waker_go_under_a_catch
+a-look-clones-its-waker-with-no-catch.patch cell::tests::a_look_whose_waker_clone_panics_hands_the_panic_back_and_keeps_the_kept_waker
+a-send-lets-its-permit-go-on-its-envelopes-unwind.patch pooled::tests::a_send_whose_claims_origin_panics_gives_its_permits_room_back_under_a_catch
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom

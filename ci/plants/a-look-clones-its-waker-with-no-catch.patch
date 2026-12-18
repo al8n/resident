@@ -1,0 +1,13 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 6e2fb9f..71db517 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -430,7 +430,7 @@
+         Down::Empty { .. } => {}
+       }
+     }
+-    let fresh = catch_unwind(AssertUnwindSafe(|| clone_waker(waker)))?;
++    let fresh = clone_waker(waker);
+     let (looked, replaced) = {
+       let mut state = lock(&self.state);
+       match &mut *state {

@@ -1,9 +1,8 @@
 diff --git a/src/cell.rs b/src/cell.rs
-index d9c50be..ea0fc2f 100644
+index 6e2fb9f..e0d1205 100644
 --- a/src/cell.rs
 +++ b/src/cell.rs
-@@ -396,15 +396,15 @@
-         return Err(clone);
+@@ -397,13 +397,13 @@
        };
        let waiting = waiting.take();
        *state = Down::Resting(clone, None);
@@ -18,4 +17,3 @@ index d9c50be..ea0fc2f 100644
  
    /// Whether a clone is here: a member that waits for its enlistment, or for the refill of a
    /// vacated cell, looks through this door. Where it answers [`Looked::Empty`], it keeps `waker`,
-   /// which the fill wakes: cloned with no lock held, and only where `will_wake` reads another than

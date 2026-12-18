@@ -1,16 +1,7 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index 3744a76..aa1118f 100644
+index e9c9096..cee214c 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -10,7 +10,7 @@
-   task::Poll,
-   time::Duration,
- };
--use std::panic::{catch_unwind, resume_unwind};
-+use std::panic::catch_unwind;
- 
- use fairlane::{
-   Lane, LaneOptions, Malformed, OwnedPermit, PerLane, Permit, Policy, Quota, SendError, Sender,
 @@ -502,15 +502,7 @@
    /// was read of it are dropped as [`Guarded::with_copy`] says, the item is dropped under a catch
    /// of its own, with nobody to tell, and only then does the panic go on, as it was.

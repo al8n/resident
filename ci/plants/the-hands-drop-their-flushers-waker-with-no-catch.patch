@@ -1,16 +1,12 @@
 diff --git a/src/member.rs b/src/member.rs
-index 479fc47..7a13276 100644
+index 1dfbc08..b6660e6 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1843,10 +1843,7 @@
-       dispose(payload);
-     }
-     discard(mem::replace(&mut self.shares.suspects, Box::new(Nowhere)));
--    discard(mem::replace(
--      &mut self.shares.flusher,
--      Waker::noop().clone(),
--    ));
-+
-     for caught in self.caught.drain(..) {
-       dispose(caught.into_payload());
-     }
+@@ -1024,7 +1024,6 @@
+   /// under catches of its own.
+   fn drop(&mut self) {
+     discard(mem::replace(&mut self.suspects, Box::new(Nowhere)));
+-    discard(mem::replace(&mut self.flusher, Waker::noop().clone()));
+   }
+ }
+ 

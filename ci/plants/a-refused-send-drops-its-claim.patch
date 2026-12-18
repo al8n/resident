@@ -1,13 +1,13 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index 6b0baeb..0e58954 100644
+index e9c9096..29a2d7e 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -837,7 +837,8 @@
-         refused: Refused::Quarantined(loss),
-       });
-     }
--    commit(permit, Envelope::new(item, claim)).map_err(|envelope| self.returned(envelope))
-+    drop(commit(permit, Envelope::new(item, claim)));
+@@ -904,7 +904,8 @@
+         resume_unwind(panic)
+       }
+     };
+-    commit(permit, envelope).map_err(|envelope| self.returned(envelope))
++    drop(commit(permit, envelope));
 +    Ok(())
    }
  
