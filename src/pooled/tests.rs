@@ -1148,3 +1148,92 @@ fn a_close_keeps_the_observers_own_panics_for_the_guard() {
   assert_eq!(drops.load(Ordering::SeqCst), 3);
   drop(held);
 }
+
+/// What a `Watched` waker counts: its drops, and those that ran while the thread was unwinding.
+#[cfg(not(loom))]
+#[derive(Default)]
+struct Watch {
+  dropped: AtomicUsize,
+  dropped_unwinding: AtomicUsize,
+}
+
+/// A producer's waker whose last drop is counted.
+#[cfg(not(loom))]
+struct Watched(std::sync::Arc<Watch>);
+
+#[cfg(not(loom))]
+#[allow(
+  clippy::manual_noop_waker,
+  reason = "the waker is made for its drop, and is never woken"
+)]
+impl std::task::Wake for Watched {
+  fn wake(self: std::sync::Arc<Self>) {}
+}
+
+#[cfg(not(loom))]
+impl Drop for Watched {
+  fn drop(&mut self) {
+    self.0.dropped.fetch_add(1, Ordering::SeqCst);
+    if std::thread::panicking() {
+      self.0.dropped_unwinding.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+}
+
+/// A reserve on a full lane, as the channel's is: its first poll keeps a clone of its waker, and a
+/// later poll with another waker clones that one through the crate's clone, keeping the first
+/// until the clone is made.
+#[cfg(not(loom))]
+struct Reregisters {
+  kept: Option<core::task::Waker>,
+}
+
+#[cfg(not(loom))]
+impl Future for Reregisters {
+  type Output = ();
+
+  fn poll(
+    mut self: core::pin::Pin<&mut Self>,
+    cx: &mut core::task::Context<'_>,
+  ) -> core::task::Poll<()> {
+    let fresh = match &self.kept {
+      Some(kept) if kept.will_wake(cx.waker()) => return core::task::Poll::Pending,
+      Some(_) => crate::cell::clone_waker(cx.waker()),
+      None => cx.waker().clone(),
+    };
+    self.kept = Some(fresh);
+    core::task::Poll::Pending
+  }
+}
+
+#[cfg(not(loom))]
+#[test]
+fn a_reserve_whose_new_wakers_clone_panics_lets_its_first_waker_go_before_the_panic_goes_on() {
+  let watch = std::sync::Arc::new(Watch::default());
+  let first = core::task::Waker::from(std::sync::Arc::new(Watched(std::sync::Arc::clone(&watch))));
+  let mut reserve = Box::pin(reserved(Reregisters { kept: None }));
+  assert!(
+    reserve
+      .as_mut()
+      .poll(&mut core::task::Context::from_waker(&first))
+      .is_pending()
+  );
+  // The reserve keeps the one clone of the first waker that is left.
+  drop(first);
+  let (_, second) = crate::fixtures::Counter::waker();
+  crate::cell::tests::panic_at_the_next_clone();
+  // The reserve goes with the poll: a reserve whose poll unwound would let the first waker go on
+  // that unwind.
+  let unwound = catch_unwind(AssertUnwindSafe(move || {
+    let mut reserve = reserve;
+    let _ = reserve
+      .as_mut()
+      .poll(&mut core::task::Context::from_waker(&second));
+  }));
+  let payload = unwound.expect_err("the clone's panic goes on, once the reserve is let go");
+  assert_eq!(message(&*payload).as_str(), "a waker's clone that panics");
+  dispose(payload);
+  // The first waker went with its reserve before the panic went on, with no unwind in progress.
+  assert_eq!(watch.dropped.load(Ordering::SeqCst), 1);
+  assert_eq!(watch.dropped_unwinding.load(Ordering::SeqCst), 0);
+}

@@ -1000,14 +1000,29 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
 /// One of the channel's reserves, driven to its answer, and held from the moment this is made.
 /// Dropped before it answers, polled or not, the reserve is let go in its place, under a catch, and
 /// what its drop panicked with is discarded.
+///
+/// Each poll of it is made under a catch. A poll that panics, as one does where the clone of the
+/// producer's new waker panics while the reserve registers it, leaves the reserve in its place,
+/// still holding the waker it registered before: the reserve, and that waker with it, are let go
+/// once the catch is left, with no unwind in progress, and only then does the panic go on.
 fn reserved<F: Future>(reserve: F) -> impl Future<Output = F::Output> {
   let reserve = Held::new(reserve);
   async move {
     let reserve = pin!(reserve.into_inner());
     let mut reserve = Pinned::new(reserve);
-    poll_fn(|cx| match reserve.future() {
-      Some(future) => future.poll(cx),
-      None => Poll::Pending,
+    poll_fn(|cx| {
+      // The closure polls the pinned reserve alone: a poll that unwinds leaves it in its place.
+      let polled = catch_unwind(AssertUnwindSafe(|| {
+        reserve.future().map(|future| future.poll(cx))
+      }));
+      match polled {
+        Ok(Some(poll)) => poll,
+        Ok(None) => Poll::Pending,
+        Err(payload) => {
+          reserve.let_go();
+          resume_unwind(payload)
+        }
+      }
     })
     .await
   }
