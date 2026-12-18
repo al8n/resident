@@ -316,7 +316,7 @@ fn owe<Origin, O, D: Downstream<Origin, O>>(
   // could vacate it again.
   loop {
     match way.cell.owe(owed, way.late) {
-      Ok(mark) => return ended(way, mark, caught),
+      Ok(mark) => return let_go_origin(ended(way, mark, caught), caught),
       Err(back) => match tell_on_clone::<Origin, O, D>(way, back, caught) {
         Ok(()) => return,
         Err(back) => owed = back,
@@ -357,14 +357,32 @@ fn raise_flusher<D, Origin>(way: Downward<'_, D, Origin>, caught: &mut Vec<Caugh
   }
 }
 
-/// What the end of an act calls for, once its clone and its waker were let go: where the mark the
-/// driver left for that act joined the late marks, the flusher's waker; where the team has
-/// finished, the mark's origin is let go under a catch.
-fn ended<D, Origin>(way: Downward<'_, D, Origin>, mark: Moved<Origin>, caught: &mut Vec<Caught>) {
+/// What the end of an act calls for FIRST, before anything of a caller's that the act held is let
+/// go: where the mark the driver left for that act joined the late marks, the flusher's waker, at
+/// once. A drop of a caller's may wait for what that mark's `settled` releases, and the raise that
+/// leads to it must not wait for that drop. Where the team has finished, the mark's origin is
+/// answered, for its caller to let go last, with the rest.
+#[must_use]
+fn ended<D, Origin>(
+  way: Downward<'_, D, Origin>,
+  mark: Moved<Origin>,
+  caught: &mut Vec<Caught>,
+) -> Option<Origin> {
   match mark {
-    Moved::Nothing => {}
-    Moved::Late => raise_flusher(way, caught),
-    Moved::Finished(owed) => let_go(owed.origin, CallbackKind::Drop, caught),
+    Moved::Nothing => None,
+    Moved::Late => {
+      raise_flusher(way, caught);
+      None
+    }
+    Moved::Finished(owed) => Some(owed.origin),
+  }
+}
+
+/// Lets go of the origin that [`ended`] answered, where it answered one, under a catch: what its
+/// drop panicked with goes into `caught`, as a `Drop`.
+fn let_go_origin<Origin>(origin: Option<Origin>, caught: &mut Vec<Caught>) {
+  if let Some(origin) = origin {
+    let_go(origin, CallbackKind::Drop, caught);
   }
 }
 
@@ -463,7 +481,7 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
     match self.way.cell.end_named_act(self.way.late) {
       Ok(()) => true,
       Err(mark) => {
-        ended(self.way, mark, caught);
+        let_go_origin(ended(self.way, mark, caught), caught);
         false
       }
     }
@@ -478,11 +496,12 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
   }
 
   /// Puts the clone back, with the waker it holds, and answers whether it went back. A cell that
-  /// was closed meanwhile hands both back: the clone is let go under a catch, with any wait parked
-  /// in it, and so is the waker, what their drops panicked with goes into `caught`, as a `Drop` and
-  /// as a `Waker`, and the answer is `false`. A mark that the driver left in the closed cell for the
-  /// act the clone was out for joined the late marks inside the cell's door, before the clone was
-  /// handed back: the flusher's waker is called after the two are let go.
+  /// was closed meanwhile hands both back, and the answer is `false`. A mark that the driver left
+  /// in the closed cell for the act the clone was out for joined the late marks inside the cell's
+  /// door, before the clone was handed back: the flusher's waker is called FIRST. Only then are the
+  /// clone, with any wait parked in it, and the waker let go, each under a catch, and what their
+  /// drops panicked with goes into `caught`, as a `Drop` and as a `Waker`: a caller's drop runs
+  /// last.
   fn put(mut self, caught: &mut Vec<Caught>) -> bool {
     if let Some(clone) = self.clone.take() {
       let parked = self.parked.take();
@@ -492,11 +511,12 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
         mark,
       }) = self.way.cell.put(clone, parked, self.way.late)
       {
+        let origin = ended(self.way, mark, caught);
         let_go(clone, CallbackKind::Drop, caught);
         if let Some(parked) = parked {
           let_go(parked, CallbackKind::Waker, caught);
         }
-        ended(self.way, mark, caught);
+        let_go_origin(origin, caught);
         return false;
       }
     }
@@ -506,7 +526,8 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
   /// Puts the clone back from a poll of its flush, as [`put`](Self::put) does, and with `waiter`,
   /// in the same hold: the waker of a member that parks on that flush, or `None` where the flush is
   /// done. The waiter that rested in the cell before is let go once the lock is let go, under a
-  /// catch; and so is everything a closed cell hands back, the waiter with it, as `put` lets it go.
+  /// catch. A closed cell hands back what it hands `put`, and the waiter with it: the flusher is
+  /// raised first, where `put` raises it, and they are let go after it, as `put` lets them go.
   fn put_flushed(mut self, waiter: Option<Waker>, caught: &mut Vec<Caught>) -> bool {
     let Some(clone) = self.clone.take() else {
       return true;
@@ -531,6 +552,7 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
         },
         waiter,
       )) => {
+        let origin = ended(self.way, mark, caught);
         let_go(clone, CallbackKind::Drop, caught);
         if let Some(parked) = parked {
           let_go(parked, CallbackKind::Waker, caught);
@@ -538,7 +560,7 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
         if let Some(waiter) = waiter {
           let_go(waiter, CallbackKind::Waker, caught);
         }
-        ended(self.way, mark, caught);
+        let_go_origin(origin, caught);
         false
       }
     }
@@ -549,8 +571,8 @@ impl<D, Origin> Drop for Out<'_, D, Origin> {
   /// An unwind out of the downstream's own code: the clone goes back with the waker it holds, or,
   /// where its cell was closed meanwhile, both are let go under a catch, with nobody to tell. A mark
   /// that the driver left there joined the late marks inside the cell's door, and the flusher's
-  /// waker is called after the two are let go; where the team has finished, its origin is let go
-  /// under a catch.
+  /// waker is called FIRST, before the two are let go; where the team has finished, its origin is
+  /// let go last, under a catch.
   fn drop(&mut self) {
     if let Some(clone) = self.clone.take() {
       let parked = self.parked.take();
@@ -560,16 +582,19 @@ impl<D, Origin> Drop for Out<'_, D, Origin> {
         mark,
       }) = self.way.cell.put(clone, parked, self.way.late)
       {
+        // An unwind runs this drop: what the waker's call panicked with is disposed of, as a
+        // second panic here would abort the process.
+        let mut caught = Vec::new();
+        let origin = ended(self.way, mark, &mut caught);
+        for caught in caught {
+          dispose(caught.into_payload());
+        }
         discard(clone);
         if let Some(parked) = parked {
           discard(parked);
         }
-        // An unwind runs this drop: what the waker's call, or the origin's drop, panicked with is
-        // disposed of, as a second panic here would abort the process.
-        let mut caught = Vec::new();
-        ended(self.way, mark, &mut caught);
-        for caught in caught {
-          dispose(caught.into_payload());
+        if let Some(origin) = origin {
+          discard(origin);
         }
       }
     }
@@ -661,7 +686,7 @@ pub(crate) fn settled_mark<G: Claim, O, D: Downstream<G::Origin, O>>(
       Taken::Held(out) => break out,
       Taken::Nothing | Taken::Closed => {
         if let Some(moved) = claims.owe_mark(at, way.cell, way.late) {
-          ended(way, moved, caught);
+          let_go_origin(ended(way, moved, caught), caught);
           return false;
         }
       }

@@ -413,9 +413,9 @@ impl<D> Flusher<D> {
   /// that generation, and given a run word of that generation's own, made before the lock; and then
   /// the flusher is raised, so that the first round of every flusher runs, whatever its predecessor
   /// spent. Answers the generation that stands now: `None` where the one that stood was the last,
-  /// and nothing changes. The runtime's waker of the flusher that stood is let go once the lock is
-  /// let go, under a catch, and what its drop, or the raise's wake, panicked with goes into
-  /// `caught`, as a `Waker`.
+  /// and nothing changes. The runtime's waker of the flusher that stood is let go after the raise,
+  /// under a catch: its drop is the runtime's code, which may wait for what that round tells. What
+  /// its drop, or the raise's wake, panicked with goes into `caught`, as a `Waker`.
   ///
   /// A round takes the flag only under the cell's lock, while its generation stands
   /// ([`take_flag`](Self::take_flag)). So every take of the flusher that this advance replaces
@@ -429,10 +429,10 @@ impl<D> Flusher<D> {
       place.standing = Some(standing);
       (place.waker.take(), mem::replace(&mut place.run, fresh))
     };
+    self.words.raise_caught(caught);
     if let Some(replaced) = replaced {
       let_go(replaced, CallbackKind::Waker, caught);
     }
-    self.words.raise_caught(caught);
     Some(standing)
   }
 

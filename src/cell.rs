@@ -28,7 +28,7 @@ use fairlane::{Lane, Policy, Quota, Received, Receiver, RecvManyError};
 
 use crate::{
   CallbackKind, Fate,
-  claim::{discard, dispose, let_go},
+  claim::{discard, dispose, let_go, wake_caught},
   held::Held,
   member::Caught,
   sync::{Arc, AtomicU64, Mutex, Ordering, lock},
@@ -44,20 +44,19 @@ fn wake_parked(waker: Waker, caught: &mut Vec<Caught>) {
   let_go(waker, CallbackKind::Waker, caught);
 }
 
-/// Wakes `first` and `second`, with no lock of the crate's held: one wake for each waiter. A
-/// `second` that `will_wake` reads as `first` is let go unwoken, as a waker of the same waiter.
-/// What a wake, or a waker's drop, panicked with goes into `caught`, as a `Waker`.
+/// Wakes `first` and `second`, with no lock of the crate's held: one wake for each waiter, and
+/// every wake before either waker is let go, since a waker's drop is another party's code, which
+/// may wait for what a wake leads to. A `second` that `will_wake` reads as `first` is let go
+/// unwoken, as a waker of the same waiter. What a wake, or a waker's drop, panicked with goes into
+/// `caught`, as a `Waker`.
 fn wake_each(first: Option<Waker>, second: Option<Waker>, caught: &mut Vec<Caught>) {
-  match (first, second) {
-    (Some(first), Some(second)) if second.will_wake(&first) => {
-      wake_parked(first, caught);
-      let_go(second, CallbackKind::Waker, caught);
-    }
-    (first, second) => {
-      for waker in [first, second].into_iter().flatten() {
-        wake_parked(waker, caught);
-      }
-    }
+  let same = matches!((&first, &second), (Some(first), Some(second)) if second.will_wake(first));
+  let woken = [first.as_ref(), second.as_ref().filter(|_| !same)];
+  for waker in woken.into_iter().flatten() {
+    wake_caught(waker, caught);
+  }
+  for waker in [first, second].into_iter().flatten() {
+    let_go(waker, CallbackKind::Waker, caught);
   }
 }
 
@@ -328,8 +327,9 @@ pub(crate) struct Owed<Origin> {
 
 /// What a closed downstream cell hands back to whoever brought its clone: the clone, the waker it
 /// came back with, and what became of the mark that the driver left for the act that was in
-/// flight. Whoever is handed it lets the clone and the waker go, and then does what the mark calls
-/// for.
+/// flight. Whoever is handed it does what the mark calls for FIRST, and only then lets the clone
+/// and the waker go: their drops are callers' code, which may wait for what the mark's raise leads
+/// to.
 pub(crate) struct Back<D, Origin> {
   /// The clone, which never rests in a closed cell.
   pub(crate) clone: D,
@@ -349,7 +349,7 @@ pub(crate) enum Moved<Origin> {
   /// The cell held none.
   Nothing,
   /// It joined the team's late marks, under the cell's lock: whoever ended the act calls the
-  /// flusher's waker after it.
+  /// flusher's waker after it, before it lets go of anything of a caller's.
   Late,
   /// The late marks were closed: the team has finished, and whoever ended the act lets the mark's
   /// origin go, under a catch.

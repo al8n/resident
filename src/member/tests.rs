@@ -18,8 +18,8 @@ use super::*;
 use crate::{
   Event, Limit, LossKind, LossReport, Phase, Priority, Stopping, TeamOptions, Width,
   fixtures::{
-    self, Below, Counter, Edge, Entry, Filing, Item, LABEL, Log, Resent, Rx, Stub, Ticket, Tx,
-    fingerprint,
+    self, Below, Counter, DropsWith, Edge, Entry, Filing, Item, LABEL, Log, Resent, Rx, Stub,
+    Ticket, Tx, fingerprint,
   },
   pooled::{self, Band, Resolved},
   supervisor::{self, MemberKind, Supervisor},
@@ -3374,4 +3374,78 @@ fn a_turn_flush_that_waits_again_with_the_same_waker_clones_nothing() {
   );
   let _ = reclaim(&bench.cell, &bench.claims);
   assert_eq!((wakes.wakes(), others.wakes()), (0, 1));
+}
+
+#[test]
+fn a_returned_act_raises_the_flusher_before_its_wakers_drop() {
+  let log = Log::default();
+  // No room below: the door's `poll_ready` parks its wait in the clone.
+  let below = Below::new(0, &log);
+  let ByHand {
+    mut ledger,
+    claims,
+    filed,
+    stubs,
+    record,
+    ..
+  } = by_hand(&[7], &log);
+  let first = filed[0].first;
+  let claims = Arc::new(claims);
+  let late = Arc::new(LateMarks::new());
+  let cell = Arc::new(filled(&below));
+  {
+    let (cell, claims, late) = (Arc::clone(&cell), Arc::clone(&claims), Arc::clone(&late));
+    set_hook(Hook::WithTheCloneOut, move || {
+      // The reclaim lands while the settled mark's act has the clone out: the mark waits in the
+      // cell for that act. The flusher takes the reclaim's wake, and drains an empty list.
+      let reclaimed = reclaim(&cell, &claims);
+      assert_eq!((reclaimed.in_flight, reclaimed.found), (Some(first), 1));
+      let mut drained = Vec::new();
+      late.drain(&mut drained);
+      assert!(drained.is_empty());
+    });
+  }
+  let (raised, flusher) = Counter::waker();
+  // How often the flusher was raised when the door's waker went.
+  let seen = Arc::new(AtomicUsize::new(usize::MAX));
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &cell,
+    &filed,
+    &flusher,
+    &late,
+    &record,
+  );
+  {
+    let (raised, seen) = (Arc::clone(&raised), Arc::clone(&seen));
+    let waker = DropsWith::waker(move || seen.store(raised.wakes(), Ordering::SeqCst));
+    let mut emit = Emit::new(0, 70);
+    assert!(
+      Doors::<u64, u64>::poll_emit(&mut doors, &mut Context::from_waker(&waker), &mut emit)
+        .is_pending()
+    );
+    assert!(cell.is_parked());
+  }
+  // The body lets the door go, and answers the item: the cell keeps the last copy of the door's
+  // waker, and the clone comes back with it from the settled mark's act, to a closed cell. The
+  // mark joins the late marks there, and the flusher is raised before that waker goes.
+  assert!(Doors::<u64, u64>::answer(&mut doors, 0, 7).is_ok());
+  drop(doors);
+  assert_eq!(raised.wakes(), 1);
+  assert_eq!(
+    seen.load(Ordering::SeqCst),
+    1,
+    "the flusher was raised before the waker's drop"
+  );
+  // The mark waits in the late marks, once, and they stay open: the next round tells it once.
+  assert!(below.marks().is_empty());
+  let mut drained = Vec::new();
+  late.drain(&mut drained);
+  let mut clone = below.edge();
+  for owed in &drained {
+    clone.settled(Parent::filed(&owed.origin, owed.first), owed.fate);
+  }
+  assert_eq!(below.marks(), [(Mark::Settled(Fate::Whole), filing(7, 0))]);
+  assert_eq!(stubs[0].outcome(), Some(Ok(7)));
 }

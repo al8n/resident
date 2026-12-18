@@ -11,7 +11,11 @@ use std::{
 use fairlane::{DefaultPolicy, LaneOptions, Sender};
 
 use super::*;
-use crate::{OutcomeKind, Priority, claim::message, fixtures::Counter};
+use crate::{
+  OutcomeKind, Priority,
+  claim::message,
+  fixtures::{Counter, DropsWith},
+};
 
 std::thread_local! {
   /// Whether a law asked that the next clone of another party's waker, on this thread, panic.
@@ -1527,6 +1531,43 @@ fn a_pass_and_a_close_wake_one_waiter_once() {
       assert_eq!(cell.close(&mut caught).rested, Some(1));
     }
     assert_eq!(wakes.wakes(), before + 1, "one wake for one waiter");
+  }
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_close_and_a_pass_wake_every_waiter_before_a_waker_goes() {
+  let mut caught = Vec::new();
+  let late = LateMarks::new();
+  for pass in [true, false] {
+    let (wakes, waiter) = Counter::waker();
+    // How often the flush's waiter was woken when the door's waker went.
+    let seen = Arc::new(AtomicUsize::new(usize::MAX));
+    let cell = DownstreamCell::<u32, u32>::new();
+    assert_eq!(cell.fill(1, &mut caught), Ok(()));
+    {
+      // A door's wait is parked in the clone, with a waker whose last copy the cell keeps; and a
+      // member waits on a flush of it, with another.
+      let (wakes, seen) = (Arc::clone(&wakes), Arc::clone(&seen));
+      let door = DropsWith::waker(move || seen.store(wakes.wakes(), Ordering::SeqCst));
+      assert_eq!(came_out(cell.take(None)), Ok((1, false)));
+      assert!(
+        cell
+          .put_flushed(1, Some(door.clone()), Some(waiter.clone()), &late)
+          .is_ok()
+      );
+    }
+    if pass {
+      assert_eq!(cell.pass_on(2, &mut caught), Ok(1));
+    } else {
+      assert_eq!(cell.close(&mut caught).rested, Some(1));
+    }
+    assert_eq!(wakes.wakes(), 1);
+    assert_eq!(
+      seen.load(Ordering::SeqCst),
+      1,
+      "every waiter was woken before the door's waker went"
+    );
   }
   assert!(caught.is_empty());
 }

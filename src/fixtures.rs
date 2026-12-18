@@ -66,6 +66,38 @@ impl Wake for Counter {
   }
 }
 
+/// A waker whose drop runs a hook, once, as its last copy goes: a caller's waker whose
+/// destructor reads, or waits for, what the crate did before it. A wake of it does nothing.
+pub(crate) struct DropsWith(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl DropsWith {
+  /// A waker whose last copy's drop runs `hook`.
+  pub(crate) fn waker(hook: impl FnOnce() + Send + 'static) -> Waker {
+    Waker::from(Arc::new(Self(Mutex::new(Some(Box::new(hook))))))
+  }
+}
+
+#[allow(
+  clippy::manual_noop_waker,
+  reason = "the waker is made for its drop, and a wake of it does nothing"
+)]
+impl Wake for DropsWith {
+  fn wake(self: Arc<Self>) {}
+}
+
+impl Drop for DropsWith {
+  fn drop(&mut self) {
+    let hook = self
+      .0
+      .get_mut()
+      .unwrap_or_else(PoisonError::into_inner)
+      .take();
+    if let Some(hook) = hook {
+      hook();
+    }
+  }
+}
+
 /// A parent, as the node below records it: its origin, its lane's index, and its ordinal there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Filing {

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::*;
 use crate::{
   Fate, OutcomeKind,
-  fixtures::{Below, Counter, Edge, Filing, Log, Ticket},
+  fixtures::{Below, Counter, DropsWith, Edge, Filing, Log, Ticket},
   member::Mark,
 };
 
@@ -1569,4 +1569,36 @@ fn a_finish_inside_the_first_drained_marks_settled_tells_the_second_nothing() {
       assert_eq!(record.faults(), 0);
     }
   }
+}
+
+#[test]
+fn a_started_flusher_is_raised_before_its_predecessors_waker_goes() {
+  let flusher = Flusher::<Edge<u64>>::new();
+  let first = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
+  assert!(flusher.words().take_flag());
+  // Whether the flag was raised when the first flusher's runtime waker went.
+  let seen = Arc::new(AtomicBool::new(false));
+  {
+    // The first flusher's poll leaves its runtime's waker in the place, and the runtime lets its
+    // own copy go: the place keeps the last.
+    let (words, seen) = (flusher.shared(), Arc::clone(&seen));
+    let waker = DropsWith::waker(move || seen.store(words.is_raised(), Ordering::SeqCst));
+    let mut task = pin!(attended(flusher.shared(), first, pending::<()>()));
+    assert!(
+      task
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending()
+    );
+  }
+  // The second is started: its raise comes before the first's runtime waker goes.
+  let _second = flusher
+    .advance(&mut Vec::new())
+    .expect("a second generation");
+  assert!(
+    seen.load(Ordering::SeqCst),
+    "the flusher was raised before the waker's drop"
+  );
 }
