@@ -218,12 +218,18 @@ fn a_race_is_biased_to_its_first_future() {
   let mut both = pin!(race(async { 1_u8 }, async { 2_u8 }));
   assert!(matches!(
     both.as_mut().poll(&mut cx),
-    Poll::Ready(Ok(Raced::First(1)))
+    Poll::Ready(Race {
+      raced: Ok(Raced::First(1)),
+      ..
+    })
   ));
   let mut second = pin!(race(pending::<u8>(), async { 2_u8 }));
   assert!(matches!(
     second.as_mut().poll(&mut cx),
-    Poll::Ready(Ok(Raced::Second(2)))
+    Poll::Ready(Race {
+      raced: Ok(Raced::Second(2)),
+      ..
+    })
   ));
 }
 
@@ -397,11 +403,16 @@ fn a_race_lets_both_futures_go_under_a_catch_once_it_answers() {
   let mut answered = None;
   assert!(!unwinds(|| {
     let mut raced = pin!(race(first, second));
-    if let Poll::Ready(Ok(Raced::First(output))) = raced.as_mut().poll(&mut cx) {
-      answered = Some(output);
+    if let Poll::Ready(Race {
+      raced: Ok(Raced::First(output)),
+      left,
+    }) = raced.as_mut().poll(&mut cx)
+    {
+      // Each future's drop panicked, and the race hands both payloads back: it drops none.
+      answered = Some((output, left.len()));
     }
   }));
-  assert_eq!(answered, Some(1));
+  assert_eq!(answered, Some((1, 2)));
   assert_eq!(first_drops.load(std::sync::atomic::Ordering::SeqCst), 1);
   assert_eq!(second_drops.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
@@ -502,7 +513,7 @@ fn a_race_whose_poll_panics_answers_the_panic_and_lets_both_go_after_the_catch()
         raced
           .as_mut()
           .poll(&mut Context::from_waker(Waker::noop()))
-          .map(|raced| raced.map(drop)),
+          .map(|race| race.raced.map(drop)),
       );
     }));
     match answer {
@@ -600,6 +611,91 @@ fn park_on_lets_a_future_whose_poll_panics_go_before_the_panic_goes_on() {
     poles
       .dropped_unwinding
       .load(std::sync::atomic::Ordering::SeqCst),
+    0
+  );
+}
+
+/// A gate that a payload's drop waits on. Here the drop notes whether the gate was open, where a
+/// payload whose drop waited for it would hang while it is shut.
+#[derive(Default)]
+struct Gate {
+  open: std::sync::atomic::AtomicBool,
+  dropped_shut: std::sync::atomic::AtomicUsize,
+  dropped_open: std::sync::atomic::AtomicUsize,
+}
+
+/// A payload whose drop waits on its gate.
+struct Gated(Arc<Gate>);
+
+impl Drop for Gated {
+  fn drop(&mut self) {
+    let at = if self.0.open.load(std::sync::atomic::Ordering::SeqCst) {
+      &self.0.dropped_open
+    } else {
+      &self.0.dropped_shut
+    };
+    at.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+  }
+}
+
+/// A future that never answers, and whose drop panics with a `Gated` payload, but never in a drop
+/// that an unwind runs.
+struct LeavesAGate(Arc<Gate>);
+
+impl Future for LeavesAGate {
+  type Output = ();
+
+  fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+    Poll::Pending
+  }
+}
+
+impl Drop for LeavesAGate {
+  fn drop(&mut self) {
+    if !thread::panicking() {
+      std::panic::panic_any(Gated(Arc::clone(&self.0)));
+    }
+  }
+}
+
+#[test]
+fn a_race_hands_back_its_polls_panic_and_its_futures_drop_panics_together() {
+  let gate = Arc::new(Gate::default());
+  let poles = Arc::new(Poles::default());
+  // The first future's poll panics; the second's drop panics with a payload whose drop waits on
+  // the gate, which stays shut until the race has answered.
+  let raced = Box::pin(race(
+    Breaks(Arc::clone(&poles)),
+    LeavesAGate(Arc::clone(&gate)),
+  ));
+  let mut answer = None;
+  assert!(!unwinds(|| {
+    let mut raced = raced;
+    answer = Some(raced.as_mut().poll(&mut Context::from_waker(Waker::noop())));
+  }));
+  let Some(Poll::Ready(Race {
+    raced: Err(payload),
+    left,
+  })) = answer
+  else {
+    panic!("the race answers the panic of its poll");
+  };
+  assert_eq!(crate::claim::message(&*payload), "a poll that panics");
+  // The race dropped neither payload: the gated one is handed back whole, its gate still shut.
+  assert_eq!(left.len(), 1);
+  assert_eq!(
+    gate.dropped_shut.load(std::sync::atomic::Ordering::SeqCst),
+    0
+  );
+  gate.open.store(true, std::sync::atomic::Ordering::SeqCst);
+  drop(left);
+  drop(payload);
+  assert_eq!(
+    gate.dropped_open.load(std::sync::atomic::Ordering::SeqCst),
+    1
+  );
+  assert_eq!(
+    gate.dropped_shut.load(std::sync::atomic::Ordering::SeqCst),
     0
   );
 }

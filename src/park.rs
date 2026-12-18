@@ -259,6 +259,16 @@ impl<'a, F> Pinned<'a, F> {
   pub(crate) fn let_go(&mut self) {
     let_go_in_place(self.0.as_mut());
   }
+
+  /// Lets the future go in its place, under a catch, as [`let_go`](Self::let_go) does; what its
+  /// drop panicked with goes into `payloads`, for its caller's guard, and is not dropped here.
+  pub(crate) fn let_go_into(&mut self, payloads: &mut Vec<Box<dyn Any + Send>>) {
+    let mut slot = self.0.as_mut();
+    // The closure sets the slot alone: an unwind out of the drop leaves the slot empty.
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| slot.set(None))) {
+      payloads.push(payload);
+    }
+  }
 }
 
 impl<F> Drop for Pinned<'_, F> {
@@ -407,6 +417,16 @@ pub(crate) async fn rest() {
   .await;
 }
 
+/// What a [`race`] answers: which of its two futures answered first, or what a poll of one panicked
+/// with; and what the drops of the two panicked with as the race let them go. Every payload is its
+/// caller's, for its guard: the race drops none of them.
+pub(crate) struct Race<A, B> {
+  /// The answer, or what a poll panicked with.
+  pub(crate) raced: Result<Raced<A, B>, Box<dyn Any + Send>>,
+  /// What the futures' drops panicked with, in the order they were let go.
+  pub(crate) left: Vec<Box<dyn Any + Send>>,
+}
+
 /// Which of two futures answered first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Raced<A, B> {
@@ -424,13 +444,16 @@ pub(crate) enum Raced<A, B> {
 /// are let go once that catch is left, and the race answers what the poll panicked with, so that
 /// its caller ends in order, and keeps that payload for its guard.
 ///
-/// The race holds both futures from the moment it is made, and lets each go in its place, under a
-/// catch: once it answers, before it hands the answer back, and where it is dropped, polled or
-/// not.
+/// The race holds both futures from the moment it is made. Once it answers, it lets each go in its
+/// place, under a catch of its own, before it hands the answer back, and hands back with the
+/// answer what each drop panicked with, dropping none: the race runs on the driver's path, and
+/// those payloads are for the driver's guard. Where the race is dropped, polled or not, each
+/// future is let go under a catch, and what its drop panicked with is disposed of, as an implicit
+/// drop has nobody to hand it to.
 pub(crate) fn race<A: Future, B: Future>(
   first: A,
   second: B,
-) -> impl Future<Output = Result<Raced<A::Output, B::Output>, Box<dyn Any + Send>>> {
+) -> impl Future<Output = Race<A::Output, B::Output>> {
   let (first, second) = (Held::new(first), Held::new(second));
   async move {
     let first = pin!(first.into_inner());
@@ -454,9 +477,10 @@ pub(crate) fn race<A: Future, B: Future>(
         Ok(Poll::Ready(raced)) => Ok(raced),
         Err(payload) => Err(payload),
       };
-      first.let_go();
-      second.let_go();
-      Poll::Ready(raced)
+      let mut left = Vec::new();
+      first.let_go_into(&mut left);
+      second.let_go_into(&mut left);
+      Poll::Ready(Race { raced, left })
     })
     .await
   }
