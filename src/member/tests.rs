@@ -2535,3 +2535,30 @@ fn a_caught_waker_clone_panic_gives_its_item_up() {
   let given_up = Fate::GivenUp(OutcomeKind::Displaced);
   assert_eq!(below.marks(), [(Mark::Settled(given_up), filing(7, 0))]);
 }
+
+#[test]
+fn an_exit_guards_end_fact_whose_wake_panics_is_sent_once() {
+  let member = Member::new(MemberIndex::new(0), Generation::new(0));
+  let words = Arc::new(crate::driver::Words::new(Waker::noop().clone()));
+  for unwinding in [false, true] {
+    let (facts, mut heard) = futures_channel::mpsc::unbounded();
+    let mut guard = ExitGuard::new(facts, member, MemberKind::Thread, Arc::clone(&words));
+    guard.stated(Fact::Late(member));
+    // The guard goes, as it goes at a member's end, or inside an unwind: the wake that follows its
+    // queued fact panics, and nothing leaves the guard's drop.
+    crate::driver::tests::panic_after_the_next_end_fact();
+    let dropped = std::panic::catch_unwind(AssertUnwindSafe(move || {
+      let _guard = guard;
+      if unwinding {
+        panic!("a member's own unwind");
+      }
+    }));
+    assert_eq!(dropped.is_err(), unwinding);
+    // The fact was queued once, and is not sent again.
+    let mut sent = Vec::new();
+    while let Ok(fact) = heard.try_recv() {
+      sent.push(fact);
+    }
+    assert_eq!(sent, [Fact::Late(member)]);
+  }
+}

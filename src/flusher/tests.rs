@@ -672,3 +672,18 @@ fn a_flushers_last_runtime_waker_is_let_go_under_a_catch() {
     "the last runtime waker is let go under a catch"
   );
 }
+
+#[test]
+fn a_flushers_end_fact_whose_wake_panics_is_sent_once() {
+  let (facts, mut heard) = futures_channel::mpsc::unbounded();
+  let mut guard = FlusherGuard::new(facts, 4);
+  guard.flushed();
+  crate::driver::tests::panic_after_the_next_end_fact();
+  let dropped = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(guard)));
+  assert!(dropped.is_ok(), "a guard's drop never unwinds");
+  let mut sent = Vec::new();
+  while let Ok(fact) = heard.try_recv() {
+    sent.push(fact);
+  }
+  assert_eq!(sent, [Fact::Flushed(4)]);
+}

@@ -6,6 +6,7 @@ use core::{convert::Infallible, panic::AssertUnwindSafe, task::Waker, time::Dura
 use std::panic::catch_unwind;
 
 use fairlane::{Lane, Policy, Receiver};
+use futures_channel::mpsc::UnboundedSender;
 use smol_bytes::Utf8Bytes;
 
 use crate::{
@@ -15,6 +16,7 @@ use crate::{
   claim::{Claims, Guarded, wake_caught},
   flusher::FlusherCell,
   heartbeat::{Heartbeat, Reading, RunWord, Sample, Standing},
+  held::{Held, release},
   ledger::{Stage, TurnKind},
   member::Caught,
   park::MemberWaker,
@@ -22,6 +24,26 @@ use crate::{
   supervisor::Change,
   sync::{Arc, AtomicBool, AtomicUsize, Mutex, Ordering, lock},
 };
+
+/// Sends `fact`, the end fact of a member's or of a flusher's, through `facts`, under a catch: the
+/// send wakes the supervisor's receiver, whose waker is its runtime's. A wake that panics comes
+/// after the fact is queued, so the fact is never sent again; what the wake panicked with is let go
+/// inline, as a held value's drop lets go of its payload. A supervisor that is gone hands the fact
+/// back, and it is let go here: it holds nothing of a caller's.
+pub(crate) fn send_end(facts: &Held<UnboundedSender<Fact>>, fact: Fact) {
+  if let Some(facts) = facts.get() {
+    // The closure sends the crate's own fact alone; the wake that may panic runs inside the send.
+    let sent = catch_unwind(AssertUnwindSafe(|| {
+      let sent = facts.unbounded_send(fact);
+      #[cfg(all(test, not(loom)))]
+      tests::after_an_end_fact_is_queued();
+      drop(sent);
+    }));
+    if let Err(payload) = sent {
+      release(payload);
+    }
+  }
+}
 
 /// What a member, or the flusher, tells its supervisor: a fact, in the past tense.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -829,4 +851,4 @@ fn tell_settled<T, L: Lane, Y: Policy<L>, G: Claim, D, O>(
 }
 
 #[cfg(all(test, not(loom)))]
-mod tests;
+pub(crate) mod tests;

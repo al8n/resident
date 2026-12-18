@@ -23,7 +23,8 @@ use crate::{
   EmitError, Fate, Fault, Fingerprint, Loss, Outcome, OutcomeKind, Parent, TeamLane, Unanswered,
   cell::{Back, DownstreamCell, LateMarks, Moved, Owed, Taken, keep},
   claim::{Claims, Guarded, Owing, Settlement, discard, dispose, let_go, message},
-  driver::{Fact, Record, Words},
+  driver::{Fact, Record, Words, send_end},
+  held::Held,
   ledger::{Action, Input, Ledger, LostBatch, TurnKind},
   pooled::{Banded, Batch, Envelope, Suspects, Unsent},
   quarantine::Quarantine,
@@ -136,7 +137,9 @@ pub(crate) struct Caught {
   reason = "driven from the member's thread and the supervisor's driver"
 )]
 pub(crate) struct ExitGuard {
-  facts: UnboundedSender<Fact>,
+  /// Held, so that the release of the member's sender, which can wake the supervisor's receiver,
+  /// never unwinds.
+  facts: Held<UnboundedSender<Fact>>,
   member: Member,
   kind: MemberKind,
   words: Arc<Words>,
@@ -171,7 +174,7 @@ impl ExitGuard {
     words: Arc<Words>,
   ) -> Self {
     Self {
-      facts,
+      facts: Held::new(facts),
       member,
       kind,
       words,
@@ -197,7 +200,8 @@ impl ExitGuard {
 }
 
 impl Drop for ExitGuard {
-  /// Never unwinds: the fact is the crate's own, and so is its send.
+  /// Never unwinds: the fact is the crate's own, and its send, whose wake is the runtime's, is
+  /// made under a catch.
   fn drop(&mut self) {
     let crashed = Fact::Crashed(self.member);
     let fact = match self.told.take() {
@@ -210,9 +214,7 @@ impl Drop for ExitGuard {
       },
     };
     if let Some(fact) = fact {
-      // A supervisor that is gone hands the fact back, and it is let go here: it holds nothing of
-      // a caller's.
-      let _ = self.facts.unbounded_send(fact);
+      send_end(&self.facts, fact);
     }
   }
 }

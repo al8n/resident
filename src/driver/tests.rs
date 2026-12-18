@@ -14,6 +14,24 @@ std::thread_local! {
   static BEFORE_THE_CELLS: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
+std::thread_local! {
+  /// Whether a law asked that the wake after the next end fact, on this thread, panic.
+  static PANIC_AFTER_THE_NEXT_END_FACT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// A law's hook: the wake that follows the next end fact queued on this thread panics, as a
+/// supervisor's runtime waker can.
+pub(crate) fn panic_after_the_next_end_fact() {
+  PANIC_AFTER_THE_NEXT_END_FACT.with(|panics| panics.set(true));
+}
+
+/// Panics where a law asked that the wake after this end fact panic.
+pub(super) fn after_an_end_fact_is_queued() {
+  if PANIC_AFTER_THE_NEXT_END_FACT.with(|panics| panics.replace(false)) {
+    panic!("a runtime's wake that panics");
+  }
+}
+
 /// Runs the law's hook, where one was set on this thread.
 pub(super) fn before_the_cells() {
   let hook = BEFORE_THE_CELLS.with(|hook| hook.borrow_mut().take());

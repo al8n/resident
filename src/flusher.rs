@@ -27,7 +27,7 @@ use crate::{
   CallbackKind, Downstream, Parent,
   cell::{LateMarks, Owed, clone_waker},
   claim::{discard, let_go},
-  driver::{Fact, Record},
+  driver::{Fact, Record, send_end},
   heartbeat::{Run, RunWord},
   held::Held,
   member::Caught,
@@ -691,7 +691,9 @@ pub(crate) fn attended<F: Future>(
 /// `FlusherEnded`, with its generation. The send is its last act, and a send that finds the
 /// supervisor gone is let go.
 pub(crate) struct FlusherGuard {
-  facts: UnboundedSender<Fact>,
+  /// Held, so that the release of the flusher's sender, which can wake the supervisor's receiver,
+  /// never unwinds.
+  facts: Held<UnboundedSender<Fact>>,
   generation: u64,
   flushed: bool,
 }
@@ -701,7 +703,7 @@ impl FlusherGuard {
   /// nothing yet.
   pub(crate) const fn new(facts: UnboundedSender<Fact>, generation: u64) -> Self {
     Self {
-      facts,
+      facts: Held::new(facts),
       generation,
       flushed: false,
     }
@@ -714,16 +716,15 @@ impl FlusherGuard {
 }
 
 impl Drop for FlusherGuard {
-  /// Never unwinds: the fact is the crate's own, and so is its send.
+  /// Never unwinds: the fact is the crate's own, and its send, whose wake is the runtime's, is
+  /// made under a catch.
   fn drop(&mut self) {
     let fact = if self.flushed {
       Fact::Flushed(self.generation)
     } else {
       Fact::FlusherEnded(self.generation)
     };
-    // A supervisor that is gone hands the fact back, and it is let go here: it holds nothing of a
-    // caller's.
-    let _ = self.facts.unbounded_send(fact);
+    send_end(&self.facts, fact);
   }
 }
 
