@@ -737,9 +737,33 @@ pub(crate) struct Inlet<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
   observer: Held<std::sync::Arc<dyn Observer>>,
 }
 
-/// A team's channel's permit, as the inlet hands it out.
+/// A team's channel's permit, as the inlet hands it out: room held in one lane, borrowed from the
+/// inlet, for one send. The permit is held in its place, and taken out only for its send. A permit
+/// that is let go unsent gives its room back, which wakes the reserve that the room is granted to:
+/// that drop is another party's code, and its place lets it go under a catch, whoever lets the
+/// permit go, and however.
+pub(crate) struct InletPermit<'a, I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
+  Held<ChannelPermit<'a, I, G, L, Y>>,
+);
+
+/// A team's channel's permit, as the channel grants it.
+pub(crate) type ChannelPermit<'a, I, G, L, Y> = Permit<'a, Banded<I, G, L>, Band<L>, Y>;
+
 #[allow(dead_code, reason = "driven from step 2")]
-pub(crate) type InletPermit<'a, I, G, L, Y> = Permit<'a, Banded<I, G, L>, Band<L>, Y>;
+impl<'a, I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> InletPermit<'a, I, G, L, Y> {
+  /// The permit the channel granted, held in its place.
+  const fn new(permit: ChannelPermit<'a, I, G, L, Y>) -> Self {
+    Self(Held::new(permit))
+  }
+
+  /// The permit, out of its place, for its send.
+  fn into_permit(self) -> ChannelPermit<'a, I, G, L, Y> {
+    self
+      .0
+      .into_inner()
+      .expect("a borrowed permit holds its permit until its send")
+  }
+}
 
 /// A team's channel's sender, as the inlet keeps it.
 pub(crate) type InletSender<I, G, L, Y> = Sender<Banded<I, G, L>, Band<L>, Y>;
@@ -799,7 +823,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
       return Err(self.refused());
     }
     match reserved(self.tx().reserve(Band::Work(lane))).await {
-      Ok(permit) => Ok(permit),
+      Ok(permit) => Ok(InletPermit::new(permit)),
       Err(fairlane::Closed) => Err(self.refused()),
     }
   }
@@ -816,6 +840,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
     self
       .tx()
       .try_reserve(Band::Work(lane))
+      .map(InletPermit::new)
       .map_err(|refused| match refused {
         TryReserveError::Full => TryRefused::Full,
         TryReserveError::Closed => TryRefused::Refused(self.refused()),
@@ -863,7 +888,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
     item: I,
     claim: G,
   ) -> Result<(), Returned<I, G>> {
-    self.send_with(item, claim, permit, send)
+    self.send_with(item, claim, permit.into_permit(), send)
   }
 
   /// One send, through `permit`, by `commit`, which is `send` or `send_owned`. In order: where

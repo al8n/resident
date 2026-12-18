@@ -939,6 +939,55 @@ fn a_send_whose_claims_origin_panics_gives_its_permits_room_back_under_a_catch()
 }
 
 #[test]
+fn an_unsent_borrowed_permit_gives_its_room_back_under_a_catch() {
+  // The abandoned permit comes from `try_reserve` in one arm, and from `reserve` in the other.
+  for from_try in [true, false] {
+    // The receiver is kept: its drop would close the channel, and refuse every reserve.
+    let Inleted {
+      inlet,
+      rx: _rx,
+      input,
+      ..
+    } = inleted();
+    let inlet = Arc::new(inlet);
+    // The abandoned permit holds one unit of the lane's room; seven permits hold the rest.
+    let abandoned = if from_try {
+      inlet
+        .try_reserve(Priority::Batch)
+        .expect("the lane has room")
+    } else {
+      crate::park::park_on(inlet.reserve(Priority::Batch)).expect("the lane has room")
+    };
+    let held: Vec<_> = (0..7)
+      .map(|_| {
+        inlet
+          .try_reserve(Priority::Batch)
+          .expect("the lane has room")
+      })
+      .collect();
+    // A producer waits for room, with a waker that panics when woken.
+    let mut waiting = core::pin::pin!(Inlet::reserve_owned(&inlet, Priority::Batch, input));
+    waits(
+      waiting.as_mut(),
+      &core::task::Waker::from(std::sync::Arc::new(PanicsAtWake)),
+    );
+
+    // The permit is let go unsent: its room goes to the producer that waits, whose wake panics.
+    // The drop does not unwind.
+    let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(abandoned)));
+    assert!(unwound.is_ok(), "an unsent permit's drop never unwinds");
+    let granted = waiting.as_mut().poll(&mut core::task::Context::from_waker(
+      core::task::Waker::noop(),
+    ));
+    assert!(
+      matches!(granted, core::task::Poll::Ready(Ok(_))),
+      "the room went to the reserve that waits"
+    );
+    drop(held);
+  }
+}
+
+#[test]
 fn a_granted_owned_reserve_that_is_dropped_passes_its_room_on_under_a_catch() {
   // The receiver is kept: its drop would close the channel, and refuse every reserve.
   let Inleted {
