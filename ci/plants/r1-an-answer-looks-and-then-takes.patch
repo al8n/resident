@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index d245d1e..f92ad42 100644
+index a747c34..fcfdd89 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -644,8 +644,11 @@
+@@ -767,8 +767,11 @@
    /// handed back, and the ledger is told that the team gave the item up, and not that it was
    /// answered.
    fn answer(&mut self, at: usize, answer: G::Answer) -> Result<(), AlreadySettled<G::Answer>> {
@@ -14,4 +14,4 @@ index d245d1e..f92ad42 100644
 +      return Ok(());
      };
      let caught = self.caught.get_mut();
-     let Settlement {
+     let Settlement { mark, own, .. } =

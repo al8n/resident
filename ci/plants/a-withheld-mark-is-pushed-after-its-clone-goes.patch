@@ -1,0 +1,32 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 1a6444c..e8092bf 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -331,10 +331,10 @@
+     return Moved::Nothing;
+   };
+   match mem::replace(in_flight, InFlight::Nothing) {
+-    InFlight::Withheld(owed) => match late.push(owed) {
+-      Ok(()) => Moved::Late,
+-      Err(owed) => Moved::Finished(owed),
+-    },
++    InFlight::Withheld(owed) => {
++      let _ = late;
++      Moved::Finished(owed)
++    }
+     InFlight::Nothing | InFlight::Act(_) => Moved::Nothing,
+   }
+ }
+diff --git a/src/member.rs b/src/member.rs
+index a747c34..2bc9c19 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -301,7 +301,7 @@
+   match mark {
+     Moved::Nothing => {}
+     Moved::Late => raise_flusher(way, caught),
+-    Moved::Finished(owed) => let_go(owed.origin, CallbackKind::Drop, caught),
++    Moved::Finished(owed) => owe(way, owed, caught),
+   }
+ }
+ 

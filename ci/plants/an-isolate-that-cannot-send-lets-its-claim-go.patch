@@ -1,27 +1,29 @@
 diff --git a/src/member.rs b/src/member.rs
-index d245d1e..b806c63 100644
+index a747c34..22b3f52 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1511,28 +1511,7 @@
+@@ -1667,30 +1667,7 @@
          return;
        }
      };
 -    let (item, claim, origin) = envelope.open();
 -    if let Some(loss) = self.loss.clone() {
 -      let displaced = Unanswered::Displaced(Displacement::Lost(loss));
--      let Settlement {
--        origin: filed,
--        first,
--        fate,
--        own,
--      } = self.shares.claims.settle_taken(
+-      let Settlement { mark, own, .. } = self.shares.claims.settle_taken(
+-        at,
 -        claim,
 -        displaced,
 -        Outcome::Unanswered,
 -        |_| {},
 -        &mut self.caught,
 -      );
--      settled_mark::<G::Origin, O, D>(self.shares.way(), filed, first, fate, &mut self.caught);
+-      settled_mark::<G, O, D>(
+-        self.shares.way(),
+-        &self.shares.claims,
+-        at,
+-        mark,
+-        &mut self.caught,
+-      );
 -      if let Some(own) = own {
 -        let_go(own, CallbackKind::Drop, &mut self.caught);
 -      }

@@ -1,0 +1,15 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 3744a76..3971409 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -978,9 +978,7 @@
+ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Drop for Owned<I, G, L, Y> {
+   /// Never unwinds: an unsent permit gives its room back under a catch; then the token goes.
+   fn drop(&mut self) {
+-    if let Some(permit) = self.permit.take() {
+-      discard(permit);
+-    }
++    drop(self.permit.take());
+   }
+ }
+ 

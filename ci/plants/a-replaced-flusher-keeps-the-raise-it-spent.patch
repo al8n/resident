@@ -1,12 +1,12 @@
 diff --git a/src/flusher.rs b/src/flusher.rs
-index ca3db70..27ddc1a 100644
+index d4f23d2..21d041f 100644
 --- a/src/flusher.rs
 +++ b/src/flusher.rs
-@@ -468,7 +468,6 @@
+@@ -500,7 +500,6 @@
      FlusherTaken::Held(clone) => clone,
      FlusherTaken::Out => return Round::Rest,
      FlusherTaken::Replaced => {
--      flusher.words.raise();
+-      flusher.words.raise_caught(caught);
        return Round::Ended;
      }
      FlusherTaken::Closed => return Round::Ended,

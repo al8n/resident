@@ -1,0 +1,13 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index d4f23d2..220a76c 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -400,7 +400,7 @@
+     let (replaced, _left) = {
+       let mut place = lock(&self.words.place);
+       place.standing = Some(standing);
+-      (place.waker.take(), mem::replace(&mut place.run, fresh))
++      (place.waker.take(), fresh)
+     };
+     if let Some(replaced) = replaced {
+       let_go(replaced, CallbackKind::Waker, caught);

@@ -282,6 +282,20 @@ a-returned-send-clears-nothing.patch driver::tests::a_downstreams_panics_are_cou
 an-isolate-ignores-its-requeued.patch member::tests::an_item_is_asked_again_only_where_requeued_was_told
 a-closed-cell-swallows-a-settled-mark.patch member::tests::a_settled_mark_that_finds_no_clone_is_owed_to_the_team
 r6-the-close-follows-the-sweep.patch supervisor::tests::t4_a_deadline_that_fires_aborts_the_stop_with_no_grace_left
+a-flusher-generation-shares-one-run-word.patch flusher::tests::a_replacement_between_attend_and_enter_leaves_the_new_word_woken
+a-flusher-generation-shares-one-run-word.patch flusher::tests::a_replacement_inside_a_poll_leaves_the_new_polls_word_alone
+a-member-takes-its-mark-before-its-clone.patch member::tests::a_reclaim_with_the_clone_out_leaves_the_mark_for_its_act
+a-withheld-mark-is-pushed-after-its-clone-goes.patch member::tests::a_withheld_mark_is_late_before_its_clone_is_let_go
+the-first-flush-keeps-its-sends-name.patch member::tests::a_reclaim_during_the_first_flush_after_a_send_tells_the_mark_at_once
+a-kept-waker-goes-before-its-replacement-is-cloned.patch cell::tests::a_kept_waker_stays_where_the_clone_of_its_replacement_panics
+a-kept-waker-goes-before-its-replacement-is-cloned.patch member::tests::a_waker_clone_that_panics_keeps_the_doors_parked_wait
+a-wake-on-a-drivers-path-is-made-with-no-catch.patch driver::tests::a_signal_whose_runtime_wake_panics_keeps_the_panic
+a-wake-on-a-drivers-path-is-made-with-no-catch.patch driver::tests::a_reclaim_whose_flusher_wake_panics_completes
+a-wrapper-lets-its-future-go-with-no-catch.patch park::tests::a_call_whose_wrapper_is_dropped_lets_its_future_go_under_a_catch
+a-wrapper-lets-its-future-go-with-no-catch.patch flusher::tests::a_flushers_wrapper_lets_its_future_go_under_a_catch
+an-unsent-owned-permit-is-dropped-with-no-catch.patch pooled::tests::an_unused_owned_permit_gives_its_room_back_under_a_catch
+a-close-lets-a-caught-payload-go-itself.patch pooled::tests::a_close_leaves_what_a_waker_panicked_with_to_the_guard
+a-task-poll-locks-its-place-twice.patch park::tests::a_task_poll_takes_its_places_lock_once
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
@@ -314,3 +328,5 @@ r23-an-enlistment-fills-the-downstream-cell-first.patch models::team::r23_an_enl
 pass-on-leaves-a-parked-wait-for-work.patch models::cell::r26_a_starved_waiter_is_passed_on loom
 pass-on-leaves-a-clone-with-a-wait-parked.patch models::cell::r26_a_starved_reserve_is_passed_on loom
 s9d-a-pass-wakes-nobody.patch models::cell::r26_a_pass_wakes_the_member_it_passed_over loom
+a-flusher-generation-shares-one-run-word.patch models::flusher::r29_a_replaced_flushers_poll_against_its_successors_wake loom
+a-member-takes-its-mark-before-its-clone.patch models::claims::r19_a_settled_mark_against_a_reclaim_is_told_once loom

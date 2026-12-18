@@ -1,13 +1,13 @@
 diff --git a/src/flusher.rs b/src/flusher.rs
-index ca3db70..9173fea 100644
+index d4f23d2..3cc5e36 100644
 --- a/src/flusher.rs
 +++ b/src/flusher.rs
-@@ -606,7 +606,7 @@
-   let waker = Waker::from(std::sync::Arc::clone(&words));
-   let mut inner = pin!(Some(inner));
-   poll_fn(|cx| {
--    let stands = words.attend(generation, cx.waker());
-+    let stands = words.attend(generation, cx.waker()) || true;
-     if stands {
-       words.run.enter();
-     }
+@@ -310,7 +310,7 @@
+         };
+         (Some(own), gone)
+       } else {
+-        (None, Some(fresh))
++        (Some(std::sync::Arc::clone(&place.run)), Some(fresh))
+       }
+     };
+     if let Some(gone) = gone {

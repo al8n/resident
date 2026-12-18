@@ -1,17 +1,17 @@
 diff --git a/src/member.rs b/src/member.rs
-index 7647c8a..6d6bce3 100644
+index a747c34..e574a9a 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -204,11 +204,7 @@
+@@ -203,11 +203,7 @@
      let fact = match self.told.take() {
        Some(Told::Stated(fact)) => Some(fact),
        Some(Told::Quiet) => None,
 -      Some(Told::Crash) => Some(crashed),
 -      None => match self.kind {
 -        MemberKind::Thread => Some(crashed),
--        MemberKind::Task => self.heartbeat.is_fenced().then_some(crashed),
+-        MemberKind::Task => self.words.heartbeat().is_fenced().then_some(crashed),
 -      },
-+      Some(Told::Crash) | None => self.heartbeat.is_fenced().then_some(crashed),
++      Some(Told::Crash) | None => self.words.heartbeat().is_fenced().then_some(crashed),
      };
      if let Some(fact) = fact {
        // A supervisor that is gone hands the fact back, and it is let go here: it holds nothing of

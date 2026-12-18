@@ -1,10 +1,10 @@
 diff --git a/src/member.rs b/src/member.rs
-index d245d1e..137de92 100644
+index a747c34..0526fcb 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -725,11 +725,7 @@
-         // may be pending in.
-         out.attend(cx.waker(), caught);
+@@ -851,11 +851,7 @@
+           resume_unwind(panic);
+         }
          // The closure holds the clone, which goes back on every path, and the door's context.
 -        let ready = catch_unwind(AssertUnwindSafe(|| out.downstream().poll_ready(cx, parent)));
 -        let ready = match ready {

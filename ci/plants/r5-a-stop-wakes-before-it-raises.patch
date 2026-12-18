@@ -1,14 +1,14 @@
 diff --git a/src/stop.rs b/src/stop.rs
-index 5bbfe45..9b5b9a8 100644
+index 4a65521..3759a81 100644
 --- a/src/stop.rs
 +++ b/src/stop.rs
-@@ -32,8 +32,8 @@
- 
-   /// Raises the flag, and then wakes the member.
-   pub(crate) fn raise(&self) {
-+    self.member.wake_by_ref();
+@@ -37,8 +37,8 @@
+   /// Raises the flag, and then wakes the member, under a catch: a task's waker wakes its runtime's,
+   /// and what that wake panicked with goes into `caught`, as a `Waker`.
+   pub(crate) fn raise(&self, caught: &mut Vec<Caught>) {
++    wake_caught(&self.member, caught);
      self.raised.store(true, Ordering::SeqCst);
--    self.member.wake_by_ref();
+-    wake_caught(&self.member, caught);
    }
  
    /// Whether the flag is raised.

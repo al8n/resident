@@ -1,0 +1,17 @@
+diff --git a/src/member.rs b/src/member.rs
+index a747c34..a4251e0 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -891,12 +891,6 @@
+         // The wait that this door's `poll_ready` answered `Ready` from is spent: none is pending in
+         // the clone.
+         out.spent(caught);
+-        // The send has ended, and so has the act that named its item: the flush names none, and a
+-        // reclaim during it tells that item's mark at once. A cell closed by now flushes nothing.
+-        if !out.end_named_act(caught) {
+-          out.put(caught);
+-          return Poll::Ready(Ok(()));
+-        }
+         out
+       }
+     };

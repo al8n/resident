@@ -1,0 +1,15 @@
+diff --git a/src/park.rs b/src/park.rs
+index de6a946..56ec33f 100644
+--- a/src/park.rs
++++ b/src/park.rs
+@@ -248,9 +248,7 @@
+ 
+ impl<F> Drop for Pinned<'_, F> {
+   /// Never unwinds: the future is let go under a catch.
+-  fn drop(&mut self) {
+-    let_go_in_place(self.0.as_mut());
+-  }
++  fn drop(&mut self) {}
+ }
+ 
+ /// The wrapper around a task member's whole future, and its catch.

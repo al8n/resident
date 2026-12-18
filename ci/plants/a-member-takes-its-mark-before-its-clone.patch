@@ -1,0 +1,32 @@
+diff --git a/src/member.rs b/src/member.rs
+index a747c34..b35d708 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -521,20 +521,23 @@
+   };
+   #[cfg(all(test, not(loom)))]
+   tests::hook(tests::Hook::AfterTheSettlement);
++  let taken = claims.take_mark(at);
++  #[cfg(all(test, not(loom)))]
++  tests::hook(tests::Hook::WithTheCloneOut);
+   let mut out = match Out::of(way, Some(first)) {
+     Taken::Held(out) => out,
+     Taken::Nothing | Taken::Closed => {
+-      ended(way, claims.owe_mark(at, way.late), caught);
++      if let Some(owed) = taken {
++        owe(way, owed, caught);
++      }
+       return false;
+     }
+   };
+-  #[cfg(all(test, not(loom)))]
+-  tests::hook(tests::Hook::WithTheCloneOut);
+   let Some(Owed {
+     origin,
+     first,
+     fate,
+-  }) = claims.take_mark(at)
++  }) = taken
+   else {
+     out.put(caught);
+     return false;
