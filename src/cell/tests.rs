@@ -1261,12 +1261,15 @@ fn a_kept_waker_stays_where_the_clone_of_its_replacement_panics() {
   panic_at_the_next_clone();
   match keep(Some(kept.clone()), &other, &mut caught) {
     Err((Some(back), payload)) => {
-      assert!(back.will_wake(&kept));
       assert_eq!(message(&*payload), "a waker's clone that panics");
+      // The waker handed back is the kept one: its wake is the kept one's. `will_wake` would say
+      // so on most builds, but it only does its best, and reads a clone as another under Miri.
+      assert_eq!(kept_wakes.wakes(), 0);
+      back.wake();
+      assert_eq!(kept_wakes.wakes(), 1);
     }
     Err((None, _)) => panic!("the kept waker is handed back"),
     Ok(_) => panic!("the clone panicked"),
   }
   assert!(caught.is_empty());
-  assert_eq!(kept_wakes.wakes(), 0);
 }
