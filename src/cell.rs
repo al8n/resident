@@ -44,6 +44,23 @@ fn wake_parked(waker: Waker, caught: &mut Vec<Caught>) {
   let_go(waker, CallbackKind::Waker, caught);
 }
 
+/// Wakes `first` and `second`, with no lock of the crate's held: one wake for each waiter. A
+/// `second` that `will_wake` reads as `first` is let go unwoken, as a waker of the same waiter.
+/// What a wake, or a waker's drop, panicked with goes into `caught`, as a `Waker`.
+fn wake_each(first: Option<Waker>, second: Option<Waker>, caught: &mut Vec<Caught>) {
+  match (first, second) {
+    (Some(first), Some(second)) if second.will_wake(&first) => {
+      wake_parked(first, caught);
+      let_go(second, CallbackKind::Waker, caught);
+    }
+    (first, second) => {
+      for waker in [first, second].into_iter().flatten() {
+        wake_parked(waker, caught);
+      }
+    }
+  }
+}
+
 /// A clone of `waker`, which another party made: the one door through which the crate clones a
 /// waker it keeps for a wait that is not its own, so that a law can make that clone panic.
 pub(crate) fn clone_waker(waker: &Waker) -> Waker {
@@ -230,6 +247,8 @@ impl<T> Drop for Slot<T> {
 ///
 /// A member that parks on a pending flush leaves the waker of that poll here, apart from any
 /// door's wait, in the same hold as its put, and it stays while the clone is out for another act.
+/// A flush's take reads whether it wakes the poll's waker already: where it does, it stays, and no
+/// waker is cloned.
 /// A close wakes it, and so does a pass that changes the clone; a vacated cell keeps it as the
 /// waker of the member that waits for a clone; and the flush's next poll that is done takes it
 /// away. A sample reads no wait parked for it.
@@ -494,6 +513,33 @@ impl<D, Origin> DownstreamCell<D, Origin> {
     }
   }
 
+  /// The clone, out for one poll of its flush, which names no item, as [`take`](Self::take) takes
+  /// it out; and whether the waker of a member that waits on a flush of it, which stays in the
+  /// cell, wakes `waker` already. That is read in the same hold, with `will_wake`, which compares
+  /// the two wakers and calls neither: so a poll that waits again with the same waker clones
+  /// nothing.
+  pub(crate) fn take_flushing(&self, waker: &Waker) -> Taken<(D, Option<Waker>, bool)> {
+    let mut state = lock(&self.state);
+    match mem::replace(&mut *state, Down::Out(None, None)) {
+      Down::Resting(clone, parked, waiter) => {
+        let kept = waiter
+          .as_ref()
+          .is_some_and(|waiter| waiter.will_wake(waker));
+        *state = Down::Out(None, waiter);
+        Taken::Held((clone, parked, kept))
+      }
+      was => {
+        let taken = if matches!(was, Down::Closed(_)) {
+          Taken::Closed
+        } else {
+          Taken::Nothing
+        };
+        *state = was;
+        taken
+      }
+    }
+  }
+
   /// The clone comes back, with the waker of a door's wait that is pending in it, where one is; and
   /// the waker of a member that waits on a flush of it, which stayed in the cell, rests with it
   /// again.
@@ -740,9 +786,9 @@ impl<D, Origin> DownstreamCell<D, Origin> {
   /// Where a clone rests with a door's wait parked in it: `fresh` rests in its place, with none,
   /// and the old one is answered; then the member is woken, outside the lock, through the waker
   /// that its wait was parked with; and so is a member that waits on a flush of the old clone,
-  /// whose next poll flushes the fresh one. Otherwise `fresh` is handed back. Either way, what it
-  /// answers is its caller's to let go. What a wake, or a waker's drop, panicked with goes into
-  /// `caught`, as a `Waker`.
+  /// whose next poll flushes the fresh one, where its waker is another: one wake for each waiter.
+  /// Otherwise `fresh` is handed back. Either way, what it answers is its caller's to let go. What
+  /// a wake, or a waker's drop, panicked with goes into `caught`, as a `Waker`.
   ///
   /// Its caller makes `fresh` only where [`is_parked`](Self::is_parked) read `true`: so a pass that
   /// finds nothing clones nothing, and no code of the downstream's runs under the cell's lock.
@@ -757,17 +803,14 @@ impl<D, Origin> DownstreamCell<D, Origin> {
       };
       (mem::replace(clone, fresh), parked, waiter.take())
     };
-    wake_parked(parked, caught);
-    if let Some(waiter) = waiter {
-      wake_parked(waiter, caught);
-    }
+    wake_each(Some(parked), waiter, caught);
     Ok(old)
   }
 
   /// Closes the cell, and answers the clone that rested here, and the first place of the item that
   /// an act in flight names, where the clone is out for one. Whatever waited here is woken, outside
   /// the lock: a member that waits for its enlistment, a door's wait that is parked in the clone,
-  /// and a member that waits on a flush of it.
+  /// and a member that waits on a flush of it, one wake for each waiter.
   /// What the wake, or the waker's drop, panicked with goes into `caught`, as a `Waker`. A cell that
   /// is closed already stays as it is, and answers nothing.
   pub(crate) fn close(&self, caught: &mut Vec<Caught>) -> Closing<D> {
@@ -792,12 +835,7 @@ impl<D, Origin> DownstreamCell<D, Origin> {
       Down::Out(place, waiter) => (None, None, waiter, place),
       Down::Closed(_) => (None, None, None, None),
     };
-    if let Some(waiting) = waiting {
-      wake_parked(waiting, caught);
-    }
-    if let Some(waiter) = waiter {
-      wake_parked(waiter, caught);
-    }
+    wake_each(waiting, waiter, caught);
     Closing { rested, in_flight }
   }
 }

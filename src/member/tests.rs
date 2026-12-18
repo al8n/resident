@@ -3297,3 +3297,81 @@ fn a_pending_flush_whose_wakers_clone_panics_reads_as_done() {
   let _ = reclaim(&bench.cell, &bench.claims);
   assert_eq!(wakes.wakes(), 1);
 }
+
+// `will_wake` compares two wakers by their data and the address of their vtable, which Miri does
+// not keep the same from one clone to the next: the two laws below read that comparison, and run
+// natively.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_door_that_waits_on_its_flush_again_with_the_same_waker_clones_nothing() {
+  let log = Log::default();
+  let HeldFlushes {
+    below,
+    mut ledger,
+    claims,
+    cell,
+    filed,
+    late,
+    record,
+  } = HeldFlushes::new(&log);
+  let (wakes, waker) = Counter::waker();
+  let cx = &mut Context::from_waker(&waker);
+  let mut emit = Emit::new(0, 70);
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &cell,
+    &filed,
+    Waker::noop(),
+    &late,
+    &record,
+  );
+  // The send went below, and the door parks on its flush, with its waker left in the cell.
+  assert!(doors.poll_emit(cx, &mut emit).is_pending());
+  // Its next poll waits again, with the same waker: the waiter in the cell stays, and no waker is
+  // cloned, so a clone that would panic is never made.
+  crate::cell::tests::panic_at_the_next_clone();
+  assert!(doors.poll_emit(cx, &mut emit).is_pending());
+  assert!(
+    crate::cell::tests::disarm_the_next_clone(),
+    "no waker was cloned"
+  );
+  assert!(doors.caught().is_empty());
+  assert_eq!(below.sent().len(), 1);
+  // A close wakes the waiter that stayed.
+  let _ = reclaim(&cell, &claims);
+  assert_eq!(wakes.wakes(), 1);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_turn_flush_that_waits_again_with_the_same_waker_clones_nothing() {
+  let bench = Bench::new(None);
+  let (mut hands, _) = bench.turn(&[Item::new(1)]);
+  hands.conclude(Ended::returned(Ok(())));
+  let _ = finish(&mut hands);
+  let _ = hands.caught();
+  bench.below.hold_flushes();
+  let (wakes, waker) = Counter::waker();
+  let cx = &mut Context::from_waker(&waker);
+  assert!(hands.poll_flush(cx).is_pending());
+  // The flush waits again, with the same waker: the waiter in the cell stays, and no waker is
+  // cloned, so a clone that would panic is never made.
+  crate::cell::tests::panic_at_the_next_clone();
+  assert!(hands.poll_flush(cx).is_pending());
+  assert!(
+    crate::cell::tests::disarm_the_next_clone(),
+    "no waker was cloned"
+  );
+  assert!(hands.caught().is_empty());
+  // A poll with another waker clones that one, which takes the old one's place: a close wakes it
+  // alone.
+  let (others, other) = Counter::waker();
+  assert!(
+    hands
+      .poll_flush(&mut Context::from_waker(&other))
+      .is_pending()
+  );
+  let _ = reclaim(&bench.cell, &bench.claims);
+  assert_eq!((wakes.wakes(), others.wakes()), (0, 1));
+}

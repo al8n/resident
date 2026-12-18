@@ -396,6 +396,25 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
     }
   }
 
+  /// The clone, taken out of `way`'s cell for a poll of its flush that its member parks on, which
+  /// names no item, with the waker it rested with; and whether the waiter of a flush that stays in
+  /// the cell wakes `waker` already, read in the same hold. Where no clone rests there, the cell's
+  /// own answer.
+  fn flushing(way: Downward<'c, D, Origin>, waker: &Waker) -> Taken<(Self, Parks)> {
+    match way.cell.take_flushing(waker) {
+      Taken::Held((clone, parked, kept)) => Taken::Held((
+        Self {
+          way,
+          clone: Some(clone),
+          parked,
+        },
+        if kept { Parks::Kept } else { Parks::Changed },
+      )),
+      Taken::Nothing => Taken::Nothing,
+      Taken::Closed => Taken::Closed,
+    }
+  }
+
   /// A door's poll is about to wait in the clone, with `waker`: the clone goes back with it,
   /// however that poll ends. The waker it came out with is kept where `will_wake` reads it as the
   /// same one, and else `waker` is cloned, under a catch, before the waker it replaces is let go
@@ -688,6 +707,17 @@ fn held_mark<Origin, O, D: Downstream<Origin, O>>(
   }
 }
 
+/// Whether a member parks on a poll of its flush, and with which waker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Parks {
+  /// Nobody parks on it: the one-shot flush that follows a mark.
+  Nobody,
+  /// Its member does, with a waker that the waiter in the cell wakes already.
+  Kept,
+  /// Its member does, with a waker that the cell does not hold yet.
+  Changed,
+}
+
 /// One poll of the downstream's `poll_flush`, with the flusher's waker, so that what a mark made
 /// ready below does not wait for the turn's end. The clone is out for that one poll, and goes back
 /// with the waker it came out with. A cell that is empty or closed polls nothing.
@@ -697,7 +727,12 @@ pub(crate) fn flush_once<Origin, O, D: Downstream<Origin, O>>(
   caught: &mut Vec<Caught>,
 ) {
   if let Taken::Held(out) = Out::of(way, None) {
-    let _ = flush::<Origin, O, D>(out, &mut Context::from_waker(way.flusher), false, caught);
+    let _ = flush::<Origin, O, D>(
+      out,
+      &mut Context::from_waker(way.flusher),
+      Parks::Nobody,
+      caught,
+    );
   }
 }
 
@@ -709,10 +744,12 @@ pub(crate) fn flush_once<Origin, O, D: Downstream<Origin, O>>(
 ///
 /// Where its member `parks` on this flush, a `Pending` leaves the waker of `cx` in the cell, apart
 /// from any door's wait, in the same hold as the put: a reclaim that closes the cell after that
-/// put wakes it, whatever the node below does. That waker is cloned under a catch; a clone that
-/// panics goes into `caught`, as a `Waker`, and the flush reads as `Ready`, as one that panicked
-/// does, since nothing could wake its member. A flush that is done takes that waiter away. The
-/// one-shot flush that follows a mark parks no one, and leaves the cell's waiter as it was.
+/// put wakes it, whatever the node below does. A waiter there that wakes it already, as the take
+/// read, stays, and nothing is cloned. Else the waker is cloned under a catch, and replaces it; a
+/// clone that panics goes into `caught`, as a `Waker`, and the flush reads as `Ready`, as one
+/// that panicked does, since nothing could wake its member. A flush that is done takes the waiter
+/// away. The one-shot flush that follows a mark parks no one, and leaves the cell's waiter as it
+/// was.
 ///
 /// A panic is counted among the downstream's panics in a row before the clone goes back: a put to
 /// a cell closed meanwhile drops the clone, whose drop is another party's code, and a send that it
@@ -722,7 +759,7 @@ pub(crate) fn flush_once<Origin, O, D: Downstream<Origin, O>>(
 fn flush<Origin, O, D: Downstream<Origin, O>>(
   mut out: Out<'_, D, Origin>,
   cx: &mut Context<'_>,
-  parks: bool,
+  parks: Parks,
   caught: &mut Vec<Caught>,
 ) -> Poll<()> {
   let record = out.way.record;
@@ -736,22 +773,22 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
       Poll::Ready(())
     }
   };
-  let back = if parks {
-    let waiter = match polled {
-      // The closure clones another party's waker alone, and touches nothing of the crate's.
-      Poll::Pending => match catch_unwind(AssertUnwindSafe(|| clone_waker(cx.waker()))) {
-        Ok(waiter) => Some(waiter),
+  let back = match (parks, polled) {
+    // Nobody parks on this flush, or its waiter rests in the cell already: the put keeps it.
+    (Parks::Nobody, _) | (Parks::Kept, Poll::Pending) => out.put(caught),
+    // The flush is done: its waiter goes.
+    (Parks::Kept | Parks::Changed, Poll::Ready(())) => out.put_flushed(None, caught),
+    // The closure clones another party's waker alone, and touches nothing of the crate's.
+    (Parks::Changed, Poll::Pending) => {
+      match catch_unwind(AssertUnwindSafe(|| clone_waker(cx.waker()))) {
+        Ok(waiter) => out.put_flushed(Some(waiter), caught),
         Err(payload) => {
           caught.push(Caught::new(CallbackKind::Waker, payload));
           polled = Poll::Ready(());
-          None
+          out.put_flushed(None, caught)
         }
-      },
-      Poll::Ready(()) => None,
-    };
-    out.put_flushed(waiter, caught)
-  } else {
-    out.put(caught)
+      }
+    }
   };
   match polled {
     Poll::Pending if !back => Poll::Ready(()),
@@ -968,11 +1005,11 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
     emit: &mut Emit<O>,
   ) -> Poll<Result<(), EmitError<O>>> {
     let at = emit.at;
-    let out = match emit.output.take() {
+    let (out, parks) = match emit.output.take() {
       // The output is sent: what its send made ready is flushed. A cell closed by now flushes
       // nothing.
-      None => match Out::of(self.way, None) {
-        Taken::Held(out) => out,
+      None => match Out::flushing(self.way, cx.waker()) {
+        Taken::Held(held) => held,
         Taken::Nothing | Taken::Closed => return Poll::Ready(Ok(())),
       },
       Some(output) => {
@@ -1077,15 +1114,15 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
         if !back {
           return Poll::Ready(Ok(()));
         }
-        match Out::of(self.way, None) {
-          Taken::Held(out) => out,
+        match Out::flushing(self.way, cx.waker()) {
+          Taken::Held(held) => held,
           Taken::Nothing | Taken::Closed => return Poll::Ready(Ok(())),
         }
       }
     };
     // The door answers as its flush does: `Pending` while what the send made ready waits below,
     // with the waker of this poll left in the cell for a close to wake.
-    flush::<G::Origin, O, D>(out, cx, true, self.caught.get_mut()).map(Ok)
+    flush::<G::Origin, O, D>(out, cx, parks, self.caught.get_mut()).map(Ok)
   }
 }
 
@@ -1638,10 +1675,11 @@ where
   /// dropped that door while it was pending or caught the panic of its `poll_ready`, comes back as
   /// one that a wait may be pending in, and the next item's first door changes it for a fresh one.
   /// Its member parks on a `Pending`: the waker of `cx` rests in the cell with the clone, in the
-  /// same hold as the put, so that a reclaim's close after it wakes the member.
+  /// same hold as the put, so that a reclaim's close after it wakes the member; a waiter there
+  /// that wakes it already stays, and nothing is cloned.
   pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-    match Out::of(self.shares.way(), None) {
-      Taken::Held(out) => flush::<G::Origin, O, D>(out, cx, true, &mut self.caught),
+    match Out::flushing(self.shares.way(), cx.waker()) {
+      Taken::Held((out, parks)) => flush::<G::Origin, O, D>(out, cx, parks, &mut self.caught),
       Taken::Nothing | Taken::Closed => Poll::Ready(()),
     }
   }

@@ -41,6 +41,12 @@ pub(crate) fn panic_at_the_next_clone() {
   PANIC_AT_THE_NEXT_CLONE.with(|panics| panics.set(true));
 }
 
+/// Whether the next clone of another party's waker, on this thread, was still to panic: no clone
+/// was made since a law asked for it. It panics no more.
+pub(crate) fn disarm_the_next_clone() -> bool {
+  PANIC_AT_THE_NEXT_CLONE.with(|panics| panics.replace(false))
+}
+
 /// Panics where a law asked that this clone panic.
 pub(super) fn a_clone_may_panic() {
   if PANIC_AT_THE_NEXT_CLONE.with(|panics| panics.replace(false)) {
@@ -1448,6 +1454,79 @@ fn a_vacated_cell_keeps_a_flushs_waiter_for_its_refill_or_its_close() {
       assert_eq!(cell.fill(2, &mut caught), Ok(()));
     }
     assert_eq!(wakes.wakes(), before + 1);
+  }
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_flushs_take_reads_whether_its_waiter_wakes_the_polls_waker() {
+  let mut caught = Vec::new();
+  let late = LateMarks::new();
+  let (_, first) = Counter::waker();
+  let (_, second) = Counter::waker();
+  let cell = DownstreamCell::<u32, u32>::new();
+  assert_eq!(cell.fill(1, &mut caught), Ok(()));
+
+  // No waiter rests here yet.
+  let Taken::Held((clone, parked, kept)) = cell.take_flushing(&first) else {
+    panic!("the clone rests in its cell");
+  };
+  assert!(!kept);
+  assert!(
+    cell
+      .put_flushed(clone, parked, Some(first.clone()), &late)
+      .is_ok()
+  );
+  // The waiter that rests here wakes the same waker, and no other; either way it stays.
+  let Taken::Held((clone, parked, kept)) = cell.take_flushing(&first) else {
+    panic!("the clone rests in its cell");
+  };
+  #[cfg(not(miri))]
+  assert!(kept);
+  assert!(cell.put(clone, parked, &late).is_ok());
+  let Taken::Held((clone, parked, kept)) = cell.take_flushing(&second) else {
+    panic!("the clone rests in its cell");
+  };
+  assert!(!kept);
+  assert!(cell.put(clone, parked, &late).is_ok());
+
+  // A clone that is out, and a closed cell, answer as a take does.
+  let Taken::Held((clone, parked)) = cell.take(None) else {
+    panic!("the clone rests in its cell");
+  };
+  assert!(matches!(cell.take_flushing(&first), Taken::Nothing));
+  assert!(cell.put(clone, parked, &late).is_ok());
+  assert_eq!(cell.close(&mut caught).rested, Some(1));
+  assert!(matches!(cell.take_flushing(&first), Taken::Closed));
+  assert!(caught.is_empty());
+}
+
+// `will_wake` compares two wakers by their data and the address of their vtable, which Miri does
+// not keep the same from one clone to the next: the law reads that comparison, and runs natively.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_pass_and_a_close_wake_one_waiter_once() {
+  let mut caught = Vec::new();
+  let late = LateMarks::new();
+  let (wakes, waker) = Counter::waker();
+  for pass in [true, false] {
+    // A door's wait is parked in the clone, and a flush of it waits, both with the same waker.
+    let cell = parked(&waker);
+    let Taken::Held((clone, kept)) = cell.take(None) else {
+      panic!("the clone rests in its cell");
+    };
+    assert!(
+      cell
+        .put_flushed(clone, kept, Some(waker.clone()), &late)
+        .is_ok()
+    );
+    let before = wakes.wakes();
+    if pass {
+      assert_eq!(cell.pass_on(2, &mut caught), Ok(1));
+    } else {
+      assert_eq!(cell.close(&mut caught).rested, Some(1));
+    }
+    assert_eq!(wakes.wakes(), before + 1, "one wake for one waiter");
   }
   assert!(caught.is_empty());
 }
