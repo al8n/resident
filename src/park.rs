@@ -406,13 +406,18 @@ pub(crate) enum Raced<A, B> {
 /// Waits for the first of two futures to answer. It is biased to `first`: each poll polls `first`
 /// before `second`, so where both are ready, `first` answers, and `second` is not polled.
 ///
+/// Each poll of the two is made under one catch: a poll that panics, as a poll of an empty
+/// receiver does where the clone of the waker it registers panics, ends the race. Both futures
+/// are let go once that catch is left, and the race answers what the poll panicked with, so that
+/// its caller ends in order, and keeps that payload for its guard.
+///
 /// The race holds both futures from the moment it is made, and lets each go in its place, under a
 /// catch: once it answers, before it hands the answer back, and where it is dropped, polled or
-/// not. Their polls are not caught.
+/// not.
 pub(crate) fn race<A: Future, B: Future>(
   first: A,
   second: B,
-) -> impl Future<Output = Raced<A::Output, B::Output>> {
+) -> impl Future<Output = Result<Raced<A::Output, B::Output>, Box<dyn Any + Send>>> {
   let (first, second) = (Held::new(first), Held::new(second));
   async move {
     let first = pin!(first.into_inner());
@@ -420,12 +425,21 @@ pub(crate) fn race<A: Future, B: Future>(
     let second = pin!(second.into_inner());
     let mut second = Pinned::new(second);
     poll_fn(|cx| {
-      let raced = match first.future().map(|future| future.poll(cx)) {
-        Some(Poll::Ready(output)) => Raced::First(output),
-        Some(Poll::Pending) | None => match second.future().map(|future| future.poll(cx)) {
-          Some(Poll::Ready(output)) => Raced::Second(output),
-          Some(Poll::Pending) | None => return Poll::Pending,
-        },
+      // The closure polls the two pinned futures alone: a poll that unwinds leaves them in their
+      // places, and they are let go below, once the catch is left.
+      let polled = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(Poll::Ready(output)) = first.future().map(|future| future.poll(cx)) {
+          return Poll::Ready(Raced::First(output));
+        }
+        match second.future().map(|future| future.poll(cx)) {
+          Some(Poll::Ready(output)) => Poll::Ready(Raced::Second(output)),
+          Some(Poll::Pending) | None => Poll::Pending,
+        }
+      }));
+      let raced = match polled {
+        Ok(Poll::Pending) => return Poll::Pending,
+        Ok(Poll::Ready(raced)) => Ok(raced),
+        Err(payload) => Err(payload),
       };
       first.let_go();
       second.let_go();

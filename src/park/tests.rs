@@ -216,9 +216,15 @@ fn a_call_that_panics_is_answered_with_its_payload() {
 fn a_race_is_biased_to_its_first_future() {
   let mut cx = Context::from_waker(Waker::noop());
   let mut both = pin!(race(async { 1_u8 }, async { 2_u8 }));
-  assert_eq!(both.as_mut().poll(&mut cx), Poll::Ready(Raced::First(1)));
+  assert!(matches!(
+    both.as_mut().poll(&mut cx),
+    Poll::Ready(Ok(Raced::First(1)))
+  ));
   let mut second = pin!(race(pending::<u8>(), async { 2_u8 }));
-  assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(Raced::Second(2)));
+  assert!(matches!(
+    second.as_mut().poll(&mut cx),
+    Poll::Ready(Ok(Raced::Second(2)))
+  ));
 }
 
 #[test]
@@ -391,7 +397,7 @@ fn a_race_lets_both_futures_go_under_a_catch_once_it_answers() {
   let mut answered = None;
   assert!(!unwinds(|| {
     let mut raced = pin!(race(first, second));
-    if let Poll::Ready(Raced::First(output)) = raced.as_mut().poll(&mut cx) {
+    if let Poll::Ready(Ok(Raced::First(output))) = raced.as_mut().poll(&mut cx) {
       answered = Some(output);
     }
   }));
@@ -433,4 +439,88 @@ fn a_tasks_last_runtime_waker_is_let_go_under_a_catch() {
   }
   // The generation's last waker goes, with the runtime's waker in its place: nothing unwinds.
   assert!(!unwinds(move || drop(member)));
+}
+
+/// What a `Pole` counts: its drops, and those that ran while the thread was unwinding.
+#[derive(Default)]
+struct Poles {
+  dropped: std::sync::atomic::AtomicUsize,
+  dropped_unwinding: std::sync::atomic::AtomicUsize,
+}
+
+/// A future that never answers. Where it registers, each poll clones the waker it was polled with
+/// through the crate's clone, as an empty receiver registers its waker.
+struct Pole {
+  registers: bool,
+  poles: Arc<Poles>,
+}
+
+impl Future for Pole {
+  type Output = ();
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    if self.registers {
+      drop(crate::cell::clone_waker(cx.waker()));
+    }
+    Poll::Pending
+  }
+}
+
+impl Drop for Pole {
+  fn drop(&mut self) {
+    self
+      .poles
+      .dropped
+      .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if thread::panicking() {
+      self
+        .poles
+        .dropped_unwinding
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+  }
+}
+
+#[test]
+fn a_race_whose_poll_panics_answers_the_panic_and_lets_both_go_after_the_catch() {
+  // The first future registers in one arm, the second in the other; the clone of the runtime's
+  // waker panics where it is registered, as it may in an empty receiver's poll.
+  for registers in [0, 1] {
+    let poles = Arc::new(Poles::default());
+    let pole = |at| Pole {
+      registers: at == registers,
+      poles: Arc::clone(&poles),
+    };
+    let raced = Box::pin(race(pole(0), pole(1)));
+    crate::cell::tests::panic_at_the_next_clone();
+    let mut answer = None;
+    // The race goes with the poll: a race whose poll unwound would let both futures go on that
+    // unwind.
+    assert!(!unwinds(|| {
+      let mut raced = raced;
+      answer = Some(
+        raced
+          .as_mut()
+          .poll(&mut Context::from_waker(Waker::noop()))
+          .map(|raced| raced.map(drop)),
+      );
+    }));
+    match answer {
+      Some(Poll::Ready(Err(payload))) => {
+        assert_eq!(
+          crate::claim::message(&*payload),
+          "a waker's clone that panics"
+        );
+      }
+      _ => panic!("the race answers the panic of its poll"),
+    }
+    // Both futures were let go once the catch was left: no drop of theirs ran on an unwind.
+    assert_eq!(poles.dropped.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(
+      poles
+        .dropped_unwinding
+        .load(std::sync::atomic::Ordering::SeqCst),
+      0
+    );
+  }
 }
