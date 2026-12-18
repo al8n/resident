@@ -1016,6 +1016,18 @@ pub(crate) struct Shares<I, G: Claim, D> {
   pub(crate) fingerprint: fn(&I) -> Option<Fingerprint>,
 }
 
+impl<I, G: Claim, D> Drop for Shares<I, G, D> {
+  /// Never unwinds: the member's own sender, the last of which closes the team's channel, which
+  /// runs the wakers of whoever waits on it, and the flusher's waker, whose drop is another party's
+  /// code, are let go, each under a catch, with nobody to tell; and so wherever the shares go, in
+  /// their hands or before they reach them. What they share besides lets go of what it holds
+  /// under catches of its own.
+  fn drop(&mut self) {
+    discard(mem::replace(&mut self.suspects, Box::new(Nowhere)));
+    discard(mem::replace(&mut self.flusher, Waker::noop().clone()));
+  }
+}
+
 #[allow(dead_code, reason = "driven from step 2")]
 impl<I, G: Claim, D> Shares<I, G, D> {
   /// The way below: the generation's downstream cell, the team's late marks, its flusher's waker
@@ -1076,9 +1088,9 @@ pub(crate) struct Hands<I, G: Claim, D, O> {
   /// the turn's end where no call comes.
   marked: bool,
   /// A `Recoverable` fault, shared by each claim the call left.
-  fault: Option<std::sync::Arc<G::Fault>>,
+  fault: Held<std::sync::Arc<G::Fault>>,
   /// What the call panicked with, let go after the state's drop.
-  panic: Option<Box<dyn Any + Send>>,
+  panic: Held<Box<dyn Any + Send>>,
   /// Whether the state was dropped since the last run.
   dropped: bool,
   /// What the call said: a panic's message, or a `Fatal` fault's text.
@@ -1237,8 +1249,8 @@ where
       blame: None,
       blamed: false,
       marked: false,
-      fault: None,
-      panic: None,
+      fault: Held::empty(),
+      panic: Held::empty(),
       dropped: false,
       reason: Utf8Bytes::new(),
       loss: None,
@@ -1429,7 +1441,7 @@ where
     let input = match ended {
       Ended::Returned(Ok(())) => Input::CallReturned(Ok(())),
       Ended::Returned(Err(Fault::Recoverable(fault))) => {
-        self.fault = Some(std::sync::Arc::new(fault));
+        self.fault = Held::new(std::sync::Arc::new(fault));
         Input::CallReturned(Err(Fault::Recoverable(())))
       }
       Ended::Returned(Err(Fault::Fatal(fault))) => {
@@ -1449,7 +1461,7 @@ where
       }
       Ended::Panicked(payload) => {
         self.reason = message(&*payload);
-        self.panic = Some(payload);
+        self.panic = Held::new(payload);
         Input::Panicked
       }
     };
@@ -1595,7 +1607,7 @@ where
       OutcomeKind::Forgotten => Some(Unanswered::Forgotten),
       OutcomeKind::Faulted => self
         .fault
-        .as_ref()
+        .get()
         .map(|fault| Unanswered::Faulted(std::sync::Arc::clone(fault))),
       OutcomeKind::Blamed => self.loss.clone().map(Unanswered::Blamed),
       OutcomeKind::Displaced => self
@@ -1824,9 +1836,7 @@ where
 
 impl<I, G: Claim, D, O> Drop for Hands<I, G, D, O> {
   /// Never unwinds: what the hands still hold of a caller's is let go, each under a catch, with
-  /// nobody to tell; and so is their member's own sender, the last of which closes the team's
-  /// channel, which runs the wakers of whoever waits on it, and the flusher's waker, whose drop is
-  /// another party's code.
+  /// nobody to tell. Their shares let go of what they hold in their own drop.
   fn drop(&mut self) {
     for Place { item, filed } in self.places.drain(..).flatten() {
       discard(item);
@@ -1842,11 +1852,6 @@ impl<I, G: Claim, D, O> Drop for Hands<I, G, D, O> {
     if let Some(payload) = self.panic.take() {
       dispose(payload);
     }
-    discard(mem::replace(&mut self.shares.suspects, Box::new(Nowhere)));
-    discard(mem::replace(
-      &mut self.shares.flusher,
-      Waker::noop().clone(),
-    ));
     for caught in self.caught.drain(..) {
       dispose(caught.into_payload());
     }

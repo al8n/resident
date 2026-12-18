@@ -1804,6 +1804,27 @@ fn hands_that_are_let_go_let_their_flushers_waker_go_under_a_catch() {
   assert_eq!(frays.dropped_unwinding.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn shares_that_never_reach_their_hands_let_their_sender_and_waker_go_under_a_catch() {
+  let bench = Bench::new(None);
+  let drops = Arc::new(AtomicUsize::new(0));
+  let frays = Arc::new(Frays::default());
+  let shares: Shares<Item, Ticket, Edge<u64>> = Shares {
+    claims: Arc::clone(&bench.claims),
+    downstream: Arc::clone(&bench.cell),
+    quarantine: Arc::clone(&bench.quarantine),
+    suspects: Box::new(Shaky(Arc::clone(&drops))),
+    flusher: Waker::from(Arc::new(Fraying(Arc::clone(&frays)))),
+    late: Arc::new(LateMarks::new()),
+    record: record(),
+    fingerprint,
+  };
+  assert!(catch_unwind(AssertUnwindSafe(move || drop(shares))).is_ok());
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
+  assert_eq!(frays.dropped.load(Ordering::SeqCst), 1);
+  assert_eq!(frays.dropped_unwinding.load(Ordering::SeqCst), 0);
+}
+
 /// What a `Nested` claim's test says of it, and reads of it: whether its caller let go, and what
 /// its reading read of its sibling's.
 #[derive(Default)]
