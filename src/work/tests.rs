@@ -465,3 +465,76 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
   assert_eq!(calls(&doors.caught()), [CallbackKind::Settle]);
   assert_eq!(names(&log), [OutcomeKind::Stopped]);
 }
+
+/// An answer that notes, at its drop, whether its thread was unwinding; and whose drop panics,
+/// but never in a drop that an unwind runs.
+struct Breaks(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Breaks {
+  fn drop(&mut self) {
+    let unwinding = thread::panicking();
+    self.0.store(unwinding, std::sync::atomic::Ordering::SeqCst);
+    if !unwinding {
+      panic!("an answer whose drop panics");
+    }
+  }
+}
+
+/// A body whose answers are [`Breaks`].
+struct Breaking;
+
+impl Work for Breaking {
+  type Item = u32;
+  type Output = Infallible;
+  type Answer = Breaks;
+  type Fault = ();
+  type Stream = ();
+
+  fn work(&mut self, _: &mut (), _: &mut Turn<'_, Self>) -> Result<(), Fault<()>> {
+    Ok(())
+  }
+}
+
+/// Doors that a door's misused position never reaches.
+struct Unreached;
+
+impl Doors<Infallible, Breaks> for Unreached {
+  fn is_answered(&self, _: usize) -> bool {
+    unreachable!("a misused position reaches no door")
+  }
+
+  fn is_withdrawn(&self, _: usize) -> bool {
+    unreachable!("a misused position reaches no door")
+  }
+
+  fn answer(&mut self, _: usize, answer: Breaks) -> Result<(), AlreadySettled<Breaks>> {
+    Err(AlreadySettled::new(answer))
+  }
+
+  fn poll_emit(
+    &mut self,
+    _: &mut Context<'_>,
+    _: &mut Emit<Infallible>,
+  ) -> Poll<Result<(), EmitError<Infallible>>> {
+    unreachable!("a misused position reaches no door")
+  }
+}
+
+#[test]
+fn an_answer_at_no_position_is_let_go_before_the_panic() {
+  let items = [1_u32];
+  let mut doors = Unreached;
+  let mut turn = Turn::<Breaking>::new(&items, false, &mut doors);
+  let unwinding = Arc::new(std::sync::atomic::AtomicBool::new(true));
+  let answer = Breaks(Arc::clone(&unwinding));
+  let unwound = catch_unwind(AssertUnwindSafe(|| turn.answer(1, answer)));
+  // The position's panic is the one that goes on; the answer went before it, with no unwind.
+  let Err(payload) = unwound else {
+    panic!("a position past the turn's end panics");
+  };
+  assert_eq!(
+    message(&*payload),
+    "the turn lends 1 items, and has none at position 1"
+  );
+  assert!(!unwinding.load(std::sync::atomic::Ordering::SeqCst));
+}

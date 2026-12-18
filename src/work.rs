@@ -357,17 +357,26 @@ impl<'t, W: Work + ?Sized> Turn<'t, W> {
   ///
   /// Where `at` is past the end of [`items`](Self::items).
   pub fn answer(&mut self, at: usize, answer: W::Answer) -> Result<(), AlreadySettled<W::Answer>> {
-    self.assert_lent(at);
+    if at >= self.items.len() {
+      // The answer is the caller's: it is let go under a catch of its own before the panic, so
+      // that a drop of it that panics never runs inside that panic's unwind.
+      discard(answer);
+      self.not_lent(at);
+    }
     self.doors.answer(at, answer)
   }
 
   /// Panics where `at` names no item of the turn.
   fn assert_lent(&self, at: usize) {
+    if at >= self.items.len() {
+      self.not_lent(at);
+    }
+  }
+
+  /// The panic of a position that names no item of the turn.
+  fn not_lent(&self, at: usize) -> ! {
     let len = self.items.len();
-    assert!(
-      at < len,
-      "the turn lends {len} items, and has none at position {at}"
-    );
+    panic!("the turn lends {len} items, and has none at position {at}")
   }
 }
 
