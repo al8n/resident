@@ -94,6 +94,22 @@ fn close(claims: &Claims<Kept>) -> usize {
   count
 }
 
+std::thread_local! {
+  /// How many places the claims' doors walked on this thread: what a law of the cost counts.
+  static WALKED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// A door of the claims walks `places` places.
+#[cfg(not(loom))]
+pub(super) fn walking(places: usize) {
+  WALKED.with(|walked| walked.set(walked.get().saturating_add(places)));
+}
+
+/// How many places the claims' doors walked on this thread so far.
+fn walked() -> usize {
+  WALKED.with(core::cell::Cell::get)
+}
+
 /// Calls `door` on another thread, which is not joined, and waits ten seconds at most for its
 /// answer: a lock that is still held fails the law, and hangs nothing.
 fn elsewhere<R: Send + 'static>(
@@ -693,4 +709,70 @@ fn claims_that_go_let_an_owed_marks_origin_go_under_a_catch() {
   // The claims go while the mark is still owed in its place: its origin's drop panics, under a
   // catch.
   assert!(catch_unwind(AssertUnwindSafe(move || drop(claims))).is_ok());
+}
+
+#[test]
+fn a_samples_reading_of_the_claims_walks_no_place_of_the_last_batch() {
+  // However large the turn before was, the reading costs the same: it walks none of its places.
+  for size in [1, 64] {
+    let claims = Claims::new();
+    let mut lent: Vec<_> = (0..size).map(|_| kept(false).0).collect();
+    assert!(claims.lend(&mut lent).is_none());
+    for at in 0..size {
+      let claim = claims.take(at).expect("each claim rests at its place");
+      claim.settle(Outcome::Answered(()), &mut Vec::new());
+    }
+    let before = walked();
+    assert_eq!(claims.in_hand(), 0);
+    assert_eq!(
+      walked() - before,
+      0,
+      "the reading walked the places of a batch of {size}"
+    );
+  }
+}
+
+#[test]
+fn the_count_in_hand_follows_each_move_of_a_claim() {
+  let claims = Claims::new();
+  assert_eq!(claims.in_hand(), 0);
+  let mut lent: Vec<_> = (0..4).map(|_| kept(false).0).collect();
+  assert!(claims.lend(&mut lent).is_none());
+  assert_eq!(claims.in_hand(), 4);
+
+  // A reading keeps its claim in hand while it is out, and once it is back.
+  let during = claims.read(1, &mut Vec::new(), unowed, |_| claims.in_hand());
+  assert_eq!(during, Some(4));
+  assert_eq!(claims.in_hand(), 4);
+
+  // A take moves it out of hand; the mark its settle owes in that place, and that mark's take,
+  // move nothing; nor does a second take of the same place.
+  let claim = claims.take(0).expect("the claim rests at its place");
+  assert_eq!(claims.in_hand(), 3);
+  let settled = claims.settle_taken(0, claim, (), Outcome::Answered, |_| {}, &mut Vec::new());
+  assert!(matches!(settled.mark, Owing::InPlace(_)));
+  assert_eq!(claims.in_hand(), 3);
+  assert!(claims.take_mark(0).is_some());
+  assert!(claims.take(0).is_none());
+  assert_eq!(claims.in_hand(), 3);
+
+  // A compaction renumbers what is left, and keeps the count.
+  claims.compact();
+  assert_eq!(claims.in_hand(), 3);
+  for at in 0..3 {
+    let claim = claims
+      .take(at)
+      .expect("each claim left rests at its new place");
+    claim.settle(Outcome::Answered(()), &mut Vec::new());
+  }
+  assert_eq!(claims.in_hand(), 0);
+
+  // The next lend sets the count again; the reclaim's close leaves none in hand, and a reading
+  // that the close lands inside brings its claim back to a closed cell, and counts nothing.
+  let mut next: Vec<_> = (0..2).map(|_| kept(false).0).collect();
+  assert!(claims.lend(&mut next).is_none());
+  assert_eq!(claims.in_hand(), 2);
+  let across = claims.read(0, &mut Vec::new(), unowed, |_| close(&claims));
+  assert_eq!(across, Some(1));
+  assert_eq!(claims.in_hand(), 0);
 }

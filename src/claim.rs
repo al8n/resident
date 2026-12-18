@@ -316,7 +316,14 @@ pub(crate) enum Owing<Origin> {
 /// settlement, with the outcome that closed them.
 #[allow(dead_code, reason = "driven from step 2")]
 enum Book<G: Claim> {
-  Open(Vec<Spot<G>>),
+  /// Open: a place for each item of the turn, and how many of those places hold a claim that is
+  /// unsettled, at rest or out for a reading. The lend sets the count; a take of a claim that rests
+  /// moves it down by one; a reading, a mark owed in its place, its take and a compaction leave it
+  /// as it is. So a reading of the count walks no place.
+  Open {
+    spots: Vec<Spot<G>>,
+    unsettled: usize,
+  },
   Closed(Unanswered<Infallible>),
 }
 
@@ -339,7 +346,10 @@ impl<G: Claim> Claims<G> {
   /// Claims that are open, and empty.
   pub(crate) fn new() -> Self {
     Self {
-      book: Mutex::new(Book::Open(Vec::new())),
+      book: Mutex::new(Book::Open {
+        spots: Vec::new(),
+        unsettled: 0,
+      }),
       closed: AtomicBool::new(false),
     }
   }
@@ -361,8 +371,9 @@ impl<G: Claim> Claims<G> {
     let before = {
       let mut book = lock(&self.book);
       match &mut *book {
-        Book::Open(spots) => {
+        Book::Open { spots, unsettled } => {
           places.extend(claims.drain(..).map(Spot::Resting));
+          *unsettled = places.len();
           Ok(mem::replace(spots, places))
         }
         // A close that landed between the two looks.
@@ -372,7 +383,7 @@ impl<G: Claim> Claims<G> {
     match before {
       Ok(before) => {
         debug_assert!(
-          before.iter().all(|spot| matches!(spot, Spot::Taken)),
+          walk(&before).all(|spot| matches!(spot, Spot::Taken)),
           "the turn before settled every claim it was lent, and told every mark it owed"
         );
         let_go_of_spots(before);
@@ -386,7 +397,7 @@ impl<G: Claim> Claims<G> {
   fn closing_outcome(&self) -> Option<Unanswered<Infallible>> {
     let book = lock(&self.book);
     match &*book {
-      Book::Open(_) => None,
+      Book::Open { .. } => None,
       Book::Closed(outcome) => Some(outcome.clone()),
     }
   }
@@ -396,12 +407,16 @@ impl<G: Claim> Claims<G> {
   /// to take a claim settles it.
   pub(crate) fn take(&self, at: usize) -> Option<Guarded<G>> {
     let mut book = lock(&self.book);
-    let Book::Open(spots) = &mut *book else {
+    let Book::Open { spots, unsettled } = &mut *book else {
       return None;
     };
     let spot = spots.get_mut(at)?;
     match mem::replace(spot, Spot::Taken) {
-      Spot::Resting(claim) => Some(claim),
+      Spot::Resting(claim) => {
+        debug_assert!(*unsettled > 0, "a claim at rest is counted unsettled");
+        *unsettled = unsettled.saturating_sub(1);
+        Some(claim)
+      }
       other => {
         *spot = other;
         None
@@ -414,7 +429,7 @@ impl<G: Claim> Claims<G> {
   pub(crate) fn holds(&self, at: usize) -> bool {
     let book = lock(&self.book);
     match &*book {
-      Book::Open(spots) => matches!(spots.get(at), Some(Spot::Resting(_) | Spot::Out)),
+      Book::Open { spots, .. } => matches!(spots.get(at), Some(Spot::Resting(_) | Spot::Out)),
       Book::Closed(_) => false,
     }
   }
@@ -436,7 +451,7 @@ impl<G: Claim> Claims<G> {
   ) -> Option<R> {
     let claim = {
       let mut book = lock(&self.book);
-      let Book::Open(spots) = &mut *book else {
+      let Book::Open { spots, .. } = &mut *book else {
         return None;
       };
       let spot = spots.get_mut(at)?;
@@ -452,7 +467,7 @@ impl<G: Claim> Claims<G> {
     let (displaced, closed) = {
       let mut book = lock(&self.book);
       match &mut *book {
-        Book::Open(spots) => match spots.get_mut(at) {
+        Book::Open { spots, .. } => match spots.get_mut(at) {
           Some(spot) => (Some(mem::replace(spot, Spot::Resting(claim))), None),
           None => (Some(Spot::Resting(claim)), None),
         },
@@ -496,11 +511,11 @@ impl<G: Claim> Claims<G> {
     let (out, gone) = {
       let mut book = lock(&self.book);
       match &mut *book {
-        Book::Open(spots) => {
-          let out = spots.iter().any(|spot| matches!(spot, Spot::Out));
+        Book::Open { spots, .. } => {
+          let out = walk(spots).any(|spot| matches!(spot, Spot::Out));
           let mut gone = Vec::new();
           if !out {
-            if spots.iter().any(|spot| matches!(spot, Spot::Owed(_))) {
+            if walk(spots).any(|spot| matches!(spot, Spot::Owed(_))) {
               // A caller's defect: moved out under the lock, and let go after it, so that nothing
               // of a caller's is dropped here.
               let (kept, left): (Vec<_>, Vec<_>) = mem::take(spots)
@@ -540,7 +555,7 @@ impl<G: Claim> Claims<G> {
   ) -> Vec<Guarded<G>> {
     let spots = {
       let mut book = lock(&self.book);
-      let Book::Open(spots) = &mut *book else {
+      let Book::Open { spots, .. } = &mut *book else {
         return Vec::new();
       };
       let spots = mem::take(spots);
@@ -622,7 +637,7 @@ impl<G: Claim> Claims<G> {
   /// Answers where it waits: there, or with the member, where the claims were closed.
   fn owe_in_place(&self, at: usize, owed: Owed<G::Origin>) -> Owing<G::Origin> {
     let mut book = lock(&self.book);
-    let Book::Open(spots) = &mut *book else {
+    let Book::Open { spots, .. } = &mut *book else {
       return Owing::Held(owed);
     };
     let place = spots.get_mut(at);
@@ -644,7 +659,7 @@ impl<G: Claim> Claims<G> {
   /// that names the item. `None` where the claims' close took it first: the driver tells it.
   pub(crate) fn take_mark(&self, at: usize) -> Option<Owed<G::Origin>> {
     let mut book = lock(&self.book);
-    let Book::Open(spots) = &mut *book else {
+    let Book::Open { spots, .. } = &mut *book else {
       return None;
     };
     let spot = spots.get_mut(at)?;
@@ -671,7 +686,7 @@ impl<G: Claim> Claims<G> {
     late: &LateMarks<G::Origin>,
   ) -> Option<Moved<G::Origin>> {
     let mut book = lock(&self.book);
-    let Book::Open(spots) = &mut *book else {
+    let Book::Open { spots, .. } = &mut *book else {
       return Some(Moved::Nothing);
     };
     let Some(spot) = spots.get_mut(at) else {
@@ -692,17 +707,24 @@ impl<G: Claim> Claims<G> {
     }
   }
 
-  /// How many claims are unsettled: at rest, or out for a reading. 0 in a closed cell.
+  /// How many claims are unsettled: at rest, or out for a reading. 0 in a closed cell. It reads the
+  /// count kept beside the places, under the lock, and walks none of them: a sample's reading costs
+  /// the same however large the turn before was.
   pub(crate) fn in_hand(&self) -> usize {
     let book = lock(&self.book);
     match &*book {
-      Book::Open(spots) => spots
-        .iter()
-        .filter(|spot| matches!(spot, Spot::Resting(_) | Spot::Out))
-        .count(),
+      Book::Open { unsettled, .. } => *unsettled,
       Book::Closed(_) => 0,
     }
   }
+}
+
+/// The places of `spots`, for a walk of them: each door that walks the places walks them through
+/// this, so that a law of the cost can count the places a door walks.
+fn walk<G: Claim>(spots: &[Spot<G>]) -> core::slice::Iter<'_, Spot<G>> {
+  #[cfg(all(test, not(loom)))]
+  tests::walking(spots.len());
+  spots.iter()
 }
 
 /// Lets go of places that a lend, or a compaction, moved out of the claims, once the lock is let
@@ -728,7 +750,7 @@ impl<G: Claim> Drop for Claims<G> {
       .book
       .get_mut()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Book::Open(spots) = book {
+    if let Book::Open { spots, .. } = book {
       let_go_of_spots(mem::take(spots));
     }
   }
