@@ -250,3 +250,97 @@ fn park_on_drives_a_future_that_another_thread_wakes() {
   assert_eq!(answer, 7);
   assert!(waking.join().is_ok());
 }
+
+/// A future of a caller's: it answers `answer` at its first poll, or never where `answer` is
+/// `None`; and its drop panics, but never in a drop that an unwind runs.
+struct Shattering {
+  answer: Option<u8>,
+  drops: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Future for Shattering {
+  type Output = u8;
+
+  fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<u8> {
+    self.answer.map_or(Poll::Pending, Poll::Ready)
+  }
+}
+
+impl Drop for Shattering {
+  fn drop(&mut self) {
+    self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if !thread::panicking() {
+      panic!("a future whose drop panics");
+    }
+  }
+}
+
+/// A future that answers `answer`, or never, and whose drop panics; and its count of drops.
+fn shattering(answer: Option<u8>) -> (Shattering, Arc<std::sync::atomic::AtomicUsize>) {
+  let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let future = Shattering {
+    answer,
+    drops: Arc::clone(&drops),
+  };
+  (future, drops)
+}
+
+/// Whether running `f` unwound.
+fn unwinds(f: impl FnOnce()) -> bool {
+  std::panic::catch_unwind(core::panic::AssertUnwindSafe(f)).is_err()
+}
+
+#[test]
+fn a_call_that_returns_lets_its_future_go_under_a_catch() {
+  let heartbeat = Heartbeat::new();
+  let beat = Beat::new();
+  let (body, drops) = shattering(Some(7));
+  let mut cx = Context::from_waker(Waker::noop());
+  let mut answered = None;
+  assert!(!unwinds(|| {
+    let mut call = pin!(in_call(&heartbeat, &beat, body));
+    if let Poll::Ready(Called::Returned(output)) = call.as_mut().poll(&mut cx) {
+      answered = Some(output);
+    }
+  }));
+  // The future was let go once, before the wrapper answered, and its value came back whole.
+  assert_eq!(answered, Some(7));
+  assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_call_whose_wrapper_is_dropped_lets_its_future_go_under_a_catch() {
+  let heartbeat = Heartbeat::new();
+  let beat = Beat::new();
+  let (body, drops) = shattering(None);
+  let mut cx = Context::from_waker(Waker::noop());
+  assert!(!unwinds(|| {
+    let mut call = pin!(in_call(&heartbeat, &beat, body));
+    assert!(call.as_mut().poll(&mut cx).is_pending());
+  }));
+  assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_task_wrapper_lets_its_future_go_under_a_catch() {
+  let mut cx = Context::from_waker(Waker::noop());
+  // Its future answers.
+  let (inner, drops) = shattering(Some(7));
+  let mut answered = None;
+  assert!(!unwinds(|| {
+    let mut task = pin!(attended(MemberWaker::task(), inner));
+    if let Poll::Ready(Ok(output)) = task.as_mut().poll(&mut cx) {
+      answered = Some(output);
+    }
+  }));
+  assert_eq!(answered, Some(7));
+  assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+  // The wrapper is dropped while its future is pending.
+  let (inner, drops) = shattering(None);
+  assert!(!unwinds(|| {
+    let mut task = pin!(attended(MemberWaker::task(), inner));
+    assert!(task.as_mut().poll(&mut cx).is_pending());
+  }));
+  assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

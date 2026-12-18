@@ -214,33 +214,70 @@ pub(crate) fn park(member: &MemberWaker) {
   member.run.enter();
 }
 
+/// A wrapper's place for the future it wraps: whatever way the wrapper ends, the future is let go
+/// in its place, under a catch, and what its drop panicked with is disposed of. That holds where
+/// the future answered, where it panicked, where its call was fenced, and where the wrapper itself
+/// is dropped while the future is pending: no drop of the future's runs outside a catch, and none
+/// beside a value that the wrapper hands back.
+pub(crate) struct Pinned<'a, F>(Pin<&'a mut Option<F>>);
+
+impl<'a, F> Pinned<'a, F> {
+  /// The place of the future that `slot` holds.
+  pub(crate) const fn new(slot: Pin<&'a mut Option<F>>) -> Self {
+    Self(slot)
+  }
+
+  /// The future, where it is still in its place.
+  pub(crate) fn future(&mut self) -> Option<Pin<&mut F>> {
+    self.0.as_mut().as_pin_mut()
+  }
+
+  /// Lets the future go now, in its place, under a catch.
+  pub(crate) fn let_go(&mut self) {
+    let_go_in_place(self.0.as_mut());
+  }
+}
+
+impl<F> Drop for Pinned<'_, F> {
+  /// Never unwinds: the future is let go under a catch.
+  fn drop(&mut self) {
+    let_go_in_place(self.0.as_mut());
+  }
+}
+
 /// The wrapper around a task member's whole future, and its catch.
 ///
 /// At each poll: the runtime's waker goes in the generation's place, as a wake finds it there;
 /// then the poll begins, [`RunWord::enter`]; then `inner` is polled with the generation's own
 /// waker, under a catch; then the poll ends, [`RunWord::leave`], on every path. It answers what
-/// `inner` answered, or what a poll of it panicked with. A future that panicked is let go in its
-/// place, under a catch of its own, and what its drop panicked with is disposed of.
+/// `inner` answered, or what a poll of it panicked with. The future is let go in its place, under a
+/// catch, as soon as it answered or panicked, and so is a future that is pending when the wrapper
+/// is dropped: what its drop panicked with is disposed of.
 pub(crate) async fn attended<F: Future>(
   member: std::sync::Arc<MemberWaker>,
   inner: F,
 ) -> Result<F::Output, Box<dyn Any + Send>> {
   let waker = Waker::from(std::sync::Arc::clone(&member));
-  let mut inner = pin!(Some(inner));
+  let inner = pin!(Some(inner));
+  let mut inner = Pinned::new(inner);
   poll_fn(|cx| {
     member.attend(cx.waker());
     member.run.enter();
     // The closure polls the pinned future alone: one that unwinds is let go below, whole or not.
-    let polled = catch_unwind(AssertUnwindSafe(|| match inner.as_mut().as_pin_mut() {
+    let polled = catch_unwind(AssertUnwindSafe(|| match inner.future() {
       Some(future) => future.poll(&mut Context::from_waker(&waker)),
       None => Poll::Pending,
     }));
     member.run.leave();
     match polled {
-      Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
+      Ok(Poll::Ready(output)) => {
+        // The output is held here while the future goes: nothing unwinds beside it.
+        inner.let_go();
+        Poll::Ready(Ok(output))
+      }
       Ok(Poll::Pending) => Poll::Pending,
       Err(payload) => {
-        let_go_in_place(inner.as_mut());
+        inner.let_go();
         Poll::Ready(Err(payload))
       }
     }
@@ -268,12 +305,17 @@ pub(crate) enum Called<T> {
 /// is polled no more, it is let go in its place under a catch, and the wrapper answers
 /// [`Called::Fenced`]. Otherwise the future is polled under a catch, and the wrapper answers how
 /// the call ended. The call bit is the word that tells it a call is alive: no flag is added.
+///
+/// The call's future is let go in its place, under a catch, on every way the call ends, before
+/// the wrapper answers, and where the wrapper is dropped while the call is pending: what its drop
+/// panicked with is disposed of, and a value that the call returned is never beside that drop.
 pub(crate) async fn in_call<F: Future>(
   heartbeat: &Heartbeat,
   beat: &Beat,
   call: F,
 ) -> Called<F::Output> {
-  let mut call = pin!(Some(call));
+  let call = pin!(Some(call));
+  let mut call = Pinned::new(call);
   poll_fn(|cx| {
     let kept = beat.reading();
     if kept.call
@@ -282,19 +324,23 @@ pub(crate) async fn in_call<F: Future>(
         .set(beat, Activity::Working, kept.stage, true, kept.door)
         .is_err()
     {
-      let_go_in_place(call.as_mut());
+      call.let_go();
       return Poll::Ready(Called::Fenced);
     }
     // The closure polls the pinned future alone: one that unwinds is let go below, whole or not.
-    let polled = catch_unwind(AssertUnwindSafe(|| match call.as_mut().as_pin_mut() {
+    let polled = catch_unwind(AssertUnwindSafe(|| match call.future() {
       Some(future) => future.poll(cx),
       None => Poll::Pending,
     }));
     match polled {
-      Ok(Poll::Ready(output)) => Poll::Ready(Called::Returned(output)),
+      Ok(Poll::Ready(output)) => {
+        // The returned value is held here while the future goes: nothing unwinds beside it.
+        call.let_go();
+        Poll::Ready(Called::Returned(output))
+      }
       Ok(Poll::Pending) => Poll::Pending,
       Err(payload) => {
-        let_go_in_place(call.as_mut());
+        call.let_go();
         Poll::Ready(Called::Panicked(payload))
       }
     }

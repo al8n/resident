@@ -553,3 +553,57 @@ fn a_replaced_runtime_waker_whose_drop_panics_is_kept_and_the_advance_stands() {
   assert!(flusher.words().is_raised());
   assert!(flusher.words().standing_run().woken);
 }
+
+/// A future of the flusher's: it answers at its first poll, or never; and its drop panics, but never
+/// in a drop that an unwind runs.
+struct Shattering {
+  answers: bool,
+  drops: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl core::future::Future for Shattering {
+  type Output = ();
+
+  fn poll(self: core::pin::Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+    if self.answers {
+      Poll::Ready(())
+    } else {
+      Poll::Pending
+    }
+  }
+}
+
+impl Drop for Shattering {
+  fn drop(&mut self) {
+    self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if !std::thread::panicking() {
+      panic!("a future whose drop panics");
+    }
+  }
+}
+
+#[test]
+fn a_flushers_wrapper_lets_its_future_go_under_a_catch() {
+  let flusher = Flusher::<Edge<u64>>::new();
+  let first = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
+  let cx = &mut Context::from_waker(Waker::noop());
+  for answers in [true, false] {
+    let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let inner = Shattering {
+      answers,
+      drops: Arc::clone(&drops),
+    };
+    let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+      let mut task = pin!(attended(flusher.shared(), first, inner));
+      let polled = task.as_mut().poll(cx);
+      assert_eq!(polled.is_ready(), answers);
+    }));
+    assert!(
+      unwound.is_ok(),
+      "the wrapper answers, or is dropped, with no unwind"
+    );
+    assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+  }
+}

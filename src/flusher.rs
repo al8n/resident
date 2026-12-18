@@ -30,7 +30,7 @@ use crate::{
   driver::{Fact, Record},
   heartbeat::{Run, RunWord},
   member::Caught,
-  park::let_go_in_place,
+  park::Pinned,
   sync::{AtomicBool, Mutex, Ordering, lock},
 };
 
@@ -628,16 +628,17 @@ pub(crate) fn last_flush<D>(
 /// every path. Both are made on the word it took: a later generation that stands meanwhile has a
 /// word of its own, which they do not touch. Where a later generation stands already, it puts no
 /// waker, and neither enters nor leaves any word: it polls `inner` once more, whose round ends at
-/// its first step. It answers what `inner` answered, or what a poll of it panicked with. A future
-/// that panicked is let go in its place, under a catch of its own, and what its drop panicked with
-/// is disposed of.
+/// its first step. It answers what `inner` answered, or what a poll of it panicked with. The
+/// future is let go in its place, under a catch, as soon as it answered or panicked, and so is a
+/// future that is pending when the wrapper is dropped: what its drop panicked with is disposed of.
 pub(crate) async fn attended<F: Future>(
   words: std::sync::Arc<FlusherWords>,
   generation: u64,
   inner: F,
 ) -> Result<F::Output, Box<dyn Any + Send>> {
   let waker = Waker::from(std::sync::Arc::clone(&words));
-  let mut inner = pin!(Some(inner));
+  let inner = pin!(Some(inner));
+  let mut inner = Pinned::new(inner);
   poll_fn(|cx| {
     let own = words.attend(generation, cx.waker());
     #[cfg(all(test, not(loom)))]
@@ -646,7 +647,7 @@ pub(crate) async fn attended<F: Future>(
       own.enter();
     }
     // The closure polls the pinned future alone: one that unwinds is let go below, whole or not.
-    let polled = catch_unwind(AssertUnwindSafe(|| match inner.as_mut().as_pin_mut() {
+    let polled = catch_unwind(AssertUnwindSafe(|| match inner.future() {
       Some(future) => future.poll(&mut Context::from_waker(&waker)),
       None => Poll::Pending,
     }));
@@ -654,10 +655,14 @@ pub(crate) async fn attended<F: Future>(
       own.leave();
     }
     match polled {
-      Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
+      Ok(Poll::Ready(output)) => {
+        // The output is held here while the future goes: nothing unwinds beside it.
+        inner.let_go();
+        Poll::Ready(Ok(output))
+      }
       Ok(Poll::Pending) => Poll::Pending,
       Err(payload) => {
-        let_go_in_place(inner.as_mut());
+        inner.let_go();
         Poll::Ready(Err(payload))
       }
     }
