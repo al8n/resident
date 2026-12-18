@@ -157,10 +157,11 @@ pub(crate) enum Action {
   /// The launch is refused: the constructor answers `Unstaffed`, naming this member.
   Unstaff(MemberIndex),
   /// The stop is over: the threads left behind. After an aborting stop it waits for no last flush,
-  /// and for no flusher: a `settled` mark that reaches the team's late marks after the flusher's
-  /// last round is not told, and at the node below its item stays begun and is never settled, as
-  /// its producer-end accounting shows. An application that needs every item settled offers such
-  /// items again itself, for example at its next start.
+  /// and for no flusher: a `settled` mark that has not been told when it closes the flusher's cell
+  /// is not told, whether it reached the team's late marks after the flusher's last round, or that
+  /// round holds it untold. At the node below its item stays begun and is never settled, as its
+  /// producer-end accounting shows. An application that needs every item settled offers such items
+  /// again itself, for example at its next start.
   Finish { detached: usize },
 }
 
@@ -1352,8 +1353,9 @@ impl Supervisor {
   /// builds, the grace ends once this input is taken. A grace whose end the clock cannot read arms
   /// no timer, and is not over at once: `after_stop` ends it, once nobody leaves or builds.
   ///
-  /// It asks for no last flush, and its `Finish` waits for no flusher: a `settled` mark that
-  /// reaches the team's late marks after the flusher's last round is not told, and at the node
+  /// It asks for no last flush, and its `Finish` waits for no flusher: a `settled` mark that has
+  /// not been told when the finish closes the flusher's cell is not told, whether it reached the
+  /// team's late marks after the flusher's last round, or that round holds it untold. At the node
   /// below its item stays begun and is never settled, as its producer-end accounting shows. An
   /// application that needs every item settled offers such items again itself, for example at its
   /// next start.

@@ -567,15 +567,16 @@ impl<G: Claim> Drop for RoundLists<G> {
 ///    on, so it drains nothing, and what was owed stays owed; it goes on as a poll that answered
 ///    `Ready`;
 /// 5. with the clone in hand, it drains the late marks into the task's `told` list, and tells
-///    each with its fate, under a catch, before any caller's code runs. Then the claims that wait
-///    in the team's late `lends`, one at a time: each is settled with its outcome, and the cell is
-///    read after that caller's code; while it reads open, the claim's mark is told before the next
-///    settle. Where it reads closed, the team's finish landed inside a `settle`: the round calls
-///    the downstream no more, and each claim left is settled with no mark. Then, where the cell
-///    stayed open, one poll of `poll_flush`, under a catch, with the team's flusher waker; then the
-///    clone goes back. Only then does the origin of each mark move to the task's `spent` list, for
-///    its guard: no origin is let go inside a round, so a drop of one that blocks holds no other
-///    mark, and not the clone;
+///    each with its fate, under a catch. Then the claims that wait in the team's late `lends`, one
+///    at a time: each is settled with its outcome, and its mark is told before the next settle.
+///    The cell is read before every call of the downstream, since each `settled` and each `settle`
+///    is a caller's code, and only an aborting stop's finish closes the cell while a round runs.
+///    Where it reads closed, the round calls the downstream no more: no mark it holds is told from
+///    then on, no flush is polled, and each claim left is settled with no mark. Then, where the
+///    cell stayed open, one poll of `poll_flush`, under a catch, with the team's flusher waker;
+///    then the clone goes back. Only then does the origin of each mark, told or not, move to the
+///    task's `spent` list, for its guard: no origin is let go inside a round, so a drop of one that
+///    blocks holds no other mark, and not the clone;
 /// 6. where a later generation stands as the clone goes back, it calls the waker, and ends;
 /// 7. a poll that answered `Ready`, or panicked, with the last word set as step 3 read it, and the
 ///    flag read clear again once the clone is back: the last flush is done. A raise that came after
@@ -618,17 +619,23 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
     FlusherTaken::Never => return if last { Round::Flushed } else { Round::Rest },
   };
   let RoundLists { told, lent, spent } = lists;
-  // Each late mark was owed before this round: each is told now, before any caller's code runs.
+  // The cell is read before every call of the downstream in the round: each `settled`, and each
+  // late lend's `settle`, is a caller's code, and only an aborting stop's finish closes the cell
+  // while a round runs. Once it reads closed, the round tells nothing more: what it holds untold
+  // goes to the task's guard with the rest, and is the aborting stop's to leave untold.
+  let mut open = true;
   late.drain(told);
   for owed in told.iter() {
+    open = open && !flusher.cell.is_closed();
+    if !open {
+      break;
+    }
     tell(&mut clone, owed, record, caught);
   }
-  // The late lends, one at a time: a claim is settled, and the cell read after its `settle`, a
-  // caller's code that runs with the clone out. Open, its mark is told before the next settle.
-  // Closed, the team's finish landed inside that code: the round calls the downstream no more,
-  // and what is left is settled with no mark, as a finish settles what it finds.
+  // The late lends, one at a time: a claim is settled, and the cell read after its `settle`; open,
+  // its mark is told before the next settle. Closed, what is left is settled with no mark, as a
+  // finish settles what it finds.
   lends.take_into(lent);
-  let mut open = true;
   for unlent in lent.drain(..) {
     let Some(owed) = unlent.settle(caught) else {
       continue;
@@ -639,7 +646,6 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
     }
     told.push(owed);
   }
-  // The last mark's `settled` is a caller's code too: the cell is read again before the flush.
   open = open && !flusher.cell.is_closed();
   let ready = if open {
     // The closure holds the clone and the team's waker alone.
@@ -747,11 +753,12 @@ pub(crate) fn first_clone<D>(
 /// member was ever enlisted, and no late mark is owed. Where this clone panics too, the downstream
 /// itself is broken at the team's end, and a mark owed then would go untold: the one road of an
 /// untold mark that the flusher's cell adds. An aborting stop asks for no last flush, and its
-/// `Finish` waits for no flusher: a mark that reaches the late marks after the flusher's last
-/// round is not told, and at the node below its item stays begun and is never settled, as its
-/// producer-end accounting shows. That is the road of an untold mark that an aborting stop adds;
-/// [`LateMarks`] lists every road. An application that needs every item settled offers such items
-/// again itself, for example at its next start.
+/// `Finish` waits for no flusher: a mark that has not been told when the finish closes the
+/// flusher's cell is not told, whether it reached the late marks after the flusher's last round,
+/// or that round holds it untold, drained or settled. At the node below its item stays begun and
+/// is never settled, as its producer-end accounting shows. That is the road of an untold mark that
+/// an aborting stop adds; [`LateMarks`] lists every road. An application that needs every item
+/// settled offers such items again itself, for example at its next start.
 ///
 /// The last flush is done once a round's poll of `poll_flush` returns, and the flag reads clear
 /// after it ([`round`], step 7). So a node below whose `poll_flush` wakes the team's flusher waker

@@ -781,20 +781,23 @@ impl<D, Origin> Drop for DownstreamCell<D, Origin> {
 /// `settled` it still owes is the team's to tell. A push that finds the list closed is handed back:
 /// the team has finished, and the pusher lets the mark's origin go under a catch.
 ///
-/// The team's finish closes the list, and what is left in it then is told by nobody. A mark is
-/// left so only where it reaches the list after the flusher's last round has drained it. These
-/// roads bring one there, and no other:
+/// The team's finish closes the list, and what is left in it then is told by nobody; and so is a
+/// mark that the flusher's last round holds untold when the finish closes the flusher's cell. A
+/// mark is left so only on these roads, and no other:
 /// - the mark that a reclaim withheld for an act still in flight on its member's clone, inside the
 ///   node below's own code, where that act returns after that round;
 /// - the mark of a claim that a member held in its own hands when the team gave that member up,
 ///   where the member comes back after that round;
 /// - a mark owed where the flusher's cell holds no clone at the team's last flush, and the clone
 ///   made for that flush panics too: the downstream itself is broken at the team's end;
-/// - under an aborting stop, any mark that reaches the list after the flusher's last round, such
-///   as that of a member's own settle while its cell is vacated: an abort asks for no last flush,
-///   and its finish waits for no flusher. At the node below its item stays begun and is never
-///   settled, as its producer-end accounting shows; an application that needs every item settled
-///   offers such items again itself, for example at its next start.
+/// - under an aborting stop, any mark that has not been told when the finish closes the flusher's
+///   cell: one that reaches the list after the flusher's last round, such as that of a member's
+///   own settle while its cell is vacated, and one that a round already holds, drained from here
+///   or settled from a late lend, but has not told. An abort asks for no last flush, its finish
+///   waits for no flusher, and a round tells nothing once that cell reads closed. At the node
+///   below its item stays begun and is never settled, as its producer-end accounting shows; an
+///   application that needs every item settled offers such items again itself, for example at its
+///   next start.
 ///
 /// The node below is told no `settled` for an item on these roads: once its producer has ended, it
 /// reads that item as given up.

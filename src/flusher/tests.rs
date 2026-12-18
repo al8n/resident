@@ -1429,8 +1429,8 @@ fn a_finish_inside_the_second_settle_leaves_every_mark_before_it_told() {
 
 /// A flusher whose cell holds its first clone, a counting node below, and the hook that closes
 /// that cell inside the `settled` mark of item `id`, as the team's finish does where it lands
-/// there.
-fn closing_at(id: u64) -> (Arc<Spent>, Arc<Flusher<Counting>>, u64) {
+/// there; that mark then panics, where `panics` says so.
+fn closing_at(id: u64, panics: bool) -> (Arc<Spent>, Arc<Flusher<Counting>>, u64) {
   let spent = Arc::new(Spent::default());
   let flusher = Arc::new(Flusher::new());
   let generation = flusher
@@ -1442,6 +1442,9 @@ fn closing_at(id: u64) -> (Arc<Spent>, Arc<Flusher<Counting>>, u64) {
     if let Some(flusher) = finishing.upgrade() {
       drop(flusher.cell().close());
     }
+    if panics {
+      panic!("a mark that panics once the finish closed the cell");
+    }
   });
   *spent.closing.lock().unwrap_or_else(PoisonError::into_inner) = Some((id, close));
   (spent, flusher, generation)
@@ -1449,7 +1452,7 @@ fn closing_at(id: u64) -> (Arc<Spent>, Arc<Flusher<Counting>>, u64) {
 
 #[test]
 fn a_finish_inside_the_last_drained_marks_settled_polls_no_flush() {
-  let (spent, flusher, generation) = closing_at(2);
+  let (spent, flusher, generation) = closing_at(2, false);
   let (late, lends, record) = (LateMarks::new(), LateLends::<Finishing>::new(), record());
   for id in [1, 2] {
     let owed = Owed {
@@ -1485,7 +1488,7 @@ fn a_finish_inside_the_last_drained_marks_settled_polls_no_flush() {
 
 #[test]
 fn a_finish_inside_the_last_lends_mark_polls_no_flush() {
-  let (spent, flusher, generation) = closing_at(3);
+  let (spent, flusher, generation) = closing_at(3, false);
   let (late, lends, record) = (LateMarks::new(), LateLends::new(), record());
   let mut claims = vec![crate::claim::Guarded::new(Finishing {
     id: 3,
@@ -1513,4 +1516,57 @@ fn a_finish_inside_the_last_lends_mark_polls_no_flush() {
   assert_eq!(spent.flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
   assert_eq!(lists.spent().len(), 1);
   assert!(caught.is_empty());
+}
+
+#[test]
+fn a_finish_inside_the_first_drained_marks_settled_tells_the_second_nothing() {
+  for panics in [false, true] {
+    let (spent, flusher, generation) = closing_at(1, panics);
+    let (late, lends, record) = (LateMarks::new(), LateLends::<Finishing>::new(), record());
+    for id in [1, 2] {
+      let owed = Owed {
+        origin: Gate {
+          id,
+          spent: Arc::clone(&spent),
+        },
+        first: (0, id),
+        fate: Fate::Whole,
+      };
+      assert!(late.push(owed).is_ok());
+    }
+    let (mut lists, mut caught) = (RoundLists::new(), Vec::new());
+    assert_eq!(
+      round::<Finishing, (), _>(
+        &flusher,
+        generation,
+        &late,
+        &lends,
+        &record,
+        &mut lists,
+        &mut caught
+      ),
+      Round::Ended
+    );
+    // The finish closed the cell inside the first mark, which returned, or panicked: the round
+    // told the second nothing, and polled no flush. Both origins wait for the task's guard.
+    assert_eq!(
+      spent.told.load(std::sync::atomic::Ordering::SeqCst),
+      1,
+      "{panics}"
+    );
+    assert_eq!(
+      spent.flushes.load(std::sync::atomic::Ordering::SeqCst),
+      0,
+      "{panics}"
+    );
+    assert_eq!(lists.spent().len(), 2, "{panics}");
+    let calls: Vec<CallbackKind> = caught.iter().map(|caught| caught.call).collect();
+    if panics {
+      assert_eq!(calls, [CallbackKind::Mark]);
+      assert_eq!(record.faults(), 1);
+    } else {
+      assert!(calls.is_empty());
+      assert_eq!(record.faults(), 0);
+    }
+  }
 }
