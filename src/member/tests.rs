@@ -40,6 +40,8 @@ pub(super) enum Hook {
   AfterTheSettlement,
   /// The member's clone is out, for the act that names the item, and its mark is not taken yet.
   WithTheCloneOut,
+  /// A door's spent waker is about to be let go: its drop is another party's code.
+  WhileTheSpentWakerGoes,
 }
 
 /// Runs the law's hook for `at`, where one was set on this thread.
@@ -2429,4 +2431,73 @@ fn a_waker_clone_that_panics_keeps_the_doors_parked_wait() {
   assert!(emit.output.is_none());
   assert_eq!(calls(&doors.caught()), [CallbackKind::Drop]);
   assert!(log.entries().is_empty());
+}
+
+#[test]
+fn a_reclaim_while_a_sends_spent_waker_goes_tells_its_mark_at_once() {
+  let log = Log::default();
+  let below = Below::new(1, &log);
+  let ByHand {
+    mut ledger,
+    claims,
+    filed,
+    stubs,
+    record,
+    ..
+  } = by_hand(&[7], &log);
+  let claims = Arc::new(claims);
+  let late = Arc::new(LateMarks::new());
+  let cell = Arc::new(filled(&below));
+  let seen = Arc::new(Mutex::new(None));
+  {
+    let (cell, claims, late, seen) = (
+      Arc::clone(&cell),
+      Arc::clone(&claims),
+      Arc::clone(&late),
+      Arc::clone(&seen),
+    );
+    // The reclaim, and then the team's last drain, land while the spent waker's drop runs.
+    set_hook(Hook::WhileTheSpentWakerGoes, move || {
+      let reclaimed = reclaim(&cell, &claims);
+      let mut drained = Vec::new();
+      late.drain(&mut drained);
+      drained.extend(late.close());
+      let drained: Vec<u64> = drained.into_iter().map(|owed| owed.origin).collect();
+      *seen.lock().unwrap_or_else(PoisonError::into_inner) = Some((reclaimed, drained));
+    });
+  }
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    &cell,
+    &filed,
+    Waker::noop(),
+    &late,
+    &record,
+  );
+  let (_, waker) = Counter::waker();
+
+  // The output is sent; its act ended before the spent waker went, so the reclaim named no act
+  // in flight, and told X's mark at once: nothing was left for the last drain to miss.
+  assert!(matches!(
+    doors.poll_emit(&mut Context::from_waker(&waker), &mut Emit::new(0, 70)),
+    Poll::Ready(Ok(()))
+  ));
+  drop(doors);
+  assert_eq!(below.sent(), [(filing(7, 0), 70)]);
+  assert_eq!(
+    *seen.lock().unwrap_or_else(PoisonError::into_inner),
+    Some((
+      Reclaimed {
+        in_flight: None,
+        found: 0,
+        told: vec![7],
+      },
+      Vec::new()
+    ))
+  );
+  assert_eq!(
+    stubs[0].outcome(),
+    Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+  );
 }

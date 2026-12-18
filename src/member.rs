@@ -357,6 +357,8 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
   /// `caught`, as a `Waker`.
   fn spent(&mut self, caught: &mut Vec<Caught>) {
     if let Some(parked) = self.parked.take() {
+      #[cfg(all(test, not(loom)))]
+      tests::hook(tests::Hook::WhileTheSpentWakerGoes);
       let_go(parked, CallbackKind::Waker, caught);
     }
   }
@@ -888,15 +890,17 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
           Err(panic) => unwound_send(panic, self.ledger, at, out, caught),
         }
         emitted(self.ledger, at);
-        // The wait that this door's `poll_ready` answered `Ready` from is spent: none is pending in
-        // the clone.
-        out.spent(caught);
-        // The send has ended, and so has the act that named its item: the flush names none, and a
-        // reclaim during it tells that item's mark at once. A cell closed by now flushes nothing.
+        // The send has ended, and so has the act that named its item, before any code of a
+        // caller's runs again: the spent waker's drop below is another party's code, and a reclaim
+        // that lands inside it, or inside the flush, tells that item's mark at once. A cell closed
+        // by now flushes nothing.
         if !out.end_named_act(caught) {
           out.put(caught);
           return Poll::Ready(Ok(()));
         }
+        // The wait that this door's `poll_ready` answered `Ready` from is spent: none is pending in
+        // the clone.
+        out.spent(caught);
         out
       }
     };
