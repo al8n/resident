@@ -538,17 +538,12 @@ pub(crate) struct TeamWords<'a> {
 }
 
 /// What an enlistment answers.
-pub(crate) enum Enlisted<T, L: Lane, Y: Policy<L>, D> {
+pub(crate) enum Enlisted {
   /// Both cells are filled, the receiver cell first.
   Done,
-  /// Not yet: the flusher's cell holds no clone yet. Nothing changed, and the clone and the
-  /// receiver are handed back.
-  NotYet {
-    /// The clone, handed back.
-    clone: D,
-    /// The receiver, handed back.
-    receiver: Receiver<T, L, Y>,
-  },
+  /// Not yet: the flusher's cell holds no clone yet. Neither cell changed: the clone and the
+  /// receiver went to the lists, for the guard to let go.
+  NotYet,
 }
 
 impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D> {
@@ -613,9 +608,10 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
   /// both cells filled. A cell that hands its thing back puts it in the lists.
   ///
   /// No member is enlisted before the flusher's cell holds its first clone: until then the answer
-  /// is [`Enlisted::NotYet`], nothing changes, and the clone and the receiver are handed back. So
-  /// no member pushes a late mark while no clone exists to tell it on, and no driver has to
-  /// remember to wait.
+  /// is [`Enlisted::NotYet`], neither cell changes, and the clone and the receiver go to the lists,
+  /// for the guard to let go: an answer that its driver drops holds nothing of a caller's. So no
+  /// member pushes a late mark while no clone exists to tell it on, and no driver has to remember
+  /// to wait.
   pub(crate) fn enlist(
     &self,
     flusher: &FlusherCell<D>,
@@ -623,9 +619,11 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
     receiver: Receiver<T, L, Y>,
     letting: &mut Letting<T, L, Y, G, D>,
     caught: &mut Vec<Caught>,
-  ) -> Enlisted<T, L, Y, D> {
+  ) -> Enlisted {
     if flusher.is_never_filled() {
-      return Enlisted::NotYet { clone, receiver };
+      letting.clones.push(clone);
+      letting.receivers.push(receiver);
+      return Enlisted::NotYet;
     }
     if let Err(receiver) = self.receiver.fill(receiver) {
       letting.receivers.push(receiver);

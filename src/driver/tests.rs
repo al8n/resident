@@ -394,7 +394,7 @@ fn an_enlistment_waits_for_the_flushers_first_clone() {
   let mut caught = Vec::new();
 
   // The flusher's first clone panics at the first sample: no member is enlisted, and nothing of
-  // the generation changes; the clone and the receiver are handed back.
+  // the generation changes; the clone and the receiver go to the lists.
   let made = crate::flusher::first_clone(
     &flusher,
     &record,
@@ -402,16 +402,22 @@ fn an_enlistment_waits_for_the_flushers_first_clone() {
     &mut caught,
   );
   assert!(!made);
-  let Enlisted::NotYet { clone, receiver } =
-    reach.enlist(flusher.cell(), below.edge(), rx, &mut letting, &mut caught)
-  else {
-    panic!("an enlistment waits for the flusher's first clone");
-  };
+  assert!(!matches!(
+    reach.enlist(
+      flusher.cell(),
+      below.edge(),
+      rx.clone(),
+      &mut letting,
+      &mut caught
+    ),
+    Enlisted::Done
+  ));
   assert_eq!(
     reach.downstream().look(Waker::noop(), &mut caught).ok(),
     Some(crate::cell::Looked::Empty)
   );
-  assert!(letting.is_empty());
+  assert_eq!((letting.clones.len(), letting.receivers.len()), (1, 1));
+  let (clone, receiver) = (below.edge(), rx);
 
   // The next sample makes the flusher's clone: the enlistment goes in.
   assert!(crate::flusher::first_clone(
@@ -881,4 +887,47 @@ fn a_samples_refill_takes_three_locks() {
   assert_eq!(crate::sync::locks_taken() - before, 3);
   assert!(!reach.downstream().is_vacated());
   assert!(caught.is_empty());
+}
+
+#[test]
+fn an_enlistment_put_off_holds_nothing_of_the_callers() {
+  let log = crate::fixtures::Log::default();
+  let below = crate::fixtures::Below::new(8, &log);
+  let flusher = crate::flusher::Flusher::<crate::fixtures::Edge<u64>>::new();
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (_tx, rx) = crate::fixtures::channel(&resolved);
+  let reach = generation();
+  let mut letting = Letting::default();
+  let mut caught = Vec::new();
+  // The flusher's cell was never filled, and from now on an edge's drop panics.
+  let clone = below.edge();
+  below.shatter_edges();
+  let enlisted = reach.enlist(flusher.cell(), clone, rx, &mut letting, &mut caught);
+  assert!(!matches!(enlisted, Enlisted::Done));
+
+  // Its driver drops the answer, to enlist again later: nothing unwinds, and both cells stay
+  // empty. The guard lets the clone and the receiver go, each under a catch.
+  assert!(drops_whole(enlisted), "the answer's drop unwinds");
+  assert_eq!(
+    reach.downstream().look(Waker::noop(), &mut caught).ok(),
+    Some(crate::cell::Looked::Empty)
+  );
+  let mut batch = Vec::new();
+  assert_eq!(
+    reach.receiver().poll_take(
+      &mut core::task::Context::from_waker(Waker::noop()),
+      &mut batch,
+      &fairlane::Quota::up_to(1),
+      0,
+      &mut caught,
+    ),
+    core::task::Poll::Ready(crate::cell::Took::Unfilled)
+  );
+  assert!(drops_whole(letting), "the lists' drop unwinds");
+  assert!(caught.is_empty());
+}
+
+/// Whether `value`'s drop returned, with no unwind.
+fn drops_whole<T>(value: T) -> bool {
+  std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(value))).is_ok()
 }
