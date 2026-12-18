@@ -630,16 +630,18 @@ impl<G: Claim> Claims<G> {
     let Book::Open(spots) = &mut *book else {
       return Owing::Held(owed);
     };
-    match spots.get_mut(at) {
+    let place = spots.get_mut(at);
+    debug_assert!(
+      matches!(place.as_deref(), Some(Spot::Taken)),
+      "a settled claim's place is the one its member took"
+    );
+    match place {
       Some(spot) if matches!(spot, Spot::Taken) => {
         let first = owed.first;
         *spot = Spot::Owed(owed);
         Owing::InPlace(first)
       }
-      _ => {
-        debug_assert!(false, "a settled claim's place is the one its member took");
-        Owing::Held(owed)
-      }
+      _ => Owing::Held(owed),
     }
   }
 
