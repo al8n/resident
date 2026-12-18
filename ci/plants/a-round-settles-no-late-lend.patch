@@ -1,12 +1,12 @@
 diff --git a/src/flusher.rs b/src/flusher.rs
-index d492355..fa279e1 100644
+index 5786dcb..055c11f 100644
 --- a/src/flusher.rs
 +++ b/src/flusher.rs
-@@ -609,7 +609,6 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
-   };
+@@ -618,7 +618,6 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
    let RoundLists { told, lent, spent } = lists;
    late.drain(told);
+   let drained = told.len();
 -  lends.settle_into(lent, told, caught);
-   for owed in told.iter() {
-     // The closure holds the clone, and reads the mark: the clone goes back below, whatever the
-     // mark did.
+   // A late lend's `settle` is a caller's code, run with the clone out: where the team's finish
+   // closed the cell meanwhile, the round calls the downstream no more, and the clone goes back to
+   // that closed cell below.

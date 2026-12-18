@@ -1,9 +1,9 @@
 diff --git a/src/member.rs b/src/member.rs
-index a747c34..0526fcb 100644
+index 5c59b32..600ccae 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -851,11 +851,7 @@
-           resume_unwind(panic);
+@@ -955,11 +955,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+           return Poll::Ready(Err(EmitError::Stopping(output)));
          }
          // The closure holds the clone, which goes back on every path, and the door's context.
 -        let ready = catch_unwind(AssertUnwindSafe(|| out.downstream().poll_ready(cx, parent)));

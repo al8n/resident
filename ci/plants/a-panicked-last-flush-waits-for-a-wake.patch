@@ -1,13 +1,13 @@
 diff --git a/src/flusher.rs b/src/flusher.rs
-index d492355..4c80e87 100644
+index 5786dcb..8606843 100644
 --- a/src/flusher.rs
 +++ b/src/flusher.rs
-@@ -630,7 +630,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
-     Err(payload) => {
-       record.faulted();
-       caught.push(Caught::new(CallbackKind::PollFlush, payload));
--      true
-+      false
+@@ -645,7 +645,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+       Err(payload) => {
+         record.faulted();
+         caught.push(Caught::new(CallbackKind::PollFlush, payload));
+-        true
++        false
+       }
      }
    };
-   let put = flusher.cell.put(generation, clone);

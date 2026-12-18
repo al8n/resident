@@ -1,19 +1,18 @@
 diff --git a/src/member.rs b/src/member.rs
-index 479fc47..347ae64 100644
+index 5c59b32..c3f21c0 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -970,13 +970,11 @@
-         // caller's runs again: the spent waker's drop below is another party's code, and a reclaim
-         // that lands inside it, or inside the flush, tells that item's mark at once. A cell closed
-         // by now flushes nothing.
-+        out.spent(caught);
-         if !out.end_named_act(caught) {
-           out.put(caught);
+@@ -996,12 +996,12 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+         // reclaim that lands inside it finds no act in flight, and tells that item's mark at once.
+         // The flush takes the clone again, and a cell closed by then is called no more.
+         let spent = out.parked.take();
+-        let back = out.put(caught);
+         if let Some(spent) = spent {
+           #[cfg(all(test, not(loom)))]
+           tests::hook(tests::Hook::WhileTheSpentWakerGoes);
+           let_go(spent, CallbackKind::Waker, caught);
+         }
++        let back = out.put(caught);
+         if !back {
            return Poll::Ready(Ok(()));
          }
--        // The wait that this door's `poll_ready` answered `Ready` from is spent: none is pending in
--        // the clone.
--        out.spent(caught);
-         out
-       }
-     };

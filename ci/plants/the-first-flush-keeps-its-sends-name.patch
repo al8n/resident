@@ -1,19 +1,13 @@
 diff --git a/src/member.rs b/src/member.rs
-index 479fc47..374bc88 100644
+index 5c59b32..bd6743f 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -966,14 +966,6 @@
-           Err(panic) => unwound_send(panic, self.ledger, at, out, caught),
+@@ -1005,7 +1005,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+         if !back {
+           return Poll::Ready(Ok(()));
          }
-         emitted(self.ledger, at);
--        // The send has ended, and so has the act that named its item, before any code of a
--        // caller's runs again: the spent waker's drop below is another party's code, and a reclaim
--        // that lands inside it, or inside the flush, tells that item's mark at once. A cell closed
--        // by now flushes nothing.
--        if !out.end_named_act(caught) {
--          out.put(caught);
--          return Poll::Ready(Ok(()));
--        }
-         // The wait that this door's `poll_ready` answered `Ready` from is spent: none is pending in
-         // the clone.
-         out.spent(caught);
+-        match Out::of(self.way, None) {
++        match Out::of(self.way, place) {
+           Taken::Held(out) => out,
+           Taken::Nothing | Taken::Closed => return Poll::Ready(Ok(())),
+         }

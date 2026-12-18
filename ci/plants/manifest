@@ -338,6 +338,10 @@ a-flusher-end-reads-as-the-last-flush.patch supervisor::tests::f2_a_flusher_that
 a-flusher-end-reads-as-the-last-flush.patch flusher::tests::a_last_flush_whose_flusher_ends_is_asked_of_the_next_one
 a-round-lets-each-origin-go-inline.patch flusher::tests::a_round_lets_no_origin_go_before_its_clone_is_back
 the-late-lends-are-taken-with-no-spare.patch flusher::tests::equal_late_batches_grow_no_list_after_two_rounds
+the-flush-polls-the-clone-the-send-held.patch member::tests::a_reclaim_while_a_sends_spent_waker_goes_tells_its_mark_at_once
+a-door-calls-below-after-anothers-code.patch member::tests::a_reclaim_inside_a_changed_clones_drop_ends_the_door_before_its_poll
+a-round-reads-its-cell-before-the-settles.patch flusher::tests::a_finish_inside_a_late_lends_settle_ends_the_round_before_its_marks
+a-race-holds-raw-payloads.patch park::tests::a_race_answer_dropped_with_its_payloads_unwinds_nothing
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom

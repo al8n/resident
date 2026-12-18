@@ -1,8 +1,8 @@
 diff --git a/src/flusher.rs b/src/flusher.rs
-index d492355..a9aaabe 100644
+index 5786dcb..11f9b05 100644
 --- a/src/flusher.rs
 +++ b/src/flusher.rs
-@@ -597,6 +597,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+@@ -605,6 +605,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
    }
    let last = flusher.words.last.load(Ordering::SeqCst);
    flusher.run_before_take();
@@ -10,11 +10,11 @@ index d492355..a9aaabe 100644
    let mut clone = match flusher.cell.take(generation) {
      FlusherTaken::Held(clone) => clone,
      FlusherTaken::Out => return Round::Rest,
-@@ -608,7 +609,6 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+@@ -616,7 +617,6 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
      FlusherTaken::Never => return if last { Round::Flushed } else { Round::Rest },
    };
    let RoundLists { told, lent, spent } = lists;
 -  late.drain(told);
+   let drained = told.len();
    lends.settle_into(lent, told, caught);
-   for owed in told.iter() {
-     // The closure holds the clone, and reads the mark: the clone goes back below, whatever the
+   // A late lend's `settle` is a caller's code, run with the clone out: where the team's finish

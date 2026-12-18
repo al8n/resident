@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index 6d05e92..6f737a7 100644
+index 5c59b32..3c8f452 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -964,15 +964,9 @@
+@@ -979,15 +979,9 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
          }
          // The closure holds the clone, which goes back on every path, and the output, which the
          // send takes.
@@ -20,4 +20,4 @@ index 6d05e92..6f737a7 100644
 +          return Poll::Ready(Err(EmitError::Closed(output)));
          }
          emitted(self.ledger, at);
-         // The send has ended, and so has the act that named its item, before any code of a
+         // The send has ended, and the wait that this door's `poll_ready` answered `Ready` from is
