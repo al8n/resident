@@ -25,10 +25,12 @@ use crate::{
   supervisor::{self, MemberKind, Supervisor},
 };
 
+/// A law's hooks, each with the instant it runs at.
+type Hooks = Vec<(Hook, Box<dyn FnOnce()>)>;
+
 std::thread_local! {
   /// A law's hooks, each of which a member's settled mark runs once, at its own instant.
-  static HOOKS: core::cell::RefCell<Vec<(Hook, Box<dyn FnOnce()>)>> =
-    const { core::cell::RefCell::new(Vec::new()) };
+  static HOOKS: core::cell::RefCell<Hooks> = const { core::cell::RefCell::new(Vec::new()) };
 }
 
 /// An instant of a member's settled mark, where a law may run a hook.

@@ -484,11 +484,14 @@ impl std::task::Wake for PanicsAtWake {
   }
 }
 
-/// A runtime's waker whose last drop panics.
-struct PanicsAtDrop;
+/// A runtime's waker that counts its wakes, and whose last drop panics.
+#[derive(Default)]
+struct PanicsAtDrop(std::sync::atomic::AtomicUsize);
 
 impl std::task::Wake for PanicsAtDrop {
-  fn wake(self: Arc<Self>) {}
+  fn wake(self: Arc<Self>) {
+    self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+  }
 }
 
 impl Drop for PanicsAtDrop {
@@ -533,7 +536,7 @@ fn a_replaced_runtime_waker_whose_drop_panics_is_kept_and_the_advance_stands() {
     .expect("a first generation");
   {
     // The place keeps the last clone of a runtime's waker whose drop panics.
-    let runtime = Waker::from(Arc::new(PanicsAtDrop));
+    let runtime = Waker::from(Arc::new(PanicsAtDrop::default()));
     let mut task = pin!(attended(flusher.shared(), first, pending::<()>()));
     assert!(
       task
