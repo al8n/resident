@@ -236,11 +236,10 @@ impl<T> Drop for Slot<T> {
 /// A clone that is out names the item its act is for, by the item's first place: an emit's poll
 /// until its send returns, a `begun`, a `requeued`, and a member's own `settled` whose mark waited
 /// in its claim's place, name one; a flush, and a `settled` whose mark its member held, name none.
-/// A close
-/// answers the place that an act in flight names, and the driver may leave that one item's
-/// `settled` mark here, [`withhold`](Self::withhold): it comes back with the clone, after the act,
-/// to whoever brings the clone back. So the node below is told that item's `settled` after the act
-/// that was in flight.
+/// A close answers the place that an act in flight names, and the driver may leave that one item's
+/// `settled` mark here, [`withhold`](Self::withhold): it leaves the cell as that act ends, for the
+/// team's late marks. So the node below is told that item's `settled` after the act that was in
+/// flight.
 ///
 /// An act ends where its clone comes back, or is let go: where the cell was closed meanwhile, and
 /// holds that act's mark, the mark joins the team's late marks inside that same door, under the
