@@ -127,10 +127,15 @@ fn r24_the_last_flush_follows_a_late_mark() {
     };
 
     driver.join().unwrap();
-    // The last flush is asked: the flusher is raised, or inside a round, or it has flushed.
+    // The last flush is asked: the flusher is raised, or inside a round, or it has flushed. The
+    // three are read in the order a round moves through them, which enters, then clears the flag,
+    // then flushes, and only then leaves: a round that moves between two readings is seen by the
+    // later one.
+    let raised = flusher.words().is_raised();
     let run = flusher.words().standing_run();
+    let has_flushed = flushed.load(Ordering::SeqCst);
     assert!(
-      flusher.words().is_raised() || run.in_poll || flushed.load(Ordering::SeqCst),
+      raised || run.in_poll || has_flushed,
       "the last flush is asked, and the flusher is neither raised nor inside a round"
     );
     done.store(true, Ordering::SeqCst);

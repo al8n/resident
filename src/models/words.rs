@@ -204,12 +204,14 @@ fn r25_a_task_sees_the_news() {
       let member = std::sync::Arc::clone(&member);
       let words = words.clone();
       thread::spawn(move || {
+        // A task's poll looks at its words after the wrapper's enter, and only then rests: a news
+        // that came before the poll is seen by it.
         let inner = async move {
           loop {
-            rest().await;
             if words.look() {
               break;
             }
+            rest().await;
           }
         };
         assert!(park_on(attended(member, inner)).is_ok());
