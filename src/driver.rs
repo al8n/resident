@@ -2,7 +2,7 @@
 //! What a member, or the flusher, tells its supervisor; and the team's record of words, which its
 //! handles write and the supervisor's driver reads.
 
-use core::{convert::Infallible, mem, panic::AssertUnwindSafe, task::Waker, time::Duration};
+use core::{convert::Infallible, panic::AssertUnwindSafe, task::Waker, time::Duration};
 use std::panic::catch_unwind;
 
 use fairlane::{Lane, Policy, Receiver};
@@ -149,7 +149,7 @@ impl Record {
   /// The driver's `Refuse`: every producer answers `outcome` from now on. The outcome is written
   /// FIRST, and then the flag is set: so a producer that reads the flag set finds its outcome.
   pub(crate) fn refuse(&self, outcome: Unanswered<Infallible>) {
-    let replaced = mem::replace(&mut *lock(&self.refusal), Some(outcome));
+    let replaced = lock(&self.refusal).replace(outcome);
     drop(replaced);
     self.refusing.store(true, Ordering::SeqCst);
   }
