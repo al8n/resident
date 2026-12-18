@@ -1284,12 +1284,12 @@ fn equal_late_batches_grow_no_list_after_two_rounds() {
   assert!(late_room >= 4 && lends_room >= 4, "{rooms:?}");
 }
 
-/// The claim of an item whose `settle` closes the flusher's cell, as the team's finish does where
-/// it lands inside that caller's code.
+/// The claim of an item whose `settle` closes the flusher's cell, where it holds one, as the team's
+/// finish does where it lands inside that caller's code.
 struct Finishing {
   id: u64,
   spent: Arc<Spent>,
-  flusher: Arc<Flusher<Counting>>,
+  flusher: Option<Arc<Flusher<Counting>>>,
 }
 
 impl Claim for Finishing {
@@ -1305,7 +1305,9 @@ impl Claim for Finishing {
   }
 
   fn settle(self, _: crate::Outcome<(), ()>) {
-    drop(self.flusher.cell().close());
+    if let Some(flusher) = &self.flusher {
+      drop(flusher.cell().close());
+    }
   }
 }
 
@@ -1321,7 +1323,7 @@ fn a_finish_inside_a_late_lends_settle_ends_the_round_before_its_marks() {
   let mut claims = vec![crate::claim::Guarded::new(Finishing {
     id: 1,
     spent: Arc::clone(&spent),
-    flusher: Arc::clone(&flusher),
+    flusher: Some(Arc::clone(&flusher)),
   })];
   let stopped = crate::Unanswered::Stopped(crate::Stopping::Aborting);
   assert!(lends.hand(&mut claims, &stopped));
@@ -1344,5 +1346,61 @@ fn a_finish_inside_a_late_lends_settle_ends_the_round_before_its_marks() {
   assert_eq!(spent.told.load(std::sync::atomic::Ordering::SeqCst), 0);
   assert_eq!(spent.flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
   assert_eq!(lists.spent().len(), 1);
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_finish_inside_the_second_settle_leaves_every_mark_before_it_told() {
+  let spent = Arc::new(Spent::default());
+  let flusher = Arc::new(Flusher::new());
+  let generation = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
+  assert!(flusher.cell().fill(Counting(Arc::clone(&spent))).is_ok());
+  let (late, lends, record) = (LateMarks::new(), LateLends::new(), record());
+  // A's mark was owed before the round; B and C wait as late lends, and C's settle closes the
+  // flusher's cell, as the team's finish does where it lands there.
+  let owed = Owed {
+    origin: Gate {
+      id: 1,
+      spent: Arc::clone(&spent),
+    },
+    first: (0, 1),
+    fate: Fate::Whole,
+  };
+  assert!(late.push(owed).is_ok());
+  let mut claims = vec![
+    crate::claim::Guarded::new(Finishing {
+      id: 2,
+      spent: Arc::clone(&spent),
+      flusher: None,
+    }),
+    crate::claim::Guarded::new(Finishing {
+      id: 3,
+      spent: Arc::clone(&spent),
+      flusher: Some(Arc::clone(&flusher)),
+    }),
+  ];
+  let stopped = crate::Unanswered::Stopped(crate::Stopping::Aborting);
+  assert!(lends.hand(&mut claims, &stopped));
+
+  let (mut lists, mut caught) = (RoundLists::new(), Vec::new());
+  assert_eq!(
+    round::<Finishing, (), _>(
+      &flusher,
+      generation,
+      &late,
+      &lends,
+      &record,
+      &mut lists,
+      &mut caught
+    ),
+    Round::Ended
+  );
+  // A's mark, and B's, were told before C's settle; C's is the aborting stop's, and is not told.
+  // The round polled no flush after the finish, and every origin waits for the task's guard.
+  assert_eq!(spent.told.load(std::sync::atomic::Ordering::SeqCst), 2);
+  assert_eq!(spent.flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
+  assert_eq!(lists.spent().len(), 3);
   assert!(caught.is_empty());
 }

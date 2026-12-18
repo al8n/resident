@@ -566,14 +566,16 @@ impl<G: Claim> Drop for RoundLists<G> {
 ///    ends. The cell is closed: it ends. The cell was never filled: no clone exists to tell a mark
 ///    on, so it drains nothing, and what was owed stays owed; it goes on as a poll that answered
 ///    `Ready`;
-/// 5. with the clone in hand, it drains the late marks into the task's `told` list; settles each
-///    claim that waits in the team's late `lends` with its outcome, and adds its mark to `told`;
-///    where a `settle` ran and the cell reads closed after it, the team's finish landed inside
-///    that caller's code, and the round calls the downstream no more; else it tells each mark with
-///    its fate, under a catch, and makes one poll of `poll_flush`, under a catch, with the team's
-///    flusher waker; then the clone goes back. Only then does the origin of each mark told move to
-///    the task's `spent` list, for its guard: no origin is let go inside a round, so a drop of one
-///    that blocks holds no other mark, and not the clone;
+/// 5. with the clone in hand, it drains the late marks into the task's `told` list, and tells
+///    each with its fate, under a catch, before any caller's code runs. Then the claims that wait
+///    in the team's late `lends`, one at a time: each is settled with its outcome, and the cell is
+///    read after that caller's code; while it reads open, the claim's mark is told before the next
+///    settle. Where it reads closed, the team's finish landed inside a `settle`: the round calls
+///    the downstream no more, and each claim left is settled with no mark. Then, where the cell
+///    stayed open, one poll of `poll_flush`, under a catch, with the team's flusher waker; then the
+///    clone goes back. Only then does the origin of each mark move to the task's `spent` list, for
+///    its guard: no origin is let go inside a round, so a drop of one that blocks holds no other
+///    mark, and not the clone;
 /// 6. where a later generation stands as the clone goes back, it calls the waker, and ends;
 /// 7. a poll that answered `Ready`, or panicked, with the last word set as step 3 read it, and the
 ///    flag read clear again once the clone is back: the last flush is done. A raise that came after
@@ -616,26 +618,28 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
     FlusherTaken::Never => return if last { Round::Flushed } else { Round::Rest },
   };
   let RoundLists { told, lent, spent } = lists;
+  // Each late mark was owed before this round: each is told now, before any caller's code runs.
   late.drain(told);
-  let drained = told.len();
-  lends.settle_into(lent, told, caught);
-  // A late lend's `settle` is a caller's code, run with the clone out: where the team's finish
-  // closed the cell meanwhile, the round calls the downstream no more, and the clone goes back to
-  // that closed cell below.
-  let ready = if told.len() > drained && flusher.cell.is_closed() {
-    false
-  } else {
-    for owed in told.iter() {
-      // The closure holds the clone, and reads the mark: the clone goes back below, whatever the
-      // mark did.
-      let marked = catch_unwind(AssertUnwindSafe(|| {
-        clone.settled(Parent::filed(&owed.origin, owed.first), owed.fate);
-      }));
-      if let Err(payload) = marked {
-        record.faulted();
-        caught.push(Caught::new(CallbackKind::Mark, payload));
-      }
+  for owed in told.iter() {
+    tell(&mut clone, owed, record, caught);
+  }
+  // The late lends, one at a time: a claim is settled, and the cell read after its `settle`, a
+  // caller's code that runs with the clone out. Open, its mark is told before the next settle.
+  // Closed, the team's finish landed inside that code: the round calls the downstream no more,
+  // and what is left is settled with no mark, as a finish settles what it finds.
+  lends.take_into(lent);
+  let mut open = true;
+  for unlent in lent.drain(..) {
+    let Some(owed) = unlent.settle(caught) else {
+      continue;
+    };
+    open = open && !flusher.cell.is_closed();
+    if open {
+      tell(&mut clone, &owed, record, caught);
     }
+    told.push(owed);
+  }
+  let ready = if open {
     // The closure holds the clone and the team's waker alone.
     let polled = catch_unwind(AssertUnwindSafe(|| {
       clone.poll_flush(&mut Context::from_waker(&flusher.waker))
@@ -648,6 +652,8 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
         true
       }
     }
+  } else {
+    false
   };
   let put = flusher.cell.put(generation, clone);
   // The clone is back, or handed back: only now do the origins of the marks told go to the task.
@@ -669,6 +675,26 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
     Round::Flushed
   } else {
     Round::Rest
+  }
+}
+
+/// Tells `owed`'s `settled` mark on `clone`, with its fate, under a catch: a mark that panics goes
+/// into `caught`, as a `Mark`, and moves the team's count in `record`. Its origin stays in its
+/// list.
+fn tell<Origin, O, D: Downstream<Origin, O>>(
+  clone: &mut D,
+  owed: &Owed<Origin>,
+  record: &Record,
+  caught: &mut Vec<Caught>,
+) {
+  // The closure holds the clone, and reads the mark: the clone goes back below, whatever the mark
+  // did.
+  let marked = catch_unwind(AssertUnwindSafe(|| {
+    clone.settled(Parent::filed(&owed.origin, owed.first), owed.fate);
+  }));
+  if let Err(payload) = marked {
+    record.faulted();
+    caught.push(Caught::new(CallbackKind::Mark, payload));
   }
 }
 

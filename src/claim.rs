@@ -778,7 +778,7 @@ pub(crate) struct Unlent<G: Claim> {
 impl<G: Claim> Unlent<G> {
   /// Settles the claim with its outcome, under a catch, as [`Guarded::settle_for_mark`] does, and
   /// answers its `settled` mark: its origin, its first place, and the fate of that outcome.
-  fn settle(mut self, caught: &mut Vec<Caught>) -> Option<Owed<G::Origin>> {
+  pub(crate) fn settle(mut self, caught: &mut Vec<Caught>) -> Option<Owed<G::Origin>> {
     let claim = self.claim.take()?;
     let outcome = mem::replace(&mut self.outcome, Unanswered::Dropped);
     let fate = Fate::of(outcome.kind());
@@ -877,6 +877,19 @@ impl<G: Claim> LateLends<G> {
     told: &mut Vec<Owed<G::Origin>>,
     caught: &mut Vec<Caught>,
   ) {
+    self.take_into(lent);
+    for unlent in lent.drain(..) {
+      if let Some(owed) = unlent.settle(caught) {
+        told.push(owed);
+      }
+    }
+  }
+
+  /// The flusher's, with its clone in hand: every claim that waits here moves to `lent`, which is
+  /// empty, unsettled, for the round to settle one at a time. Under the list's lock, the list is
+  /// swapped with `lent`, and keeps `lent`'s room, so that both keep their room. Where none
+  /// waits: one load, and no lock.
+  pub(crate) fn take_into(&self, lent: &mut Vec<Unlent<G>>) {
     if self.waiting() == 0 {
       return;
     }
@@ -884,19 +897,12 @@ impl<G: Claim> LateLends<G> {
       lent.is_empty(),
       "the late lends are swapped with an empty list"
     );
-    {
-      let mut list = lock(&self.list);
-      let Some(waiting) = list.as_mut() else {
-        return;
-      };
-      self.waiting.store(0, Ordering::SeqCst);
-      mem::swap(waiting, lent);
-    }
-    for unlent in lent.drain(..) {
-      if let Some(owed) = unlent.settle(caught) {
-        told.push(owed);
-      }
-    }
+    let mut list = lock(&self.list);
+    let Some(waiting) = list.as_mut() else {
+      return;
+    };
+    self.waiting.store(0, Ordering::SeqCst);
+    mem::swap(waiting, lent);
   }
 
   /// The room of the list's buffer, for a law that reads that equal batches grow it no more.
