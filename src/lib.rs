@@ -48,6 +48,7 @@ mod driver;
 mod event;
 mod flusher;
 mod heartbeat;
+mod held;
 mod ledger;
 mod member;
 mod options;

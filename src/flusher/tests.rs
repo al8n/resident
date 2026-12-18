@@ -626,3 +626,49 @@ fn a_flushers_poll_takes_its_places_lock_once() {
     assert_eq!(crate::sync::locks_taken() - before, 1);
   }
 }
+
+#[test]
+fn a_flushers_wrapper_dropped_before_its_first_poll_lets_its_future_go() {
+  let flusher = Flusher::<Edge<u64>>::new();
+  let first = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
+  let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let inner = Shattering {
+    answers: false,
+    drops: Arc::clone(&drops),
+  };
+  let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+    drop(attended(flusher.shared(), first, inner));
+  }));
+  assert!(
+    unwound.is_ok(),
+    "a wrapper never polled lets its future go under a catch"
+  );
+  assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_flushers_last_runtime_waker_is_let_go_under_a_catch() {
+  let flusher = Flusher::<Edge<u64>>::new();
+  let first = flusher
+    .advance(&mut Vec::new())
+    .expect("a first generation");
+  {
+    // The flusher's poll leaves the last clone of its runtime's waker in the team's place.
+    let runtime = Waker::from(Arc::new(PanicsAtDrop::default()));
+    let mut task = pin!(attended(flusher.shared(), first, pending::<()>()));
+    assert!(
+      task
+        .as_mut()
+        .poll(&mut Context::from_waker(&runtime))
+        .is_pending()
+    );
+  }
+  // The team's words go, with the runtime's waker in their place: nothing unwinds.
+  let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(flusher)));
+  assert!(
+    unwound.is_ok(),
+    "the last runtime waker is let go under a catch"
+  );
+}

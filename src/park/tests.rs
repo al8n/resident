@@ -365,3 +365,72 @@ fn a_task_poll_takes_its_places_lock_once() {
   assert!(task.as_mut().poll(&mut cx).is_pending());
   assert_eq!(crate::sync::locks_taken() - before, 1);
 }
+
+#[test]
+fn a_wrapper_dropped_before_its_first_poll_lets_its_future_go_under_a_catch() {
+  let heartbeat = Heartbeat::new();
+  let beat = Beat::new();
+  let (call, call_drops) = shattering(Some(7));
+  assert!(!unwinds(|| drop(in_call(&heartbeat, &beat, call))));
+  assert_eq!(call_drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+  let (inner, inner_drops) = shattering(None);
+  assert!(!unwinds(|| drop(attended(MemberWaker::task(), inner))));
+  assert_eq!(inner_drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+  let ((first, first_drops), (second, second_drops)) = (shattering(None), shattering(None));
+  assert!(!unwinds(|| drop(race(first, second))));
+  assert_eq!(first_drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+  assert_eq!(second_drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_race_lets_both_futures_go_under_a_catch_once_it_answers() {
+  let ((first, first_drops), (second, second_drops)) = (shattering(Some(1)), shattering(None));
+  let mut cx = Context::from_waker(Waker::noop());
+  let mut answered = None;
+  assert!(!unwinds(|| {
+    let mut raced = pin!(race(first, second));
+    if let Poll::Ready(Raced::First(output)) = raced.as_mut().poll(&mut cx) {
+      answered = Some(output);
+    }
+  }));
+  assert_eq!(answered, Some(1));
+  assert_eq!(first_drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+  assert_eq!(second_drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A runtime's waker whose last drop panics.
+struct PanicsAtDrop;
+
+impl Wake for PanicsAtDrop {
+  fn wake(self: Arc<Self>) {
+    drop(self);
+  }
+}
+
+impl Drop for PanicsAtDrop {
+  fn drop(&mut self) {
+    if !thread::panicking() {
+      panic!("a runtime's waker whose drop panics");
+    }
+  }
+}
+
+#[test]
+fn a_tasks_last_runtime_waker_is_let_go_under_a_catch() {
+  let member = MemberWaker::task();
+  {
+    // The task's poll leaves the last clone of its runtime's waker in its place.
+    let runtime = Waker::from(Arc::new(PanicsAtDrop));
+    let mut task = pin!(attended(Arc::clone(&member), pending::<()>()));
+    assert!(
+      task
+        .as_mut()
+        .poll(&mut Context::from_waker(&runtime))
+        .is_pending()
+    );
+  }
+  // The generation's last waker goes, with the runtime's waker in its place: nothing unwinds.
+  assert!(!unwinds(move || drop(member)));
+}

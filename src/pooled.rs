@@ -24,6 +24,7 @@ use crate::{
   claim::{Guarded, discard, dispose},
   driver::{Counted, Record},
   event::tell,
+  held::Held,
   ledger::LostBatch,
   member::Caught,
   park::Pinned,
@@ -957,16 +958,20 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   }
 }
 
-/// One of the channel's reserves, driven to its answer. Dropped before it answers, the reserve is
-/// let go in its place, under a catch, and what its drop panicked with is discarded.
-async fn reserved<F: Future>(reserve: F) -> F::Output {
-  let reserve = pin!(Some(reserve));
-  let mut reserve = Pinned::new(reserve);
-  poll_fn(|cx| match reserve.future() {
-    Some(future) => future.poll(cx),
-    None => Poll::Pending,
-  })
-  .await
+/// One of the channel's reserves, driven to its answer, and held from the moment this is made.
+/// Dropped before it answers, polled or not, the reserve is let go in its place, under a catch, and
+/// what its drop panicked with is discarded.
+fn reserved<F: Future>(reserve: F) -> impl Future<Output = F::Output> {
+  let reserve = Held::new(reserve);
+  async move {
+    let reserve = pin!(reserve.into_inner());
+    let mut reserve = Pinned::new(reserve);
+    poll_fn(|cx| match reserve.future() {
+      Some(future) => future.poll(cx),
+      None => Poll::Pending,
+    })
+    .await
+  }
 }
 
 /// An owned permit of a team's channel, which carries a token of the team's input: the token is

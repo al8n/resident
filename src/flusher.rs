@@ -29,6 +29,7 @@ use crate::{
   claim::{discard, let_go},
   driver::{Fact, Record},
   heartbeat::{Run, RunWord},
+  held::Held,
   member::Caught,
   park::Pinned,
   sync::{AtomicBool, Mutex, Ordering, lock},
@@ -226,8 +227,9 @@ struct Place {
   standing: Option<u64>,
   /// The run word of the generation that stands.
   run: std::sync::Arc<RunWord>,
-  /// The runtime's waker of that flusher's last poll.
-  waker: Option<Waker>,
+  /// The runtime's waker of that flusher's last poll, held so that its last drop, with the team's
+  /// words, never unwinds.
+  waker: Held<Waker>,
 }
 
 impl FlusherWords {
@@ -238,7 +240,7 @@ impl FlusherWords {
       place: Mutex::new(Place {
         standing: None,
         run: std::sync::Arc::new(RunWord::new()),
-        waker: None,
+        waker: Held::empty(),
       }),
     }
   }
@@ -304,7 +306,7 @@ impl FlusherWords {
       let mut place = lock(&self.place);
       if place.standing == Some(generation) {
         let own = std::sync::Arc::clone(&place.run);
-        let gone = match place.waker.as_ref() {
+        let gone = match place.waker.get() {
           Some(kept) if kept.will_wake(runtime) => Some(fresh),
           _ => place.waker.replace(fresh),
         };
@@ -630,53 +632,57 @@ pub(crate) fn last_flush<D>(
 /// word of its own, which they do not touch. Where a later generation stands already, it puts no
 /// waker, and neither enters nor leaves any word: it polls `inner` once more, whose round ends at
 /// its first step. It answers what `inner` answered, or what a poll of it panicked with. The
-/// future is let go in its place, under a catch, as soon as it answered or panicked, and so is a
-/// future that is pending when the wrapper is dropped: what its drop panicked with is disposed of.
-pub(crate) async fn attended<F: Future>(
+/// wrapper holds the future from the moment it is made: the future is let go in its place, under a
+/// catch, as soon as it answered or panicked, and so is a future that is pending, or was never
+/// polled, when the wrapper is dropped.
+pub(crate) fn attended<F: Future>(
   words: std::sync::Arc<FlusherWords>,
   generation: u64,
   inner: F,
-) -> Result<F::Output, Box<dyn Any + Send>> {
-  let waker = Waker::from(std::sync::Arc::clone(&words));
-  let inner = pin!(Some(inner));
-  let mut inner = Pinned::new(inner);
-  poll_fn(|cx| {
-    let own = match words.attend(generation, cx.waker()) {
-      Ok(own) => own,
-      Err(payload) => {
-        // A runtime's waker that cannot be kept would leave the flusher with no wake: the clone's
-        // panic ends it, as a panic of a poll does.
-        inner.let_go();
-        return Poll::Ready(Err(payload));
+) -> impl Future<Output = Result<F::Output, Box<dyn Any + Send>>> {
+  let inner = Held::new(inner);
+  async move {
+    let inner = pin!(inner.into_inner());
+    let mut inner = Pinned::new(inner);
+    let waker = Waker::from(std::sync::Arc::clone(&words));
+    poll_fn(|cx| {
+      let own = match words.attend(generation, cx.waker()) {
+        Ok(own) => own,
+        Err(payload) => {
+          // A runtime's waker that cannot be kept would leave the flusher with no wake: the clone's
+          // panic ends it, as a panic of a poll does.
+          inner.let_go();
+          return Poll::Ready(Err(payload));
+        }
+      };
+      #[cfg(all(test, not(loom)))]
+      tests::between_attend_and_enter();
+      if let Some(own) = &own {
+        own.enter();
       }
-    };
-    #[cfg(all(test, not(loom)))]
-    tests::between_attend_and_enter();
-    if let Some(own) = &own {
-      own.enter();
-    }
-    // The closure polls the pinned future alone: one that unwinds is let go below, whole or not.
-    let polled = catch_unwind(AssertUnwindSafe(|| match inner.future() {
-      Some(future) => future.poll(&mut Context::from_waker(&waker)),
-      None => Poll::Pending,
-    }));
-    if let Some(own) = &own {
-      own.leave();
-    }
-    match polled {
-      Ok(Poll::Ready(output)) => {
-        // The output is held here while the future goes: nothing unwinds beside it.
-        inner.let_go();
-        Poll::Ready(Ok(output))
+      // The closure polls the pinned future alone: one that unwinds is let go below, whole or not.
+      let polled = catch_unwind(AssertUnwindSafe(|| match inner.future() {
+        Some(future) => future.poll(&mut Context::from_waker(&waker)),
+        None => Poll::Pending,
+      }));
+      if let Some(own) = &own {
+        own.leave();
       }
-      Ok(Poll::Pending) => Poll::Pending,
-      Err(payload) => {
-        inner.let_go();
-        Poll::Ready(Err(payload))
+      match polled {
+        Ok(Poll::Ready(output)) => {
+          // The output is held here while the future goes: nothing unwinds beside it.
+          inner.let_go();
+          Poll::Ready(Ok(output))
+        }
+        Ok(Poll::Pending) => Poll::Pending,
+        Err(payload) => {
+          inner.let_go();
+          Poll::Ready(Err(payload))
+        }
       }
-    }
-  })
-  .await
+    })
+    .await
+  }
 }
 
 /// What tells the supervisor that a flusher is gone: the twin of a member's exit guard, made before
