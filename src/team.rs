@@ -11,6 +11,7 @@ use crate::{
   driver::{PublishedMember, Raised, Record},
   held::Held,
   quarantine::Quarantine,
+  supervisor::Change,
   sync::{Arc, AtomicUsize, Ordering},
 };
 
@@ -606,6 +607,78 @@ impl Snapshot {
   }
 }
 
+/// Handle for changing a running team's own options.
+///
+/// A team's own number is read at its next sample: a change written here takes effect at the
+/// supervisor's next sample period. This handle is not a producer and does not hold the team's
+/// input open.
+#[derive(Clone)]
+pub struct LiveOptions {
+  record: Arc<Record>,
+}
+
+impl LiveOptions {
+  /// Wraps `record` in a live-options handle.
+  pub(crate) const fn new(record: Arc<Record>) -> Self {
+    Self { record }
+  }
+
+  /// Sets the consecutive losses at which a member retires, read at the next sample.
+  pub fn set_restart_limit(&self, limit: u32) {
+    self.record.changes.write(Change::RestartLimit(limit));
+  }
+
+  /// Sets the wait before the second rebuild in a row, read at the next sample.
+  pub fn set_backoff(&self, backoff: Duration) {
+    self.record.changes.write(Change::Backoff(backoff));
+  }
+
+  /// Sets the longest wait before a rebuild, read at the next sample.
+  pub fn set_max_backoff(&self, max_backoff: Duration) {
+    self.record.changes.write(Change::MaxBackoff(max_backoff));
+  }
+
+  /// Sets how long a member may be silent before a stall notice is reported, or disables the
+  /// notice with `None`, read at the next sample.
+  pub fn set_stall_notice(&self, notice: Option<Duration>) {
+    self.record.changes.write(Change::StallNotice(notice));
+  }
+
+  /// Writes the live tier's stall timeout, read at the next sample.
+  pub fn set_stall_timeout(&self, timeout: Limit) {
+    self
+      .record
+      .changes
+      .write(Change::StallTimeout(Some(timeout)));
+  }
+
+  /// Clears the live tier's stall timeout so the highest lower tier stands again, read at the
+  /// next sample.
+  pub fn clear_stall_timeout(&self) {
+    self.record.changes.write(Change::StallTimeout(None));
+  }
+
+  /// Writes the live tier's build timeout, read at the next sample.
+  pub fn set_build_timeout(&self, timeout: Limit) {
+    self
+      .record
+      .changes
+      .write(Change::BuildTimeout(Some(timeout)));
+  }
+
+  /// Clears the live tier's build timeout so the highest lower tier stands again, read at the
+  /// next sample.
+  pub fn clear_build_timeout(&self) {
+    self.record.changes.write(Change::BuildTimeout(None));
+  }
+}
+
+impl fmt::Debug for LiveOptions {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("LiveOptions").finish_non_exhaustive()
+  }
+}
+
 /// Handle to a running team.
 ///
 /// Dropping it detaches the team: the team lives on until its last producer and its last owned
@@ -678,6 +751,11 @@ impl Team {
       quarantined,
       suspects,
     }
+  }
+
+  /// Returns a handle for changing this team's own live options.
+  pub fn live(&self) -> LiveOptions {
+    LiveOptions::new(Arc::clone(&self.record))
   }
 
   /// Stops the team and waits for its [`ShutdownReport`].

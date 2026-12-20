@@ -29,7 +29,7 @@ pub use outcome::{Displacement, Outcome, OutcomeKind, Unanswered};
 pub use permit::{OwnedPermit, Permit, Refused, Returned, TryRefused};
 pub use requests::{Calls, RequestError, Service};
 pub use team::{
-  Activity, BuildFailure, Deadline, Grace, LaneSnapshot, LaunchFailure, MemberFailure,
+  Activity, BuildFailure, Deadline, Grace, LaneSnapshot, LaunchFailure, LiveOptions, MemberFailure,
   MemberSnapshot, MemberState, Parts, Phase, Shutdown, Snapshot, Staffed, Team, Unstaffed,
 };
 pub use work::{

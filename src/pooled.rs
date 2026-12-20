@@ -323,7 +323,7 @@ impl<L: TeamLane> Resolved<L> {
 
   /// What one take of a member's may bring, as [`quota_over`] makes it over the caps as they were
   /// resolved.
-  #[allow(dead_code, reason = "driven from step 2")]
+  #[allow(dead_code, reason = "used by unit tests to build a resolved quota")]
   pub(crate) fn quota(&self) -> Quota<Band<L>> {
     quota_over(&self.options.batch)
   }
@@ -353,13 +353,11 @@ fn quota_over<L: TeamLane>(caps: &PerLane<NonZeroUsize, L>) -> Quota<Band<L>> {
 /// returned reads that cap; and a take that read the caps beside a set finds the version moved at
 /// its next take, and reads them again. The version is written and read `SeqCst`: with a `Relaxed`
 /// version, a take could read the moved version beside an old cap, and keep both.
-#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Caps<L: TeamLane> {
   caps: PerLane<AtomicUsize, L>,
   version: AtomicU64,
 }
 
-#[allow(dead_code, reason = "driven from step 2")]
 impl<L: TeamLane> Caps<L> {
   /// The caps as `resolved` resolved them, at the first version.
   pub(crate) fn new(resolved: &Resolved<L>) -> Self {
@@ -398,13 +396,11 @@ impl<L: TeamLane> Caps<L> {
 }
 
 /// A member's quota over the team's live caps, with the version it was made at.
-#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct LiveQuota<L: TeamLane> {
   version: u64,
   quota: Quota<Band<L>>,
 }
 
-#[allow(dead_code, reason = "driven from step 2")]
 impl<L: TeamLane> LiveQuota<L> {
   /// A quota made over `caps` as they read now.
   pub(crate) fn new(caps: &Caps<L>) -> Self {
@@ -487,7 +483,6 @@ impl<L: TeamLane> Lane for Band<L> {
 /// second panic in one teardown aborts the process. So the payload is dropped first, under a
 /// catch, and what it panicked with is disposed of; then the claim's guard reads `Dropped`, and the
 /// copy of the origin is let go, each under a catch of its own.
-#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Envelope<I, G: Claim> {
   item: Option<I>,
   claim: Option<Guarded<G>>,
@@ -497,7 +492,6 @@ pub(crate) struct Envelope<I, G: Claim> {
   batch: Option<Arc<LostBatch>>,
 }
 
-#[allow(dead_code, reason = "driven from step 2")]
 impl<I, G: Claim> Envelope<I, G> {
   /// A fresh item's envelope, which guards its claim. The claim's `origin` is read once, here, on
   /// the sender's thread, and cloned once for the member that will take the item.
@@ -579,7 +573,6 @@ impl<I, G: Claim> Drop for Envelope<I, G> {
 }
 
 /// One message of a pooled team's channel, which names its own band.
-#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) enum Banded<I, G: Claim, L> {
   /// One item of a lost batch, asked again alone.
   Suspect(Envelope<I, G>),
@@ -589,7 +582,6 @@ pub(crate) enum Banded<I, G: Claim, L> {
   Wake,
 }
 
-#[allow(dead_code, reason = "driven from step 2")]
 impl<I, G: Claim, L> Banded<I, G, L> {
   /// The envelope the message carries; `None` for a wake token.
   fn into_envelope(self) -> Option<Envelope<I, G>> {
@@ -601,11 +593,9 @@ impl<I, G: Claim, L> Banded<I, G, L> {
 }
 
 /// What one take of a member's brings: the messages of a pooled team's channel, as they left it.
-#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) type Batch<I, G, L> = Vec<fairlane::Received<Banded<I, G, L>, Band<L>>>;
 
 /// A suspect that did not go back into its lane, handed back.
-#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Unsent<I, G: Claim> {
   /// The suspect's envelope.
   pub(crate) envelope: Envelope<I, G>,
@@ -614,7 +604,6 @@ pub(crate) struct Unsent<I, G: Claim> {
 }
 
 /// Where a member sends a suspect again: the team's channel, with the channel's own types erased.
-#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) trait Suspects<I, G: Claim> {
   /// Sends `envelope`, a suspect, into the suspects band without waiting; or hands it back.
   fn resend(&self, envelope: Envelope<I, G>) -> Result<(), Unsent<I, G>>;
@@ -633,7 +622,6 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Suspects<I, G>
 ///
 /// This door, [`send`] and [`send_owned`] are the one way a team's own message enters its channel:
 /// each makes its message from its own band.
-#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) fn resend<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
   tx: &Sender<Banded<I, G, L>, Band<L>, Y>,
   envelope: Envelope<I, G>,
@@ -666,7 +654,6 @@ pub(crate) fn resend<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
 /// unwind dropped the envelope, whose guard settled the claim `Dropped`. The claim tells which,
 /// and no caller has a reason to send the item again. `Err` keeps its meaning: the envelope was
 /// refused, and it is still the caller's.
-#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) fn send<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
   permit: Permit<'_, Banded<I, G, L>, Band<L>, Y>,
   envelope: Envelope<I, G>,
@@ -686,7 +673,6 @@ pub(crate) fn send<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
 /// panic after a commit leaves the item queued, as in `send`. A panic after a refusal drops the
 /// refused envelope in that unwind, and its guard settles the claim `Dropped`. Either panic is
 /// caught, its payload is discarded with nobody to tell, and the send answers `Ok`.
-#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) fn send_owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
   permit: OwnedPermit<Banded<I, G, L>, Band<L>, Y>,
   envelope: Envelope<I, G>,
@@ -701,7 +687,6 @@ pub(crate) fn send_owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
 
 /// A permit's send of a work item, `send`, run under a catch, and answered as [`send`] says: `Ok`
 /// where it committed its item, or unwound; the envelope, where the channel refused it.
-#[allow(dead_code, reason = "driven from step 2")]
 fn caught_send<I, G: Claim, L>(
   send: impl FnOnce() -> Result<(), SendError<Banded<I, G, L>>>,
 ) -> Result<(), Envelope<I, G>> {
@@ -719,7 +704,6 @@ fn caught_send<I, G: Claim, L>(
 
 /// The envelope of a message that the channel handed back: the message these doors made, which
 /// carries one.
-#[allow(dead_code, reason = "driven from step 2")]
 fn handed_back<I, G: Claim, L>(message: Banded<I, G, L>) -> Envelope<I, G> {
   message
     .into_envelope()
@@ -730,7 +714,6 @@ fn handed_back<I, G: Claim, L>(message: Banded<I, G, L>) -> Envelope<I, G> {
 /// its quarantine, the body's `fingerprint`, and the team's observer, which hears what panicked at
 /// a send, on the sender's own thread. A producer, a permit and an owned permit are thin handles
 /// over it.
-#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Inlet<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
   /// Held: the last sender's release closes the channel, which wakes whoever waits on it.
   tx: Held<InletSender<I, G, L, Y>>,
@@ -753,7 +736,6 @@ pub(crate) struct InletPermit<'a, I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
 /// A team's channel's permit, as the channel grants it.
 pub(crate) type ChannelPermit<'a, I, G, L, Y> = Permit<'a, Banded<I, G, L>, Band<L>, Y>;
 
-#[allow(dead_code, reason = "driven from step 2")]
 impl<'a, I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> InletPermit<'a, I, G, L, Y> {
   /// The permit the channel granted, held in its place.
   const fn new(permit: ChannelPermit<'a, I, G, L, Y>) -> Self {
@@ -775,7 +757,6 @@ pub(crate) type InletSender<I, G, L, Y> = Sender<Banded<I, G, L>, Band<L>, Y>;
 /// A team's channel's owned permit, as the inlet's owned reserve holds it.
 pub(crate) type InletOwnedPermit<I, G, L, Y> = OwnedPermit<Banded<I, G, L>, Band<L>, Y>;
 
-#[allow(dead_code, reason = "driven from step 2")]
 impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   /// The inlet of a team, over its channel's sender `tx`, its `record`, its `quarantine`, the
   /// body's `fingerprint` and its `observer`.
@@ -793,6 +774,11 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
       fingerprint,
       observer: Held::new(observer),
     }
+  }
+
+  /// The team's shared record of words.
+  pub(crate) const fn record(&self) -> &Arc<Record> {
+    &self.record
   }
 
   /// The channel's sender, which the inlet keeps until it goes.
@@ -1090,7 +1076,6 @@ fn reserved<F: Future>(reserve: F) -> impl Future<Output = Result<F::Output, Box
 /// permit does: its drop wakes the reserve that the room is granted to, whose waker is not the
 /// crate's own code. Then the inlet goes, whose own sender and observer are held so that their
 /// release never unwinds; then the token. What a drop panicked with is let go inline.
-#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
   /// The permit, until its send takes it.
   permit: Held<InletOwnedPermit<I, G, L, Y>>,
@@ -1098,7 +1083,6 @@ pub(crate) struct Owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
   token: Counted,
 }
 
-#[allow(dead_code, reason = "driven from step 2")]
 impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Owned<I, G, L, Y> {
   /// Sends `item`, with `claim`, as the inlet's send does; then lets the token go, and then the
   /// inlet.
@@ -1209,6 +1193,110 @@ impl Drop for LaunchGuard {
   }
 }
 
+/// Handle for changing a running pooled team's live options, including its per-lane batch caps
+/// and starvation policy.
+///
+/// A team's own number is read at its next sample; a batch cap at each member's next take; a
+/// pass limit and a longest wait by the channel's policy, where a choice made during a change
+/// may read some lanes' old numbers. This handle is not a producer and does not hold the team's
+/// input open.
+pub struct LiveOptions<L: TeamLane> {
+  live: crate::LiveOptions,
+  caps: Arc<Caps<L>>,
+  ceilings: PerLane<NonZeroUsize, L>,
+  policy: TeamPolicy<Band<L>>,
+}
+
+impl<L: TeamLane> LiveOptions<L> {
+  /// Sets the consecutive losses at which a member retires, read at the next sample.
+  pub fn set_restart_limit(&self, limit: u32) {
+    self.live.set_restart_limit(limit);
+  }
+
+  /// Sets the wait before the second rebuild in a row, read at the next sample.
+  pub fn set_backoff(&self, backoff: Duration) {
+    self.live.set_backoff(backoff);
+  }
+
+  /// Sets the longest wait before a rebuild, read at the next sample.
+  pub fn set_max_backoff(&self, max_backoff: Duration) {
+    self.live.set_max_backoff(max_backoff);
+  }
+
+  /// Sets how long a member may be silent before a stall notice is reported, or disables the
+  /// notice with `None`, read at the next sample.
+  pub fn set_stall_notice(&self, notice: Option<Duration>) {
+    self.live.set_stall_notice(notice);
+  }
+
+  /// Writes the live tier's stall timeout, read at the next sample.
+  pub fn set_stall_timeout(&self, timeout: Limit) {
+    self.live.set_stall_timeout(timeout);
+  }
+
+  /// Clears the live tier's stall timeout so the highest lower tier stands again, read at the
+  /// next sample.
+  pub fn clear_stall_timeout(&self) {
+    self.live.clear_stall_timeout();
+  }
+
+  /// Writes the live tier's build timeout, read at the next sample.
+  pub fn set_build_timeout(&self, timeout: Limit) {
+    self.live.set_build_timeout(timeout);
+  }
+
+  /// Clears the live tier's build timeout so the highest lower tier stands again, read at the
+  /// next sample.
+  pub fn clear_build_timeout(&self) {
+    self.live.clear_build_timeout();
+  }
+
+  /// Sets `lane`'s batch cap to `cap`, read at each member's next take.
+  ///
+  /// # Errors
+  ///
+  /// [`AboveCeiling`], if `cap` exceeds the batch ceiling resolved for `lane`.
+  pub fn set_batch(&self, lane: L, cap: NonZeroUsize) -> Result<(), AboveCeiling> {
+    let ceiling = *self.ceilings.get(lane);
+    if let Some(above) = AboveCeiling::new(lane.index(), cap, ceiling) {
+      return Err(above);
+    }
+    self.caps.set(lane, cap);
+    Ok(())
+  }
+
+  /// Sets `lane`'s pass limit in the channel's starvation policy (`None` removes the limit).
+  ///
+  /// A choice made during a change may read some lanes' old numbers.
+  pub fn set_pass_limit(&self, lane: L, limit: Option<NonZeroU32>) {
+    self.policy.set_pass_limit(Band::Work(lane), limit);
+  }
+
+  /// Sets `lane`'s longest wait in the channel's starvation policy (`None` removes the limit).
+  ///
+  /// A choice made during a change may read some lanes' old numbers.
+  pub fn set_max_wait(&self, lane: L, max_wait: Option<Duration>) {
+    self.policy.set_max_wait(Band::Work(lane), max_wait);
+  }
+}
+
+impl<L: TeamLane> Clone for LiveOptions<L> {
+  fn clone(&self) -> Self {
+    Self {
+      live: self.live.clone(),
+      caps: Arc::clone(&self.caps),
+      ceilings: self.ceilings.clone(),
+      policy: self.policy.clone(),
+    }
+  }
+}
+
+impl<L: TeamLane> fmt::Debug for LiveOptions<L> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("LiveOptions").finish_non_exhaustive()
+  }
+}
+
 /// The way items enter a pooled team.
 ///
 /// Cloning shares the same queue and keeps the team's input open until the last producer and the
@@ -1245,7 +1333,6 @@ impl Drop for LaunchGuard {
 /// the thread that runs it. On a member, inside a take, that take's batch and the wakes it staged
 /// after that waker wait with it, and nothing else does. On the team's supervisor, every decision
 /// of the team waits.
-#[allow(dead_code, reason = "live-options fields read by Producer::live")]
 pub struct Producer<I, G: Claim, L: TeamLane> {
   inlet: Arc<Inlet<I, G, L, TeamPolicy<Band<L>>>>,
   token: Counted,
@@ -1301,6 +1388,19 @@ impl<I, G: Claim, L: TeamLane> Producer<I, G, L> {
     async move {
       let owned = reserve.await?;
       Ok(crate::OwnedPermit::new(owned))
+    }
+  }
+
+  /// Returns a handle for changing this team's live options, including its per-lane batch caps
+  /// and starvation policy.
+  ///
+  /// The returned handle does not hold the team's input open.
+  pub fn live(&self) -> LiveOptions<L> {
+    LiveOptions {
+      live: crate::LiveOptions::new(Arc::clone(self.inlet.record())),
+      caps: Arc::clone(&self.caps),
+      ceilings: self.ceilings.clone(),
+      policy: self.policy.clone(),
     }
   }
 }

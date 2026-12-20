@@ -1,7 +1,3 @@
-#![allow(
-  dead_code,
-  reason = "used by the pooled team's channel and live options"
-)]
 //! The team's lane policy, over a clock it chooses: monotonic in production, and manual under
 //! `test-util`.
 
