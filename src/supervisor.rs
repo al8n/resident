@@ -2177,6 +2177,108 @@ pub(crate) fn delay(consecutive_losses: u32, backoff: Duration, max_backoff: Dur
   wait.min(max_backoff)
 }
 
+impl Supervisor {
+  /// Number of members in the team.
+  pub(crate) fn width(&self) -> usize {
+    self.members.len()
+  }
+
+  /// Current effective stall timeout and its tier.
+  pub(crate) fn stall_timeout(&self) -> crate::Effective<Limit> {
+    self.numbers.stall_timeout.effective()
+  }
+
+  /// Current effective build timeout and its tier.
+  pub(crate) fn build_timeout(&self) -> crate::Effective<Limit> {
+    self.numbers.build_timeout.effective()
+  }
+
+  /// Number of threads told `Detached`.
+  pub(crate) const fn detached(&self) -> usize {
+    self.detached
+  }
+
+  /// Build timeout in effect when `member`'s current generation was spawned.
+  pub(crate) fn build_limit(&self, member: MemberIndex) -> Duration {
+    self.members[member.get() as usize].build_limit
+  }
+
+  /// Whether `member` has reported its first build standing during launch.
+  pub(crate) fn is_built(&self, member: MemberIndex) -> bool {
+    self.members[member.get() as usize].built.is_some()
+  }
+
+  /// Number of claims `member` held at its last sample.
+  pub(crate) fn in_hand(&self, member: MemberIndex) -> usize {
+    self.members[member.get() as usize].in_hand
+  }
+
+  /// Current activity of `member` as last sampled (`Working` while building).
+  pub(crate) fn activity(&self, member: MemberIndex) -> Activity {
+    let record = &self.members[member.get() as usize];
+    if record.state() == MemberState::Building {
+      return Activity::Working;
+    }
+    match record.watch.seen {
+      Some(seen) if seen.generation == record.generation => seen.heartbeat.activity,
+      _ => Activity::Idle,
+    }
+  }
+
+  /// How long `member` has stood in its current activity (from build start while building).
+  pub(crate) fn since(&self, member: MemberIndex, now: Moment) -> Duration {
+    let record = &self.members[member.get() as usize];
+    if record.state() == MemberState::Building {
+      return now.saturating_since(record.spawned);
+    }
+    match record.watch.seen {
+      Some(seen) if seen.generation == record.generation => now.saturating_since(seen.at),
+      _ => Duration::ZERO,
+    }
+  }
+
+  /// How long `member`'s current turn has worked, as last sampled.
+  pub(crate) fn turn_for(&self, member: MemberIndex) -> Duration {
+    let record = &self.members[member.get() as usize];
+    if record.state() == MemberState::Building {
+      return Duration::ZERO;
+    }
+    match record.watch.seen {
+      Some(seen) if seen.generation == record.generation => record.watch.busy,
+      _ => Duration::ZERO,
+    }
+  }
+
+  /// How long `member` has stood woken and outside a poll, as last sampled.
+  pub(crate) fn woken_for(&self, member: MemberIndex, now: Moment) -> Option<Duration> {
+    let record = &self.members[member.get() as usize];
+    if record.state() == MemberState::Building {
+      return None;
+    }
+    match record.watch.seen {
+      Some(seen) if seen.generation == record.generation => {
+        record.watch.woken.map(|first| now.saturating_since(first))
+      }
+      _ => None,
+    }
+  }
+
+  /// How long `member` has stood inside one poll, as last sampled.
+  pub(crate) fn in_poll_for(&self, member: MemberIndex, now: Moment) -> Option<Duration> {
+    let record = &self.members[member.get() as usize];
+    if record.state() == MemberState::Building {
+      return None;
+    }
+    match record.watch.seen {
+      Some(seen) if seen.generation == record.generation => record
+        .watch
+        .in_poll
+        .map(|first| now.saturating_since(first)),
+      _ => None,
+    }
+  }
+}
+
 mod record;
 
 #[cfg(test)]

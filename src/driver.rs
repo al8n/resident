@@ -2,28 +2,43 @@
 //! What a member, or the flusher, tells its supervisor; and the team's record of words, which its
 //! handles write and the supervisor's driver reads.
 
-use core::{any::Any, convert::Infallible, panic::AssertUnwindSafe, task::Waker, time::Duration};
-use std::panic::catch_unwind;
+use core::{
+  any::Any, convert::Infallible, fmt, future::pending, mem, panic::AssertUnwindSafe, pin::pin,
+  task::Waker, time::Duration,
+};
+use std::{collections::VecDeque, panic::catch_unwind};
 
-use fairlane::{Lane, Policy, Receiver};
-use futures_channel::mpsc::UnboundedSender;
+use agnostic_lite::{
+  AsyncSpawner, JoinHandle as _, RuntimeLite,
+  time::{AsyncSleep as _, Instant as _},
+};
+use fairlane::{Lane, Moment, Policy, Receiver, Sender};
+use futures_channel::{
+  mpsc::{UnboundedReceiver, UnboundedSender},
+  oneshot,
+};
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  BuildFailure, CallbackKind, CallbackPanic, Claim, Downstream, Event, Fate, Limit, LossKind,
-  Member, Observer, Outcome, Parent, Stopping, Unanswered, Unbuilt,
+  Activity, Build, BuildFailure, CallbackKind, CallbackPanic, Claim, Downstream, Effective, Event,
+  Fate, Generation, Limit, Loss, LossKind, Member, MemberIndex, MemberState, Observer, Outcome,
+  Parent, Phase, ShutdownReport, Stopping, TeamLane, TeamOptions, Tiered, Unanswered, Unbuilt,
+  Unstaffed, Work,
   cell::{DownstreamCell, LateMarks, Owed, ReceiverCell},
-  claim::{Claims, Guarded, Unlent, discard, dispose, let_go, wake_caught},
-  event::tell,
-  flusher::FlusherCell,
+  claim::{Claims, Guarded, LateLends, Unlent, discard, dispose, let_go, wake_caught},
+  event::{tell, tell_keeping},
+  flusher::{self, Flusher, FlusherCell},
   heartbeat::{Heartbeat, Reading, RunWord, Sample, Standing},
   held::{Held, release},
   ledger::{Stage, TurnKind},
-  member::Caught,
-  park::MemberWaker,
+  member::{Caught, LaunchSlot},
+  park::{self, MemberWaker, Raced},
+  pooled::{Band, Banded, Caps, Inlet},
+  quarantine::Quarantine,
   stop::StopSignal,
-  supervisor::Change,
+  supervisor::{Action, Change, Input, Supervisor, Timer},
   sync::{Arc, AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering, lock},
+  team::Finished,
 };
 
 /// Sends `fact`, the end fact of a member's or of a flusher's, through `facts`, under a catch: the
@@ -113,6 +128,8 @@ pub(crate) struct Record {
   refusing: AtomicBool,
   /// The outcome that every producer answers from the refusal on.
   refusal: Mutex<Option<Unanswered<Infallible>>>,
+  /// The team's published snapshot rows, written after each supervisor input.
+  published: Mutex<Published>,
   /// How often `sent` wrote the count: what a law reads of it.
   #[cfg(test)]
   clears: AtomicUsize,
@@ -129,6 +146,7 @@ impl Record {
       faults: AtomicUsize::new(0),
       refusing: AtomicBool::new(false),
       refusal: Mutex::new(None),
+      published: Mutex::new(Published::empty()),
       #[cfg(test)]
       clears: AtomicUsize::new(0),
     });
@@ -192,6 +210,116 @@ impl Record {
   pub(crate) fn refusal(&self) -> Option<Unanswered<Infallible>> {
     lock(&self.refusal).clone()
   }
+
+  /// Replaces the published snapshot rows under the record's lock.
+  pub(crate) fn publish(&self, published: Published) {
+    *lock(&self.published) = published;
+  }
+
+  /// Copies the published snapshot rows under the record's lock.
+  pub(crate) fn published(&self) -> Published {
+    lock(&self.published).clone()
+  }
+
+  /// Marks the published phase stopped and returns the last published detached count.
+  pub(crate) fn mark_stopped_and_detached(&self) -> usize {
+    let mut published = lock(&self.published);
+    published.phase = Phase::Stopped;
+    published.detached
+  }
+
+  /// Returns the lowest member whose published launch row does not yet read as built, or member 0
+  /// where every row does.
+  pub(crate) fn first_unbuilt_member(&self) -> MemberIndex {
+    let published = lock(&self.published);
+    published
+      .members
+      .iter()
+      .enumerate()
+      .find(|(_, row)| !row.built)
+      .map_or(MemberIndex::new(0), |(index, _)| {
+        MemberIndex::new(u32::try_from(index).unwrap_or(0))
+      })
+  }
+}
+
+/// The team's published snapshot rows, written by the supervisor's driver after each input and
+/// copied by [`Team::snapshot`](crate::Team::snapshot) under the record's lock.
+#[derive(Debug, Clone)]
+pub(crate) struct Published {
+  pub(crate) phase: Phase,
+  pub(crate) stall_timeout: Effective<Limit>,
+  pub(crate) build_timeout: Effective<Limit>,
+  pub(crate) members: Vec<PublishedMember>,
+  pub(crate) detached: usize,
+}
+
+impl Published {
+  /// Empty placeholder published state before launch initialization.
+  pub(crate) fn empty() -> Self {
+    let unlimited = Tiered::new(Limit::Unlimited).effective();
+    Self {
+      phase: Phase::Launching,
+      stall_timeout: unlimited,
+      build_timeout: unlimited,
+      members: Vec::new(),
+      detached: 0,
+    }
+  }
+
+  /// Initial launching state for `width` members, written before the supervisor's task is spawned.
+  pub(crate) fn initial(
+    width: usize,
+    stall_timeout: Effective<Limit>,
+    build_timeout: Effective<Limit>,
+  ) -> Self {
+    let members = (0..width)
+      .map(|_| PublishedMember {
+        state: MemberState::Building,
+        built: false,
+        generation: Generation::new(0),
+        turns: 0,
+        items: 0,
+        losses: 0,
+        consecutive_losses: 0,
+        in_hand: 0,
+        activity: Activity::Working,
+        since: Duration::ZERO,
+        turn_for: Duration::ZERO,
+        busy_share: 0.0,
+        last_loss: None,
+        woken_for: None,
+        in_poll_for: None,
+      })
+      .collect();
+    Self {
+      phase: Phase::Launching,
+      stall_timeout,
+      build_timeout,
+      members,
+      detached: 0,
+    }
+  }
+}
+
+/// One member's published snapshot row.
+#[derive(Debug, Clone)]
+pub(crate) struct PublishedMember {
+  pub(crate) state: MemberState,
+  pub(crate) built: bool,
+  pub(crate) generation: Generation,
+  pub(crate) turns: u64,
+  pub(crate) items: u64,
+  pub(crate) losses: u64,
+  pub(crate) consecutive_losses: u32,
+  pub(crate) in_hand: usize,
+  pub(crate) activity: Activity,
+  pub(crate) since: Duration,
+  pub(crate) turn_for: Duration,
+  pub(crate) busy_share: f64,
+  pub(crate) last_loss: Option<Loss>,
+  pub(crate) woken_for: Option<Duration>,
+  pub(crate) in_poll_for: Option<Duration>,
 }
 
 /// A stop that was raised: how the team stops, and its limit.
@@ -1052,6 +1180,712 @@ impl<Origin> Drop for FlusherDropGuard<Origin> {
     }
     if let Some(observer) = self.observer.take() {
       discard(observer);
+    }
+  }
+}
+
+/// A pooled team's per-generation reach.
+type PoolReach<I, G, L, Y, D> = Reach<Banded<I, G, L>, Band<L>, Y, G, D>;
+/// A pooled team's letting lists.
+type PoolLetting<I, G, L, Y, D> = Letting<Banded<I, G, L>, Band<L>, Y, G, D>;
+/// A pooled team's channel sender.
+type PoolSender<I, G, L, Y> = Sender<Banded<I, G, L>, Band<L>, Y>;
+/// A pooled team's channel receiver.
+type PoolReceiver<I, G, L, Y> = Receiver<Banded<I, G, L>, Band<L>, Y>;
+/// The runtime's handle for a spawned async task.
+type TaskHandle<R> = <<R as RuntimeLite>::Spawner as AsyncSpawner>::JoinHandle<()>;
+
+/// The supervisor driver's list of armed timers (at most `2w + 3` entries).
+#[derive(Debug, Default)]
+pub(crate) struct Timers {
+  armed: Vec<(Timer, Moment, u64)>,
+  seq: u64,
+}
+
+impl Timers {
+  /// Empty timer list.
+  pub(crate) fn new() -> Self {
+    Self::default()
+  }
+
+  /// Arms `timer` for `at`, replacing any prior arming of the same timer.
+  pub(crate) fn arm(&mut self, timer: Timer, at: Moment) {
+    self.armed.retain(|&(armed, ..)| armed != timer);
+    self.seq = self.seq.saturating_add(1);
+    self.armed.push((timer, at, self.seq));
+  }
+
+  /// Disarms `timer`, if armed.
+  pub(crate) fn disarm(&mut self, timer: Timer) {
+    self.armed.retain(|&(armed, ..)| armed != timer);
+  }
+
+  /// Takes the earliest armed timer whose moment has arrived (`moment <= now`).
+  pub(crate) fn next_due(&mut self, now: Moment) -> Option<(Timer, Moment)> {
+    let best = self
+      .armed
+      .iter()
+      .enumerate()
+      .filter(|&(_, &(_, moment, _))| moment <= now)
+      .min_by_key(|&(_, &(_, moment, seq))| (moment, seq))
+      .map(|(index, _)| index)?;
+    let (timer, moment, _) = self.armed.swap_remove(best);
+    Some((timer, moment))
+  }
+
+  /// Computes the runtime instant for the earliest armed timer via checked arithmetic from
+  /// `launch`. Returns `None` if no timer is armed or if the earliest moment overflows the
+  /// runtime's instant representation.
+  pub(crate) fn deadline<Inst: agnostic_lite::time::Instant>(&self, launch: Inst) -> Option<Inst> {
+    let earliest = self.armed.iter().map(|&(_, moment, _)| moment).min()?;
+    launch.checked_add(Duration::from_nanos(earliest.as_nanos()))
+  }
+}
+
+/// The first value in the supervisor task's frame: created BEFORE `R::spawn` and moved into the
+/// driver's future so a runtime that drops the task unpolled or mid-run still aborts the team
+/// cleanly.
+///
+/// It owns everything it needs and borrows nothing from the driver frame. On drop while active, it
+/// closes the inlet (recording `Stopped(Aborting)` if no refusal stands), raises every member's
+/// stop signal, closes late marks, late lends, and the flusher cell, aborts spawned task handles,
+/// closes launch error slots, cancels any pending launch oneshot, and answers any pending shutdown
+/// caller. It sets no fence and settles no in-flight or queued claims.
+pub(crate) struct FrameGuard<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> {
+  pub(crate) active: bool,
+  pub(crate) inlet: Arc<Inlet<I, G, L, Y>>,
+  pub(crate) record: Arc<Record>,
+  pub(crate) late: Arc<LateMarks<G::Origin>>,
+  pub(crate) lends: Arc<LateLends<G>>,
+  pub(crate) flusher_cell: Arc<FlusherCell<D>>,
+  pub(crate) finished: Arc<Finished>,
+  pub(crate) stops: Vec<Option<Arc<Words>>>,
+  pub(crate) member_handles: Vec<Option<TaskHandle<R>>>,
+  pub(crate) flusher_handle: Option<TaskHandle<R>>,
+  pub(crate) shutdown_tx: Option<oneshot::Sender<ShutdownReport>>,
+  pub(crate) launch_tx: Option<oneshot::Sender<Result<(), Unstaffed<E>>>>,
+  pub(crate) launch_slots: Vec<Arc<LaunchSlot<E>>>,
+}
+
+impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> Drop
+  for FrameGuard<I, G, L, Y, D, E, R>
+{
+  fn drop(&mut self) {
+    if !self.active {
+      return;
+    }
+    let mut payloads = Vec::new();
+    self.inlet.close(&mut payloads);
+    payloads.drain(..).for_each(dispose);
+
+    let mut caught = Vec::new();
+    for words in self.stops.iter().flatten() {
+      words.stop().raise(&mut caught);
+    }
+    for item in caught {
+      dispose(item.into_payload());
+    }
+
+    for owed in self.late.close() {
+      discard(owed.origin);
+    }
+    drop(self.lends.close());
+    if let Some(clone) = self.flusher_cell.close() {
+      discard(clone);
+    }
+    for handle in self.member_handles.drain(..).flatten() {
+      handle.abort();
+    }
+    if let Some(handle) = self.flusher_handle.take() {
+      handle.abort();
+    }
+    for slot in &self.launch_slots {
+      if let Some(error) = slot.close_and_take() {
+        discard(error);
+      }
+    }
+    drop(self.launch_tx.take());
+    let detached = self.record.mark_stopped_and_detached();
+    if let Some(tx) = self.shutdown_tx.take() {
+      let report = ShutdownReport::new(self.finished.read(), detached);
+      let _ = tx.send(report);
+    }
+  }
+}
+
+/// Active generation slot held by [`Driver`] for one member index.
+struct DriverPlace<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D> {
+  reach: PoolReach<I, G, L, Y, D>,
+  enlisted: bool,
+  closed: bool,
+}
+
+/// Cumulative per-member counters maintained across generations for published snapshots.
+#[derive(Default)]
+struct MemberTotals {
+  prior_turns: u64,
+  prior_items: u64,
+  losses: u64,
+  last_loss: Option<Loss>,
+  samples_total: u64,
+  samples_working: u64,
+  launch_timed_out: Option<Duration>,
+}
+
+/// Inputs bundled to construct [`Driver`].
+pub(crate) struct DriverConfig<
+  R: RuntimeLite,
+  B: Build,
+  G: Claim,
+  D,
+  L: TeamLane,
+  Y: Policy<Band<L>>,
+> where
+  B::State: Work,
+{
+  pub(crate) launch: R::Instant,
+  pub(crate) team_options: TeamOptions,
+  pub(crate) supervisor: Supervisor,
+  pub(crate) initial_actions: Vec<Action>,
+  pub(crate) facts_tx: UnboundedSender<Fact>,
+  pub(crate) facts_rx: UnboundedReceiver<Fact>,
+  pub(crate) tx: PoolSender<<B::State as Work>::Item, G, L, Y>,
+  pub(crate) rx: PoolReceiver<<B::State as Work>::Item, G, L, Y>,
+  pub(crate) caps: Arc<Caps<L>>,
+  pub(crate) quarantine: Arc<Quarantine>,
+  pub(crate) record: Arc<Record>,
+  pub(crate) late: Arc<LateMarks<G::Origin>>,
+  pub(crate) lends: Arc<LateLends<G>>,
+  pub(crate) flusher: Flusher<D>,
+  pub(crate) driver_clone: D,
+  pub(crate) build: std::sync::Arc<B>,
+  pub(crate) observer: std::sync::Arc<dyn Observer>,
+  #[cfg(all(feature = "test-util", not(loom)))]
+  pub(crate) stepper: Option<std::sync::Arc<crate::stepper::Core>>,
+}
+
+/// The pooled team's supervisor driver task, running on `R`.
+pub(crate) struct Driver<R: RuntimeLite, B: Build, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>>
+where
+  B::State: Work,
+{
+  launch: R::Instant,
+  team_options: TeamOptions,
+  supervisor: Supervisor,
+  initial_actions: Vec<Action>,
+  timers: Timers,
+  facts_tx: Held<UnboundedSender<Fact>>,
+  facts_rx: UnboundedReceiver<Fact>,
+  tx: Option<PoolSender<<B::State as Work>::Item, G, L, Y>>,
+  rx: Option<PoolReceiver<<B::State as Work>::Item, G, L, Y>>,
+  caps: Arc<Caps<L>>,
+  quarantine: Arc<Quarantine>,
+  record: Arc<Record>,
+  late: Arc<LateMarks<G::Origin>>,
+  lends: Arc<LateLends<G>>,
+  flusher: Flusher<D>,
+  flusher_generation: Option<u64>,
+  flusher_ended: bool,
+  flusher_flushed: bool,
+  driver_clone: Option<D>,
+  build: Option<std::sync::Arc<B>>,
+  observer: Option<std::sync::Arc<dyn Observer>>,
+  places: Vec<Option<DriverPlace<<B::State as Work>::Item, G, L, Y, D>>>,
+  totals: Vec<MemberTotals>,
+  pending_enlist: VecDeque<Member>,
+  owed_fences: VecDeque<Member>,
+  immediate_inputs: VecDeque<Input>,
+  letting: PoolLetting<<B::State as Work>::Item, G, L, Y, D>,
+  swept_items: Vec<<B::State as Work>::Item>,
+  untaken_errors: Vec<BuildFailure<B::Error>>,
+  sweep_batch: crate::pooled::Batch<<B::State as Work>::Item, G, L>,
+  finished: bool,
+  #[cfg(all(feature = "test-util", not(loom)))]
+  stepper: Option<std::sync::Arc<crate::stepper::Core>>,
+}
+
+impl<R, B, G, D, L, Y> Driver<R, B, G, D, L, Y>
+where
+  R: RuntimeLite,
+  B: Build,
+  B::State: Work<Stream = ()>,
+  <B::State as Work>::Item: Send + 'static,
+  <B::State as Work>::Fault: fmt::Display,
+  B::Error: fmt::Display + Send + 'static,
+  G: Claim<Answer = <B::State as Work>::Answer, Fault = <B::State as Work>::Fault>,
+  D: Downstream<G::Origin, <B::State as Work>::Output>,
+  L: TeamLane,
+  Y: Policy<Band<L>>,
+{
+  /// Creates the driver from its launch configuration.
+  pub(crate) fn new(config: DriverConfig<R, B, G, D, L, Y>) -> Self {
+    let width = config.supervisor.width();
+    let places = (0..width).map(|_| None).collect();
+    let totals = (0..width).map(|_| MemberTotals::default()).collect();
+    Self {
+      launch: config.launch,
+      team_options: config.team_options,
+      supervisor: config.supervisor,
+      initial_actions: config.initial_actions,
+      timers: Timers::new(),
+      facts_tx: Held::new(config.facts_tx),
+      facts_rx: config.facts_rx,
+      tx: Some(config.tx),
+      rx: Some(config.rx),
+      caps: config.caps,
+      quarantine: config.quarantine,
+      record: config.record,
+      late: config.late,
+      lends: config.lends,
+      flusher: config.flusher,
+      flusher_generation: None,
+      flusher_ended: true,
+      flusher_flushed: false,
+      driver_clone: Some(config.driver_clone),
+      build: Some(config.build),
+      observer: Some(config.observer),
+      places,
+      totals,
+      pending_enlist: VecDeque::new(),
+      owed_fences: VecDeque::new(),
+      immediate_inputs: VecDeque::new(),
+      letting: Letting::default(),
+      swept_items: Vec::new(),
+      untaken_errors: Vec::new(),
+      sweep_batch: Vec::new(),
+      finished: false,
+      #[cfg(all(feature = "test-util", not(loom)))]
+      stepper: config.stepper,
+    }
+  }
+
+  /// Reads the team's monotonic clock (nanoseconds since launch) once.
+  fn now(&self) -> Moment {
+    let elapsed =
+      <R::Instant as agnostic_lite::time::Instant>::now().saturating_duration_since(self.launch);
+    Moment::from_nanos(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX))
+  }
+
+  /// Tells `event` to the team's observer, keeping any panic payloads for the guard.
+  fn tell_event(&mut self, event: &Event) {
+    if let Some(observer) = self.observer.as_ref() {
+      tell_keeping(&**observer, event, &mut self.letting.payloads);
+    }
+  }
+
+  /// Tells each caught panic to the observer, keeping its payload for the guard.
+  fn tell_caught(&mut self, caught: Vec<Caught>) {
+    for item in caught {
+      let call = item.call;
+      let payload = item.into_payload();
+      let panicked = CallbackPanic::read(call, &*payload);
+      self.letting.payloads.push(payload);
+      self.tell_event(&Event::CallbackPanicked(panicked));
+    }
+  }
+
+  /// Hands everything let go so far to a blocking task, ended by `detach()`.
+  fn hand_over(&mut self) {
+    if self.letting.is_empty() && self.swept_items.is_empty() && self.untaken_errors.is_empty() {
+      return;
+    }
+    let Some(observer) = self.observer.as_ref() else {
+      return;
+    };
+    let guard = Guard::new(
+      mem::take(&mut self.letting),
+      mem::take(&mut self.swept_items),
+      mem::take(&mut self.untaken_errors),
+      None::<std::sync::Arc<B>>,
+      std::sync::Arc::clone(observer),
+    );
+    R::spawn_blocking(move || drop(guard)).detach();
+  }
+
+  /// Writes the current supervisor state into the record's published snapshot rows.
+  fn publish(&self, now: Moment) {
+    let width = self.supervisor.width();
+    let mut members = Vec::with_capacity(width);
+    for at in 0..width {
+      let index = MemberIndex::new(u32::try_from(at).unwrap_or(0));
+      let totals = &self.totals[at];
+      let (cur_turns, cur_items) = self.places[at].as_ref().map_or((0, 0), |place| {
+        (place.reach.words().turns(), place.reach.words().items())
+      });
+      let busy_share = if totals.samples_total == 0 {
+        0.0
+      } else {
+        totals.samples_working as f64 / totals.samples_total as f64
+      };
+      members.push(PublishedMember {
+        state: self.supervisor.state(index),
+        built: self.supervisor.is_built(index),
+        generation: self.supervisor.generation(index),
+        turns: totals.prior_turns.saturating_add(cur_turns),
+        items: totals.prior_items.saturating_add(cur_items),
+        losses: totals.losses,
+        consecutive_losses: self.supervisor.consecutive_losses(index),
+        in_hand: self.supervisor.in_hand(index),
+        activity: self.supervisor.activity(index),
+        since: self.supervisor.since(index, now),
+        turn_for: self.supervisor.turn_for(index),
+        busy_share,
+        last_loss: totals.last_loss.clone(),
+        woken_for: self.supervisor.woken_for(index, now),
+        in_poll_for: self.supervisor.in_poll_for(index, now),
+      });
+    }
+    self.record.publish(Published {
+      phase: self.supervisor.phase(),
+      stall_timeout: self.supervisor.stall_timeout(),
+      build_timeout: self.supervisor.build_timeout(),
+      members,
+      detached: self.supervisor.detached(),
+    });
+  }
+
+  /// Runs the supervisor driver task to completion.
+  pub(crate) async fn run(
+    mut self,
+    mut frame: FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
+  ) {
+    let initial = mem::take(&mut self.initial_actions);
+    self.run_actions(Moment::from_nanos(0), initial, &mut frame);
+    self.drain_owed_and_immediate(Moment::from_nanos(0), &mut frame);
+    if !self.finished {
+      self.publish(Moment::from_nanos(0));
+      self.hand_over();
+    }
+
+    let mut sleep = pin!(R::sleep_until(self.launch));
+    let mut sleep_at: Option<R::Instant> = None;
+
+    while !self.finished {
+      let deadline = self.timers.deadline(self.launch);
+      let raced = if let Some(instant) = deadline {
+        if sleep_at != Some(instant) {
+          sleep.as_mut().reset(instant);
+          sleep_at = Some(instant);
+        }
+        park::race(self.facts_rx.recv(), sleep.as_mut()).await
+      } else {
+        park::race(self.facts_rx.recv(), pending::<R::Instant>()).await
+      };
+
+      for left in raced.left {
+        if let Some(payload) = left.into_inner() {
+          let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+          self.letting.payloads.push(payload);
+          self.tell_event(&Event::CallbackPanicked(panicked));
+        }
+      }
+
+      let now = self.now();
+      match raced.raced {
+        Ok(Raced::First(Some(fact))) => {
+          self.note_fact(&fact);
+          self.feed(now, Input::Fact(fact), &mut frame);
+          self.drain_facts(now, &mut frame);
+          self.fire_due(now, &mut frame);
+        }
+        Ok(Raced::First(None)) => {
+          self.fire_due(now, &mut frame);
+          if self.timers.deadline(self.launch).is_none() {
+            break;
+          }
+        }
+        Ok(Raced::Second(_)) => {
+          sleep_at = None;
+          self.drain_facts(now, &mut frame);
+          self.fire_due(now, &mut frame);
+        }
+        Err(payload) => {
+          sleep_at = None;
+          if let Some(payload) = payload.into_inner() {
+            let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+            self.letting.payloads.push(payload);
+            self.tell_event(&Event::CallbackPanicked(panicked));
+          }
+          self.drain_facts(now, &mut frame);
+          self.fire_due(now, &mut frame);
+        }
+      }
+
+      if !self.finished {
+        self.hand_over();
+      }
+    }
+  }
+
+  /// Notes flusher end/flush facts before handing them to the supervisor.
+  fn note_fact(&mut self, fact: &Fact) {
+    match *fact {
+      Fact::Flushed(generation) => {
+        if self.flusher_generation == Some(generation) {
+          self.flusher_ended = true;
+          self.flusher_flushed = true;
+        }
+      }
+      Fact::FlusherEnded(generation) => {
+        if self.flusher_generation == Some(generation) {
+          self.flusher_ended = true;
+        }
+      }
+      Fact::Built(_)
+      | Fact::Unbuilt(_, _)
+      | Fact::Lost { .. }
+      | Fact::Crashed(_)
+      | Fact::Recovered { .. }
+      | Fact::Late(_)
+      | Fact::Exited { .. } => {}
+    }
+  }
+
+  /// Drains all facts currently queued in `facts_rx`, oldest first, before any timer.
+  fn drain_facts(
+    &mut self,
+    now: Moment,
+    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
+  ) {
+    while !self.finished {
+      match self.facts_rx.try_recv() {
+        Ok(fact) => {
+          self.note_fact(&fact);
+          self.feed(now, Input::Fact(fact), frame);
+        }
+        Err(_) => break,
+      }
+    }
+  }
+
+  /// Fires every armed timer whose moment has arrived (`moment <= now`), earliest first.
+  fn fire_due(
+    &mut self,
+    now: Moment,
+    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
+  ) {
+    while !self.finished {
+      let Some((timer, moment)) = self.timers.next_due(now) else {
+        break;
+      };
+      let fired_at = now.max(moment);
+      match timer {
+        Timer::Sample => self.run_sample(fired_at, frame),
+        Timer::Backoff(_) | Timer::BuildTimeout(_) | Timer::Deadline | Timer::Grace => {
+          self.feed(fired_at, Input::Fired(timer), frame);
+        }
+      }
+    }
+  }
+
+  /// Runs one complete sample tick at `now`: `Fired(Sample)`, then `Stop`, then each live
+  /// `Changed`, then `Sampled`.
+  fn run_sample(
+    &mut self,
+    now: Moment,
+    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
+  ) {
+    self.feed(now, Input::Fired(Timer::Sample), frame);
+    if self.finished {
+      return;
+    }
+    if let Some(raised) = self.record.stop.take() {
+      self.feed(
+        now,
+        Input::Stop {
+          stopping: raised.stopping,
+          limit: raised.limit,
+        },
+        frame,
+      );
+      if self.finished {
+        return;
+      }
+    }
+    let changes: Vec<Change> = self.record.changes.take().collect();
+    for change in changes {
+      self.feed(now, Input::Changed(change), frame);
+      if self.finished {
+        return;
+      }
+    }
+    let input = self.take_sample();
+    self.feed(now, input, frame);
+  }
+
+  /// Retries the flusher's first clone if needed, samples every live member, and builds
+  /// `Input::Sampled`.
+  fn take_sample(&mut self) -> Input {
+    let mut caught = Vec::new();
+    let filled = self.driver_clone.as_ref().is_some_and(|driver| {
+      flusher::first_clone(&self.flusher, &self.record, || driver.clone(), &mut caught)
+    });
+    if filled {
+      self.enlist_pending();
+    }
+    let width = self.supervisor.width();
+    let mut members = Vec::with_capacity(width);
+    for at in 0..width {
+      let index = MemberIndex::new(u32::try_from(at).unwrap_or(0));
+      let generation = self.supervisor.generation(index);
+      if !matches!(
+        self.supervisor.state(index),
+        MemberState::Serving | MemberState::Leaving
+      ) {
+        continue;
+      }
+      let Some(place) = self.places[at].as_ref() else {
+        continue;
+      };
+      if place.reach.member().generation() != generation {
+        continue;
+      }
+      let turns = place.reach.words().turns();
+      let sampled = if let Some(driver) = self.driver_clone.as_ref() {
+        place.reach.sample(
+          turns,
+          || driver.clone(),
+          &self.record,
+          &self.late,
+          &mut self.letting,
+          &mut caught,
+        )
+      } else {
+        sample(
+          place.reach.member(),
+          place.reach.heartbeat(),
+          place.reach.waker().run(),
+          place.reach.downstream(),
+          &self.late,
+          place.reach.claims(),
+          turns,
+        )
+        .sample
+      };
+      self.totals[at].samples_total = self.totals[at].samples_total.saturating_add(1);
+      if sampled.heartbeat.activity == Activity::Working {
+        self.totals[at].samples_working = self.totals[at].samples_working.saturating_add(1);
+      }
+      members.push(sampled);
+    }
+    self.tell_caught(caught);
+    let flusher = if self.flusher_ended {
+      None
+    } else {
+      self.flusher.sampled()
+    };
+    Input::Sampled { members, flusher }
+  }
+
+  /// Feeds one input to the supervisor, runs all resulting actions, drains any owed `Fenced` and
+  /// immediate inputs in order, and publishes the updated snapshot rows.
+  fn feed(
+    &mut self,
+    now: Moment,
+    input: Input,
+    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
+  ) {
+    if self.finished {
+      return;
+    }
+    let actions = self.supervisor.handle(now, input);
+    self.run_actions(now, actions, frame);
+    self.drain_owed_and_immediate(now, frame);
+    if !self.finished {
+      self.publish(now);
+    }
+  }
+
+  /// Runs every owed `Fenced` first, then any immediate input produced by an action (such as a
+  /// failed spawn), before returning to the next fact or timer.
+  fn drain_owed_and_immediate(
+    &mut self,
+    now: Moment,
+    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
+  ) {
+    while !self.finished {
+      if let Some(member) = self.owed_fences.pop_front() {
+        let actions = self.supervisor.handle(now, Input::Fenced(member));
+        self.run_actions(now, actions, frame);
+        continue;
+      }
+      if let Some(input) = self.immediate_inputs.pop_front() {
+        let actions = self.supervisor.handle(now, input);
+        self.run_actions(now, actions, frame);
+        continue;
+      }
+      break;
+    }
+  }
+
+  /// Runs each action returned by the supervisor, in order.
+  fn run_actions(
+    &mut self,
+    now: Moment,
+    actions: Vec<Action>,
+    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
+  ) {
+    for action in actions {
+      self.act(now, action, frame);
+      if self.finished {
+        break;
+      }
+    }
+  }
+
+  /// Placeholder for deferred enlistment retry; completed with the action table.
+  fn enlist_pending(&mut self) {}
+
+  /// Runs one action of the supervisor's.
+  fn act(
+    &mut self,
+    _now: Moment,
+    action: Action,
+    _frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
+  ) {
+    match action {
+      Action::Arm(timer, at) => self.timers.arm(timer, at),
+      Action::Disarm(timer) => self.timers.disarm(timer),
+      Action::Fence { member, from } => {
+        let at = member.index().get() as usize;
+        if let Some(place) = self.places.get(at).and_then(Option::as_ref)
+          && place.reach.member() == member
+          && place.reach.fence(from)
+        {
+          if self.supervisor.phase() == Phase::Launching
+            && member.generation().is_first()
+            && let Some(totals) = self.totals.get_mut(at)
+          {
+            let limit = self.supervisor.build_limit(member.index());
+            totals.launch_timed_out = Some(limit);
+          }
+          self.owed_fences.push_back(member);
+        }
+      }
+      Action::Tell(event) => {
+        if let Event::Lost(ref report) = event {
+          let at = report.loss().member().index().get() as usize;
+          if let Some(totals) = self.totals.get_mut(at) {
+            totals.losses = totals.losses.saturating_add(1);
+            totals.last_loss = Some(report.loss().clone());
+          }
+        }
+        self.tell_event(&event);
+      }
+      Action::Spawn(_)
+      | Action::Enlist(_)
+      | Action::Reclaim { .. }
+      | Action::PassOn { .. }
+      | Action::Flush { .. }
+      | Action::SpawnFlusher
+      | Action::Cancel(_)
+      | Action::Signal(_)
+      | Action::Refuse(_)
+      | Action::Close
+      | Action::Sweep(_)
+      | Action::Staff
+      | Action::Unstaff(_)
+      | Action::Finish { .. } => {}
     }
   }
 }
