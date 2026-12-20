@@ -2,6 +2,7 @@
 
 use core::{
   fmt,
+  future::{Future, poll_fn},
   marker::PhantomData,
   task::{Context, Poll, Waker},
 };
@@ -371,146 +372,48 @@ pub(crate) trait Doors<O, A> {
   }
 }
 
-/// One turn of a member, lent to [`Work::work`]: the items it lends the body, and the doors
-/// through which the body answers each, emits what it makes, and asks another team.
-///
-/// A door that takes a position takes an index into [`items`](Self::items). A position past its
-/// end is the body's defect, and the door panics, as an index does.
-///
-/// A turn is `Send` where its items are `Sync`, so a body may move its `&mut Turn` to another
-/// thread; it is never `Sync`, so no two threads use its doors at once.
-pub struct Turn<'t, W: Work + ?Sized> {
-  items: &'t [W::Item],
+/// Shared turn state and synchronous doors for [`Turn`] and [`AsyncTurn`].
+struct TurnDoors<'t, I, O, A> {
+  items: &'t [I],
   /// Whether the turn's one item ends its stream: `false` in a pooled team.
   last: bool,
-  doors: &'t mut (dyn Doors<W::Output, W::Answer> + Send),
-  member: &'t MemberWaker,
-  waker: &'t Waker,
+  doors: &'t mut (dyn Doors<O, A> + Send),
 }
 
-impl<'t, W: Work + ?Sized> Turn<'t, W> {
-  /// The turn that lends `items` through `doors`, parking on `member` and polling with `waker`.
-  /// `last`: its one item ends its stream.
-  pub(crate) fn new(
-    items: &'t [W::Item],
-    last: bool,
-    doors: &'t mut (dyn Doors<W::Output, W::Answer> + Send),
-    member: &'t MemberWaker,
-    waker: &'t Waker,
-  ) -> Self {
-    Self {
-      items,
-      last,
-      doors,
-      member,
-      waker,
-    }
+impl<'t, I, O, A> TurnDoors<'t, I, O, A> {
+  fn new(items: &'t [I], last: bool, doors: &'t mut (dyn Doors<O, A> + Send)) -> Self {
+    Self { items, last, doors }
   }
 
-  /// The items the turn lends, in the order they left the team's queue. The slice outlives a
-  /// borrow of the turn.
-  pub fn items(&self) -> &'t [W::Item] {
+  fn items(&self) -> &'t [I] {
     self.items
   }
 
-  /// Whether the item at `at` is settled: by its answer, or by the supervisor, which gave it up.
-  ///
-  /// # Panics
-  ///
-  /// Where `at` is past the end of [`items`](Self::items).
-  pub fn is_answered(&self, at: usize) -> bool {
+  fn is_answered(&self, at: usize) -> bool {
     self.assert_lent(at);
     self.doors.is_answered(at)
   }
 
-  /// Whether the item at `at` is settled, and not by the body's answer: the team gave it up.
-  ///
-  /// A body that holds an outside effect for the item reads this before it commits.
-  ///
-  /// # Panics
-  ///
-  /// Where `at` is past the end of [`items`](Self::items).
-  pub fn is_given_up(&self, at: usize) -> bool {
+  fn is_given_up(&self, at: usize) -> bool {
     self.assert_lent(at);
     self.doors.is_given_up(at)
   }
 
-  /// Whether the caller of the item at `at` let go of it since it was received. `false` once the
-  /// item is settled.
-  ///
-  /// # Panics
-  ///
-  /// Where `at` is past the end of [`items`](Self::items).
-  pub fn is_withdrawn(&self, at: usize) -> bool {
+  fn is_withdrawn(&self, at: usize) -> bool {
     self.assert_lent(at);
     self.doors.is_withdrawn(at)
   }
 
-  /// Whether the item at `at` ends its stream. `false` in a pooled team, whose items belong to no
-  /// stream.
-  ///
-  /// # Panics
-  ///
-  /// Where `at` is past the end of [`items`](Self::items).
-  pub fn is_last(&self, at: usize) -> bool {
+  fn is_last(&self, at: usize) -> bool {
     self.assert_lent(at);
     self.last
   }
 
-  /// Whether an aborting stop has begun, or this member was taken out of service.
-  pub fn is_stopping(&self) -> bool {
+  fn is_stopping(&self) -> bool {
     self.doors.is_stopping()
   }
 
-  /// Sends `output` downstream, filed under the item at `at`.
-  ///
-  /// Waits for room below, and then for the flush; an aborting stop ends either wait; it parks
-  /// whichever thread calls it. `Ok(())` says that the output went below. Where the team gave the
-  /// item up while its flush was pending, `Ok(())` stands beside that, and
-  /// [`is_given_up`](Self::is_given_up) says so.
-  ///
-  /// # Errors
-  ///
-  /// [`EmitError`], with `output` handed back: [`EmitError::Answered`] where the item was already
-  /// answered; [`EmitError::Stopping`] where an aborting stop began or a graceful stop's deadline
-  /// passed; [`EmitError::Closed`] where the downstream took its queue away; or
-  /// [`EmitError::GivenUp`] where the team gave the item up before or at this output. After
-  /// `Stopping` or `Closed`, the item is given up and a later [`answer`](Self::answer) for it is
-  /// refused.
-  ///
-  /// # Panics
-  ///
-  /// Where `at` is past the end of [`items`](Self::items).
-  pub fn emit(&mut self, at: usize, output: W::Output) -> Result<(), EmitError<W::Output>> {
-    if at >= self.items.len() {
-      // The output is the caller's: it is let go under a catch of its own before the panic, so
-      // that a drop of it that panics never runs inside that panic's unwind.
-      discard(output);
-      self.not_lent(at);
-    }
-    let mut emit = Emit::new(at, output);
-    let mut cx = Context::from_waker(self.waker);
-    loop {
-      match self.doors.emit_step(&mut cx, &mut emit) {
-        Stepped::Go => {}
-        Stepped::Park => park(self.member),
-        Stepped::Done(answer) => return answer,
-      }
-    }
-  }
-
-  /// Settles the item at `at` with the body's own word, at once: its caller has its reply while
-  /// the rest of the turn is still worked. An item is answered once.
-  ///
-  /// # Errors
-  ///
-  /// [`AlreadySettled`], with `answer` handed back, where the item was settled before: by an
-  /// earlier answer, or by the team, which gave it up. Nothing is settled again.
-  ///
-  /// # Panics
-  ///
-  /// Where `at` is past the end of [`items`](Self::items).
-  pub fn answer(&mut self, at: usize, answer: W::Answer) -> Result<(), AlreadySettled<W::Answer>> {
+  fn answer(&mut self, at: usize, answer: A) -> Result<(), AlreadySettled<A>> {
     if at >= self.items.len() {
       // The answer is the caller's: it is let go under a catch of its own before the panic, so
       // that a drop of it that panics never runs inside that panic's unwind.
@@ -534,6 +437,141 @@ impl<'t, W: Work + ?Sized> Turn<'t, W> {
   }
 }
 
+/// One turn of a member, lent to [`Work::work`]: the items it lends the body, and the doors
+/// through which the body answers each, emits what it makes, and asks another team.
+///
+/// A door that takes a position takes an index into [`items`](Self::items). A position past its
+/// end is the body's defect, and the door panics, as an index does.
+///
+/// A turn is `Send` where its items are `Sync`, so a body may move its `&mut Turn` to another
+/// thread; it is never `Sync`, so no two threads use its doors at once.
+pub struct Turn<'t, W: Work + ?Sized> {
+  inner: TurnDoors<'t, W::Item, W::Output, W::Answer>,
+  member: &'t MemberWaker,
+  waker: &'t Waker,
+}
+
+impl<'t, W: Work + ?Sized> Turn<'t, W> {
+  /// The turn that lends `items` through `doors`, parking on `member` and polling with `waker`.
+  /// `last`: its one item ends its stream.
+  pub(crate) fn new(
+    items: &'t [W::Item],
+    last: bool,
+    doors: &'t mut (dyn Doors<W::Output, W::Answer> + Send),
+    member: &'t MemberWaker,
+    waker: &'t Waker,
+  ) -> Self {
+    Self {
+      inner: TurnDoors::new(items, last, doors),
+      member,
+      waker,
+    }
+  }
+
+  /// The items the turn lends, in the order they left the team's queue. The slice outlives a
+  /// borrow of the turn.
+  pub fn items(&self) -> &'t [W::Item] {
+    self.inner.items()
+  }
+
+  /// Whether the item at `at` is settled: by its answer, or by the supervisor, which gave it up.
+  ///
+  /// # Panics
+  ///
+  /// Where `at` is past the end of [`items`](Self::items).
+  pub fn is_answered(&self, at: usize) -> bool {
+    self.inner.is_answered(at)
+  }
+
+  /// Whether the item at `at` is settled, and not by the body's answer: the team gave it up.
+  ///
+  /// A body that holds an outside effect for the item reads this before it commits.
+  ///
+  /// # Panics
+  ///
+  /// Where `at` is past the end of [`items`](Self::items).
+  pub fn is_given_up(&self, at: usize) -> bool {
+    self.inner.is_given_up(at)
+  }
+
+  /// Whether the caller of the item at `at` let go of it since it was received. `false` once the
+  /// item is settled.
+  ///
+  /// # Panics
+  ///
+  /// Where `at` is past the end of [`items`](Self::items).
+  pub fn is_withdrawn(&self, at: usize) -> bool {
+    self.inner.is_withdrawn(at)
+  }
+
+  /// Whether the item at `at` ends its stream. `false` in a pooled team, whose items belong to no
+  /// stream.
+  ///
+  /// # Panics
+  ///
+  /// Where `at` is past the end of [`items`](Self::items).
+  pub fn is_last(&self, at: usize) -> bool {
+    self.inner.is_last(at)
+  }
+
+  /// Whether an aborting stop has begun, or this member was taken out of service.
+  pub fn is_stopping(&self) -> bool {
+    self.inner.is_stopping()
+  }
+
+  /// Sends `output` downstream, filed under the item at `at`.
+  ///
+  /// Waits for room below, and then for the flush; an aborting stop ends either wait; it parks
+  /// whichever thread calls it. `Ok(())` says that the output went below. Where the team gave the
+  /// item up while its flush was pending, `Ok(())` stands beside that, and
+  /// [`is_given_up`](Self::is_given_up) says so.
+  ///
+  /// # Errors
+  ///
+  /// [`EmitError`], with `output` handed back: [`EmitError::Answered`] where the item was already
+  /// answered; [`EmitError::Stopping`] where an aborting stop began or a graceful stop's deadline
+  /// passed; [`EmitError::Closed`] where the downstream took its queue away; or
+  /// [`EmitError::GivenUp`] where the team gave the item up before or at this output. After
+  /// `Stopping` or `Closed`, the item is given up and a later [`answer`](Self::answer) for it is
+  /// refused.
+  ///
+  /// # Panics
+  ///
+  /// Where `at` is past the end of [`items`](Self::items).
+  pub fn emit(&mut self, at: usize, output: W::Output) -> Result<(), EmitError<W::Output>> {
+    if at >= self.inner.items.len() {
+      // The output is the caller's: it is let go under a catch of its own before the panic, so
+      // that a drop of it that panics never runs inside that panic's unwind.
+      discard(output);
+      self.inner.not_lent(at);
+    }
+    let mut emit = Emit::new(at, output);
+    let mut cx = Context::from_waker(self.waker);
+    loop {
+      match self.inner.doors.emit_step(&mut cx, &mut emit) {
+        Stepped::Go => {}
+        Stepped::Park => park(self.member),
+        Stepped::Done(answer) => return answer,
+      }
+    }
+  }
+
+  /// Settles the item at `at` with the body's own word, at once: its caller has its reply while
+  /// the rest of the turn is still worked. An item is answered once.
+  ///
+  /// # Errors
+  ///
+  /// [`AlreadySettled`], with `answer` handed back, where the item was settled before: by an
+  /// earlier answer, or by the team, which gave it up. Nothing is settled again.
+  ///
+  /// # Panics
+  ///
+  /// Where `at` is past the end of [`items`](Self::items).
+  pub fn answer(&mut self, at: usize, answer: W::Answer) -> Result<(), AlreadySettled<W::Answer>> {
+    self.inner.answer(at, answer)
+  }
+}
+
 impl<W: Work + ?Sized> fmt::Debug for Turn<'_, W> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Turn").finish_non_exhaustive()
@@ -541,9 +579,141 @@ impl<W: Work + ?Sized> fmt::Debug for Turn<'_, W> {
 }
 
 /// One turn of a task member, lent to [`AsyncWork::work`]: the doors of [`Turn`], where emitting
-/// and asking another team are awaited.
+/// is awaited.
+///
+/// A door that takes a position takes an index into [`items`](Self::items). A position past its
+/// end is the body's defect, and the door panics, as an index does.
+///
+/// An awaited turn is `Send` where its items are `Sync`; it is never `Sync`, so no two tasks use
+/// its doors at once.
 pub struct AsyncTurn<'t, W: AsyncWork + ?Sized> {
-  _marker: PhantomData<fn() -> (&'t (), *const W)>,
+  inner: TurnDoors<'t, W::Item, W::Output, W::Answer>,
+}
+
+impl<'t, W: AsyncWork + ?Sized> AsyncTurn<'t, W> {
+  /// The awaited turn that lends `items` through `doors`. `last`: its one item ends its stream.
+  #[allow(dead_code, reason = "called from the task member runner")]
+  pub(crate) fn new(
+    items: &'t [W::Item],
+    last: bool,
+    doors: &'t mut (dyn Doors<W::Output, W::Answer> + Send),
+  ) -> Self {
+    Self {
+      inner: TurnDoors::new(items, last, doors),
+    }
+  }
+
+  /// The items the turn lends, in the order they left the team's queue. The slice outlives a
+  /// borrow of the turn.
+  pub fn items(&self) -> &'t [W::Item] {
+    self.inner.items()
+  }
+
+  /// Whether the item at `at` is settled: by its answer, or by the supervisor, which gave it up.
+  ///
+  /// # Panics
+  ///
+  /// Where `at` is past the end of [`items`](Self::items).
+  pub fn is_answered(&self, at: usize) -> bool {
+    self.inner.is_answered(at)
+  }
+
+  /// Whether the item at `at` is settled, and not by the body's answer: the team gave it up.
+  ///
+  /// A body that holds an outside effect for the item reads this before it commits.
+  ///
+  /// # Panics
+  ///
+  /// Where `at` is past the end of [`items`](Self::items).
+  pub fn is_given_up(&self, at: usize) -> bool {
+    self.inner.is_given_up(at)
+  }
+
+  /// Whether the caller of the item at `at` let go of it since it was received. `false` once the
+  /// item is settled.
+  ///
+  /// # Panics
+  ///
+  /// Where `at` is past the end of [`items`](Self::items).
+  pub fn is_withdrawn(&self, at: usize) -> bool {
+    self.inner.is_withdrawn(at)
+  }
+
+  /// Whether the item at `at` ends its stream. `false` in a pooled team, whose items belong to no
+  /// stream.
+  ///
+  /// # Panics
+  ///
+  /// Where `at` is past the end of [`items`](Self::items).
+  pub fn is_last(&self, at: usize) -> bool {
+    self.inner.is_last(at)
+  }
+
+  /// Whether an aborting stop has begun, or this member was taken out of service.
+  pub fn is_stopping(&self) -> bool {
+    self.inner.is_stopping()
+  }
+
+  /// Sends `output` downstream, filed under the item at `at`, waiting asynchronously for room
+  /// below and then for the flush.
+  ///
+  /// An awaited door is safe to drop before it answers: dropping one before its output was sent
+  /// sends nothing and drops the unsent output safely; dropping one that was never polled notes
+  /// nothing. Its wait counts as the downstream's time for as long as its body polls it at each
+  /// poll of its task: hold it alone, or in a combinator that polls every branch. A door that its
+  /// body leaves unpolled for a whole sample period, with the task parked, loses its place in its
+  /// line and any grant it held: its next poll starts its wait again, at the back. Held in a
+  /// combinator that polls only what was woken, beside a sibling that stays busy, its wait reads
+  /// as the body's own time: over a downstream that stays stuck, such a member is fenced at each
+  /// stall timeout, with nobody blamed, and those losses, which are in no stage, retire it; a body
+  /// that holds its door alone waits instead.
+  ///
+  /// `Ok(())` says that the output went below. Where the team gave the item up while its flush was
+  /// pending, `Ok(())` stands beside that, and [`is_given_up`](Self::is_given_up) says so.
+  ///
+  /// # Errors
+  ///
+  /// [`EmitError`], with `output` handed back: [`EmitError::Answered`] where the item was already
+  /// answered; [`EmitError::Stopping`] where an aborting stop began or a graceful stop's deadline
+  /// passed; [`EmitError::Closed`] where the downstream took its queue away; or
+  /// [`EmitError::GivenUp`] where the team gave the item up before or at this output. After
+  /// `Stopping` or `Closed`, the item is given up and a later [`answer`](Self::answer) for it is
+  /// refused.
+  ///
+  /// # Panics
+  ///
+  /// Where `at` is past the end of [`items`](Self::items), or where the returned future is polled
+  /// again after it has answered.
+  pub fn emit(
+    &mut self,
+    at: usize,
+    output: W::Output,
+  ) -> impl Future<Output = Result<(), EmitError<W::Output>>> {
+    if at >= self.inner.items.len() {
+      // The output is the caller's: it is let go under a catch of its own before the panic, so
+      // that a drop of it that panics never runs inside that panic's unwind.
+      discard(output);
+      self.inner.not_lent(at);
+    }
+    let doors = &mut *self.inner.doors;
+    let mut emit = Emit::new(at, output);
+    async move { poll_fn(|cx| doors.poll_emit(cx, &mut emit)).await }
+  }
+
+  /// Settles the item at `at` with the body's own word, at once: its caller has its reply while
+  /// the rest of the turn is still worked. An item is answered once.
+  ///
+  /// # Errors
+  ///
+  /// [`AlreadySettled`], with `answer` handed back, where the item was settled before: by an
+  /// earlier answer, or by the team, which gave it up. Nothing is settled again.
+  ///
+  /// # Panics
+  ///
+  /// Where `at` is past the end of [`items`](Self::items).
+  pub fn answer(&mut self, at: usize, answer: W::Answer) -> Result<(), AlreadySettled<W::Answer>> {
+    self.inner.answer(at, answer)
+  }
 }
 
 impl<W: AsyncWork + ?Sized> fmt::Debug for AsyncTurn<'_, W> {
