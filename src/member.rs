@@ -15,20 +15,24 @@ use std::{
   panic::{catch_unwind, resume_unwind},
 };
 
+use fairlane::Policy;
 use futures_channel::mpsc::UnboundedSender;
 use smol_bytes::Utf8Bytes;
 
 use crate::{
   Activity, AlreadySettled, CallbackKind, Claim, Defect, Displacement, Downstream,
   DownstreamClosed, EmitError, Fate, Fault, Fingerprint, Loss, Outcome, OutcomeKind, Parent,
-  Stopping, TeamLane, Unanswered,
-  cell::{Back, DownstreamCell, LateMarks, Looked, Moved, Owed, Taken, clone_waker, keep},
+  Stopping, TeamLane, Unanswered, Unbuilt,
+  cell::{
+    Back, DownstreamCell, LateMarks, Looked, Moved, Owed, ReceiverCell, Taken, Took, clone_waker,
+    keep,
+  },
   claim::{Claims, Guarded, LateLends, Owing, Settlement, discard, dispose, let_go, message},
   driver::{Fact, Record, Words, send_end},
   heartbeat::{Beat, Fenced, Heartbeat},
   held::Held,
-  ledger::{Action, Input, Ledger, LostBatch, TurnKind},
-  pooled::{Banded, Batch, Envelope, Suspects, Unsent},
+  ledger::{Action, Input, Ledger, LostBatch, Stage, TurnKind},
+  pooled::{Band, Banded, Batch, Caps, Envelope, LiveQuota, Suspects, Unsent},
   quarantine::Quarantine,
   stop::StopSignal,
   supervisor::MemberKind,
@@ -226,6 +230,15 @@ impl ExitGuard {
   /// A crash: `Crashed` is sent.
   pub(crate) fn crashed(&mut self) {
     self.told = Some(Told::Crash);
+  }
+
+  /// Tells the guard how its member's loop ended.
+  pub(crate) fn tell(&mut self, end: End) {
+    match end {
+      End::Stated(fact) => self.stated(fact),
+      End::Quiet => self.quiet(),
+      End::Crash => self.crashed(),
+    }
   }
 }
 
@@ -2544,6 +2557,983 @@ struct Drained<'a, 't, G: Claim, D> {
 impl<G: Claim, D> Drop for Drained<'_, '_, G, D> {
   fn drop(&mut self) {
     self.into.append(&mut self.doors.caught());
+  }
+}
+
+/// How many takes a task member makes in one poll before yielding its worker back.
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+pub(crate) const TAKES_PER_POLL: usize = 32;
+
+/// What a `Defect` says where a member's quota admitted no lane.
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+const NO_LANE: &str = "a member's quota admitted no lane";
+
+/// What a `Defect` says where a member's receiver cell read unfilled after enlistment.
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+const UNFILLED_RECEIVER: &str = "a member's receiver cell was unfilled after enlistment";
+
+/// What one step of [`Loop`] sends itself, for its runner to forward: facts that are not end facts
+/// (`Built` and `Recovered`), caught panics of callers' code, and defects of the crate's own.
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+#[derive(Default)]
+pub(crate) struct Outbox {
+  /// Facts the machine sends itself (`Built` and `Recovered`).
+  pub(crate) facts: Vec<Fact>,
+  /// Caught panics of callers' code, for the observer.
+  pub(crate) caught: Vec<Caught>,
+  /// Defects of the crate's own, for the observer.
+  pub(crate) defects: Vec<Defect>,
+}
+
+/// How a generation's loop ended: what its [`ExitGuard`] is told.
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum End {
+  /// A stated end: the fact the guard sends as its last act (`Lost`, `Unbuilt`, `Exited`, `Late`,
+  /// or `Crashed` for a fenced task).
+  Stated(Fact),
+  /// An end with nothing to say: the member's cells were closed under it at a stop, with no fence.
+  Quiet,
+  /// A crash: the guard sends `Crashed`.
+  Crash,
+}
+
+/// What one step of [`Loop`] asks of its runner. It borrows nothing from the machine.
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Ask {
+  /// Another step stands ready, with no park between.
+  Go,
+  /// The poll ends here: a thread calls `park::park`, a task awaits `park::rest()`, and the `Sim`
+  /// parks its member.
+  Park,
+  /// A task gives its worker back, and is polled again at once: after `Built`, after each
+  /// `Recovered`, and at `TAKES_PER_POLL`. A thread, and the `Sim`, read it as `Go`.
+  Yield,
+  /// The body is built now, under the build's own word. The runner calls the caller's build under
+  /// a catch, and reports the result through [`Loop::built`].
+  Build,
+  /// The body is called now. The runner lends the turn's items and doors through [`Loop::lend`],
+  /// runs the body's call under a catch, and reports how it ended through [`Loop::called`].
+  Call,
+  /// The body's state is dropped now, under a catch. The runner reports completion through
+  /// [`Loop::state_dropped`].
+  DropState,
+  /// The generation has ended. The runner tells its [`ExitGuard`] this end and returns.
+  End(End),
+}
+
+/// How a runner's build ended, handed back to [`Loop::built`].
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Built {
+  /// The state was built.
+  Built,
+  /// The build returned a recoverable or permanent refusal, with its error formatted as text.
+  Unbuilt(Unbuilt<Utf8Bytes>),
+  /// The build panicked, with this message.
+  Panicked(Utf8Bytes),
+}
+
+/// How a body's call ended, handed back to [`Loop::called`].
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+pub(crate) enum CallEnd<F> {
+  /// The call returned, or panicked, with this end.
+  Ended(Ended<F>),
+  /// On a task, a write inside a poll of the call met the fence: the body's future was let go, and
+  /// the machine goes straight to letting go.
+  Fenced,
+}
+
+/// Shared references for [`park::in_call`](crate::park::in_call)'s between-poll cleanup of a door
+/// that its body let go, copied out of [`Lending`] so the body's future can hold the doors
+/// mutably while `in_call` holds this cleanup alongside it.
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+pub(crate) struct Cleanup<'a, D, Origin> {
+  heartbeat: &'a Heartbeat,
+  beat: &'a Beat,
+  way: Downward<'a, D, Origin>,
+  dropped: &'a AtomicBool,
+  vacated: &'a AtomicBool,
+}
+
+// By hand: five shared references, which are `Copy` whatever `D` and `Origin` are.
+impl<D, Origin> Clone for Cleanup<'_, D, Origin> {
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<D, Origin> Copy for Cleanup<'_, D, Origin> {}
+
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+impl<'a, D, Origin> Cleanup<'a, D, Origin> {
+  /// The generation's heartbeat.
+  pub(crate) const fn heartbeat(&self) -> &'a Heartbeat {
+    self.heartbeat
+  }
+
+  /// The member's kept heartbeat word.
+  pub(crate) const fn beat(&self) -> &'a Beat {
+    self.beat
+  }
+
+  /// Runs [`change_parked_clone`] over the generation's shared references.
+  pub(crate) fn run(&self, caught: &mut Vec<Caught>) -> Result<(), Fenced>
+  where
+    D: Clone,
+  {
+    change_parked_clone(
+      self.way,
+      self.heartbeat,
+      self.beat,
+      self.dropped,
+      self.vacated,
+      caught,
+    )
+  }
+}
+
+/// The items and doors of one turn, lent out by [`Loop::lend`]. Its drop hands back to the
+/// machine what the doors caught, an unwind out of the body's call too.
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+pub(crate) struct Lending<'a, I, G: Claim, D> {
+  items: &'a [I],
+  doors: MemberDoors<'a, G, D>,
+  caught: &'a mut Vec<Caught>,
+}
+
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+impl<'a, I, G: Claim, D> Lending<'a, I, G, D> {
+  /// The turn's items.
+  pub(crate) const fn items(&self) -> &'a [I] {
+    self.items
+  }
+
+  /// The turn's doors.
+  pub(crate) fn doors(&mut self) -> &mut MemberDoors<'a, G, D> {
+    &mut self.doors
+  }
+
+  /// Both the turn's items and a mutable borrow of its doors, for building a [`Turn`](crate::Turn).
+  pub(crate) fn split(&mut self) -> (&'a [I], &mut MemberDoors<'a, G, D>) {
+    (self.items, &mut self.doors)
+  }
+
+  /// Shared cleanup handle for [`park::in_call`](crate::park::in_call), copying only shared
+  /// references so the borrow of `self` ends at once.
+  pub(crate) const fn cleanup(&self) -> Cleanup<'a, D, G::Origin> {
+    Cleanup {
+      heartbeat: self.doors.heartbeat,
+      beat: self.doors.beat,
+      way: self.doors.way,
+      dropped: self.doors.dropped,
+      vacated: self.doors.vacated,
+    }
+  }
+}
+
+impl<I, G: Claim, D> Drop for Lending<'_, I, G, D> {
+  fn drop(&mut self) {
+    self.caught.append(&mut self.doors.caught());
+  }
+}
+
+/// Which step of [`Loop`] runs next.
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+enum Phase {
+  Build,
+  Building,
+  BuildWrite(Built),
+  BuildFact(Built),
+  EnlistWrite,
+  EnlistPoll,
+  TakeWrite,
+  TakePoll,
+  Lend,
+  WorkingWrite,
+  Begin,
+  Before,
+  CallBegin,
+  Calling,
+  CallEnd,
+  Conclude,
+  After,
+  DroppingState,
+  ReportWrite(Unsealed),
+  ReportSend(Unsealed),
+  FlushWrite,
+  FlushPoll,
+  EndWrite,
+  EndDrop,
+  EndDropping,
+  EndIdle,
+  ExitedFact,
+  LetGo,
+  LetGoDropping,
+  LastFact,
+  Ended,
+}
+
+/// A member's loop, as a machine of steps: shared by a member's thread, a member's task, and the
+/// single-threaded team simulator.
+///
+/// Each call of [`step`](Self::step) makes one write of the heartbeat, or one act, and answers
+/// what it asks of its runner through [`Ask`]. Every write comes before the act behind it, and a
+/// write that meets the fence's mark moves to letting go. Between two parks the machine holds
+/// nothing of the team's outside its cells.
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+pub(crate) struct Loop<I, G: Claim, D, O, L: TeamLane, Y: Policy<Band<L>>> {
+  member: Member,
+  kind: MemberKind,
+  words: Arc<Words>,
+  beat: Beat,
+  waker: Waker,
+  receiver: Arc<ReceiverCell<Banded<I, G, L>, Band<L>, Y>>,
+  caps: Arc<Caps<L>>,
+  quota: LiveQuota<L>,
+  batch: Batch<I, G, L>,
+  hands: Option<Hands<I, G, D, O>>,
+  closed: bool,
+  vacated: AtomicBool,
+  dropped: AtomicBool,
+  state_built: bool,
+  called: bool,
+  aborting: bool,
+  lost: bool,
+  crashing: bool,
+  turns: u64,
+  takes_this_poll: usize,
+  ended: Option<Ended<G::Fault>>,
+  stated_end: Option<Fact>,
+  phase: Phase,
+}
+
+/// Drains caught panics and defects from `hands` into `out`.
+fn drain_hands<I, G: Claim, D: Downstream<G::Origin, O>, O>(
+  hands: &mut Hands<I, G, D, O>,
+  out: &mut Outbox,
+) where
+  G::Fault: fmt::Display,
+{
+  out.caught.append(&mut hands.caught());
+  out.defects.append(&mut hands.defects());
+}
+
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+impl<I, G: Claim, D: Downstream<G::Origin, O>, O, L: TeamLane, Y: Policy<Band<L>>>
+  Loop<I, G, D, O, L, Y>
+where
+  G::Fault: fmt::Display,
+{
+  /// A generation's loop, ready to ask its runner to build the body's state.
+  pub(crate) fn new(
+    member: Member,
+    kind: MemberKind,
+    words: Arc<Words>,
+    waker: Waker,
+    receiver: Arc<ReceiverCell<Banded<I, G, L>, Band<L>, Y>>,
+    caps: Arc<Caps<L>>,
+    hands: Hands<I, G, D, O>,
+  ) -> Self {
+    let quota = LiveQuota::new(&caps);
+    Self {
+      member,
+      kind,
+      words,
+      beat: Beat::new(),
+      waker,
+      receiver,
+      caps,
+      quota,
+      batch: Vec::new(),
+      hands: Some(hands),
+      closed: false,
+      vacated: AtomicBool::new(false),
+      dropped: AtomicBool::new(false),
+      state_built: false,
+      called: false,
+      aborting: false,
+      lost: false,
+      crashing: false,
+      turns: 0,
+      takes_this_poll: 0,
+      ended: None,
+      stated_end: None,
+      phase: Phase::Build,
+    }
+  }
+
+  /// Makes one step of the loop, appending any facts (`Built`, `Recovered`), caught panics, and
+  /// defects to `out`, and answers what the machine asks of its runner.
+  pub(crate) fn step(&mut self, out: &mut Outbox) -> Ask {
+    let phase = mem::replace(&mut self.phase, Phase::Ended);
+    match phase {
+      Phase::Build => {
+        self.phase = Phase::Building;
+        Ask::Build
+      }
+      Phase::Building => {
+        debug_assert!(false, "runner must report `built` before stepping again");
+        self.phase = Phase::Building;
+        Ask::Build
+      }
+      Phase::BuildWrite(built) => {
+        self.write(Activity::Idle, None, false, false, Phase::BuildFact(built))
+      }
+      Phase::BuildFact(built) => match built {
+        Built::Built => {
+          out.facts.push(Fact::Built(self.member));
+          self.takes_this_poll = 0;
+          self.phase = Phase::EnlistWrite;
+          Ask::Yield
+        }
+        Built::Unbuilt(reason) => {
+          self.hands = None;
+          self.phase = Phase::Ended;
+          Ask::End(End::Stated(Fact::Unbuilt(self.member, Ok(reason))))
+        }
+        Built::Panicked(reason) => {
+          self.hands = None;
+          self.phase = Phase::Ended;
+          Ask::End(End::Stated(Fact::Unbuilt(self.member, Err(reason))))
+        }
+      },
+      Phase::EnlistWrite => self.write(Activity::Idle, None, false, false, Phase::EnlistPoll),
+      Phase::EnlistPoll => {
+        let Some(hands) = self.hands.as_ref() else {
+          self.phase = Phase::LetGo;
+          return Ask::Go;
+        };
+        match hands.shares.downstream.look(&self.waker, &mut out.caught) {
+          Ok(Looked::Filled) => {
+            self.vacated.store(false, Ordering::Relaxed);
+            self.phase = Phase::TakeWrite;
+            Ask::Go
+          }
+          Ok(Looked::Closed) => {
+            self.phase = Phase::LetGo;
+            Ask::Go
+          }
+          Ok(Looked::Empty) => {
+            if self.words.stop().is_raised() {
+              self.aborting = true;
+              self.phase = Phase::EndWrite;
+              Ask::Go
+            } else {
+              self.takes_this_poll = 0;
+              self.phase = Phase::EnlistWrite;
+              Ask::Park
+            }
+          }
+          Err(payload) => {
+            if let Some(payload) = payload.into_inner() {
+              out.caught.push(Caught::new(CallbackKind::Waker, payload));
+            }
+            self.phase = Phase::LetGo;
+            Ask::Go
+          }
+        }
+      }
+      Phase::TakeWrite => {
+        if self.words.stop().is_raised() {
+          self.aborting = true;
+          self.phase = Phase::EndWrite;
+          return Ask::Go;
+        }
+        if self.vacated.load(Ordering::Relaxed) {
+          self.phase = Phase::EnlistWrite;
+          return Ask::Go;
+        }
+        if self.takes_this_poll >= TAKES_PER_POLL {
+          self.takes_this_poll = 0;
+          self.phase = Phase::TakeWrite;
+          return Ask::Yield;
+        }
+        self.write(Activity::Idle, None, false, false, Phase::TakePoll)
+      }
+      Phase::TakePoll => {
+        let (version, quota) = self.quota.take(&self.caps);
+        let polled = self.receiver.poll_take(
+          &mut Context::from_waker(&self.waker),
+          &mut self.batch,
+          quota,
+          version,
+          &mut out.caught,
+        );
+        match polled {
+          Poll::Ready(Took::Work) => {
+            self.takes_this_poll = self.takes_this_poll.saturating_add(1);
+            self.phase = Phase::Lend;
+            Ask::Go
+          }
+          Poll::Ready(Took::Ended) => {
+            self.aborting = false;
+            self.phase = Phase::EndWrite;
+            Ask::Go
+          }
+          Poll::Ready(Took::Closed) => {
+            self.phase = Phase::LetGo;
+            Ask::Go
+          }
+          Poll::Ready(Took::Unfilled) => {
+            out.defects.push(Defect::new(UNFILLED_RECEIVER));
+            self.crashing = true;
+            self.phase = Phase::LetGo;
+            Ask::Go
+          }
+          Poll::Ready(Took::Defect) => {
+            out.defects.push(Defect::new(NO_LANE));
+            self.crashing = true;
+            self.phase = Phase::LetGo;
+            Ask::Go
+          }
+          Poll::Pending => {
+            if self.words.stop().is_raised() {
+              self.aborting = true;
+              self.phase = Phase::EndWrite;
+              Ask::Go
+            } else {
+              self.takes_this_poll = 0;
+              self.phase = Phase::TakeWrite;
+              Ask::Park
+            }
+          }
+        }
+      }
+      Phase::Lend => {
+        let Some(hands) = self.hands.as_mut() else {
+          self.phase = Phase::LetGo;
+          return Ask::Go;
+        };
+        let lent = hands.lend(&mut self.batch);
+        drain_hands(hands, out);
+        self.phase = match lent {
+          Lent::Turn => Phase::WorkingWrite,
+          Lent::Nothing => Phase::TakeWrite,
+          Lent::Closed => Phase::LetGo,
+        };
+        Ask::Go
+      }
+      Phase::WorkingWrite => {
+        if self
+          .words
+          .heartbeat()
+          .set(&self.beat, Activity::Working, None, false, false)
+          .is_err()
+        {
+          self.phase = Phase::LetGo;
+        } else {
+          self.turns = self.turns.saturating_add(1);
+          self.phase = Phase::Begin;
+        }
+        Ask::Go
+      }
+      Phase::Begin => {
+        let Some(hands) = self.hands.as_mut() else {
+          self.phase = Phase::LetGo;
+          return Ask::Go;
+        };
+        hands.begin();
+        drain_hands(hands, out);
+        self.phase = Phase::Before;
+        Ask::Go
+      }
+      Phase::Before => {
+        let Some(hands) = self.hands.as_mut() else {
+          self.phase = Phase::LetGo;
+          return Ask::Go;
+        };
+        let ran = hands.run(self.words.heartbeat(), &self.beat);
+        drain_hands(hands, out);
+        match ran {
+          Ran::More => {
+            self.phase = Phase::Before;
+            Ask::Go
+          }
+          Ran::Call => {
+            self.called = true;
+            self.lost = false;
+            self.phase = Phase::CallBegin;
+            Ask::Go
+          }
+          Ran::Done => {
+            self.phase = Phase::TakeWrite;
+            Ask::Go
+          }
+          ran => self.after(ran, out),
+        }
+      }
+      Phase::CallBegin => {
+        if self
+          .words
+          .heartbeat()
+          .set(
+            &self.beat,
+            Activity::Working,
+            Some(Stage::Work),
+            true,
+            false,
+          )
+          .is_err()
+        {
+          self.phase = Phase::LetGo;
+          Ask::Go
+        } else {
+          self.phase = Phase::Calling;
+          Ask::Call
+        }
+      }
+      Phase::Calling => {
+        debug_assert!(false, "runner must report `called` before stepping again");
+        self.phase = Phase::Calling;
+        Ask::Call
+      }
+      Phase::CallEnd => {
+        let stage = self.lost.then_some(Stage::Work);
+        self.write(Activity::Working, stage, false, false, Phase::Conclude)
+      }
+      Phase::Conclude => {
+        let Some(hands) = self.hands.as_mut() else {
+          self.phase = Phase::LetGo;
+          return Ask::Go;
+        };
+        let Some(ended) = self.ended.take() else {
+          self.phase = Phase::LetGo;
+          return Ask::Go;
+        };
+        hands.conclude(ended);
+        drain_hands(hands, out);
+        self.phase = Phase::After;
+        Ask::Go
+      }
+      Phase::After => {
+        let Some(hands) = self.hands.as_mut() else {
+          self.phase = Phase::LetGo;
+          return Ask::Go;
+        };
+        let ran = hands.run(self.words.heartbeat(), &self.beat);
+        drain_hands(hands, out);
+        self.after(ran, out)
+      }
+      Phase::DroppingState => {
+        debug_assert!(
+          false,
+          "runner must report `state_dropped` before stepping again"
+        );
+        self.phase = Phase::DroppingState;
+        Ask::DropState
+      }
+      Phase::ReportWrite(unsealed) => {
+        if self
+          .words
+          .heartbeat()
+          .set(&self.beat, Activity::Idle, None, false, false)
+          .is_err()
+        {
+          // The fact is never sealed: an explanation is spent only where it is told.
+          self.phase = Phase::LetGo;
+        } else {
+          self.phase = Phase::ReportSend(unsealed);
+        }
+        Ask::Go
+      }
+      Phase::ReportSend(unsealed) => {
+        self.stated_end = Some(unsealed.seal());
+        self.phase = Phase::After;
+        Ask::Go
+      }
+      Phase::FlushWrite => self.write(Activity::Emitting, None, false, false, Phase::FlushPoll),
+      Phase::FlushPoll => {
+        let Some(hands) = self.hands.as_mut() else {
+          self.phase = Phase::LetGo;
+          return Ask::Go;
+        };
+        let polled = hands.poll_flush(&mut Context::from_waker(&self.waker));
+        drain_hands(hands, out);
+        match polled {
+          Poll::Ready(()) => {
+            self.phase = Phase::TakeWrite;
+            Ask::Go
+          }
+          Poll::Pending => {
+            if self.words.stop().is_raised() {
+              self.aborting = true;
+              self.phase = Phase::EndWrite;
+              Ask::Go
+            } else {
+              self.takes_this_poll = 0;
+              self.phase = Phase::FlushWrite;
+              Ask::Park
+            }
+          }
+        }
+      }
+      Phase::EndWrite => self.write(Activity::Working, None, false, false, Phase::EndDrop),
+      Phase::EndDrop => {
+        // The graceful-stop finish hook will be called here before the state is dropped.
+        self.phase = Phase::EndDropping;
+        Ask::DropState
+      }
+      Phase::EndDropping => {
+        debug_assert!(
+          false,
+          "runner must report `state_dropped` before stepping again"
+        );
+        self.phase = Phase::EndDropping;
+        Ask::DropState
+      }
+      Phase::EndIdle => self.write(Activity::Idle, None, false, false, Phase::ExitedFact),
+      Phase::ExitedFact => {
+        let stopping = if self.aborting {
+          Stopping::Aborting
+        } else {
+          Stopping::Graceful
+        };
+        self.hands = None;
+        self.phase = Phase::Ended;
+        Ask::End(End::Stated(Fact::Exited {
+          member: self.member,
+          stopping,
+        }))
+      }
+      Phase::LetGo => {
+        self.let_go(out);
+        if self.state_built {
+          self.phase = Phase::LetGoDropping;
+          Ask::DropState
+        } else {
+          self.phase = Phase::LastFact;
+          Ask::Go
+        }
+      }
+      Phase::LetGoDropping => {
+        debug_assert!(
+          false,
+          "runner must report `state_dropped` before stepping again"
+        );
+        self.phase = Phase::LetGoDropping;
+        Ask::DropState
+      }
+      Phase::LastFact => {
+        let end = if self.crashing {
+          End::Crash
+        } else if self.words.heartbeat().is_fenced() {
+          match self.kind {
+            MemberKind::Thread => End::Stated(Fact::Late(self.member)),
+            MemberKind::Task => End::Stated(Fact::Crashed(self.member)),
+          }
+        } else if self.words.stop().is_raised() {
+          End::Quiet
+        } else {
+          End::Crash
+        };
+        self.phase = Phase::Ended;
+        Ask::End(end)
+      }
+      Phase::Ended => {
+        self.phase = Phase::Ended;
+        Ask::End(End::Quiet)
+      }
+    }
+  }
+
+  /// Reports how the runner's build ended after [`Ask::Build`].
+  pub(crate) fn built(&mut self, built: Built) {
+    if matches!(built, Built::Built) {
+      self.state_built = true;
+    }
+    self.phase = Phase::BuildWrite(built);
+  }
+
+  /// Lends the turn's items and doors for one call into the body, after [`Ask::Call`].
+  pub(crate) fn lend(&mut self) -> Option<Lending<'_, I, G, D>> {
+    let hands = self.hands.as_mut()?;
+    let state = DoorState {
+      heartbeat: self.words.heartbeat(),
+      beat: &self.beat,
+      stop: self.words.stop(),
+      closed: &mut self.closed,
+      vacated: &self.vacated,
+      dropped: &self.dropped,
+    };
+    Some(Lending {
+      items: hands.items.as_slice(),
+      doors: MemberDoors::new(
+        &mut hands.ledger,
+        &hands.shares.claims,
+        hands.shares.way(),
+        &hands.filed,
+        state,
+      ),
+      caught: &mut hands.caught,
+    })
+  }
+
+  /// Reports how the body's call ended after [`Ask::Call`].
+  pub(crate) fn called(&mut self, ended: CallEnd<G::Fault>) {
+    match ended {
+      CallEnd::Fenced => self.phase = Phase::LetGo,
+      CallEnd::Ended(ended) => {
+        self.lost = match &ended {
+          Ended::Panicked(_) => true,
+          Ended::Returned(returned) => matches!(returned.get(), Some(Err(Fault::Fatal(_)))),
+        };
+        self.ended = Some(ended);
+        self.phase = Phase::CallEnd;
+      }
+    }
+  }
+
+  /// Reports that the runner has dropped the body's state after [`Ask::DropState`].
+  pub(crate) fn state_dropped(&mut self) {
+    self.state_built = false;
+    self.phase = match self.phase {
+      Phase::DroppingState => Phase::After,
+      Phase::EndDropping => Phase::EndIdle,
+      Phase::LetGoDropping => Phase::LastFact,
+      _ => Phase::LastFact,
+    };
+  }
+
+  /// Lets go of what the machine holds: any batch taken and not yet lent goes through the hands'
+  /// lend, then caught panics and defects are drained into `out`, and the hands go. Also called by
+  /// a runner after an unexpected panic outside its catch before dropping the body's state.
+  pub(crate) fn let_go(&mut self, out: &mut Outbox) {
+    if let Some(hands) = self.hands.as_mut() {
+      if !self.batch.is_empty() {
+        let _ = hands.lend(&mut self.batch);
+      }
+      drain_hands(hands, out);
+    }
+    self.ended = None;
+    self.stated_end = None;
+    self.hands = None;
+  }
+
+  /// Writes the heartbeat before moving to `then`; a write that meets the fence moves to letting
+  /// go.
+  fn write(
+    &mut self,
+    activity: Activity,
+    stage: Option<Stage>,
+    call: bool,
+    door: bool,
+    then: Phase,
+  ) -> Ask {
+    if self
+      .words
+      .heartbeat()
+      .set(&self.beat, activity, stage, call, door)
+      .is_err()
+    {
+      self.phase = Phase::LetGo;
+    } else {
+      self.phase = then;
+    }
+    Ask::Go
+  }
+
+  /// Handles what `hands.run` answered after a call, or where no call came.
+  fn after(&mut self, ran: Ran, out: &mut Outbox) -> Ask {
+    match ran {
+      Ran::More => {
+        self.phase = Phase::After;
+        Ask::Go
+      }
+      Ran::Call => {
+        debug_assert!(false, "no second call comes in one turn");
+        self.phase = Phase::LetGo;
+        Ask::Go
+      }
+      Ran::DropState => {
+        self.phase = Phase::DroppingState;
+        Ask::DropState
+      }
+      Ran::Report(unsealed) => {
+        if self.lost {
+          self.phase = Phase::ReportWrite(unsealed);
+          Ask::Go
+        } else {
+          out.facts.push(unsealed.seal());
+          self.takes_this_poll = 0;
+          self.phase = Phase::After;
+          Ask::Yield
+        }
+      }
+      Ran::Exit => {
+        self.hands = None;
+        self.phase = Phase::Ended;
+        match self.stated_end.take() {
+          Some(fact) => Ask::End(End::Stated(fact)),
+          None => Ask::End(End::Crash),
+        }
+      }
+      Ran::Done => {
+        self.phase = Phase::FlushWrite;
+        Ask::Go
+      }
+    }
+  }
+
+  /// The number of turns this member has begun.
+  pub(crate) const fn turns(&self) -> u64 {
+    self.turns
+  }
+
+  /// The member's kept heartbeat word.
+  pub(crate) const fn beat(&self) -> &Beat {
+    &self.beat
+  }
+
+  /// Whether the next step calls into code that is not the crate's own.
+  #[cfg(test)]
+  pub(crate) const fn at_a_stop(&self) -> bool {
+    matches!(
+      self.phase,
+      Phase::Build
+        | Phase::Building
+        | Phase::Begin
+        | Phase::Before
+        | Phase::Calling
+        | Phase::After
+        | Phase::DroppingState
+        | Phase::FlushPoll
+        | Phase::EndDrop
+        | Phase::EndDropping
+        | Phase::LetGo
+        | Phase::LetGoDropping
+    )
+  }
+
+  /// Whether the next step is lending what a take brought.
+  #[cfg(test)]
+  pub(crate) const fn is_at_lend(&self) -> bool {
+    matches!(self.phase, Phase::Lend)
+  }
+
+  /// Whether the next step is running the hands before the call.
+  #[cfg(test)]
+  pub(crate) const fn is_at_before(&self) -> bool {
+    matches!(self.phase, Phase::Before)
+  }
+
+  /// Whether the next step is writing `Idle` before reporting a loss.
+  #[cfg(test)]
+  pub(crate) const fn is_at_report_write(&self) -> bool {
+    matches!(self.phase, Phase::ReportWrite(_))
+  }
+
+  /// Whether the next step is sealing and reporting a loss, after its `Idle` write.
+  #[cfg(test)]
+  pub(crate) const fn is_at_report_send(&self) -> bool {
+    matches!(self.phase, Phase::ReportSend(_))
+  }
+
+  /// Whether the machine is parked in its wait for work (resume phase is `TakeWrite`).
+  #[cfg(test)]
+  pub(crate) const fn is_waiting_for_work(&self) -> bool {
+    matches!(self.phase, Phase::TakeWrite)
+  }
+
+  /// Whether the machine just asked `DropState` at a graceful end of work after calling the body.
+  #[cfg(test)]
+  pub(crate) const fn is_graceful_end(&self) -> bool {
+    !self.aborting && self.called && matches!(self.phase, Phase::EndDropping)
+  }
+
+  /// Whether the machine just asked `DropState` while letting go.
+  #[cfg(test)]
+  pub(crate) const fn is_letting_go(&self) -> bool {
+    matches!(self.phase, Phase::LetGoDropping)
+  }
+
+  /// Moves the heartbeat count by one, for a test's scripted finish hook.
+  #[cfg(test)]
+  pub(crate) fn progress(&mut self) -> Result<(), Fenced> {
+    self.words.heartbeat().progress(&self.beat)
+  }
+
+  /// Moves the machine to letting go after a test's scripted hook or task-poll write met the fence.
+  #[cfg(test)]
+  pub(crate) fn abort_to_let_go(&mut self) {
+    self.phase = Phase::LetGo;
+  }
+
+  /// Drains caught panics and defects from the hands into `out` after a test's step inside a call.
+  #[cfg(test)]
+  pub(crate) fn drain_caught(&mut self, out: &mut Outbox) {
+    if let Some(hands) = self.hands.as_mut() {
+      drain_hands(hands, out);
+    }
+  }
+
+  /// The number of work or suspect entries currently in the unlent batch.
+  #[cfg(test)]
+  pub(crate) fn taken(&self) -> usize {
+    self
+      .batch
+      .iter()
+      .filter(|received| !matches!(received.item(), Banded::Wake))
+      .count()
+  }
+
+  /// Lets go when a test cancels a task while parked, answering the end its untold guard sends.
+  #[cfg(test)]
+  pub(crate) fn cancel_task(&mut self, out: &mut Outbox) -> End {
+    self.let_go(out);
+    self.state_built = false;
+    self.phase = Phase::Ended;
+    if self.words.heartbeat().is_fenced() {
+      End::Stated(Fact::Crashed(self.member))
+    } else {
+      End::Quiet
+    }
   }
 }
 

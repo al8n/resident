@@ -4183,3 +4183,260 @@ fn a_vacated_cell_parks_until_filled_or_closed() {
     Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
   );
 }
+
+#[test]
+fn member_loop_steps_build_enlist_turn_and_graceful_exit() {
+  let bench = Bench::new(None);
+  let words = Arc::new(crate::driver::Words::new(Waker::noop().clone()));
+  let receiver = Arc::new(ReceiverCell::new());
+  let caps = Arc::new(Caps::new(&bench.resolved));
+  // Empty downstream cell until enlistment.
+  let cell = Arc::new(DownstreamCell::new());
+  let shares = Shares {
+    claims: Arc::clone(&bench.claims),
+    downstream: Arc::clone(&cell),
+    quarantine: Arc::clone(&bench.quarantine),
+    suspects: Box::new(bench.suspects.clone()),
+    flusher: bench.flusher.clone(),
+    late: Arc::clone(&bench.late),
+    lends: Arc::clone(&bench.lends),
+    record: Arc::clone(&bench.record),
+    fingerprint,
+  };
+  let hands: BenchHands = Hands::new(member(), Utf8Bytes::from(LABEL), shares);
+  let mut machine = Loop::new(
+    member(),
+    MemberKind::Task,
+    Arc::clone(&words),
+    Waker::noop().clone(),
+    Arc::clone(&receiver),
+    caps,
+    hands,
+  );
+  fn assert_send<T: Send>(_: &T) {}
+  assert_send(&machine);
+
+  let mut out = Outbox::default();
+  assert_eq!(machine.step(&mut out), Ask::Build);
+  machine.built(Built::Built);
+  assert_eq!(machine.step(&mut out), Ask::Go);
+  // Sending `Built` asks a task to yield.
+  assert_eq!(machine.step(&mut out), Ask::Yield);
+  assert_eq!(out.facts, [Fact::Built(member())]);
+  out.facts.clear();
+
+  // Enlistment: parks while downstream cell is empty.
+  assert_eq!(machine.step(&mut out), Ask::Go);
+  assert_eq!(machine.step(&mut out), Ask::Park);
+
+  // Fill receiver first, then downstream cell.
+  assert!(receiver.fill(bench.rx.clone()).is_ok());
+  assert!(cell.fill(bench.below.edge(), &mut Vec::new()).is_ok());
+  let stubs = bench.send(&[Item::new(7)]);
+
+  // Step through enlistment, take, lend, begin, before, call-begin -> Ask::Call.
+  let mut asks = Vec::new();
+  loop {
+    let ask = machine.step(&mut out);
+    asks.push(ask);
+    if matches!(asks.last(), Some(Ask::Call)) {
+      break;
+    }
+    assert!(asks.len() < 16, "loop did not reach Ask::Call: {asks:?}");
+  }
+  assert_eq!(machine.turns(), 1);
+  {
+    let mut lent = machine.lend().expect("call lends its doors");
+    let cleanup = lent.cleanup();
+    assert_send(&cleanup);
+    let (items, doors) = lent.split();
+    assert_eq!(items.len(), 1);
+    assert!(Doors::<u64, u64>::answer(doors, 0, 7).is_ok());
+  }
+  machine.called(CallEnd::Ended(Ended::returned(Ok(()))));
+
+  // Close the channel so the next take ends gracefully.
+  assert!(bench.tx.close());
+  let mut dropped = false;
+  let end = loop {
+    match machine.step(&mut out) {
+      Ask::Go | Ask::Yield => {}
+      Ask::DropState => {
+        dropped = true;
+        machine.state_dropped();
+      }
+      Ask::End(end) => break end,
+      other => panic!("unexpected ask at graceful end: {other:?}"),
+    }
+  };
+  assert!(dropped);
+  assert_eq!(
+    end,
+    End::Stated(Fact::Exited {
+      member: member(),
+      stopping: Stopping::Graceful,
+    })
+  );
+  assert_eq!(stubs[0].outcome(), Some(Ok(7)));
+  assert!(out.caught.is_empty());
+  assert!(out.defects.is_empty());
+}
+
+#[test]
+fn member_loop_yields_after_recovered_and_at_takes_per_poll() {
+  let resolved = fixtures::resolved(1, 1);
+  let (tx, rx) = fixtures::channel(&resolved);
+  let log = Log::default();
+  let below = Below::new(64, &log);
+  let cell = Arc::new(DownstreamCell::new());
+  assert!(cell.fill(below.edge(), &mut Vec::new()).is_ok());
+  let receiver = Arc::new(ReceiverCell::new());
+  assert!(receiver.fill(rx).is_ok());
+  let caps = Arc::new(Caps::new(&resolved));
+  let gen1 = Member::new(MemberIndex::new(0), Generation::new(1));
+  let words = Arc::new(crate::driver::Words::new(Waker::noop().clone()));
+  let shares = Shares {
+    claims: Arc::new(Claims::new()),
+    downstream: Arc::clone(&cell),
+    quarantine: Arc::new(Quarantine::new(8)),
+    suspects: Box::new(Resent::keeping(&log)),
+    flusher: Waker::noop().clone(),
+    late: Arc::new(LateMarks::new()),
+    lends: Arc::new(LateLends::new()),
+    record: record(),
+    fingerprint,
+  };
+  let hands: BenchHands = Hands::new(gen1, Utf8Bytes::from(LABEL), shares);
+  let mut machine = Loop::new(
+    gen1,
+    MemberKind::Task,
+    Arc::clone(&words),
+    Waker::noop().clone(),
+    Arc::clone(&receiver),
+    caps,
+    hands,
+  );
+  let mut out = Outbox::default();
+  assert_eq!(machine.step(&mut out), Ask::Build);
+  machine.built(Built::Built);
+  assert_eq!(machine.step(&mut out), Ask::Go);
+  assert_eq!(machine.step(&mut out), Ask::Yield);
+  out.facts.clear();
+
+  // Queue TAKES_PER_POLL + 2 items (batch cap 1 -> 1 item per take).
+  for id in 0..=(TAKES_PER_POLL as u64 + 1) {
+    let (ticket, _) = Ticket::new(id, &log);
+    let permit = tx
+      .try_reserve(Band::Work(Priority::Batch))
+      .expect("lane has room");
+    assert!(pooled::send(permit, Envelope::new(Item::new(id), ticket)).is_ok());
+  }
+
+  let mut recovered_yields = 0;
+  let mut budget_yields = 0;
+  let mut calls = 0;
+  while calls < TAKES_PER_POLL + 2 {
+    match machine.step(&mut out) {
+      Ask::Go => {}
+      Ask::Yield => {
+        if !out.facts.is_empty() {
+          assert_eq!(
+            out.facts,
+            [Fact::Recovered {
+              member: gen1,
+              stage: crate::ledger::Stage::Work,
+            }]
+          );
+          out.facts.clear();
+          recovered_yields += 1;
+        } else {
+          budget_yields += 1;
+        }
+      }
+      Ask::Call => {
+        calls += 1;
+        {
+          let mut lent = machine.lend().expect("call lends doors");
+          let (_, doors) = lent.split();
+          assert!(Doors::<u64, u64>::answer(doors, 0, calls as u64).is_ok());
+        }
+        machine.called(CallEnd::Ended(Ended::returned(Ok(()))));
+      }
+      other => panic!("unexpected ask: {other:?}"),
+    }
+  }
+  assert_eq!(recovered_yields, 1);
+  assert_eq!(budget_yields, 1);
+}
+
+#[test]
+fn member_loop_waits_for_refill_after_vacate_and_crashes_when_closed_unmarked() {
+  let bench = Bench::new(None);
+  let words = Arc::new(crate::driver::Words::new(Waker::noop().clone()));
+  let receiver = Arc::new(ReceiverCell::new());
+  assert!(receiver.fill(bench.rx.clone()).is_ok());
+  let caps = Arc::new(Caps::new(&bench.resolved));
+  let mut machine = Loop::new(
+    member(),
+    MemberKind::Thread,
+    Arc::clone(&words),
+    Waker::noop().clone(),
+    Arc::clone(&receiver),
+    caps,
+    bench.hands(),
+  );
+  let mut out = Outbox::default();
+  assert_eq!(machine.step(&mut out), Ask::Build);
+  machine.built(Built::Built);
+  assert_eq!(machine.step(&mut out), Ask::Go);
+  assert_eq!(machine.step(&mut out), Ask::Yield);
+  out.facts.clear();
+
+  let _stubs = bench.send(&[Item::new(1), Item::new(2)]);
+  while machine.step(&mut out) != Ask::Call {}
+  // Panic downstream send on item 1 -> vacates cell and sets `vacated` flag.
+  bench.below.panic_next_send();
+  {
+    let mut lent = machine.lend().expect("call lends doors");
+    let (_, doors) = lent.split();
+    let cx = &mut Context::from_waker(Waker::noop());
+    assert!(matches!(
+      doors.poll_emit(cx, &mut Emit::new(0, 10)),
+      Poll::Ready(Ok(()))
+    ));
+  }
+  machine.called(CallEnd::Ended(Ended::returned(Ok(()))));
+
+  // Before the next take, machine must wait in `EnlistPoll` and park because cell is vacated.
+  let mut parked = false;
+  for _ in 0..32 {
+    match machine.step(&mut out) {
+      Ask::Go | Ask::Yield => {}
+      Ask::Park => {
+        parked = true;
+        break;
+      }
+      other => panic!("expected Park while vacated: {other:?}"),
+    }
+  }
+  assert!(parked);
+  assert!(bench.cell.is_vacated());
+
+  // Close the cell with no fence and no stop (as failed refill does): machine drops state and ends
+  // as a crash.
+  drop(bench.cell.close(&mut Vec::new()));
+  let mut dropped = false;
+  let end = loop {
+    match machine.step(&mut out) {
+      Ask::Go | Ask::Yield => {}
+      Ask::DropState => {
+        dropped = true;
+        machine.state_dropped();
+      }
+      Ask::End(end) => break end,
+      other => panic!("unexpected ask after closed cell: {other:?}"),
+    }
+  };
+  assert!(dropped);
+  assert_eq!(end, End::Crash);
+}
