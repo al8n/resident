@@ -128,6 +128,12 @@ impl<D> FlusherCell<D> {
     matches!(lock(&self.state).clone, Holding::Never)
   }
 
+  /// Whether a clone currently rests in this cell.
+  #[cfg(test)]
+  pub(crate) fn has_clone(&self) -> bool {
+    matches!(lock(&self.state).clone, Holding::Resting(_))
+  }
+
   /// The driver's: `clone` rests here, where no clone was put here yet. A cell that holds one, or is
   /// closed, hands it back.
   pub(crate) fn fill(&self, clone: D) -> Result<(), D> {
@@ -305,7 +311,7 @@ impl FlusherWords {
   /// word is answered. Whichever waker goes is let go once the lock is let go, under a catch, and
   /// what its drop panicked with is disposed of. A clone that panics leaves the place as it was, and
   /// its panic is answered.
-  fn attend(
+  pub(crate) fn attend(
     &self,
     generation: u64,
     runtime: &Waker,

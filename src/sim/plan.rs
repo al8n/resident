@@ -36,6 +36,16 @@ pub(super) enum Act {
   Fail,
   /// It does not go on until its gate is opened.
   Stall(Gate),
+  /// Loops calling `emit` on this item, one try per step.
+  SpinEmit,
+  /// Answers this item once, then loops calling `answer` on it, one try per step.
+  SpinAnswer,
+  /// Arms `below.panic_next_ready()` before the next act.
+  PanicNextReady,
+  /// Arms `below.panic_next_send()` before the next act.
+  PanicNextSend,
+  /// Arms `below.panic_next_clone()` before the next act.
+  PanicNextClone,
 }
 
 /// What a build does.

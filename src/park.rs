@@ -134,7 +134,7 @@ impl MemberWaker {
   /// its place. Whichever of the two goes is let go once the lock is let go, under a catch, and what
   /// its drop panicked with is disposed of. A clone that panics leaves the place as it was, and its
   /// panic is answered. A waker of a thread, or under the `Stepper`, has no such place.
-  fn attend(&self, runtime: &Waker) -> Result<(), Box<dyn Any + Send>> {
+  pub(crate) fn attend(&self, runtime: &Waker) -> Result<(), Box<dyn Any + Send>> {
     let Target::Task(place) = &self.target else {
       return Ok(());
     };

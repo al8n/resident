@@ -349,12 +349,16 @@ struct Node<O> {
   panic_next_mark: bool,
   panic_next_ready: bool,
   panic_next_clone: bool,
+  /// Every `clone` panics until cleared.
+  panic_all_clones: bool,
   /// The next send takes its output in, and then panics.
   panic_next_send: bool,
   /// The next send hands its output back, as a node that closed would.
   refuse_next_send: bool,
   /// Whether an edge's drop panics, but never in a drop that an unwind runs.
   edges_shatter: bool,
+  /// How many edges were dropped in total.
+  dropped: usize,
   /// How many edges were dropped while their thread was unwinding.
   dropped_unwinding: usize,
   /// Every `poll_ready`, in order: the edge it was polled on, and the parent it was polled for.
@@ -402,6 +406,15 @@ pub(crate) struct Below<O> {
   log: Log,
 }
 
+impl<O> Clone for Below<O> {
+  fn clone(&self) -> Self {
+    Self {
+      node: Arc::clone(&self.node),
+      log: self.log.clone(),
+    }
+  }
+}
+
 impl<O> Below<O> {
   /// A node with `room` units of room, which writes into `log`.
   pub(crate) fn new(room: usize, log: &Log) -> Self {
@@ -424,9 +437,11 @@ impl<O> Below<O> {
       panic_next_mark: false,
       panic_next_ready: false,
       panic_next_clone: false,
+      panic_all_clones: false,
       panic_next_send: false,
       refuse_next_send: false,
       edges_shatter: false,
+      dropped: 0,
       dropped_unwinding: 0,
       readies: Vec::new(),
       on_pending_ready: None,
@@ -563,6 +578,11 @@ impl<O> Below<O> {
     lock(&self.node).panic_next_send = true;
   }
 
+  /// Every subsequent `clone` panics until cleared.
+  pub(crate) fn panic_all_clones(&self, on: bool) {
+    lock(&self.node).panic_all_clones = on;
+  }
+
   /// The next send hands its output back, as a node that closed would, and leaves the node open.
   pub(crate) fn refuse_next_send(&self) {
     lock(&self.node).refuse_next_send = true;
@@ -593,6 +613,21 @@ impl<O> Below<O> {
   /// How many edges live.
   pub(crate) fn clones(&self) -> usize {
     lock(&self.node).live
+  }
+
+  /// Whether the node below has been closed.
+  pub(crate) fn is_closed(&self) -> bool {
+    lock(&self.node).closed
+  }
+
+  /// How many edges have been created in total.
+  pub(crate) fn clones_made(&self) -> u64 {
+    lock(&self.node).next_edge
+  }
+
+  /// How many edges have been dropped in total.
+  pub(crate) fn clones_dropped(&self) -> usize {
+    lock(&self.node).dropped
   }
 
   /// How many edges hold a permit.
@@ -717,7 +752,11 @@ impl<O> Edge<O> {
 impl<O> Clone for Edge<O> {
   /// A new edge; or a panic, where its test said so, with the lock let go.
   fn clone(&self) -> Self {
-    if mem::take(&mut lock(&self.node).panic_next_clone) {
+    let panics = {
+      let mut node = lock(&self.node);
+      node.panic_all_clones || mem::take(&mut node.panic_next_clone)
+    };
+    if panics {
       panic!("a clone of the downstream that panics");
     }
     Self::new(&self.node, &self.log)
@@ -735,6 +774,7 @@ impl<O> Drop for Edge<O> {
       let mut guard = lock(&self.node);
       let node = &mut *guard;
       node.live -= 1;
+      node.dropped += 1;
       if let Some(hold) = node.holds.remove(&self.id) {
         match hold.reserve {
           Reserve::Nothing => {}

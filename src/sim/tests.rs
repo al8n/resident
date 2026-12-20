@@ -13,10 +13,11 @@ use super::{
   run::{Script, Timed},
 };
 use crate::{
-  Displacement, Event, Fate, Generation, Loss, LossKind, LossReport, Member, MemberIndex,
-  MemberState, OutcomeKind, Priority, RetirementCause, ShutdownReport, Stall, Stopping, Unanswered,
+  Activity, CallbackKind, Displacement, EmitError, Event, Fate, Generation, Loss, LossKind,
+  LossReport, Member, MemberIndex, MemberState, OutcomeKind, Priority, RetirementCause,
+  ShutdownReport, Stall, Stopping, Unanswered,
   cell::Taken,
-  fixtures::LABEL,
+  fixtures::{Entry, LABEL},
   member::Mark,
   supervisor::{Action, MemberKind, Timer},
 };
@@ -530,12 +531,12 @@ fn s9d_a_pass_wakes_a_member_that_parked_again() {
     step_until(&mut sim, b, Gen::waits_for_work);
     assert_eq!(sim.outcome(x), Some(Ok(x)), "{kind:?}");
     let g = sim.current(b);
-    assert!(sim.gens[g].receiver.is_parked(), "{kind:?}");
+    assert!(sim.gens[g].receiver().is_parked(), "{kind:?}");
 
     // The pass lets that new wait go, and wakes `B`.
     assert!(sim.driver_step(), "{kind:?}");
     sim.audit("the driver");
-    assert!(!sim.gens[g].receiver.is_parked(), "{kind:?}");
+    assert!(!sim.gens[g].receiver().is_parked(), "{kind:?}");
     assert_eq!(sim.woken(), [b], "{kind:?}");
 
     sim.send(Priority::Batch, y);
@@ -1394,4 +1395,1060 @@ fn p32_a_member_frozen_before_its_blame_quarantines_nothing() {
     Some(Err(Unanswered::Displaced(Displacement::Lost(_))))
   ));
   assert_eq!(sim.outcome(2), Some(Ok(2)));
+}
+
+/// Fires the sample due at `sample` and advances the driver until `Action::Fence` for `index` is
+/// at the front of `sim.answer` (not yet executed).
+fn sample_to_fence(sim: &mut Sim, sample: Moment, index: MemberIndex) {
+  let (timer, due) = sim.next_timer(sample).expect("a timer is armed");
+  assert_eq!((timer, due), (Timer::Sample, sample));
+  sim.armed.retain(|&(armed, ..)| armed != timer);
+  let now = due.max(sim.now());
+  sim.set_now(now);
+  sim.due = Some(timer);
+  while !matches!(
+    sim.answer.front(),
+    Some(Action::Fence { member, .. }) if member.index() == index
+  ) {
+    assert!(sim.driver_step(), "the sample fences member {index}");
+    sim.audit("the driver");
+  }
+}
+
+/// All `CallbackPanicked` call kinds heard by the observer, in order.
+fn panicked_calls(sim: &Sim) -> Vec<CallbackKind> {
+  sim
+    .events()
+    .iter()
+    .filter_map(|(_, event)| match event {
+      Event::CallbackPanicked(panic) => Some(panic.call()),
+      _ => None,
+    })
+    .collect()
+}
+
+/// Position of the first `Entry::Sent` and first `Entry::Mark(Mark::Settled(_), _)` for item `id`
+/// in `sim.log`.
+fn sent_and_settled_positions(sim: &Sim, id: u64) -> (Option<usize>, Option<(usize, Fate)>) {
+  let entries = sim.log.entries();
+  let sent = entries
+    .iter()
+    .position(|entry| matches!(entry, Entry::Sent(filing) if filing.origin == id));
+  let settled = entries
+    .iter()
+    .enumerate()
+    .find_map(|(at, entry)| match *entry {
+      Entry::Mark(Mark::Settled(fate), filing) if filing.origin == id => Some((at, fate)),
+      _ => None,
+    });
+  (sent, settled)
+}
+
+#[test]
+fn every_settled_item_is_told_settled_once() {
+  // Script 1: member settles while its downstream cell is vacated or closed -> owed to late marks
+  // and told once by the flusher.
+  {
+    let (w, x, y) = (1, 2, 3);
+    let plan = Plan::standing(MemberKind::Thread, 1)
+      .batch(2)
+      .acts(w, &[Act::PanicNextSend, Act::Emit])
+      .acts(x, &[Act::Emit]);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, w);
+    sim.send(Priority::Batch, x);
+    sim.settle();
+    // `w` vacated the cell and `x` parked in `look`; make the sample's refill clone panic so both
+    // cells close with claims open, forcing `x`'s door to owe its settled mark on a closed cell.
+    sim.below().panic_next_clone();
+    sim.advance(secs(1));
+    // Generation 1 rebuilds after backoff and serves `y`.
+    sim.advance(secs(2));
+    sim.send(Priority::Batch, y);
+    sim.settle();
+    assert_eq!(sim.outcome(y), Some(Ok(y)));
+    assert_eq!(
+      marks_of(&sim, x)
+        .into_iter()
+        .filter(|m| matches!(m, Mark::Settled(_)))
+        .collect::<Vec<_>>(),
+      [Mark::Settled(Fate::GivenUp(OutcomeKind::Displaced))]
+    );
+    end(&mut sim);
+  }
+
+  // Script 2: late lend (take before reclaim, lend after reclaim) -> flusher settles and tells
+  // each mark once.
+  {
+    let (a, b) = (1, 2);
+    let mut plan = Plan::standing(MemberKind::Thread, 2).batch(2);
+    plan.stall_timeout = secs(5);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, a);
+    sim.send(Priority::Batch, b);
+    let m = only(sim.woken());
+    sim.run_to(m, At::Lend);
+    sim.hold(m);
+    sim.advance(secs(6));
+    sim.release(m);
+    sim.settle();
+    for id in [a, b] {
+      assert_eq!(
+        marks_of(&sim, id),
+        [Mark::Settled(Fate::GivenUp(OutcomeKind::Displaced))]
+      );
+    }
+    end(&mut sim);
+  }
+
+  // Script 3: reclaim settles claims in hand and tells marks on the driver's own clone.
+  {
+    let (x, y) = (1, 2);
+    let mut plan = Plan::standing(MemberKind::Thread, 2)
+      .batch(1)
+      .acts(x, &[Act::Stall(Gate(1))]);
+    plan.stall_timeout = secs(5);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, x);
+    sim.settle();
+    sim.advance(secs(6));
+    assert_eq!(
+      marks_of(&sim, x),
+      [
+        Mark::Begun,
+        Mark::Settled(Fate::GivenUp(OutcomeKind::Blamed))
+      ]
+    );
+    sim.send(Priority::Batch, y);
+    sim.settle();
+    assert_eq!(marks_of(&sim, y), [Mark::Begun, Mark::Settled(Fate::Whole)]);
+    end(&mut sim);
+  }
+
+  // Script 4: aborting stop untold road (late mark sits in `late` when `Finish` closes it; swept
+  // sibling ticket still gets its one `settled` mark).
+  {
+    let (x, y) = (1, 2);
+    let plan = Plan::standing(MemberKind::Thread, 1)
+      .batch(1)
+      .acts(x, &[Act::PanicNextSend, Act::Emit]);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, x);
+    let m = MemberIndex::new(0);
+    // Step member 0 alone until `x` is settled and its mark is pushed to `late`, before the
+    // flusher runs.
+    let g = sim.current(m);
+    while sim.outcome(x).is_none() {
+      assert!(sim.can_move(g));
+      sim.member_step(g);
+      sim.audit("a member");
+    }
+    // Queue `y`, hold member 0, and abort with no grace so the driver sweeps `y` and finishes
+    // before the flusher drains `x`'s late mark.
+    sim.send(Priority::Batch, y);
+    sim.hold(m);
+    sim.stop(Stopping::Aborting, None);
+    let (timer, due) = sim.next_timer(at(1)).expect("sample timer armed");
+    assert_eq!(timer, Timer::Sample);
+    sim.armed.retain(|&(armed, ..)| armed != timer);
+    sim.set_now(due);
+    sim.due = Some(timer);
+    while sim.driver_step() {
+      sim.audit("the driver");
+    }
+    assert!(sim.is_done());
+    assert!(sim.untold_marks.contains(&x));
+    assert!(
+      !marks_of(&sim, x)
+        .iter()
+        .any(|m| matches!(m, Mark::Settled(_)))
+    );
+    assert_eq!(
+      marks_of(&sim, y),
+      [Mark::Settled(Fate::GivenUp(OutcomeKind::Stopped))]
+    );
+    sim.release(m);
+    sim.finished();
+  }
+
+  // Script 5: late-return-after-last-flush untold road (member held between take and lend across
+  // `Finish`, while an earlier answered item gets its one `settled` mark).
+  {
+    let (done, a, b) = (1, 2, 3);
+    let mut sim = Sim::new(Plan::standing(MemberKind::Thread, 1).batch(2));
+    sim.launch();
+    sim.send(Priority::Batch, done);
+    sim.settle();
+    assert_eq!(
+      marks_of(&sim, done),
+      [Mark::Begun, Mark::Settled(Fate::Whole)]
+    );
+    sim.send(Priority::Batch, a);
+    sim.send(Priority::Batch, b);
+    let m = MemberIndex::new(0);
+    sim.run_to(m, At::Lend);
+    sim.hold(m);
+    sim.stop(Stopping::Aborting, Some(secs(1)));
+    sim.advance(secs(2));
+    assert!(sim.is_done());
+    sim.release(m);
+    sim.settle();
+    for id in [a, b] {
+      assert!(sim.untold_marks.contains(&id));
+      assert!(
+        !marks_of(&sim, id)
+          .iter()
+          .any(|m| matches!(m, Mark::Settled(_)))
+      );
+    }
+    sim.finished();
+  }
+}
+
+#[test]
+fn a_reclaimed_items_late_output_precedes_its_fate() {
+  let x = 1;
+  let mut sim = Sim::new(Plan::standing(MemberKind::Thread, 1).acts(x, &[Act::Emit]));
+  sim.launch();
+  sim.reclaim_during_send(MemberIndex::new(0), Unanswered::Stopped(Stopping::Aborting));
+  sim.send(Priority::Batch, x);
+  sim.settle();
+
+  let (sent, settled) = sent_and_settled_positions(&sim, x);
+  let sent = sent.expect("late output reached the node below");
+  let (settled, fate) = settled.expect("withheld settled mark was told after send");
+  assert!(
+    sent < settled,
+    "late output ({sent}) must precede settled mark ({settled})"
+  );
+  assert_eq!(fate, Fate::GivenUp(OutcomeKind::Stopped));
+
+  sim.stop(Stopping::Aborting, None);
+  sim.advance(secs(1));
+  sim.finished();
+}
+
+#[test]
+fn p25_a_spin_on_a_refused_door_is_silent() {
+  // Body 1: loops on `emit` after `Closed`.
+  {
+    let x = 1;
+    let mut plan = Plan::standing(MemberKind::Thread, 1).acts(x, &[Act::SpinEmit]);
+    plan.stall_timeout = secs(5);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.below().close();
+    sim.send(Priority::Batch, x);
+    let m = MemberIndex::new(0);
+    sim.run_to(m, At::SpinEmit);
+    // First try reads `Closed`, writes `Working` once, and gives the item up.
+    sim.step_spin_try(m, At::SpinEmit);
+    assert_eq!(sim.emit_replies(x), [Err(EmitError::Closed((x, 0)))]);
+    let count_after_first = sim.heartbeat(m).count;
+
+    for t in 1..=8 {
+      sim.step_spin_try(m, At::SpinEmit);
+      sim.advance(secs(t));
+      if sim.state(m) == MemberState::OutOfService {
+        break;
+      }
+    }
+    assert_eq!(sim.state(m), MemberState::OutOfService);
+    assert_eq!(out_of_service(&sim).len(), 1);
+    assert_eq!(
+      sim.heartbeat(m).count,
+      count_after_first,
+      "heartbeat count must not move while spinning on refused emit"
+    );
+    end(&mut sim);
+  }
+
+  // Body 2: loops on `answer` for an item it already answered.
+  {
+    let x = 1;
+    let mut plan = Plan::standing(MemberKind::Thread, 1).acts(x, &[Act::SpinAnswer]);
+    plan.stall_timeout = secs(5);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, x);
+    let m = MemberIndex::new(0);
+    sim.run_to(m, At::SpinAnswer);
+    sim.hold(m);
+    assert_eq!(sim.outcome(x), Some(Ok(x)));
+    let count_after_first = sim.heartbeat(m).count;
+
+    for t in 1..=8 {
+      sim.step_spin_try(m, At::SpinAnswer);
+      sim.advance(secs(t));
+      if sim.state(m) == MemberState::OutOfService {
+        break;
+      }
+    }
+    assert_eq!(sim.state(m), MemberState::OutOfService);
+    assert_eq!(out_of_service(&sim).len(), 1);
+    assert_eq!(
+      sim.heartbeat(m).count,
+      count_after_first,
+      "heartbeat count must not move while spinning on refused answer"
+    );
+    end(&mut sim);
+  }
+}
+
+#[test]
+fn r17_a_report_follows_its_last_write() {
+  // Arm 1: the member's `Idle` write comes before the fence -> fence fails, observer hears one
+  // `Lost(Panicked)`.
+  both(|kind| {
+    let x = 1;
+    let mut plan = Plan::standing(kind, 1).acts(x, &[Act::Panic]);
+    plan.stall_timeout = secs(5);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, x);
+    let m = MemberIndex::new(0);
+    sim.run_to(m, At::ReportWrite);
+    sim.hold(m);
+    sim.advance(secs(5));
+
+    // Stop the driver right before `Action::Fence` executes at 6 s.
+    sample_to_fence(&mut sim, at(6), m);
+    // Run the member's one `ReportWrite` step (writes `Idle`).
+    sim.release(m);
+    let g = sim.current(m);
+    sim.member_step(g);
+    sim.audit("a member");
+    assert!(sim.gens[g].is_at(At::ReportSend), "{kind:?}");
+
+    // Now the pending `Action::Fence` runs with the pre-write heartbeat and must fail.
+    sim.settle();
+    let told = losses(&sim);
+    assert_eq!(told.len(), 1, "{kind:?}: {told:?}");
+    assert!(
+      matches!(told[0].1.loss().kind(), LossKind::Panicked),
+      "{kind:?}: expected Panicked, got {:?}",
+      told[0].1.loss().kind()
+    );
+    assert!(out_of_service(&sim).is_empty(), "{kind:?}");
+    end(&mut sim);
+  });
+
+  // Arm 2: the fence comes before the member's `Idle` write -> fence wins, member sends no `Lost`
+  // of its own.
+  both(|kind| {
+    let x = 1;
+    let mut plan = Plan::standing(kind, 1).acts(x, &[Act::Panic]);
+    plan.stall_timeout = secs(5);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, x);
+    let m = MemberIndex::new(0);
+    sim.run_to(m, At::ReportWrite);
+    sim.hold(m);
+    sim.advance(secs(5));
+
+    // Execute `Action::Fence` BEFORE `ReportWrite`.
+    sample_to_fence(&mut sim, at(6), m);
+    assert!(sim.driver_step(), "{kind:?}: fence runs");
+    sim.audit("the driver");
+    assert!(sim.gens[sim.current(m)].reach.heartbeat().is_fenced());
+
+    // Release the member: its `ReportWrite` meets the fence and sends no `Lost(Panicked)`.
+    sim.release(m);
+    sim.settle();
+    let told = losses(&sim);
+    assert!(
+      !told
+        .iter()
+        .any(|(_, report)| matches!(report.loss().kind(), LossKind::Panicked)),
+      "{kind:?}: fenced member must not report Panicked: {told:?}"
+    );
+    assert!(
+      told
+        .iter()
+        .any(|(_, report)| matches!(report.loss().kind(), LossKind::Stalled)),
+      "{kind:?}: expected Stalled loss: {told:?}"
+    );
+    end(&mut sim);
+  });
+}
+
+#[test]
+fn r17_a_fenced_member_takes_no_item() {
+  both(|kind| {
+    let x = 1;
+    let mut plan = Plan::standing(kind, 2).batch(1);
+    plan.stall_timeout = secs(5);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.advance(millis(500));
+    sim.send(Priority::Batch, x);
+    let b = only(sim.woken());
+    let other = MemberIndex::new(1 - b.get());
+    sim.hold(b);
+    sim.hold(other);
+    sim.advance(secs(5));
+
+    // Fire the 6 s sample and execute `Action::Fence` on `b`, stopping before `Input::Fenced` /
+    // `Action::Reclaim` closes `b`'s cells.
+    sample_to_fence(&mut sim, at(6), b);
+    assert!(sim.driver_step(), "{kind:?}: fence runs on {b}");
+    sim.audit("the driver");
+
+    // Run `b` alone while `b`'s cells are still open: its wait-entry write meets the fence so it
+    // takes nothing.
+    sim.release(b);
+    let g_b = sim.current(b);
+    while sim.can_move(g_b) {
+      sim.member_step(g_b);
+      sim.audit("a member");
+    }
+
+    // Release `other` and settle: `other` takes and answers `x`.
+    sim.release(other);
+    sim.settle();
+    assert_eq!(sim.outcome(x), Some(Ok(x)), "{kind:?}");
+    assert_eq!(
+      sim.worker(x),
+      Some(Member::new(other, Generation::new(0))),
+      "{kind:?}"
+    );
+    end(&mut sim);
+  });
+}
+
+#[test]
+fn p33_inside_a_call_the_heartbeat_is_the_bodys() {
+  let (x, y) = (1, 2);
+  let (ready, forever) = (Gate(1), Gate(2));
+  let mut plan = Plan::standing(MemberKind::Task, 3)
+    .batch(1)
+    .room(0)
+    .acts(x, &[Act::PollEmit, Act::Await(ready), Act::Stall(forever)])
+    .acts(y, &[Act::Emit]);
+  plan.stall_timeout = secs(5);
+  let mut sim = Sim::new(plan);
+  sim.launch();
+  sim.send(Priority::Batch, x);
+  sim.settle();
+  let b = holder(&sim, 3);
+  sim.send(Priority::Batch, y);
+  sim.settle();
+  assert_eq!(sim.below().permits(), 2);
+
+  // Ready `b`'s own future quietly, then grant a unit below which wakes `b`. On `b`'s next poll
+  // `begin_call_poll` must write `Working` before `b`'s body stalls inside that poll.
+  sim.advance(millis(500));
+  sim.open_quietly(ready);
+  sim.below().widen(1);
+  sim.settle();
+  assert_eq!(
+    sim.heartbeat(b).activity,
+    Activity::Working,
+    "poll inside a call must write `Working` before body code runs"
+  );
+
+  // Within two sample periods the granted unit is passed on and `y` is answered.
+  sim.advance(secs(2));
+  assert_eq!(sim.outcome(y), Some(Ok(y)));
+  assert!(sim.below().idle_grants().is_empty());
+
+  // At the stall timeout + 2 sample periods, `b` is fenced and `x` reads `Blamed`.
+  sim.advance(secs(7));
+  assert!(
+    matches!(
+      sim.outcome(x),
+      Some(Err(Unanswered::Blamed(lost))) if matches!(lost.kind(), LossKind::Stalled)
+    ),
+    "item in stalled body beside door must read Blamed: {:?}",
+    sim.outcome(x)
+  );
+  end(&mut sim);
+}
+
+#[test]
+fn settled_carries_the_items_fate() {
+  // 1-4: Answered, Forgotten, Faulted, Blamed.
+  {
+    let (ans, forg, fault, blame) = (1, 2, 3, 4);
+    let plan = Plan::standing(MemberKind::Thread, 1)
+      .batch(1)
+      .acts(forg, &[Act::Forget])
+      .acts(fault, &[Act::Fail])
+      .acts(blame, &[Act::Panic]);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    for id in [ans, forg, fault, blame] {
+      sim.send(Priority::Batch, id);
+    }
+    sim.settle();
+    sim.advance(secs(2));
+    assert_eq!(
+      marks_of(&sim, ans).last(),
+      Some(&Mark::Settled(Fate::Whole))
+    );
+    assert_eq!(
+      marks_of(&sim, forg).last(),
+      Some(&Mark::Settled(Fate::GivenUp(OutcomeKind::Forgotten)))
+    );
+    assert_eq!(
+      marks_of(&sim, fault).last(),
+      Some(&Mark::Settled(Fate::GivenUp(OutcomeKind::Faulted)))
+    );
+    assert_eq!(
+      marks_of(&sim, blame).last(),
+      Some(&Mark::Settled(Fate::GivenUp(OutcomeKind::Blamed)))
+    );
+    end(&mut sim);
+  }
+
+  // 5-7: Displaced (at a loss), Quarantined, Withdrawn.
+  {
+    let (disp, blame, quar, withd) = (1, 2, 3, 4);
+    let plan = Plan::standing(MemberKind::Thread, 1)
+      .batch(2)
+      .acts(disp, &[Act::Emit])
+      .acts(blame, &[Act::Panic])
+      .fingerprint(blame, 9)
+      .fingerprint(quar, 9)
+      .let_go_before_send(withd);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, disp);
+    sim.send(Priority::Batch, blame);
+    sim.settle();
+    sim.advance(secs(2));
+    sim.send(Priority::Batch, quar);
+    sim.send(Priority::Batch, withd);
+    sim.settle();
+    assert_eq!(
+      marks_of(&sim, disp).last(),
+      Some(&Mark::Settled(Fate::GivenUp(OutcomeKind::Displaced)))
+    );
+    assert_eq!(
+      marks_of(&sim, quar).last(),
+      Some(&Mark::Settled(Fate::GivenUp(OutcomeKind::Quarantined)))
+    );
+    assert_eq!(
+      marks_of(&sim, withd).last(),
+      Some(&Mark::Settled(Fate::GivenUp(OutcomeKind::Withdrawn)))
+    );
+    end(&mut sim);
+  }
+
+  // 8: Stopped (by an abort's sweep).
+  {
+    let (busy, swept) = (1, 2);
+    let plan = Plan::standing(MemberKind::Thread, 1)
+      .batch(1)
+      .acts(busy, &[Act::Stall(Gate(1))]);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, busy);
+    sim.settle();
+    sim.send(Priority::Batch, swept);
+    sim.settle();
+    sim.stop(Stopping::Aborting, None);
+    sim.advance(secs(1));
+    assert_eq!(
+      marks_of(&sim, swept).last(),
+      Some(&Mark::Settled(Fate::GivenUp(OutcomeKind::Stopped)))
+    );
+    sim.finished();
+  }
+
+  // 9: Stranded (by a death's sweep).
+  {
+    let (killer, stranded) = (1, 2);
+    let mut plan = Plan::standing(MemberKind::Thread, 1)
+      .batch(1)
+      .acts(killer, &[Act::Panic]);
+    plan.restart_limit = 1;
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, killer);
+    sim.send(Priority::Batch, stranded);
+    sim.settle();
+    assert!(matches!(
+      sim.outcome(stranded),
+      Some(Err(Unanswered::Stranded(_)))
+    ));
+    assert_eq!(
+      marks_of(&sim, stranded).last(),
+      Some(&Mark::Settled(Fate::GivenUp(OutcomeKind::Stranded)))
+    );
+    sim.end_input();
+    sim.advance(secs(1));
+    sim.finished();
+  }
+}
+
+#[test]
+fn a_downstream_panic_gives_its_item_up() {
+  // Case 1 (`poll_ready`) and Case 2 (`send`).
+  for (kind_call, arm_act, expect_first_ok) in [
+    (CallbackKind::PollReady, Act::PanicNextReady, false),
+    (CallbackKind::Send, Act::PanicNextSend, true),
+  ] {
+    let (x, y) = (1, 2);
+    let plan = Plan::standing(MemberKind::Thread, 1)
+      .batch(1)
+      .acts(x, &[arm_act, Act::Emit, Act::Emit])
+      .acts(y, &[Act::Emit]);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    let made_before = sim.below().clones_made();
+    let dropped_before = sim.below().clones_dropped();
+
+    sim.send(Priority::Batch, x);
+    sim.settle();
+
+    assert_eq!(
+      sim.outcome(x),
+      Some(Err(Unanswered::Displaced(Displacement::Undelivered))),
+      "{kind_call:?}"
+    );
+    assert!(nobody_blamed(&sim, &[x]), "{kind_call:?}");
+    assert!(sim.quarantine.is_empty(), "{kind_call:?}");
+    assert!(losses(&sim).is_empty(), "{kind_call:?}");
+    assert_eq!(panicked_calls(&sim), [kind_call]);
+    if expect_first_ok {
+      assert_eq!(
+        sim.emit_replies(x),
+        [Ok(()), Err(EmitError::GivenUp((x, 1)))],
+        "{kind_call:?}"
+      );
+      let (sent, settled) = sent_and_settled_positions(&sim, x);
+      let sent = sent.expect("send recorded output before panic");
+      let (settled, fate) = settled.expect("settled mark recorded");
+      assert!(sent < settled, "{kind_call:?}");
+      assert_eq!(fate, Fate::GivenUp(OutcomeKind::Displaced));
+    } else {
+      assert_eq!(
+        sim.emit_replies(x),
+        [
+          Err(EmitError::GivenUp((x, 0))),
+          Err(EmitError::GivenUp((x, 1))),
+        ],
+        "{kind_call:?}"
+      );
+      assert_eq!(
+        marks_of(&sim, x),
+        [
+          Mark::Begun,
+          Mark::Settled(Fate::GivenUp(OutcomeKind::Displaced))
+        ],
+        "{kind_call:?}"
+      );
+    }
+    assert_eq!(sim.answer_replies(x), [Err(x)], "{kind_call:?}");
+    assert_eq!(sim.given_up_reads(x), [true], "{kind_call:?}");
+    assert_eq!(
+      sim.gens[sim.current(MemberIndex::new(0))]
+        .member
+        .generation(),
+      Generation::new(0),
+      "{kind_call:?}"
+    );
+
+    // Next item `y` waits for refill and reaches the node below within two sample periods.
+    sim.send(Priority::Batch, y);
+    sim.advance(secs(2));
+    assert_eq!(sim.outcome(y), Some(Ok(y)), "{kind_call:?}");
+    assert!(
+      sim.below().sent().iter().any(|&(_, (item, _))| item == y),
+      "{kind_call:?}: y reached below"
+    );
+    assert_eq!(sim.below().clones_dropped(), dropped_before + 1);
+    assert_eq!(sim.below().clones_made(), made_before + 1);
+    assert_eq!(
+      sim.gens[sim.current(MemberIndex::new(0))]
+        .member
+        .generation(),
+      Generation::new(0),
+      "{kind_call:?}: member stayed in generation 0"
+    );
+    end(&mut sim);
+  }
+
+  // Case 3: `clone` panics inside `emit` (item `w` leaves a parked wait via `PollEmit`, then item
+  // `x`'s first `Emit` clones the parked downstream and panics).
+  {
+    let (w, x, y) = (1, 2, 3);
+    let plan = Plan::standing(MemberKind::Thread, 1)
+      .batch(2)
+      .room(0)
+      .acts(w, &[Act::PollEmit])
+      .acts(x, &[Act::PanicNextClone, Act::Emit, Act::Emit])
+      .acts(y, &[Act::Emit]);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    let made_before = sim.below().clones_made();
+    let dropped_before = sim.below().clones_dropped();
+
+    sim.send(Priority::Batch, w);
+    sim.send(Priority::Batch, x);
+    sim.settle();
+
+    assert_eq!(sim.outcome(w), Some(Ok(w)));
+    assert_eq!(
+      sim.outcome(x),
+      Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+    );
+    assert!(nobody_blamed(&sim, &[w, x]));
+    assert!(sim.quarantine.is_empty());
+    assert!(losses(&sim).is_empty());
+    assert_eq!(panicked_calls(&sim), [CallbackKind::Clone]);
+    assert_eq!(
+      sim.emit_replies(x),
+      [
+        Err(EmitError::GivenUp((x, 0))),
+        Err(EmitError::GivenUp((x, 1))),
+      ]
+    );
+    assert_eq!(sim.answer_replies(x), [Err(x)]);
+    assert_eq!(sim.given_up_reads(x), [true]);
+    assert_eq!(
+      marks_of(&sim, x),
+      [
+        Mark::Begun,
+        Mark::Settled(Fate::GivenUp(OutcomeKind::Displaced))
+      ]
+    );
+
+    // Widen room below and send `y`: sample refills the vacated cell and `y` goes below within two
+    // sample periods on the same generation.
+    sim.below().widen(4);
+    sim.send(Priority::Batch, y);
+    sim.advance(secs(2));
+    assert_eq!(sim.outcome(y), Some(Ok(y)));
+    assert!(sim.below().sent().iter().any(|&(_, (item, _))| item == y));
+    assert_eq!(sim.below().clones_dropped(), dropped_before + 1);
+    assert_eq!(sim.below().clones_made(), made_before + 1);
+    assert_eq!(
+      sim.gens[sim.current(MemberIndex::new(0))]
+        .member
+        .generation(),
+      Generation::new(0)
+    );
+    end(&mut sim);
+  }
+}
+
+#[test]
+fn an_item_whose_output_was_refused_never_reads_answered() {
+  // Case 1: aborting stop while waiting in `emit`.
+  {
+    let x = 1;
+    let plan = Plan::standing(MemberKind::Thread, 1)
+      .batch(1)
+      .room(0)
+      .acts(x, &[Act::Emit]);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, x);
+    sim.settle();
+    assert_eq!(sim.outcome(x), None);
+
+    sim.stop(Stopping::Aborting, Some(secs(5)));
+    sim.advance(secs(1));
+    assert_eq!(sim.emit_replies(x), [Err(EmitError::Stopping((x, 0)))]);
+    assert_eq!(
+      sim.outcome(x),
+      Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+    );
+    assert_eq!(sim.answer_replies(x), [Err(x)]);
+    assert_eq!(sim.given_up_reads(x), [true]);
+    assert_eq!(
+      marks_of(&sim, x),
+      [
+        Mark::Begun,
+        Mark::Settled(Fate::GivenUp(OutcomeKind::Stopped))
+      ]
+    );
+    sim.finished();
+  }
+
+  // Case 2: downstream answers `Closed`.
+  {
+    let x = 1;
+    let plan = Plan::standing(MemberKind::Thread, 1)
+      .batch(1)
+      .acts(x, &[Act::Emit, Act::Emit]);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.below().close();
+    sim.send(Priority::Batch, x);
+    sim.settle();
+
+    assert_eq!(
+      sim.emit_replies(x),
+      [
+        Err(EmitError::Closed((x, 0))),
+        Err(EmitError::GivenUp((x, 1))),
+      ]
+    );
+    assert_eq!(
+      sim.outcome(x),
+      Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+    );
+    assert_eq!(sim.answer_replies(x), [Err(x)]);
+    assert_eq!(sim.given_up_reads(x), [true]);
+    assert_eq!(
+      sim.below().readies().len(),
+      1,
+      "second emit after Closed must not call downstream"
+    );
+    end(&mut sim);
+  }
+
+  // Case 3: refill that cannot clone closes both cells with claims open while `x`'s door waits in
+  // `look`.
+  {
+    let (w, x) = (1, 2);
+    let plan = Plan::standing(MemberKind::Thread, 1)
+      .batch(2)
+      .acts(w, &[Act::PanicNextSend, Act::Emit])
+      .acts(x, &[Act::Emit]);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, w);
+    sim.send(Priority::Batch, x);
+    sim.settle();
+    assert_eq!(sim.outcome(x), None);
+
+    sim.below().panic_next_clone();
+    sim.advance(secs(1));
+    assert_eq!(sim.emit_replies(x), [Err(EmitError::GivenUp((x, 0)))]);
+    assert_eq!(
+      sim.outcome(x),
+      Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+    );
+    assert_eq!(sim.answer_replies(x), [Err(x)]);
+    assert_eq!(sim.given_up_reads(x), [true]);
+    assert_eq!(
+      marks_of(&sim, x),
+      [
+        Mark::Begun,
+        Mark::Settled(Fate::GivenUp(OutcomeKind::Displaced))
+      ]
+    );
+    assert!(
+      losses(&sim)
+        .iter()
+        .any(|(_, report)| matches!(report.loss().kind(), LossKind::Crashed)),
+      "member must end as a crash after closed cell with no fence and no stop"
+    );
+    sim.advance(secs(2));
+    end(&mut sim);
+  }
+
+  // Case 4: output already went below and its flush is pending when an aborting stop with no grace
+  // reclaims the member.
+  {
+    let x = 1;
+    let plan = Plan::standing(MemberKind::Thread, 1)
+      .batch(1)
+      .room(1)
+      .acts(x, &[Act::Emit]);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.below().hold_flushes();
+    sim.send(Priority::Batch, x);
+    sim.settle();
+    assert_eq!(sim.outcome(x), None);
+    assert_eq!(sim.below().sent().len(), 1);
+
+    let m = MemberIndex::new(0);
+    sim.hold(m);
+    sim.stop(Stopping::Aborting, None);
+    sim.advance(secs(1));
+    assert!(sim.is_done());
+
+    // Now the member's door runs on its closed cell with nothing to hand back.
+    sim.release(m);
+    sim.settle();
+    assert_eq!(sim.emit_replies(x), [Ok(())]);
+    assert_eq!(
+      sim.outcome(x),
+      Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+    );
+    assert_eq!(sim.answer_replies(x), [Err(x)]);
+    assert_eq!(sim.given_up_reads(x), [true]);
+    let (sent, settled) = sent_and_settled_positions(&sim, x);
+    let sent = sent.expect("output was sent below");
+    let (settled, fate) = settled.expect("settled mark was told");
+    assert!(sent < settled);
+    assert_eq!(fate, Fate::GivenUp(OutcomeKind::Stopped));
+    sim.finished();
+  }
+}
+
+#[test]
+fn a_flusher_whose_first_clone_panicked_tells_what_was_owed() {
+  // Script 1: first clone panics once -> enlistment gate holds member until the next sample ->
+  // next sample fills flusher cell, enlists member, `x`'s send panics, and flusher tells `x`'s
+  // owed `settled` mark once.
+  {
+    let x = 1;
+    let plan = Plan::standing(MemberKind::Thread, 1)
+      .batch(1)
+      .acts(x, &[Act::PanicNextSend, Act::Emit]);
+    let mut sim = Sim::new(plan);
+    sim.below().panic_next_clone();
+    sim.launch();
+
+    let m = MemberIndex::new(0);
+    assert_eq!(sim.record_faults(), 1);
+    assert!(
+      !sim.is_enlisted(m),
+      "no member is enlisted before flusher holds its first clone"
+    );
+    assert_eq!(panicked_calls(&sim), [CallbackKind::Clone]);
+
+    sim.send(Priority::Batch, x);
+    sim.settle();
+    assert_eq!(sim.outcome(x), None, "un-enlisted member takes nothing");
+
+    // Next sample retries `flusher::first_clone`, fills the flusher cell, and enlists member 0.
+    sim.advance(secs(1));
+    assert!(sim.is_enlisted(m));
+    assert_eq!(
+      sim.outcome(x),
+      Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+    );
+    assert_eq!(
+      marks_of(&sim, x),
+      [
+        Mark::Begun,
+        Mark::Settled(Fate::GivenUp(OutcomeKind::Displaced))
+      ]
+    );
+    end(&mut sim);
+  }
+
+  // Script 2: every clone panics -> each sample retries `first_clone`, advancing the team's
+  // consecutive downstream panic count by 1 while enlisting nobody.
+  {
+    let mut sim = Sim::new(Plan::standing(MemberKind::Thread, 1));
+    sim.below().panic_all_clones(true);
+    sim.launch();
+
+    let m = MemberIndex::new(0);
+    assert_eq!(sim.record_faults(), 1);
+    assert!(!sim.is_enlisted(m));
+
+    sim.advance(secs(1));
+    assert_eq!(sim.record_faults(), 2);
+    assert!(!sim.is_enlisted(m));
+
+    sim.advance(secs(2));
+    assert_eq!(sim.record_faults(), 3);
+    assert!(!sim.is_enlisted(m));
+
+    sim.stop(Stopping::Aborting, None);
+    sim.advance(secs(3));
+    sim.finished();
+  }
+}
+
+#[test]
+fn a_last_flush_makes_a_fresh_clone_when_flusher_has_none() {
+  // Arm 1: flusher cell was never filled, then `flusher::last_flush` succeeds and flushes owed
+  // marks before `Round::Flushed`.
+  {
+    let log = crate::fixtures::Log::default();
+    let below = crate::fixtures::Below::<u64>::new(8, &log);
+    let driver = below.edge();
+    let flusher = crate::flusher::Flusher::new();
+    let generation = flusher
+      .advance(&mut Vec::new())
+      .expect("first flusher generation");
+    let (record, _input) = crate::driver::Record::new();
+    let late = crate::cell::LateMarks::new();
+    let lends = crate::claim::LateLends::<crate::fixtures::Ticket>::new();
+    let mut lists = crate::flusher::RoundLists::new();
+    let mut caught = Vec::new();
+
+    below.panic_next_clone();
+    assert!(!crate::flusher::first_clone(
+      &flusher,
+      &record,
+      || driver.clone(),
+      &mut caught
+    ));
+    assert!(flusher.cell().is_never_filled());
+    assert_eq!(record.faults(), 1);
+    caught.clear();
+
+    assert!(
+      late
+        .push(crate::cell::Owed {
+          origin: 7,
+          first: (0, 0),
+          fate: Fate::GivenUp(OutcomeKind::Displaced),
+        })
+        .is_ok()
+    );
+
+    crate::flusher::last_flush(&flusher, &record, || driver.clone(), &mut caught);
+    assert!(caught.is_empty());
+    assert!(!flusher.cell().is_never_filled());
+    assert_eq!(
+      crate::flusher::round::<crate::fixtures::Ticket, u64, _>(
+        &flusher,
+        generation,
+        &late,
+        &lends,
+        &record,
+        &mut lists,
+        &mut caught,
+      ),
+      crate::flusher::Round::Flushed
+    );
+    assert_eq!(below.marks().len(), 1);
+    assert_eq!(
+      below.marks()[0].0,
+      Mark::Settled(Fate::GivenUp(OutcomeKind::Displaced))
+    );
+  }
+
+  // Arm 2: last-flush clone panics too -> `Round::Flushed` still completes with no hang, and the
+  // panic is counted and caught.
+  {
+    let log = crate::fixtures::Log::default();
+    let below = crate::fixtures::Below::<u64>::new(8, &log);
+    let driver = below.edge();
+    let flusher = crate::flusher::Flusher::new();
+    let generation = flusher
+      .advance(&mut Vec::new())
+      .expect("first flusher generation");
+    let (record, _input) = crate::driver::Record::new();
+    let late = crate::cell::LateMarks::new();
+    let lends = crate::claim::LateLends::<crate::fixtures::Ticket>::new();
+    let mut lists = crate::flusher::RoundLists::new();
+    let mut caught = Vec::new();
+
+    below.panic_all_clones(true);
+    crate::flusher::last_flush(&flusher, &record, || driver.clone(), &mut caught);
+    assert_eq!(record.faults(), 1);
+    assert_eq!(caught.len(), 1);
+    assert_eq!(caught[0].call, CallbackKind::Clone);
+    assert_eq!(
+      crate::flusher::round::<crate::fixtures::Ticket, u64, _>(
+        &flusher,
+        generation,
+        &late,
+        &lends,
+        &record,
+        &mut lists,
+        &mut caught,
+      ),
+      crate::flusher::Round::Flushed
+    );
+  }
 }

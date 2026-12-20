@@ -300,6 +300,12 @@ impl<O> Emit<O> {
       step: EmitStep::Begin,
     }
   }
+
+  /// Whether the next step of this emit is polling the downstream (`EmitStep::Poll`).
+  #[cfg(test)]
+  pub(crate) const fn is_at_poll(&self) -> bool {
+    matches!(self.step, EmitStep::Poll)
+  }
 }
 
 impl<O> Drop for Emit<O> {

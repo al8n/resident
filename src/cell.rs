@@ -739,6 +739,18 @@ impl<D, Origin> DownstreamCell<D, Origin> {
     matches!(&*lock(&self.state), Down::Resting(_, Some(_), _))
   }
 
+  /// The origin of a mark withheld in this closed cell for an act still in flight, if any.
+  #[cfg(test)]
+  pub(crate) fn withheld_origin(&self) -> Option<Origin>
+  where
+    Origin: Copy,
+  {
+    match &*lock(&self.state) {
+      Down::Closed(InFlight::Withheld(owed)) => Some(owed.origin),
+      _ => None,
+    }
+  }
+
   /// The cell's word, as a sample reads it, in one hold of the lock: whether a door's wait is
   /// parked in the clone that rests here; whether the cell was vacated, and is not filled again
   /// yet; and whether it may be refilled now, since a drain of `late` has passed the last mark its
