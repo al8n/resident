@@ -6,7 +6,7 @@ use core::{
   task::{Context, Poll},
 };
 
-use crate::claim::discard;
+use crate::{claim::discard, member::Stepped};
 
 /// The body's contract, on a resident thread: a member's state, which works one turn of items at
 /// a time.
@@ -149,6 +149,11 @@ pub enum EmitError<O> {
   Stopping(O),
   /// The downstream is closed.
   Closed(O),
+  /// The team gave the item up before this output: at a loss, at a stop, or because an earlier
+  /// output of it did not go below. Or the team took this member's downstream away, and the item
+  /// is given up at this output. Its outcome is settled, nothing more that it sends is taken, and
+  /// its answer is refused.
+  GivenUp(O),
 }
 
 impl<O> fmt::Debug for EmitError<O> {
@@ -157,6 +162,7 @@ impl<O> fmt::Debug for EmitError<O> {
       Self::Answered(_) => "Answered",
       Self::Stopping(_) => "Stopping",
       Self::Closed(_) => "Closed",
+      Self::GivenUp(_) => "GivenUp",
     };
     f.debug_tuple(variant).finish_non_exhaustive()
   }
@@ -168,6 +174,7 @@ impl<O> fmt::Display for EmitError<O> {
       Self::Answered(_) => "the item was already answered",
       Self::Stopping(_) => "the team is stopping",
       Self::Closed(_) => "the downstream is closed",
+      Self::GivenUp(_) => "the team gave the item up",
     })
   }
 }
@@ -221,8 +228,36 @@ impl Fingerprint {
   }
 }
 
+/// Which step of an [`Emit`] runs next. Each call of [`Doors::emit_step`] makes one refusal, one
+/// write of the heartbeat, or one act, and moves this state to the step that follows.
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmitStep {
+  /// Check for an immediate refusal, a kept `Closed` refusal, or write `Emitting` before polling.
+  Begin,
+  /// Poll the downstream (or look into a vacated cell, or flush if the output is already sent).
+  Poll,
+  /// Write `Working` after a send and its flush answered `Ready`, then answer `Ok`.
+  SentWrite,
+  /// Write `Working` after the downstream answered `Closed`, then hand the output back.
+  ClosedWrite,
+  /// Finish a `Closed` refusal after its `Working` write.
+  GiveUpClosed,
+  /// Write `Working` after a wait answered `Pending` beside a raised stop.
+  StopWrite,
+  /// Finish a `Stopping` refusal after its `Working` write.
+  GiveUpStopping,
+  /// Write `Working` after the door met a closed cell.
+  ClosedCellWrite,
+  /// Finish a closed-cell refusal after its `Working` write.
+  GiveUpClosedCell,
+}
+
 /// One `emit`, as its body holds it between two polls: the item it is filed under, the output
-/// until it is sent, and whether it was polled.
+/// until it is sent, whether it was polled, and which step of its machine runs next.
 ///
 /// An emit that is let go with its output unsent, as a body lets go a door that answered
 /// `Pending`, lets that output go under a catch, with nobody to tell: the output's drop is the
@@ -238,6 +273,8 @@ pub(crate) struct Emit<O> {
   pub(crate) output: Option<O>,
   /// Whether the door was polled before.
   pub(crate) polled: bool,
+  /// Which step of the door's machine runs next.
+  pub(crate) step: EmitStep,
 }
 
 #[allow(dead_code, reason = "driven from step 2")]
@@ -248,6 +285,7 @@ impl<O> Emit<O> {
       at,
       output: Some(output),
       polled: false,
+      step: EmitStep::Begin,
     }
   }
 }
@@ -266,19 +304,38 @@ impl<O> Drop for Emit<O> {
 pub(crate) trait Doors<O, A> {
   /// Whether the item at `at` is settled.
   fn is_answered(&self, at: usize) -> bool;
+  /// Whether the item at `at` is settled, and not by the body's answer: the team gave it up.
+  fn is_given_up(&self, at: usize) -> bool;
   /// Whether the caller of the item at `at` let go since it was received.
   fn is_withdrawn(&self, at: usize) -> bool;
+  /// Whether an aborting stop has begun, or this member's heartbeat holds the fence's mark.
+  fn is_stopping(&self) -> bool;
+  /// Notes that the body let go of a door that was polled before it answered, so its parked wait
+  /// is cleaned up between polls.
+  fn door_dropped(&self);
   /// Settles the item at `at` with `answer`, or hands `answer` back where it was settled before.
   fn answer(&mut self, at: usize, answer: A) -> Result<(), AlreadySettled<A>>;
-  /// One poll of `emit`, which holds the door's own state. `Ready(Ok)`: the output was sent, and
-  /// what its send made ready below is flushed. `Ready(Err)`: the output is handed back, with why,
-  /// and a refusal of an output never sent tells the turn nothing. `Pending`: the door waits for
-  /// room below, or, once its output is sent, for its flush; its next poll goes on from there.
+  /// One step of `emit`, which holds the door's own state: a refusal, a write of the heartbeat, or
+  /// an act. Each runner steps it until [`Stepped::Park`] or [`Stepped::Done`].
+  fn emit_step(
+    &mut self,
+    cx: &mut Context<'_>,
+    emit: &mut Emit<O>,
+  ) -> Stepped<Result<(), EmitError<O>>>;
+  /// One poll of `emit`, stepping [`emit_step`](Self::emit_step) until it parks or answers.
   fn poll_emit(
     &mut self,
     cx: &mut Context<'_>,
     emit: &mut Emit<O>,
-  ) -> Poll<Result<(), EmitError<O>>>;
+  ) -> Poll<Result<(), EmitError<O>>> {
+    loop {
+      match self.emit_step(cx, emit) {
+        Stepped::Go => {}
+        Stepped::Park => return Poll::Pending,
+        Stepped::Done(answer) => return Poll::Ready(answer),
+      }
+    }
+  }
 }
 
 /// One turn of a member, lent to [`Work::work`]: the items it lends the body, and the doors

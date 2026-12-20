@@ -174,6 +174,20 @@ impl Ledger {
     }
   }
 
+  /// Whether the body answered the entry at `at` in the turn in flight.
+  pub(crate) fn is_answered(&self, at: usize) -> bool {
+    self
+      .turn
+      .as_ref()
+      .and_then(|turn| turn.lent.get(at))
+      .is_some_and(|lent| lent.answered)
+  }
+
+  /// The stage of the turn in flight, where one is in flight.
+  pub(crate) fn stage(&self) -> Option<Stage> {
+    self.turn.as_ref().map(|turn| turn.kind.stage())
+  }
+
   /// Takes `input` in, and appends what it calls for to `actions`, in order. It clears nothing. An
   /// input out of order is a defect of whoever feeds it: it appends nothing.
   pub(crate) fn handle(&mut self, input: Input, actions: &mut Vec<Action>) {

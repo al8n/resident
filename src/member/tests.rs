@@ -97,6 +97,40 @@ fn calls(caught: &[Caught]) -> Vec<CallbackKind> {
   caught.iter().map(|caught| caught.call).collect()
 }
 
+/// Per-generation door plumbing for tests.
+struct DoorPlumbing {
+  heartbeat: Heartbeat,
+  beat: Beat,
+  stop: StopSignal,
+  closed: bool,
+  vacated: AtomicBool,
+  dropped: AtomicBool,
+}
+
+impl DoorPlumbing {
+  fn new() -> Self {
+    Self {
+      heartbeat: Heartbeat::new(),
+      beat: Beat::new(),
+      stop: StopSignal::new(Waker::noop().clone()),
+      closed: false,
+      vacated: AtomicBool::new(false),
+      dropped: AtomicBool::new(false),
+    }
+  }
+
+  fn state(&mut self) -> DoorState<'_> {
+    DoorState {
+      heartbeat: &self.heartbeat,
+      beat: &self.beat,
+      stop: &self.stop,
+      closed: &mut self.closed,
+      vacated: &self.vacated,
+      dropped: &self.dropped,
+    }
+  }
+}
+
 /// A fresh turn of the items `ids`, received at the batch lane's ordinals 0, 1, … and lent by
 /// hand: its ledger, told that the turn began; its claims; what each item is filed under; and what
 /// each ticket's test reads of it.
@@ -109,6 +143,7 @@ struct ByHand {
   late: LateMarks<u64>,
   /// The team's record.
   record: Arc<Record>,
+  doors: DoorPlumbing,
 }
 
 fn by_hand(ids: &[u64], log: &Log) -> ByHand {
@@ -146,6 +181,7 @@ fn by_hand(ids: &[u64], log: &Log) -> ByHand {
     stubs,
     late: LateMarks::new(),
     record: record(),
+    doors: DoorPlumbing::new(),
   }
 }
 
@@ -158,11 +194,14 @@ fn doors_of<'t>(
   MemberDoors::new(
     &mut turn.ledger,
     &turn.claims,
-    cell,
+    Downward {
+      cell,
+      late: &turn.late,
+      flusher,
+      record: &turn.record,
+    },
     &turn.filed,
-    flusher,
-    &turn.late,
-    &turn.record,
+    turn.doors.state(),
   )
 }
 
@@ -550,11 +589,14 @@ fn a_poll_ready_that_panics_goes_on_once_its_output_is_let_go() {
   let mut doors = MemberDoors::new(
     &mut turn.ledger,
     &turn.claims,
-    &cell,
+    Downward {
+      cell: &cell,
+      late: &turn.late,
+      flusher: Waker::noop(),
+      record: &turn.record,
+    },
     &turn.filed,
-    Waker::noop(),
-    &turn.late,
-    &turn.record,
+    turn.doors.state(),
   );
   let cx = &mut Context::from_waker(Waker::noop());
   below.panic_next_ready();
@@ -582,11 +624,14 @@ fn a_downstream_clone_that_panics_goes_on_once_the_output_is_let_go() {
   let mut doors = MemberDoors::new(
     &mut turn.ledger,
     &turn.claims,
-    &cell,
+    Downward {
+      cell: &cell,
+      late: &turn.late,
+      flusher: Waker::noop(),
+      record: &turn.record,
+    },
     &turn.filed,
-    Waker::noop(),
-    &turn.late,
-    &turn.record,
+    turn.doors.state(),
   );
   let cx = &mut Context::from_waker(Waker::noop());
 
@@ -652,11 +697,14 @@ fn an_emit_let_go_while_it_waits_lets_its_output_go_under_a_catch() {
   let mut doors = MemberDoors::new(
     &mut turn.ledger,
     &turn.claims,
-    &cell,
+    Downward {
+      cell: &cell,
+      late: &turn.late,
+      flusher: Waker::noop(),
+      record: &turn.record,
+    },
     &turn.filed,
-    Waker::noop(),
-    &turn.late,
-    &turn.record,
+    turn.doors.state(),
   );
   let cx = &mut Context::from_waker(Waker::noop());
 
@@ -715,6 +763,7 @@ struct Bench {
   lends: Arc<LateLends<Ticket>>,
   /// The team's record.
   record: Arc<Record>,
+  doors: DoorPlumbing,
 }
 
 impl Bench {
@@ -752,6 +801,7 @@ impl Bench {
       late: Arc::new(LateMarks::new()),
       lends: Arc::new(LateLends::new()),
       record: record(),
+      doors: DoorPlumbing::new(),
     }
   }
 
@@ -808,7 +858,7 @@ impl Bench {
     assert_eq!(hands.lend(&mut batch), Lent::Turn);
     hands.begin();
     loop {
-      match hands.run() {
+      match hands.run(&self.doors.heartbeat, &self.doors.beat) {
         Ran::More => {}
         Ran::Call => break,
         ran => panic!("a turn whose entries were lent comes to its call: {ran:?}"),
@@ -831,10 +881,12 @@ fn finish<I, G: Claim, D: Downstream<G::Origin, O>, O>(
 where
   G::Fault: fmt::Display,
 {
+  let heartbeat = Heartbeat::new();
+  let beat = Beat::new();
   let mut ran = Vec::new();
   let mut fact = None;
   loop {
-    match hands.run() {
+    match hands.run(&heartbeat, &beat) {
       Ran::More => ran.push("More"),
       Ran::DropState => ran.push("DropState"),
       Ran::Report(unsealed) => {
@@ -861,9 +913,9 @@ fn silent() -> Ended<&'static str> {
 
 #[test]
 fn p12_an_item_that_emitted_is_displaced_at_a_loss() {
-  let bench = Bench::new(None);
+  let mut bench = Bench::new(None);
   let (mut hands, stubs) = bench.turn(&[Item::new(1), Item::new(2)]);
-  let emitted = hands.with_doors(|_, doors| {
+  let emitted = hands.with_doors(bench.doors.state(), |_, doors| {
     doors.poll_emit(
       &mut Context::from_waker(Waker::noop()),
       &mut Emit::new(0, 10_u64),
@@ -1032,9 +1084,9 @@ fn an_isolate_into_a_closed_channel_reads_displaced() {
 
 #[test]
 fn a_members_own_loss_is_the_one_its_supervisor_tells() {
-  let bench = Bench::new(None);
+  let mut bench = Bench::new(None);
   let (mut hands, stubs) = bench.turn(&[Item::new(1), Item::new(2), Item::new(3)]);
-  let called = hands.with_doors(|_, doors| {
+  let called = hands.with_doors(bench.doors.state(), |_, doors| {
     let answered = Doors::<u64, u64>::answer(doors, 0, 1);
     let emitted = doors.poll_emit(
       &mut Context::from_waker(Waker::noop()),
@@ -1157,9 +1209,11 @@ fn a_fatal_fault_whose_display_panics_is_lost_as_declared() {
   };
   let mut hands: Hands<Item, Declares, Edge<u64>, u64> =
     Hands::new(member(), Utf8Bytes::from(LABEL), shares);
+  let heartbeat = Heartbeat::new();
+  let beat = Beat::new();
   assert_eq!(hands.lend(&mut batch), Lent::Turn);
   hands.begin();
-  assert!(matches!(hands.run(), Ran::Call));
+  assert!(matches!(hands.run(&heartbeat, &beat), Ran::Call));
 
   let concluded = catch_unwind(AssertUnwindSafe(|| {
     hands.conclude(Ended::returned(Err(Fault::Fatal(Unwritable))));
@@ -1221,8 +1275,14 @@ fn a_withdrawn_entry_is_refused_before_the_lend() {
   let mut hands = bench.hands();
   assert_eq!(hands.lend(&mut batch), Lent::Turn);
   hands.begin();
-  assert!(matches!(hands.run(), Ran::More));
-  assert!(matches!(hands.run(), Ran::Call));
+  assert!(matches!(
+    hands.run(&bench.doors.heartbeat, &bench.doors.beat),
+    Ran::More
+  ));
+  assert!(matches!(
+    hands.run(&bench.doors.heartbeat, &bench.doors.beat),
+    Ran::Call
+  ));
   assert_eq!(stubs[0].outcome(), Some(Err(Unanswered::Withdrawn)));
   assert_eq!(
     bench.log.entries()[1..],
@@ -1251,8 +1311,14 @@ fn a_withdrawn_entry_is_refused_before_the_lend() {
   let mut hands = bench.hands();
   assert_eq!(hands.lend(&mut batch), Lent::Turn);
   hands.begin();
-  assert!(matches!(hands.run(), Ran::More));
-  assert!(matches!(hands.run(), Ran::Done));
+  assert!(matches!(
+    hands.run(&bench.doors.heartbeat, &bench.doors.beat),
+    Ran::More
+  ));
+  assert!(matches!(
+    hands.run(&bench.doors.heartbeat, &bench.doors.beat),
+    Ran::Done
+  ));
   assert_eq!(stubs[0].outcome(), Some(Err(Unanswered::Withdrawn)));
   assert_eq!(
     bench.marks(),
@@ -1282,8 +1348,14 @@ fn a_quarantined_entry_is_refused_with_the_loss_that_blamed_it() {
   let mut hands = bench.hands();
   assert_eq!(hands.lend(&mut batch), Lent::Turn);
   hands.begin();
-  assert!(matches!(hands.run(), Ran::More));
-  assert!(matches!(hands.run(), Ran::Done));
+  assert!(matches!(
+    hands.run(&bench.doors.heartbeat, &bench.doors.beat),
+    Ran::More
+  ));
+  assert!(matches!(
+    hands.run(&bench.doors.heartbeat, &bench.doors.beat),
+    Ran::Done
+  ));
   assert_eq!(
     stubs[0].outcome(),
     Some(Err(Unanswered::Quarantined(blamed)))
@@ -1315,9 +1387,15 @@ fn a_batch_of_withdrawn_and_quarantined_entries_settles_each_with_its_own_outcom
   assert_eq!(hands.lend(&mut batch), Lent::Turn);
   hands.begin();
   for _ in 0..4 {
-    assert!(matches!(hands.run(), Ran::More));
+    assert!(matches!(
+      hands.run(&bench.doors.heartbeat, &bench.doors.beat),
+      Ran::More
+    ));
   }
-  assert!(matches!(hands.run(), Ran::Done));
+  assert!(matches!(
+    hands.run(&bench.doors.heartbeat, &bench.doors.beat),
+    Ran::Done
+  ));
   assert_eq!(
     stubs[0].outcome(),
     Some(Err(Unanswered::Quarantined(first.clone())))
@@ -1373,7 +1451,10 @@ fn a_suspect_blamed_alone_explains_its_batch_once() {
     let mut hands = bench.hands();
     assert_eq!(hands.lend(&mut batch), Lent::Turn);
     hands.begin();
-    assert!(matches!(hands.run(), Ran::Call));
+    assert!(matches!(
+      hands.run(&bench.doors.heartbeat, &bench.doors.beat),
+      Ran::Call
+    ));
     hands.conclude(silent());
     let (ran, fact) = finish(&mut hands);
     assert_eq!(ran, ["More", "More", "DropState", "More", "Report", "Exit"]);
@@ -1431,12 +1512,17 @@ fn a_suspect_settled_first_by_its_supervisor_leaves_the_explanation_to_one_that_
   // an abort's grace settles the claim `Stopped`.
   let mut batch = bench.take();
   let mut hands = bench.hands();
+  let heartbeat = Heartbeat::new();
+  let beat = Beat::new();
   assert_eq!(hands.lend(&mut batch), Lent::Turn);
   hands.begin();
-  assert!(matches!(hands.run(), Ran::Call));
+  assert!(matches!(hands.run(&heartbeat, &beat), Ran::Call));
   hands.conclude(silent());
   // The first action reads the item's fingerprint, with its claim at rest.
-  assert!(matches!(hands.run(), Ran::More));
+  assert!(matches!(
+    hands.run(&bench.doors.heartbeat, &bench.doors.beat),
+    Ran::More
+  ));
   let aborting: Unanswered<Infallible> = Unanswered::Stopped(Stopping::Aborting);
   for claim in bench.claims.close(aborting.clone(), &mut Vec::new()) {
     claim.settle(Outcome::Unanswered(aborting.cast()), &mut Vec::new());
@@ -1465,9 +1551,11 @@ fn a_suspect_settled_first_by_its_supervisor_leaves_the_explanation_to_one_that_
   };
   let mut hands: BenchHands = Hands::new(member(), Utf8Bytes::from(LABEL), shares);
   let mut batch = bench.take();
+  let heartbeat = Heartbeat::new();
+  let beat = Beat::new();
   assert_eq!(hands.lend(&mut batch), Lent::Turn);
   hands.begin();
-  assert!(matches!(hands.run(), Ran::Call));
+  assert!(matches!(hands.run(&heartbeat, &beat), Ran::Call));
   hands.conclude(silent());
   let (ran, second) = finish(&mut hands);
   assert_eq!(ran, ["More", "More", "DropState", "More", "Report", "Exit"]);
@@ -1502,7 +1590,10 @@ fn a_blame_whose_claim_was_settled_first_quarantines_nothing() {
   let (mut hands, stubs) = bench.turn(&[Item::new(1).with_fingerprint(9)]);
   hands.conclude(silent());
   // The first action reads the blamed item's fingerprint, with its claim at rest.
-  assert!(matches!(hands.run(), Ran::More));
+  assert!(matches!(
+    hands.run(&bench.doors.heartbeat, &bench.doors.beat),
+    Ran::More
+  ));
   // A fence's reclaim settles that claim before the member's own settle comes.
   let stalled = loss(LossKind::Stalled, 1, "");
   let outcome: Unanswered<Infallible> = Unanswered::Displaced(Displacement::Lost(stalled.clone()));
@@ -1633,13 +1724,13 @@ fn hands_that_are_let_go_let_their_members_sender_go_under_a_catch() {
 
 #[test]
 fn a_send_that_takes_its_output_in_and_panics_counts_it_as_sent() {
-  let bench = Bench::new(None);
+  let mut bench = Bench::new(None);
   let (mut hands, stubs) = bench.turn(&[Item::new(1), Item::new(2)]);
   bench.below.panic_next_send();
   // The node below takes the first item's output in, and then its send panics: the panic goes on
   // to the body.
   let sent = catch_unwind(AssertUnwindSafe(|| {
-    hands.with_doors(|_, doors| {
+    hands.with_doors(bench.doors.state(), |_, doors| {
       doors.poll_emit(
         &mut Context::from_waker(Waker::noop()),
         &mut Emit::new(0, 10_u64),
@@ -1674,13 +1765,15 @@ fn a_send_that_takes_its_output_in_and_panics_counts_it_as_sent() {
 
 #[test]
 fn a_clone_parked_at_the_turns_flush_is_changed_at_the_next_items_first_door() {
-  let bench = Bench::with_room(0, None);
+  let mut bench = Bench::with_room(0, None);
   let cx = &mut Context::from_waker(Waker::noop());
 
   // The first item's door finds no room below, and parks its wait in the clone; the body lets the
   // door go while it is pending, and returns.
   let (mut hands, stubs) = bench.turn(&[Item::new(1)]);
-  let polled = hands.with_doors(|_, doors| doors.poll_emit(cx, &mut Emit::new(0, 10_u64)));
+  let polled = hands.with_doors(bench.doors.state(), |_, doors| {
+    doors.poll_emit(cx, &mut Emit::new(0, 10_u64))
+  });
   assert!(polled.is_pending());
   assert!(bench.cell.is_parked());
   hands.conclude(Ended::returned(Ok(())));
@@ -1695,10 +1788,14 @@ fn a_clone_parked_at_the_turns_flush_is_changed_at_the_next_items_first_door() {
   // its wait: only the fresh clone is polled for the next item.
   let stubs = bench.send(&[Item::new(2)]);
   let mut batch = bench.take();
+  let heartbeat = Heartbeat::new();
+  let beat = Beat::new();
   assert_eq!(hands.lend(&mut batch), Lent::Turn);
   hands.begin();
-  assert!(matches!(hands.run(), Ran::Call));
-  let polled = hands.with_doors(|_, doors| doors.poll_emit(cx, &mut Emit::new(0, 20_u64)));
+  assert!(matches!(hands.run(&heartbeat, &beat), Ran::Call));
+  let polled = hands.with_doors(bench.doors.state(), |_, doors| {
+    doors.poll_emit(cx, &mut Emit::new(0, 20_u64))
+  });
   assert!(polled.is_pending());
   assert_eq!(
     bench.below.readies(),
@@ -1951,7 +2048,19 @@ fn a_claim_that_reads_its_siblings_withdrawal_through_the_same_doors_is_answered
   let record: &'static Record = Box::leak(Box::new(
     Arc::into_inner(record).expect("the record has no other handle once its token is let go"),
   ));
-  let doors: NestedDoors = MemberDoors::new(ledger, claims, cell, &[], Waker::noop(), late, record);
+  let plumbing: &'static mut DoorPlumbing = Box::leak(Box::new(DoorPlumbing::new()));
+  let doors: NestedDoors = MemberDoors::new(
+    ledger,
+    claims,
+    Downward {
+      cell,
+      late,
+      flusher: Waker::noop(),
+      record,
+    },
+    &[],
+    plumbing.state(),
+  );
   NESTED.with(|slot| *slot.borrow_mut() = Some(doors));
 
   // The first claim's reading reads the second's, through the same doors, from inside its own.
@@ -2442,7 +2551,9 @@ fn an_aborting_stops_finish_leaves_a_late_mark_untold() {
   );
 
   // M answers Y: its `settled` finds no clone, joins the team's late marks, and raises the flusher.
-  let answered = hands.with_doors(|_, doors| Doors::<u64, u64>::answer(doors, 0, y));
+  let answered = hands.with_doors(bench.doors.state(), |_, doors| {
+    Doors::<u64, u64>::answer(doors, 0, y)
+  });
   assert!(answered.is_ok());
   assert!(flusher.words().is_raised());
   hands.conclude(Ended::returned(Ok(())));
@@ -2594,6 +2705,7 @@ fn a_reclaim_right_after_a_settlement_tells_its_mark_at_once() {
     stubs,
     late,
     record,
+    mut doors,
   } = by_hand(&[7], &log);
   let claims = Arc::new(claims);
   let cell = Arc::new(filled(&below));
@@ -2608,11 +2720,14 @@ fn a_reclaim_right_after_a_settlement_tells_its_mark_at_once() {
   let mut doors = MemberDoors::new(
     &mut ledger,
     &claims,
-    &cell,
+    Downward {
+      cell: &cell,
+      late: &late,
+      flusher: Waker::noop(),
+      record: &record,
+    },
     &filed,
-    Waker::noop(),
-    &late,
-    &record,
+    doors.state(),
   );
 
   // The answer settled X; the reclaim that lands next finds X's mark in its place, and tells it at
@@ -2643,6 +2758,7 @@ fn a_reclaim_with_the_clone_out_leaves_the_mark_for_its_act() {
     stubs,
     late,
     record,
+    mut doors,
   } = by_hand(&[7], &log);
   let first = filed[0].first;
   let claims = Arc::new(claims);
@@ -2659,11 +2775,14 @@ fn a_reclaim_with_the_clone_out_leaves_the_mark_for_its_act() {
   let mut doors = MemberDoors::new(
     &mut ledger,
     &claims,
-    &cell,
+    Downward {
+      cell: &cell,
+      late: &late,
+      flusher: &flusher,
+      record: &record,
+    },
     &filed,
-    &flusher,
-    &late,
-    &record,
+    doors.state(),
   );
 
   // The reclaim found X's act in flight, and X's mark still in its place: the mark waited in the
@@ -2701,11 +2820,14 @@ fn a_waker_clone_that_panics_keeps_the_doors_parked_wait() {
   let mut doors = MemberDoors::new(
     &mut turn.ledger,
     &turn.claims,
-    &cell,
+    Downward {
+      cell: &cell,
+      late: &turn.late,
+      flusher: Waker::noop(),
+      record: &turn.record,
+    },
     &turn.filed,
-    Waker::noop(),
-    &turn.late,
-    &turn.record,
+    turn.doors.state(),
   );
   let (_, first) = Counter::waker();
 
@@ -2790,6 +2912,7 @@ fn a_reclaim_inside_a_refusals_spent_waker(refuse: fn(&Below<u64>)) -> (Reclaime
     claims,
     filed,
     record,
+    mut doors,
     ..
   } = by_hand(&[7], &log);
   let claims = Arc::new(claims);
@@ -2816,11 +2939,14 @@ fn a_reclaim_inside_a_refusals_spent_waker(refuse: fn(&Below<u64>)) -> (Reclaime
   let mut doors = MemberDoors::new(
     &mut ledger,
     &claims,
-    &cell,
+    Downward {
+      cell: &cell,
+      late: &late,
+      flusher: Waker::noop(),
+      record: &record,
+    },
     &filed,
-    Waker::noop(),
-    &late,
-    &record,
+    doors.state(),
   );
   let (_, waker) = Counter::waker();
   let polled = doors.poll_emit(&mut Context::from_waker(&waker), &mut Emit::new(0, 70));
@@ -2873,6 +2999,7 @@ fn a_reclaim_while_a_sends_spent_waker_goes_tells_its_mark_at_once() {
     filed,
     stubs,
     record,
+    mut doors,
     ..
   } = by_hand(&[7], &log);
   let claims = Arc::new(claims);
@@ -2899,11 +3026,14 @@ fn a_reclaim_while_a_sends_spent_waker_goes_tells_its_mark_at_once() {
   let mut doors = MemberDoors::new(
     &mut ledger,
     &claims,
-    &cell,
+    Downward {
+      cell: &cell,
+      late: &late,
+      flusher: Waker::noop(),
+      record: &record,
+    },
     &filed,
-    Waker::noop(),
-    &late,
-    &record,
+    doors.state(),
   );
   let (_, waker) = Counter::waker();
   // A flush of the clone after the reclaim would panic, and move the team's count.
@@ -3000,11 +3130,13 @@ fn an_exit_guards_end_fact_whose_wake_panics_is_sent_once() {
 
 #[test]
 fn a_reclaim_inside_a_changed_clones_drop_ends_the_door_before_its_poll() {
-  let bench = Bench::with_room(0, None);
+  let mut bench = Bench::with_room(0, None);
   let cx = &mut Context::from_waker(Waker::noop());
   // The first item's door parks its wait in the clone, and the body lets the door go.
   let (mut hands, _) = bench.turn(&[Item::new(1)]);
-  let polled = hands.with_doors(|_, doors| doors.poll_emit(cx, &mut Emit::new(0, 10_u64)));
+  let polled = hands.with_doors(bench.doors.state(), |_, doors| {
+    doors.poll_emit(cx, &mut Emit::new(0, 10_u64))
+  });
   assert!(polled.is_pending());
   hands.conclude(Ended::returned(Ok(())));
   let _ = finish(&mut hands);
@@ -3013,15 +3145,19 @@ fn a_reclaim_inside_a_changed_clones_drop_ends_the_door_before_its_poll() {
   // old clone's drop; a `poll_ready` after it would panic, and move the team's count.
   let stubs = bench.send(&[Item::new(2)]);
   let mut batch = bench.take();
+  let heartbeat = Heartbeat::new();
+  let beat = Beat::new();
   assert_eq!(hands.lend(&mut batch), Lent::Turn);
   hands.begin();
-  assert!(matches!(hands.run(), Ran::Call));
+  assert!(matches!(hands.run(&heartbeat, &beat), Ran::Call));
   let (cell, claims) = (Arc::clone(&bench.cell), Arc::clone(&bench.claims));
   bench.below.on_edge_drop(move || {
     let _ = reclaim(&cell, &claims);
   });
   bench.below.panic_next_ready();
-  let polled = hands.with_doors(|_, doors| doors.poll_emit(cx, &mut Emit::new(0, 20_u64)));
+  let polled = hands.with_doors(bench.doors.state(), |_, doors| {
+    doors.poll_emit(cx, &mut Emit::new(0, 20_u64))
+  });
 
   // The door calls the downstream no more: it hands its output back, and nothing panicked below.
   assert!(matches!(polled, Poll::Ready(Err(EmitError::Stopping(20)))));
@@ -3049,6 +3185,7 @@ fn a_reclaim_inside_a_ready_poll_ready_sends_nothing() {
     filed,
     stubs,
     record,
+    mut doors,
     ..
   } = by_hand(&[7], &log);
   let claims = Arc::new(claims);
@@ -3064,11 +3201,14 @@ fn a_reclaim_inside_a_ready_poll_ready_sends_nothing() {
   let mut doors = MemberDoors::new(
     &mut ledger,
     &claims,
-    &cell,
+    Downward {
+      cell: &cell,
+      late: &late,
+      flusher: Waker::noop(),
+      record: &record,
+    },
     &filed,
-    Waker::noop(),
-    &late,
-    &record,
+    doors.state(),
   );
   let polled = doors.poll_emit(
     &mut Context::from_waker(Waker::noop()),
@@ -3123,6 +3263,7 @@ struct HeldFlushes {
   filed: Vec<Filed<u64>>,
   late: Arc<LateMarks<u64>>,
   record: Arc<Record>,
+  doors: DoorPlumbing,
 }
 
 impl HeldFlushes {
@@ -3133,6 +3274,7 @@ impl HeldFlushes {
       claims,
       filed,
       record,
+      doors,
       ..
     } = by_hand(&[7], log);
     let cell = Arc::new(filled(&below));
@@ -3145,6 +3287,7 @@ impl HeldFlushes {
       filed,
       late: Arc::new(LateMarks::new()),
       record,
+      doors,
     }
   }
 }
@@ -3160,17 +3303,21 @@ fn a_close_after_the_put_of_a_pending_flush_after_a_send_wakes_its_door() {
     filed,
     late,
     record,
+    mut doors,
   } = HeldFlushes::new(&log);
   let (wakes, waker) = Counter::waker();
   let mut emit = Emit::new(0, 70);
   let mut doors = MemberDoors::new(
     &mut ledger,
     &claims,
-    &cell,
+    Downward {
+      cell: &cell,
+      late: &late,
+      flusher: Waker::noop(),
+      record: &record,
+    },
     &filed,
-    Waker::noop(),
-    &late,
-    &record,
+    doors.state(),
   );
   // The send went below, and the door parks on its flush: the clone is back in its cell.
   assert!(
@@ -3220,6 +3367,7 @@ fn a_close_before_the_put_of_a_pending_flush_after_a_send_ends_the_emit() {
     filed,
     late,
     record,
+    mut doors,
   } = HeldFlushes::new(&log);
   {
     let (cell, claims) = (Arc::clone(&cell), Arc::clone(&claims));
@@ -3231,11 +3379,14 @@ fn a_close_before_the_put_of_a_pending_flush_after_a_send_ends_the_emit() {
   let mut doors = MemberDoors::new(
     &mut ledger,
     &claims,
-    &cell,
+    Downward {
+      cell: &cell,
+      late: &late,
+      flusher: Waker::noop(),
+      record: &record,
+    },
     &filed,
-    Waker::noop(),
-    &late,
-    &record,
+    doors.state(),
   );
   // The reclaim lands inside the flush, before the put: the put finds the cell closed, and the
   // door answers at once, and parks on nothing.
@@ -3313,6 +3464,7 @@ fn a_door_that_waits_on_its_flush_again_with_the_same_waker_clones_nothing() {
     filed,
     late,
     record,
+    mut doors,
   } = HeldFlushes::new(&log);
   let (wakes, waker) = Counter::waker();
   let cx = &mut Context::from_waker(&waker);
@@ -3320,11 +3472,14 @@ fn a_door_that_waits_on_its_flush_again_with_the_same_waker_clones_nothing() {
   let mut doors = MemberDoors::new(
     &mut ledger,
     &claims,
-    &cell,
+    Downward {
+      cell: &cell,
+      late: &late,
+      flusher: Waker::noop(),
+      record: &record,
+    },
     &filed,
-    Waker::noop(),
-    &late,
-    &record,
+    doors.state(),
   );
   // The send went below, and the door parks on its flush, with its waker left in the cell.
   assert!(doors.poll_emit(cx, &mut emit).is_pending());
@@ -3387,6 +3542,7 @@ fn a_returned_act_raises_the_flusher_before_its_wakers_drop() {
     filed,
     stubs,
     record,
+    mut doors,
     ..
   } = by_hand(&[7], &log);
   let first = filed[0].first;
@@ -3411,11 +3567,14 @@ fn a_returned_act_raises_the_flusher_before_its_wakers_drop() {
   let mut doors = MemberDoors::new(
     &mut ledger,
     &claims,
-    &cell,
+    Downward {
+      cell: &cell,
+      late: &late,
+      flusher: &flusher,
+      record: &record,
+    },
     &filed,
-    &flusher,
-    &late,
-    &record,
+    doors.state(),
   );
   {
     let (raised, seen) = (Arc::clone(&raised), Arc::clone(&seen));
@@ -3448,4 +3607,169 @@ fn a_returned_act_raises_the_flusher_before_its_wakers_drop() {
   }
   assert_eq!(below.marks(), [(Mark::Settled(Fate::Whole), filing(7, 0))]);
   assert_eq!(stubs[0].outcome(), Some(Ok(7)));
+}
+
+#[test]
+fn emit_step_writes_emitting_before_poll_and_working_after() {
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = filled(&below);
+  let cx = &mut Context::from_waker(Waker::noop());
+  let mut emit = Emit::new(0, 70);
+  let start = turn.doors.heartbeat.read().count;
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    // Step 1: writes `Emitting` (door=true) before touching the downstream.
+    assert!(matches!(doors.emit_step(cx, &mut emit), Stepped::Go));
+    assert!(below.sent().is_empty());
+  }
+  let mid = turn.doors.heartbeat.read();
+  assert_eq!(mid.activity, Activity::Emitting);
+  assert_eq!(mid.stage, Some(crate::ledger::Stage::Work));
+  assert!(mid.call);
+  assert!(mid.door);
+  assert_eq!(mid.count, start + 1);
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    // Step 2: polls the downstream (send + flush).
+    assert!(matches!(doors.emit_step(cx, &mut emit), Stepped::Go));
+    assert_eq!(below.sent(), [(filing(7, 0), 70)]);
+    // Step 3: writes `Working` (door=false) and finishes `Ok`.
+    assert!(matches!(
+      doors.emit_step(cx, &mut emit),
+      Stepped::Done(Ok(()))
+    ));
+  }
+  let end = turn.doors.heartbeat.read();
+  assert_eq!(end.activity, Activity::Working);
+  assert!(end.call);
+  assert!(!end.door);
+  assert_eq!(end.count, start + 2);
+}
+
+#[test]
+fn a_refused_door_writes_no_heartbeat_and_tells_answered_from_given_up() {
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let mut turn = by_hand(&[7, 8], &log);
+  let cell = filled(&below);
+  let cx = &mut Context::from_waker(Waker::noop());
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(Doors::<u64, u64>::answer(&mut doors, 0, 7).is_ok());
+    assert!(Doors::<u64, u64>::is_answered(&doors, 0));
+    assert!(!Doors::<u64, u64>::is_given_up(&doors, 0));
+  }
+  // Supervisor settles item 1, leaving ledger un-answered for it.
+  let claim = turn.claims.take(1).expect("item 1 still held");
+  claim.settle(
+    Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+    &mut Vec::new(),
+  );
+  let before = turn.doors.heartbeat.read().count;
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(Doors::<u64, u64>::is_answered(&doors, 1));
+    assert!(Doors::<u64, u64>::is_given_up(&doors, 1));
+    assert!(matches!(
+      doors.emit_step(cx, &mut Emit::new(0, 70)),
+      Stepped::Done(Err(EmitError::Answered(70)))
+    ));
+    assert!(matches!(
+      doors.emit_step(cx, &mut Emit::new(1, 80)),
+      Stepped::Done(Err(EmitError::GivenUp(80)))
+    ));
+    assert_eq!(
+      Doors::<u64, u64>::answer(&mut doors, 0, 99).map_err(AlreadySettled::into_inner),
+      Err(99)
+    );
+  }
+  assert_eq!(turn.doors.heartbeat.read().count, before);
+}
+
+#[test]
+fn a_fenced_member_takes_no_claim_and_sends_nothing() {
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = filled(&below);
+  let cx = &mut Context::from_waker(Waker::noop());
+  assert!(turn.doors.heartbeat.fence(turn.doors.heartbeat.read()));
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(Doors::<u64, u64>::is_stopping(&doors));
+    assert_eq!(
+      Doors::<u64, u64>::answer(&mut doors, 0, 7).map_err(AlreadySettled::into_inner),
+      Err(7)
+    );
+    assert!(matches!(
+      doors.emit_step(cx, &mut Emit::new(0, 70)),
+      Stepped::Done(Err(EmitError::GivenUp(70)))
+    ));
+  }
+  assert!(turn.claims.holds(0));
+  assert!(below.sent().is_empty());
+
+  // Output already sent, flush pending, then fenced before the next flush poll: answers `Ok`.
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  below.hold_flushes();
+  let mut turn = by_hand(&[7], &log);
+  let cell = filled(&below);
+  let mut emit = Emit::new(0, 70);
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(doors.poll_emit(cx, &mut emit).is_pending());
+  }
+  assert!(turn.doors.heartbeat.fence(turn.doors.heartbeat.read()));
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(matches!(
+      doors.emit_step(cx, &mut emit),
+      Stepped::Done(Ok(()))
+    ));
+  }
+  assert!(turn.claims.holds(0));
+}
+
+#[test]
+fn change_parked_clone_replaces_a_dropped_doors_clone_under_emitting() {
+  let log = Log::default();
+  let below = Below::new(0, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = filled(&below);
+  let cx = &mut Context::from_waker(Waker::noop());
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    let mut emit = Emit::new(0, 70);
+    assert!(doors.poll_emit(cx, &mut emit).is_pending());
+    assert!(cell.is_parked());
+    Doors::<u64, u64>::door_dropped(&doors);
+  }
+  let way = Downward {
+    cell: &cell,
+    late: &turn.late,
+    flusher: Waker::noop(),
+    record: &turn.record,
+  };
+  let mut caught = Vec::new();
+  assert_eq!(
+    change_parked_clone(
+      way,
+      &turn.doors.heartbeat,
+      &turn.doors.beat,
+      &turn.doors.dropped,
+      &turn.doors.vacated,
+      &mut caught,
+    ),
+    Ok(())
+  );
+  assert!(caught.is_empty());
+  assert!(!cell.is_parked());
+  assert_eq!(below.permits(), 0);
+  assert_eq!(below.clones(), 1);
+  let reading = turn.doors.heartbeat.read();
+  assert_eq!(reading.activity, Activity::Working);
+  assert!(!reading.door);
 }

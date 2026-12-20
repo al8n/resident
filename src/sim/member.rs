@@ -27,11 +27,13 @@ use crate::{
   claim::{Claims, let_go},
   driver::Fact,
   fixtures::{Edge, Item, Ticket},
-  heartbeat::Sample,
+  heartbeat::{Beat, Heartbeat as RealHeartbeat, Sample},
   ledger::Stage,
-  member::{Caught, Ended, Lent, Ran, Unsealed},
+  member::{Caught, DoorState, Ended, Lent, Ran, Unsealed},
   pooled::{Band, Banded, Batch},
+  stop::StopSignal as RealStopSignal,
   supervisor::MemberKind,
+  sync::AtomicBool,
   team::Finished,
   work::{Doors, Emit},
 };
@@ -221,6 +223,13 @@ pub(super) struct Gen {
   wakes_at_freeze: u64,
   /// Whether its claims were read settled, once its silence had lasted long enough.
   pub(super) cleared: bool,
+  /// Real door plumbing used until the `Sim` migrates to `member::Loop`.
+  door_heartbeat: RealHeartbeat,
+  door_beat: Beat,
+  door_stop: RealStopSignal,
+  door_closed: bool,
+  door_vacated: AtomicBool,
+  door_dropped: AtomicBool,
 }
 
 impl Gen {
@@ -269,6 +278,12 @@ impl Gen {
       silence_from: None,
       wakes_at_freeze: 0,
       cleared: false,
+      door_heartbeat: RealHeartbeat::new(),
+      door_beat: Beat::new(),
+      door_stop: RealStopSignal::new(Waker::noop().clone()),
+      door_closed: false,
+      door_vacated: AtomicBool::new(false),
+      door_dropped: AtomicBool::new(false),
     }
   }
 
@@ -516,12 +531,20 @@ impl Gen {
       }
       Step::Before => {
         let hands = self.hands.as_mut().expect("a member runs its hands");
-        let ran = hands.run();
+        let ran = hands.run(&self.door_heartbeat, &self.door_beat);
         drain(hands, ctx);
         match ran {
           Ran::More => Step::Before,
           Ran::Call => {
-            let items = hands.with_doors(|items, _| items.to_vec());
+            let state = DoorState {
+              heartbeat: &self.door_heartbeat,
+              beat: &self.door_beat,
+              stop: &self.door_stop,
+              closed: &mut self.door_closed,
+              vacated: &self.door_vacated,
+              dropped: &self.door_dropped,
+            };
+            let items = hands.with_doors(state, |items, _| items.to_vec());
             self.call = Some(Call::new(items));
             self.called = true;
             self.lost = false;
@@ -570,7 +593,7 @@ impl Gen {
       }
       Step::After => {
         let hands = self.hands.as_mut().expect("a member runs its hands");
-        let ran = hands.run();
+        let ran = hands.run(&self.door_heartbeat, &self.door_beat);
         drain(hands, ctx);
         self.after(ran)
       }
@@ -774,7 +797,17 @@ impl Gen {
           .hands
           .as_mut()
           .expect("a body answers through its hands");
-        let _ = hands.with_doors(|_, doors| Doors::<Out, u64>::answer(doors, at, item.id));
+        let state = DoorState {
+          heartbeat: &self.door_heartbeat,
+          beat: &self.door_beat,
+          stop: &self.door_stop,
+          closed: &mut self.door_closed,
+          vacated: &self.door_vacated,
+          dropped: &self.door_dropped,
+        };
+        let _ = hands.with_doors(state, |_, doors| {
+          Doors::<Out, u64>::answer(doors, at, item.id)
+        });
         drain(hands, ctx);
       }
       call.at += 1;
@@ -806,7 +839,15 @@ impl Gen {
       }
       Act::Withdrawn => {
         let hands = self.hands.as_mut().expect("a body reads through its hands");
-        let _ = hands.with_doors(|_, doors| Doors::<Out, u64>::is_withdrawn(doors, at));
+        let state = DoorState {
+          heartbeat: &self.door_heartbeat,
+          beat: &self.door_beat,
+          stop: &self.door_stop,
+          closed: &mut self.door_closed,
+          vacated: &self.door_vacated,
+          dropped: &self.door_dropped,
+        };
+        let _ = hands.with_doors(state, |_, doors| Doors::<Out, u64>::is_withdrawn(doors, at));
         drain(hands, ctx);
         Step::Act
       }
@@ -845,8 +886,17 @@ impl Gen {
     let mut emit = call.door.take().expect("a door's poll has its emit");
     let hands = self.hands.as_mut().expect("a body emits through its hands");
     let mut cx = Context::from_waker(&self.waker);
-    let polled =
-      hands.with_doors(|_, doors| Doors::<Out, u64>::poll_emit(doors, &mut cx, &mut emit));
+    let state = DoorState {
+      heartbeat: &self.door_heartbeat,
+      beat: &self.door_beat,
+      stop: &self.door_stop,
+      closed: &mut self.door_closed,
+      vacated: &self.door_vacated,
+      dropped: &self.door_dropped,
+    };
+    let polled = hands.with_doors(state, |_, doors| {
+      Doors::<Out, u64>::poll_emit(doors, &mut cx, &mut emit)
+    });
     drain(hands, ctx);
     match polled {
       // Sent, or handed back: the door answered.

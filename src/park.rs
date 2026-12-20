@@ -26,8 +26,9 @@ use crate::{
   Activity,
   cell::clone_waker,
   claim::{discard, dispose},
-  heartbeat::{Beat, Heartbeat, RunWord},
+  heartbeat::{Beat, Fenced, Heartbeat, RunWord},
   held::Held,
+  member::Caught,
   sync::{
     AtomicBool, Mutex, Ordering, lock,
     thread::{self, Thread},
@@ -352,13 +353,25 @@ impl<T> Called<T> {
   }
 }
 
+/// The write that begins a poll inside a body's call: where the word the member last wrote, in
+/// `beat`, has the call bit and a wait's activity, one write of `Working`, with the call bit, and
+/// with the stage and the door bit as that word has them. A door that the body polls then writes
+/// its wait's word again. A write that meets the fence answers [`Fenced`].
+pub(crate) fn begin_call_poll(heartbeat: &Heartbeat, beat: &Beat) -> Result<(), Fenced> {
+  let kept = beat.reading();
+  if kept.call && kept.activity != Activity::Working {
+    heartbeat.set(beat, Activity::Working, kept.stage, true, kept.door)?;
+  }
+  Ok(())
+}
+
 /// The wrapper around the future of a body's call, inside a task member's own future.
 ///
-/// Inside a call a poll begins as the body's. Where the word the member last wrote, in `beat`, has
-/// the call bit and a wait's activity, the first act of each poll is one write of `Working`, with
-/// the call bit, and with the stage and the door bit as that word has them: a door that the body
-/// polls then writes its wait's word again. A write that meets the fence ends the call: its future
-/// is polled no more, it is let go in its place under a catch, and the wrapper answers
+/// Inside a call a poll begins as the body's: [`begin_call_poll`] writes `Working` with the call
+/// bit and the kept stage and door bit where the last write was a wait's, and `cleanup` runs the
+/// cleanup of any door that the body let go before it answered, both before polling the future and
+/// after a poll that answers `Pending` or `Ready`. A write that meets the fence ends the call: its
+/// future is polled no more, it is let go in its place under a catch, and the wrapper answers
 /// [`Called::Fenced`]. Otherwise the future is polled under a catch, and the wrapper answers how
 /// the call ended. The call bit is the word that tells it a call is alive: no flag is added.
 ///
@@ -369,6 +382,8 @@ impl<T> Called<T> {
 pub(crate) fn in_call<F: Future>(
   heartbeat: &Heartbeat,
   beat: &Beat,
+  mut cleanup: impl FnMut(&mut Vec<Caught>) -> Result<(), Fenced>,
+  caught: &mut Vec<Caught>,
   call: F,
 ) -> impl Future<Output = Called<F::Output>> {
   let call = Held::new(call);
@@ -376,13 +391,7 @@ pub(crate) fn in_call<F: Future>(
     let call = pin!(call.into_inner());
     let mut call = Pinned::new(call);
     poll_fn(|cx| {
-      let kept = beat.reading();
-      if kept.call
-        && kept.activity != Activity::Working
-        && heartbeat
-          .set(beat, Activity::Working, kept.stage, true, kept.door)
-          .is_err()
-      {
+      if begin_call_poll(heartbeat, beat).is_err() || cleanup(caught).is_err() {
         call.let_go();
         return Poll::Ready(Called::Fenced);
       }
@@ -394,10 +403,20 @@ pub(crate) fn in_call<F: Future>(
       match polled {
         Ok(Poll::Ready(output)) => {
           // The returned value is held here while the future goes: nothing unwinds beside it.
+          let output = Held::new(output);
           call.let_go();
-          Poll::Ready(Called::Returned(Held::new(output)))
+          if cleanup(caught).is_err() {
+            return Poll::Ready(Called::Fenced);
+          }
+          Poll::Ready(Called::Returned(output))
         }
-        Ok(Poll::Pending) => Poll::Pending,
+        Ok(Poll::Pending) => {
+          if cleanup(caught).is_err() {
+            call.let_go();
+            return Poll::Ready(Called::Fenced);
+          }
+          Poll::Pending
+        }
         Err(payload) => {
           call.let_go();
           Poll::Ready(Called::Panicked(Held::new(payload)))

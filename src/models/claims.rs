@@ -18,8 +18,10 @@ use crate::{
   cell::{DownstreamCell, LateMarks, Owed},
   claim::{Claims, Guarded, Owing},
   driver::Record,
+  heartbeat::{Beat, Heartbeat},
   ledger::{Action, Input, Ledger, TurnKind},
-  member::{Downward, MemberDoors, settled_mark},
+  member::{DoorState, Downward, MemberDoors, settled_mark},
+  stop::StopSignal,
   work::{AlreadySettled, Doors},
 };
 
@@ -120,14 +122,30 @@ fn r1_of_an_answer_and_a_settlement_one_settles() {
         let below = DownstreamCell::<(), ()>::new();
         let late = LateMarks::new();
         let (record, _input) = Record::new();
+        let heartbeat = Heartbeat::new();
+        let beat = Beat::new();
+        let stop = StopSignal::new(Waker::noop().clone());
+        let mut closed = false;
+        let vacated = AtomicBool::new(false);
+        let dropped = AtomicBool::new(false);
         let mut doors = MemberDoors::new(
           &mut ledger,
           &claims,
-          &below,
+          Downward {
+            cell: &below,
+            late: &late,
+            flusher: Waker::noop(),
+            record: &record,
+          },
           &[],
-          Waker::noop(),
-          &late,
-          &record,
+          DoorState {
+            heartbeat: &heartbeat,
+            beat: &beat,
+            stop: &stop,
+            closed: &mut closed,
+            vacated: &vacated,
+            dropped: &dropped,
+          },
         );
         <MemberDoors<'_, _, ()> as Doors<Infallible, _>>::answer(&mut doors, 0, ANSWER)
           .map_err(AlreadySettled::into_inner)
