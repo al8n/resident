@@ -1,5 +1,5 @@
 use core::{
-  future::{Future, poll_fn},
+  future::{Future, poll_fn, ready},
   num::NonZeroU32,
   pin::pin,
   task::{Context, Poll, Waker},
@@ -16,15 +16,16 @@ use std::{
 use agnostic_lite::tokio::TokioRuntime;
 
 use super::{
-  ControlledDownstream, EventLog, FnBuild, FnWork, OpenOnDrop, advance_secs, answer_build, lock,
-  member, nz, resolve_opts, send_item, settle, shutdown_after, team_opts, wait_until,
-  wait_until_async,
+  AsyncGate, ControlledDownstream, EventLog, FnBuild, FnWork, OpenAsyncOnDrop, OpenOnDrop,
+  OpenSyncOnDrop, SyncGate, advance_secs, answer_build, async_answer_build, lock, member, nz,
+  resolve_opts, send_item, settle, shutdown_after, team_opts, wait_until, wait_until_async,
 };
 use crate::{
-  AboveCeiling, Activity, BuildFailure, CallbackKind, Claim, Deadline, DeathCause, Displacement,
-  EmitError, Event, Fate, Fault, Generation, Grace, LaunchFailure, Limit, LossKind, Member,
-  MemberIndex, MemberState, Outcome, OutcomeKind, Parts, Phase, Priority, Refused, RetirementCause,
-  Shutdown, Staffed, Stopping, Team, TeamOptions, Tier, TryRefused, Unanswered, Unbuilt, Width,
+  AboveCeiling, Activity, AsyncBuild, AsyncTurn, AsyncWork, BuildFailure, CallbackKind, Claim,
+  Deadline, DeathCause, Displacement, EmitError, Event, Fate, Fault, Generation, Grace,
+  LaunchFailure, Limit, LossKind, Member, MemberIndex, MemberState, Outcome, OutcomeKind, Parts,
+  Phase, Priority, Refused, RetirementCause, Shutdown, Staffed, Stopping, Team, TeamOptions, Tier,
+  TryRefused, Unanswered, Unbuilt, Width,
   driver::{Guard, Letting},
   fixtures::{Below, Edge, Entry, Item, LABEL, Log, Ticket},
   member::Mark,
@@ -40,17 +41,32 @@ fn public_futures_are_send() {
   fn check(
     options: pooled::Resolved<Priority>,
     parts: Parts<super::AnswerBuild, Edge<(u64, u64)>, EventLog>,
+    async_parts: Parts<super::AsyncAnswerBuild, Edge<(u64, u64)>, EventLog>,
     producer: pooled::Producer<Item, Ticket, Priority>,
     team: Team,
+    turn: &mut AsyncTurn<'_, super::AsyncAnswerWork>,
+    task_args: crate::member::TaskArgs<
+      super::AsyncAnswerBuild,
+      Ticket,
+      Edge<(u64, u64)>,
+      Priority,
+      crate::policy::TeamPolicy<crate::pooled::Band<Priority>>,
+    >,
   ) {
-    let launch = pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, options, parts);
+    let launch = pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, options.clone(), parts);
     assert_send(&launch);
+    let task_launch = pooled::tasks::<_, _, Ticket, _, _, _>(TokioRuntime, options, async_parts);
+    assert_send(&task_launch);
     let reserve = producer.reserve(Priority::Batch);
     assert_send(&reserve);
     let owned = producer.reserve_owned(Priority::Batch);
     assert_send(&owned);
     let stop = team.shutdown(Shutdown::Graceful(Deadline::unlimited()));
     assert_send(&stop);
+    let emit = turn.emit(0, (0, 0));
+    assert_send(&emit);
+    let member = crate::member::task_loop::<TokioRuntime, _, _, _, _, _>(task_args);
+    assert_send(&member);
   }
 }
 
@@ -2865,4 +2881,2645 @@ async fn flusher_sync_drop_does_not_trap_driver_in_one_poll() {
   assert!(future.as_mut().poll(&mut cx).is_pending());
   assert_eq!(flusher.cell().standing(), Some(3));
   drop(future);
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_is_started_and_enlisted() {
+  struct TaskBody {
+    who: Member,
+    gate: AsyncGate,
+  }
+  impl AsyncWork for TaskBody {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let who = self.who;
+      let gate = self.gate.clone();
+      async move {
+        if who.index() == MemberIndex::new(0) {
+          gate.wait().await;
+        }
+        let ids: Vec<u64> = turn.items().iter().map(|item| item.id).collect();
+        for (at, id) in ids.into_iter().enumerate() {
+          turn.emit(at, (id, 0)).await.expect("emit succeeds");
+          turn.answer(at, id).expect("answer succeeds");
+        }
+        Ok(())
+      }
+    }
+  }
+  struct TaskBuild {
+    built: Arc<Mutex<Vec<Member>>>,
+    gate: AsyncGate,
+  }
+  impl AsyncBuild for TaskBuild {
+    type State = TaskBody;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      let built = Arc::clone(&self.built);
+      let gate = self.gate.clone();
+      async move {
+        lock(&built).push(who);
+        Ok(TaskBody { who, gate })
+      }
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let built = Arc::new(Mutex::new(Vec::<Member>::new()));
+  let m0_gate = AsyncGate::new();
+  let mut m0_guard = OpenAsyncOnDrop::new(m0_gate.clone());
+
+  let build = TaskBuild {
+    built: Arc::clone(&built),
+    gate: m0_gate,
+  };
+  let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(build, below.edge(), observer.clone());
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+  settle().await;
+
+  let recorded = lock(&built).clone();
+  assert_eq!(recorded.len(), 2);
+  assert!(recorded.contains(&member(0, 0)));
+  assert!(recorded.contains(&member(1, 0)));
+
+  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+  let s2 = send_item(&producer, Priority::Batch, 2, &log).await;
+  settle().await;
+  m0_guard.open();
+  settle().await;
+
+  assert_eq!(s1.outcome(), Some(Ok(1)));
+  assert_eq!(s2.outcome(), Some(Ok(2)));
+
+  let events = observer.events();
+  assert!(matches!(events.first(), Some(Event::Watched(_))));
+  assert_eq!(observer.built().len(), 2);
+
+  drop(producer);
+  let report = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
+  assert_eq!(report.detached(), 0);
+  assert!(observer.has_stopped());
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_build_that_says_no_is_reported() {
+  struct FatalWork;
+  impl AsyncWork for FatalWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      _turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      ready(Err(Fault::Fatal("lose state")))
+    }
+  }
+  struct RefusingBuild;
+  impl AsyncBuild for RefusingBuild {
+    type State = FatalWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(match who.generation().get() {
+        0 => Ok(FatalWork),
+        1 => Err(Unbuilt::Later("transient build refusal")),
+        _ => Err(Unbuilt::Never("permanent build refusal")),
+      })
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+
+  let team = team_opts(1, Limit::Unlimited, Limit::Unlimited)
+    .with_backoff(Duration::from_secs(1))
+    .with_restart_limit(5);
+  let resolved = resolve_opts(team, 1, 1, 8);
+  let parts = Parts::new(RefusingBuild, below.edge(), observer.clone());
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+
+  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+  settle().await;
+  advance_secs(3).await;
+
+  let death = observer
+    .died()
+    .expect("team died after sole member retired");
+  assert!(matches!(death.cause(), DeathCause::Retired(_)));
+  assert_eq!(s1.outcome(), Some(Err(Unanswered::Stranded(death))));
+  let losses = observer.losses();
+  assert!(losses.iter().any(|r| r.loss().kind() == LossKind::Declared));
+  assert!(losses.iter().any(|r| {
+    r.loss().kind() == LossKind::Unbuilt && r.loss().reason().as_str() == "transient build refusal"
+  }));
+  let retired = observer.retired();
+  assert_eq!(retired.len(), 1);
+  assert_eq!(
+    retired[0].cause(),
+    &RetirementCause::Never("permanent build refusal".into())
+  );
+
+  let _ = shutdown_after(team, Shutdown::Abort(Grace::after(Duration::ZERO)), 2).await;
+  assert!(observer.has_stopped());
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_loss_is_reported_after_its_claims() {
+  struct PanicWork;
+  impl AsyncWork for PanicWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      _turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      async move {
+        panic!("body panic for ordering check");
+      }
+    }
+  }
+  struct PanicBuild;
+  impl AsyncBuild for PanicBuild {
+    type State = PanicWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(PanicWork))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(PanicBuild, below.edge(), observer.clone());
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+
+  let (ticket, stub) = Ticket::new(1, &log);
+  let outcome_at_lost = Arc::new(Mutex::new(None));
+  let stub_for_hook = Arc::clone(&stub);
+  let out_for_hook = Arc::clone(&outcome_at_lost);
+  observer.on_event(move |event| {
+    if matches!(event, Event::Lost(_)) {
+      *lock(&out_for_hook) = Some(stub_for_hook.outcome());
+    }
+  });
+
+  producer
+    .reserve(Priority::Batch)
+    .await
+    .expect("reserve")
+    .send(Item::new(1), ticket)
+    .expect("send");
+  settle().await;
+
+  let seen = lock(&outcome_at_lost)
+    .clone()
+    .expect("Event::Lost was observed");
+  assert!(
+    matches!(seen, Some(Err(Unanswered::Blamed(_)))),
+    "claim must already be settled when Event::Lost is delivered, got {seen:?}"
+  );
+
+  let _ = shutdown_after(team, Shutdown::Abort(Grace::after(Duration::ZERO)), 2).await;
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_timer_is_fired_at_its_moment_or_later() {
+  struct TimerWork {
+    generation: u64,
+    gate: AsyncGate,
+  }
+  impl AsyncWork for TimerWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let generation = self.generation;
+      let gate = self.gate.clone();
+      async move {
+        if generation < 2 {
+          let _ = turn.answer(0, turn.items()[0].id);
+          return Err(Fault::Fatal("trigger backoff"));
+        }
+        gate.wait().await;
+        Ok(())
+      }
+    }
+  }
+  struct TimerBuild {
+    gate: AsyncGate,
+  }
+  impl AsyncBuild for TimerBuild {
+    type State = TimerWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(TimerWork {
+        generation: who.generation().get(),
+        gate: self.gate.clone(),
+      }))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let launch = tokio::time::Instant::now();
+  let observer = EventLog::new();
+  let stall_gate = AsyncGate::new();
+  let mut stall_guard = OpenAsyncOnDrop::new(stall_gate.clone());
+
+  let team = team_opts(1, Limit::After(Duration::from_secs(5)), Limit::Unlimited)
+    .with_backoff(Duration::from_secs(2))
+    .with_stall_notice(Some(Duration::from_secs(3)))
+    .with_restart_limit(5);
+  let resolved = resolve_opts(team, 1, 1, 8);
+  let parts = Parts::new(
+    TimerBuild { gate: stall_gate },
+    below.edge(),
+    observer.clone(),
+  );
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+
+  let _ = send_item(&producer, Priority::Batch, 1, &log).await;
+  settle().await;
+  let _ = send_item(&producer, Priority::Batch, 2, &log).await;
+  settle().await;
+  let loss2_at = observer
+    .timed()
+    .into_iter()
+    .filter(|(_, e)| matches!(e, Event::Lost(_)))
+    .nth(1)
+    .expect("second loss recorded")
+    .0;
+
+  advance_secs(3).await;
+  let gen2_built_at = observer
+    .timed()
+    .into_iter()
+    .find_map(|(t, e)| match e {
+      Event::Built(b) if b.member() == member(0, 2) => Some(t),
+      _ => None,
+    })
+    .expect("generation 2 built after backoff");
+  assert!(
+    gen2_built_at >= loss2_at + Duration::from_secs(2),
+    "rebuild fired early: built at {gen2_built_at:?}, loss2 at {loss2_at:?}"
+  );
+
+  // Item 3 stalls at the gate: notice at >= 3s, fenced stall loss at >= 5s.
+  let call_start = tokio::time::Instant::now().saturating_duration_since(launch);
+  let _ = send_item(&producer, Priority::Batch, 3, &log).await;
+  settle().await;
+  advance_secs(7).await;
+
+  let slow_at = observer
+    .timed()
+    .into_iter()
+    .find_map(|(t, e)| matches!(e, Event::Slow(_)).then_some(t))
+    .expect("stall notice fired");
+  let fenced_at = observer
+    .timed()
+    .into_iter()
+    .find_map(|(t, e)| match e {
+      Event::Lost(report)
+        if report.loss().member() == member(0, 2) && report.loss().kind() == LossKind::Stalled =>
+      {
+        Some(t)
+      }
+      _ => None,
+    })
+    .expect("stalled task fenced and reported");
+  assert!(slow_at >= call_start + Duration::from_secs(3));
+  assert!(fenced_at >= call_start + Duration::from_secs(5));
+
+  stall_guard.open();
+  let _ = shutdown_after(team, Shutdown::Abort(Grace::after(Duration::ZERO)), 2).await;
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_sweep_settles_what_is_queued() {
+  struct SweepWork {
+    hold_gate: AsyncGate,
+    batch_calls: Arc<AtomicUsize>,
+  }
+  impl AsyncWork for SweepWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let hold_gate = self.hold_gate.clone();
+      let batch_calls = Arc::clone(&self.batch_calls);
+      async move {
+        if turn.items()[0].id == 0 {
+          hold_gate.wait().await;
+        } else {
+          batch_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        for (at, item) in turn.items().iter().enumerate() {
+          let _ = turn.answer(at, item.id);
+        }
+        Ok(())
+      }
+    }
+  }
+  struct SweepBuild {
+    hold_gate: AsyncGate,
+    batch_calls: Arc<AtomicUsize>,
+  }
+  impl AsyncBuild for SweepBuild {
+    type State = SweepWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(SweepWork {
+        hold_gate: self.hold_gate.clone(),
+        batch_calls: Arc::clone(&self.batch_calls),
+      }))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let hold_gate = AsyncGate::new();
+  let mut hold_guard = OpenAsyncOnDrop::new(hold_gate.clone());
+  let batch_calls = Arc::new(AtomicUsize::new(0));
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(
+    SweepBuild {
+      hold_gate,
+      batch_calls: Arc::clone(&batch_calls),
+    },
+    below.edge(),
+    observer,
+  );
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+  settle().await;
+
+  // Occupy member 0 on item 0 while items 1..=3 queue behind it.
+  let _s0 = send_item(&producer, Priority::Interactive, 0, &log).await;
+  settle().await;
+  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+  let s2 = send_item(&producer, Priority::Batch, 2, &log).await;
+  let s3 = send_item(&producer, Priority::Batch, 3, &log).await;
+
+  let mut stop = pin!(team.shutdown(Shutdown::Abort(Grace::after(Duration::from_secs(2)))));
+  let _ = poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await;
+  advance_secs(1).await;
+  hold_guard.open();
+  advance_secs(2).await;
+  let report = stop.await;
+
+  assert_eq!(report.detached(), 0);
+  assert_eq!(batch_calls.load(Ordering::SeqCst), 0);
+  for stub in [&s1, &s2, &s3] {
+    assert_eq!(
+      stub.outcome(),
+      Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+    );
+  }
+  for id in 1..=3u64 {
+    assert!(
+      below.marks().iter().any(|(m, f)| {
+        f.origin == id && *m == Mark::Settled(Fate::GivenUp(OutcomeKind::Stopped))
+      }),
+      "item {id} must receive Settled(GivenUp(Stopped))"
+    );
+  }
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_stop_signal_ends_a_wait() {
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(async_answer_build(), below.edge(), observer);
+  let Staffed { team, producer } =
+    pooled::tasks::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
+      .await
+      .expect("launch succeeds");
+  settle().await;
+
+  let mut stop = pin!(team.shutdown(Shutdown::Abort(Grace::after(Duration::from_secs(10)))));
+  let first = poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await;
+  assert!(first.is_pending());
+  advance_secs(1).await;
+  let second = poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await;
+  let Poll::Ready(report) = second else {
+    panic!("idle task member must exit on abort signal without waiting for 10s grace");
+  };
+  assert_eq!(report.detached(), 0);
+  drop(producer);
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_the_launch_names_the_lowest_member_whose_build_failed() {
+  struct DropCountWork(Arc<AtomicUsize>);
+  impl Drop for DropCountWork {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+  impl AsyncWork for DropCountWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      _turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      ready(Ok(()))
+    }
+  }
+  struct MultiFailBuild(Arc<AtomicUsize>);
+  impl AsyncBuild for MultiFailBuild {
+    type State = DropCountWork;
+    type Error = u32;
+
+    fn build(
+      &self,
+      who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(match who.index().get() {
+        1 => Err(Unbuilt::Never(101u32)),
+        3 => Err(Unbuilt::Never(303u32)),
+        _ => Ok(DropCountWork(Arc::clone(&self.0))),
+      })
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let dropped_built = Arc::new(AtomicUsize::new(0));
+
+  let resolved = resolve_opts(team_opts(4, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(
+    MultiFailBuild(Arc::clone(&dropped_built)),
+    below.edge(),
+    observer.clone(),
+  );
+
+  let Err(unstaffed) = pooled::tasks::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts).await
+  else {
+    panic!("launch with failing members 1 and 3 must fail");
+  };
+  let LaunchFailure::Member(failure) = unstaffed.cause() else {
+    panic!("expected Member failure, got {:?}", unstaffed.cause());
+  };
+  assert_eq!(failure.member(), MemberIndex::new(1));
+  assert!(
+    matches!(failure.cause(), BuildFailure::Refused(101)),
+    "expected member 1's own error 101, got {:?}",
+    failure.cause()
+  );
+  advance_secs(2).await;
+  assert!(observer.has_stopped());
+  assert_eq!(
+    dropped_built.load(Ordering::SeqCst),
+    2,
+    "built members 0 and 2 must be signalled and exit"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_constructor_that_is_dropped_stops_its_launch() {
+  struct DropCountWork {
+    who: Member,
+    m0_dropped: Arc<AtomicUsize>,
+  }
+  impl Drop for DropCountWork {
+    fn drop(&mut self) {
+      if self.who.index() == MemberIndex::new(0) {
+        self.m0_dropped.fetch_add(1, Ordering::SeqCst);
+      }
+    }
+  }
+  impl AsyncWork for DropCountWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      _turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      ready(Ok(()))
+    }
+  }
+  struct GatedBuild {
+    m1_gate: AsyncGate,
+    m1_entered: Arc<AtomicBool>,
+    m0_dropped: Arc<AtomicUsize>,
+  }
+  impl AsyncBuild for GatedBuild {
+    type State = DropCountWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      let m1_gate = self.m1_gate.clone();
+      let m1_entered = Arc::clone(&self.m1_entered);
+      let m0_dropped = Arc::clone(&self.m0_dropped);
+      async move {
+        if who.index() == MemberIndex::new(1) {
+          m1_entered.store(true, Ordering::SeqCst);
+          m1_gate.wait().await;
+        }
+        Ok(DropCountWork { who, m0_dropped })
+      }
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let m1_gate = AsyncGate::new();
+  let mut m1_guard = OpenAsyncOnDrop::new(m1_gate.clone());
+  let m0_dropped = Arc::new(AtomicUsize::new(0));
+  let m1_entered = Arc::new(AtomicBool::new(false));
+
+  let build = GatedBuild {
+    m1_gate,
+    m1_entered: Arc::clone(&m1_entered),
+    m0_dropped: Arc::clone(&m0_dropped),
+  };
+  let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(build, below.edge(), observer.clone());
+
+  {
+    let mut launch = Box::pin(pooled::tasks::<_, _, Ticket, _, _, _>(
+      TokioRuntime,
+      resolved,
+      parts,
+    ));
+    let first = poll_fn(|cx| Poll::Ready(launch.as_mut().poll(cx))).await;
+    assert!(first.is_pending());
+    settle().await;
+    assert!(m1_entered.load(Ordering::SeqCst));
+    drop(launch);
+  }
+
+  advance_secs(2).await;
+  assert!(observer.has_stopped());
+  m1_guard.open();
+  settle().await;
+  assert_eq!(m0_dropped.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn task_a_launch_whose_supervisor_is_dropped_is_refused() {
+  struct GatedBuild {
+    m0_built: Arc<AtomicBool>,
+    m1_entered: Arc<AtomicBool>,
+    m1_gate: AsyncGate,
+  }
+  impl AsyncBuild for GatedBuild {
+    type State = super::AsyncAnswerWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      let m0_built = Arc::clone(&self.m0_built);
+      let m1_entered = Arc::clone(&self.m1_entered);
+      let m1_gate = self.m1_gate.clone();
+      async move {
+        if who.index() == MemberIndex::new(0) {
+          m0_built.store(true, Ordering::SeqCst);
+        } else {
+          m1_entered.store(true, Ordering::SeqCst);
+          m1_gate.wait().await;
+        }
+        Ok(super::AsyncAnswerWork)
+      }
+    }
+  }
+
+  let rt = tokio::runtime::Builder::new_current_thread()
+    .enable_time()
+    .start_paused(true)
+    .build()
+    .expect("build test runtime");
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let m1_gate = AsyncGate::new();
+  let mut m1_guard = OpenAsyncOnDrop::new(m1_gate.clone());
+  let m0_built = Arc::new(AtomicBool::new(false));
+  let m1_entered = Arc::new(AtomicBool::new(false));
+
+  let build = GatedBuild {
+    m0_built: Arc::clone(&m0_built),
+    m1_entered: Arc::clone(&m1_entered),
+    m1_gate,
+  };
+  let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(build, below.edge(), observer);
+
+  let mut launch = Box::pin(pooled::tasks::<_, _, Ticket, _, _, _>(
+    TokioRuntime,
+    resolved,
+    parts,
+  ));
+  rt.block_on(async {
+    let first = poll_fn(|cx| Poll::Ready(launch.as_mut().poll(cx))).await;
+    assert!(first.is_pending());
+    settle().await;
+    assert!(m0_built.load(Ordering::SeqCst));
+    assert!(m1_entered.load(Ordering::SeqCst));
+  });
+
+  drop(rt);
+
+  let mut cx = Context::from_waker(Waker::noop());
+  let polled = launch.as_mut().poll(&mut cx);
+  let Poll::Ready(Err(unstaffed)) = polled else {
+    panic!("dropped supervisor must refuse launch immediately, got pending or Ok");
+  };
+  let LaunchFailure::Member(failure) = unstaffed.cause() else {
+    panic!("expected Member failure, got {:?}", unstaffed.cause());
+  };
+  assert_eq!(failure.member(), MemberIndex::new(1));
+  let BuildFailure::Thread(error) = failure.cause() else {
+    panic!("expected BuildFailure::Thread, got {:?}", failure.cause());
+  };
+  assert_eq!(error.kind(), io::ErrorKind::Other);
+
+  m1_guard.open();
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_p25_a_spin_on_a_closed_downstream_is_stalled() {
+  struct SpinWork {
+    gates: [AsyncGate; 4],
+    replies: Arc<Mutex<Vec<&'static str>>>,
+  }
+  impl AsyncWork for SpinWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let gates = self.gates.clone();
+      let replies = Arc::clone(&self.replies);
+      async move {
+        let id = turn.items()[0].id;
+        let r0 = match turn.emit(0, (id, 0)).await {
+          Err(EmitError::Closed(_)) => "closed",
+          _ => "other",
+        };
+        lock(&replies).push(r0);
+        gates[0].wait().await;
+        for (seq, gate) in [(1u64, &gates[1]), (2, &gates[2]), (3, &gates[3])] {
+          let r = match turn.emit(0, (id, seq)).await {
+            Err(EmitError::GivenUp(_)) => "given_up",
+            _ => "other",
+          };
+          lock(&replies).push(r);
+          gate.wait().await;
+        }
+        Ok(())
+      }
+    }
+  }
+  struct SpinBuild {
+    gates: [AsyncGate; 4],
+    replies: Arc<Mutex<Vec<&'static str>>>,
+  }
+  impl AsyncBuild for SpinBuild {
+    type State = SpinWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(SpinWork {
+        gates: self.gates.clone(),
+        replies: Arc::clone(&self.replies),
+      }))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let g1 = AsyncGate::new();
+  let g2 = AsyncGate::new();
+  let g3 = AsyncGate::new();
+  let g4 = AsyncGate::new();
+  let mut guard1 = OpenAsyncOnDrop::new(g1.clone());
+  let mut guard2 = OpenAsyncOnDrop::new(g2.clone());
+  let mut guard3 = OpenAsyncOnDrop::new(g3.clone());
+  let mut guard4 = OpenAsyncOnDrop::new(g4.clone());
+  let replies = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+  let team = team_opts(1, Limit::After(Duration::from_secs(3)), Limit::Unlimited);
+  let resolved = resolve_opts(team, 1, 1, 8);
+  let parts = Parts::new(
+    SpinBuild {
+      gates: [g1, g2, g3, g4],
+      replies: Arc::clone(&replies),
+    },
+    below.edge(),
+    observer.clone(),
+  );
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+
+  below.close();
+  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+  settle().await;
+  advance_secs(1).await;
+  guard1.open();
+  settle().await;
+
+  advance_secs(1).await;
+  guard2.open();
+  settle().await;
+
+  advance_secs(1).await;
+  guard3.open();
+  settle().await;
+
+  advance_secs(1).await;
+  assert_eq!(
+    *lock(&replies),
+    ["closed", "given_up", "given_up", "given_up"]
+  );
+  assert!(
+    observer
+      .losses()
+      .iter()
+      .any(|r| r.loss().kind() == LossKind::Stalled),
+    "spinning on refused emit must not reset silence; task member must be fenced Stalled"
+  );
+  assert_eq!(
+    s1.outcome(),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
+
+  guard4.open();
+  let _ = shutdown_after(team, Shutdown::Abort(Grace::after(Duration::ZERO)), 2).await;
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_waker_that_panics_inside_a_take_costs_no_item() {
+  struct HoldThenAnswerWork {
+    hold_gate: AsyncGate,
+  }
+  impl AsyncWork for HoldThenAnswerWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let hold_gate = self.hold_gate.clone();
+      async move {
+        if turn.items()[0].id == 0 {
+          hold_gate.wait().await;
+        }
+        for (at, item) in turn.items().iter().enumerate() {
+          let _ = turn.answer(at, item.id);
+        }
+        Ok(())
+      }
+    }
+  }
+  struct HoldThenAnswerBuild(AsyncGate);
+  impl AsyncBuild for HoldThenAnswerBuild {
+    type State = HoldThenAnswerWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(HoldThenAnswerWork {
+        hold_gate: self.0.clone(),
+      }))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let hold_gate = AsyncGate::new();
+  let mut hold_guard = OpenAsyncOnDrop::new(hold_gate.clone());
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 4, 4, 4);
+  let parts = Parts::new(
+    HoldThenAnswerBuild(hold_gate),
+    below.edge(),
+    observer.clone(),
+  );
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+  settle().await;
+
+  let _s0 = send_item(&producer, Priority::Interactive, 0, &log).await;
+  settle().await;
+  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+  let s2 = send_item(&producer, Priority::Batch, 2, &log).await;
+  let s3 = send_item(&producer, Priority::Batch, 3, &log).await;
+  let s4 = send_item(&producer, Priority::Batch, 4, &log).await;
+
+  let mut waiter = Box::pin(producer.reserve(Priority::Batch));
+  let panicking = super::PanickingWaker::waker();
+  let mut cx = Context::from_waker(&panicking);
+  assert!(waiter.as_mut().poll(&mut cx).is_pending());
+
+  hold_guard.open();
+  settle().await;
+
+  for (id, stub) in [(1, &s1), (2, &s2), (3, &s3), (4, &s4)] {
+    assert_eq!(stub.outcome(), Some(Ok(id)));
+  }
+  assert!(observer.callback_panics().contains(&CallbackKind::Waker));
+  assert!(observer.losses().is_empty());
+  assert_eq!(
+    team.snapshot().members()[0].generation(),
+    Generation::new(0)
+  );
+
+  drop(waiter);
+  drop(producer);
+  let report = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
+  assert_eq!(report.detached(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_flusher_whose_last_flush_panics_still_ends_the_stop() {
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(async_answer_build(), below.edge(), observer.clone());
+  let Staffed { team, producer } =
+    pooled::tasks::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
+      .await
+      .expect("launch succeeds");
+  settle().await;
+  drop(producer);
+
+  below.panic_next_flush();
+  let mut stop = pin!(team.shutdown(Shutdown::Graceful(Deadline::unlimited())));
+  let _ = poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await;
+  advance_secs(5).await;
+
+  let resolved_stop = poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await;
+  let Poll::Ready(report) = resolved_stop else {
+    panic!("shutdown must still resolve when the last flush panics");
+  };
+  assert_eq!(report.detached(), 0);
+  assert!(
+    observer
+      .callback_panics()
+      .contains(&CallbackKind::PollFlush)
+  );
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_stop_that_ends_a_wait_for_room_hands_the_output_back() {
+  struct TrackedOut(Arc<AtomicUsize>);
+  impl Drop for TrackedOut {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+  struct EmitWork {
+    drops: Arc<AtomicUsize>,
+    checked: Arc<AtomicBool>,
+  }
+  impl AsyncWork for EmitWork {
+    type Item = Item;
+    type Output = TrackedOut;
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let drops = Arc::clone(&self.drops);
+      let checked = Arc::clone(&self.checked);
+      async move {
+        let id = turn.items()[0].id;
+        let result = turn.emit(0, TrackedOut(Arc::clone(&drops))).await;
+        let Err(EmitError::Stopping(returned)) = result else {
+          panic!("expected EmitError::Stopping with output handed back");
+        };
+        assert_eq!(
+          drops.load(Ordering::SeqCst),
+          0,
+          "output must not be dropped before being handed back to the body"
+        );
+        drop(returned);
+        assert_eq!(
+          drops.load(Ordering::SeqCst),
+          1,
+          "output must be dropped once, by the body"
+        );
+        assert_eq!(
+          turn
+            .answer(0, id)
+            .expect_err("already settled")
+            .into_inner(),
+          id
+        );
+        checked.store(true, Ordering::SeqCst);
+        Ok(())
+      }
+    }
+  }
+  struct EmitBuild {
+    drops: Arc<AtomicUsize>,
+    checked: Arc<AtomicBool>,
+  }
+  impl AsyncBuild for EmitBuild {
+    type State = EmitWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(EmitWork {
+        drops: Arc::clone(&self.drops),
+        checked: Arc::clone(&self.checked),
+      }))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<TrackedOut>::new(0, &log);
+  let observer = EventLog::new();
+  let out_drops = Arc::new(AtomicUsize::new(0));
+  let body_checked = Arc::new(AtomicBool::new(false));
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(
+    EmitBuild {
+      drops: Arc::clone(&out_drops),
+      checked: Arc::clone(&body_checked),
+    },
+    below.edge(),
+    observer,
+  );
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+
+  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+  settle().await;
+  assert_eq!(s1.outcome(), None);
+
+  let mut stop = pin!(team.shutdown(Shutdown::Abort(Grace::after(Duration::from_secs(5)))));
+  let _ = poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await;
+  advance_secs(2).await;
+  let report = stop.await;
+
+  assert_eq!(report.detached(), 0);
+  assert!(body_checked.load(Ordering::SeqCst));
+  assert_eq!(out_drops.load(Ordering::SeqCst), 1);
+  assert_eq!(
+    s1.outcome(),
+    Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+  );
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_downstream_that_panics_in_emit_gives_its_item_up() {
+  struct PanicEmitWork {
+    kind: CallbackKind,
+    checked: Arc<AtomicBool>,
+  }
+  impl AsyncWork for PanicEmitWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let kind = self.kind;
+      let checked = Arc::clone(&self.checked);
+      async move {
+        let id = turn.items()[0].id;
+        let first = turn.emit(0, (id, 0)).await;
+        if kind == CallbackKind::Send {
+          assert!(first.is_ok(), "expected Ok(()), got {first:?}");
+        } else {
+          assert!(
+            matches!(first, Err(EmitError::GivenUp((o, 0))) if o == id),
+            "expected GivenUp(({id}, 0)), got {first:?}"
+          );
+        }
+        assert!(turn.is_given_up(0));
+        let second = turn.emit(0, (id, 1)).await;
+        assert!(
+          matches!(second, Err(EmitError::GivenUp((o, 1))) if o == id),
+          "expected GivenUp(({id}, 1)), got {second:?}"
+        );
+        assert_eq!(
+          turn
+            .answer(0, id)
+            .expect_err("already settled")
+            .into_inner(),
+          id
+        );
+        checked.store(true, Ordering::SeqCst);
+        Ok(())
+      }
+    }
+  }
+  struct PanicEmitBuild {
+    kind: CallbackKind,
+    checked: Arc<AtomicBool>,
+  }
+  impl AsyncBuild for PanicEmitBuild {
+    type State = PanicEmitWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(PanicEmitWork {
+        kind: self.kind,
+        checked: Arc::clone(&self.checked),
+      }))
+    }
+  }
+
+  for kind in [CallbackKind::PollReady, CallbackKind::Send] {
+    let log = Log::default();
+    let below = Below::<(u64, u64)>::new(8, &log);
+    let observer = EventLog::new();
+    let body_checked = Arc::new(AtomicBool::new(false));
+
+    let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+    let parts = Parts::new(
+      PanicEmitBuild {
+        kind,
+        checked: Arc::clone(&body_checked),
+      },
+      below.edge(),
+      observer.clone(),
+    );
+    let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+      .await
+      .expect("launch succeeds");
+
+    if kind == CallbackKind::PollReady {
+      below.panic_next_ready();
+    } else {
+      below.panic_next_send();
+    }
+    let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+    settle().await;
+
+    assert!(body_checked.load(Ordering::SeqCst), "{kind:?}");
+    assert_eq!(
+      s1.outcome(),
+      Some(Err(Unanswered::Displaced(Displacement::Undelivered))),
+      "{kind:?}"
+    );
+    assert!(observer.callback_panics().contains(&kind), "{kind:?}");
+    assert!(observer.losses().is_empty(), "{kind:?}");
+    assert_eq!(
+      team.snapshot().members()[0].generation(),
+      Generation::new(0),
+      "{kind:?}"
+    );
+
+    let stop = pin!(team.shutdown(Shutdown::Graceful(Deadline::unlimited())));
+    drop(producer);
+    advance_secs(2).await;
+    let _ = stop.await;
+  }
+
+  // Case 3 (`clone` panics inside `emit`).
+  {
+    struct ClonePanicWork {
+      hold_gate: AsyncGate,
+      below: Below<(u64, u64)>,
+      checked: Arc<AtomicBool>,
+    }
+    impl AsyncWork for ClonePanicWork {
+      type Item = Item;
+      type Output = (u64, u64);
+      type Answer = u64;
+      type Fault = &'static str;
+      type Stream = ();
+
+      fn work(
+        &mut self,
+        _stream: &mut (),
+        turn: &mut AsyncTurn<'_, Self>,
+      ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+        let hold_gate = self.hold_gate.clone();
+        let below = self.below.clone();
+        let checked = Arc::clone(&self.checked);
+        async move {
+          if turn.items()[0].id == 0 {
+            hold_gate.wait().await;
+            let _ = turn.answer(0, 0);
+            return Ok(());
+          }
+          assert_eq!(turn.items().len(), 2);
+          let id0 = turn.items()[0].id;
+          let id1 = turn.items()[1].id;
+          let r0 = turn.emit(0, (id0, 0)).await;
+          assert!(
+            matches!(r0, Err(EmitError::Stopping((o, 0))) if o == id0),
+            "expected Stopping(({id0}, 0)), got {r0:?}"
+          );
+          below.panic_next_clone();
+          let r1 = turn.emit(1, (id1, 0)).await;
+          assert!(
+            matches!(r1, Err(EmitError::GivenUp((o, 0))) if o == id1),
+            "expected GivenUp(({id1}, 0)), got {r1:?}"
+          );
+          assert!(turn.is_given_up(1));
+          let r1_again = turn.emit(1, (id1, 1)).await;
+          assert!(
+            matches!(r1_again, Err(EmitError::GivenUp((o, 1))) if o == id1),
+            "expected GivenUp(({id1}, 1)), got {r1_again:?}"
+          );
+          assert_eq!(
+            turn
+              .answer(1, id1)
+              .expect_err("already settled")
+              .into_inner(),
+            id1
+          );
+          checked.store(true, Ordering::SeqCst);
+          Ok(())
+        }
+      }
+    }
+    struct ClonePanicBuild {
+      hold_gate: AsyncGate,
+      below: Below<(u64, u64)>,
+      checked: Arc<AtomicBool>,
+    }
+    impl AsyncBuild for ClonePanicBuild {
+      type State = ClonePanicWork;
+      type Error = &'static str;
+
+      fn build(
+        &self,
+        _who: Member,
+      ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+        ready(Ok(ClonePanicWork {
+          hold_gate: self.hold_gate.clone(),
+          below: self.below.clone(),
+          checked: Arc::clone(&self.checked),
+        }))
+      }
+    }
+
+    let log = Log::default();
+    let below = Below::<(u64, u64)>::new(0, &log);
+    let observer = EventLog::new();
+    let hold_gate = AsyncGate::new();
+    let mut hold_guard = OpenAsyncOnDrop::new(hold_gate.clone());
+    let body_checked = Arc::new(AtomicBool::new(false));
+
+    let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 2, 2, 8);
+    let parts = Parts::new(
+      ClonePanicBuild {
+        hold_gate,
+        below: below.clone(),
+        checked: Arc::clone(&body_checked),
+      },
+      below.edge(),
+      observer.clone(),
+    );
+    let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+      .await
+      .expect("launch succeeds");
+    settle().await;
+
+    let _s0 = send_item(&producer, Priority::Interactive, 0, &log).await;
+    settle().await;
+    let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+    let s2 = send_item(&producer, Priority::Batch, 2, &log).await;
+    hold_guard.open();
+    settle().await;
+
+    let mut stop = pin!(team.shutdown(Shutdown::Abort(Grace::after(Duration::from_secs(10)))));
+    let _ = poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await;
+    advance_secs(2).await;
+    let report = stop.await;
+
+    assert_eq!(report.detached(), 0);
+    assert!(body_checked.load(Ordering::SeqCst));
+    assert_eq!(
+      s1.outcome(),
+      Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+    );
+    assert_eq!(
+      s2.outcome(),
+      Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+    );
+    assert!(observer.callback_panics().contains(&CallbackKind::Clone));
+    assert!(observer.losses().is_empty());
+  }
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_downstream_that_cannot_be_cloned_costs_a_rebuild() {
+  struct LifecycleWork {
+    who: Member,
+    m0_gate: AsyncGate,
+    m0_blocked_once: Arc<AtomicBool>,
+    served_by: Arc<Mutex<Vec<Member>>>,
+    lifecycle: Arc<Mutex<Vec<(Member, &'static str)>>>,
+  }
+  impl Drop for LifecycleWork {
+    fn drop(&mut self) {
+      lock(&self.lifecycle).push((self.who, "dropped"));
+    }
+  }
+  impl AsyncWork for LifecycleWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let who = self.who;
+      let m0_gate = self.m0_gate.clone();
+      let m0_blocked_once = Arc::clone(&self.m0_blocked_once);
+      let served_by = Arc::clone(&self.served_by);
+      async move {
+        if who == member(0, 0) && !m0_blocked_once.swap(true, Ordering::SeqCst) {
+          m0_gate.wait().await;
+        }
+        lock(&served_by).push(who);
+        for (at, item) in turn.items().iter().enumerate() {
+          let _ = turn.answer(at, item.id);
+        }
+        Ok(())
+      }
+    }
+  }
+  struct LifecycleBuild {
+    m0_gate: AsyncGate,
+    m0_blocked_once: Arc<AtomicBool>,
+    served_by: Arc<Mutex<Vec<Member>>>,
+    lifecycle: Arc<Mutex<Vec<(Member, &'static str)>>>,
+  }
+  impl AsyncBuild for LifecycleBuild {
+    type State = LifecycleWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      lock(&self.lifecycle).push((who, "built"));
+      ready(Ok(LifecycleWork {
+        who,
+        m0_gate: self.m0_gate.clone(),
+        m0_blocked_once: Arc::clone(&self.m0_blocked_once),
+        served_by: Arc::clone(&self.served_by),
+        lifecycle: Arc::clone(&self.lifecycle),
+      }))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let lifecycle = Arc::new(Mutex::new(Vec::<(Member, &'static str)>::new()));
+  let served_by = Arc::new(Mutex::new(Vec::<Member>::new()));
+  let m0_gate = AsyncGate::new();
+  let mut m0_guard = OpenAsyncOnDrop::new(m0_gate.clone());
+  let m0_blocked_once = Arc::new(AtomicBool::new(false));
+
+  let build = LifecycleBuild {
+    m0_gate,
+    m0_blocked_once,
+    served_by: Arc::clone(&served_by),
+    lifecycle: Arc::clone(&lifecycle),
+  };
+  let downstream = ControlledDownstream::panic_on_clone(below.edge(), 3);
+  let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(build, downstream, observer.clone());
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+  advance_secs(2).await;
+
+  assert!(observer.callback_panics().contains(&CallbackKind::Clone));
+  let losses = observer.losses();
+  assert_eq!(losses.len(), 1);
+  assert_eq!(losses[0].loss().member(), member(1, 0));
+  assert_eq!(losses[0].loss().kind(), LossKind::Crashed);
+  assert_eq!(losses[0].loss().in_hand(), 0);
+
+  let steps = lock(&lifecycle).clone();
+  let dropped_0 = steps
+    .iter()
+    .position(|&(m, kind)| m == member(1, 0) && kind == "dropped")
+    .expect("member 1 gen 0 dropped");
+  let built_1 = steps
+    .iter()
+    .position(|&(m, kind)| m == member(1, 1) && kind == "built")
+    .expect("member 1 gen 1 built");
+  assert!(
+    dropped_0 < built_1,
+    "gen 0 state must drop before gen 1 builds: {steps:?}"
+  );
+
+  // Send two items: member 0 blocks on its first item, guaranteeing member 1 (gen 1) serves.
+  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+  let s2 = send_item(&producer, Priority::Batch, 2, &log).await;
+  settle().await;
+  assert!(lock(&served_by).contains(&member(1, 1)));
+
+  m0_guard.open();
+  settle().await;
+  assert_eq!(s1.outcome(), Some(Ok(1)));
+  assert_eq!(s2.outcome(), Some(Ok(2)));
+
+  drop(producer);
+  let _ = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_two_stops_in_one_sample_period_abort() {
+  struct HoldFirstWork(AsyncGate);
+  impl AsyncWork for HoldFirstWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let gate = self.0.clone();
+      async move {
+        if turn.items()[0].id == 0 {
+          gate.wait().await;
+        }
+        for (at, item) in turn.items().iter().enumerate() {
+          let _ = turn.answer(at, item.id);
+        }
+        Ok(())
+      }
+    }
+  }
+  struct HoldFirstBuild(AsyncGate);
+  impl AsyncBuild for HoldFirstBuild {
+    type State = HoldFirstWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(HoldFirstWork(self.0.clone())))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let hold_gate = AsyncGate::new();
+  let mut hold_guard = OpenAsyncOnDrop::new(hold_gate.clone());
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(HoldFirstBuild(hold_gate), below.edge(), observer);
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+  settle().await;
+
+  let _s0 = send_item(&producer, Priority::Interactive, 0, &log).await;
+  settle().await;
+  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+
+  let mut stop = pin!(team.shutdown(Shutdown::Abort(Grace::after(Duration::from_secs(2)))));
+  let _ = poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await;
+  drop(producer);
+
+  advance_secs(1).await;
+  hold_guard.open();
+  advance_secs(2).await;
+  let report = stop.await;
+  assert_eq!(report.detached(), 0);
+  assert_eq!(
+    s1.outcome(),
+    Some(Err(Unanswered::Stopped(Stopping::Aborting))),
+    "abort must win over graceful raised in the same sample period"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_the_end_of_input_stops_a_team_gracefully() {
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(async_answer_build(), below.edge(), observer.clone());
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+
+  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+  let s2 = send_item(&producer, Priority::Batch, 2, &log).await;
+  drop(producer);
+  advance_secs(2).await;
+
+  assert_eq!(s1.outcome(), Some(Ok(1)));
+  assert_eq!(s2.outcome(), Some(Ok(2)));
+  assert!(observer.has_stopped());
+  assert_eq!(team.snapshot().phase(), Phase::Stopped);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_graceful_stop_becomes_an_abort_at_its_deadline() {
+  struct GatedItem1Work(AsyncGate);
+  impl AsyncWork for GatedItem1Work {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let gate = self.0.clone();
+      async move {
+        if turn.items()[0].id == 1 {
+          gate.wait().await;
+        }
+        for (at, item) in turn.items().iter().enumerate() {
+          let _ = turn.answer(at, item.id);
+        }
+        Ok(())
+      }
+    }
+  }
+  struct GatedItem1Build(AsyncGate);
+  impl AsyncBuild for GatedItem1Build {
+    type State = GatedItem1Work;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(GatedItem1Work(self.0.clone())))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let gate = AsyncGate::new();
+  let mut gate_guard = OpenAsyncOnDrop::new(gate.clone());
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(GatedItem1Build(gate), below.edge(), observer);
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+
+  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+  settle().await;
+  let s2 = send_item(&producer, Priority::Batch, 2, &log).await;
+
+  let mut stop = pin!(team.shutdown(Shutdown::Graceful(Deadline::after(Duration::from_secs(2)))));
+  let _ = poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await;
+  advance_secs(1).await;
+  assert!(matches!(
+    producer.try_reserve(Priority::Batch),
+    Err(TryRefused::Refused(Refused::Stopped(Stopping::Graceful)))
+  ));
+  assert_eq!(s2.outcome(), None);
+
+  advance_secs(2).await;
+  let report = stop.await;
+  assert_eq!(report.detached(), 0);
+  assert_eq!(
+    s1.outcome(),
+    Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+  );
+  assert_eq!(
+    s2.outcome(),
+    Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+  );
+  gate_guard.open();
+  settle().await;
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_dropped_team_is_detached() {
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(async_answer_build(), below.edge(), observer.clone());
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+
+  drop(team);
+  advance_secs(2).await;
+  assert!(!observer.has_stopped());
+
+  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+  settle().await;
+  assert_eq!(s1.outcome(), Some(Ok(1)));
+  assert!(!observer.has_stopped());
+
+  drop(producer);
+  advance_secs(2).await;
+  assert!(observer.has_stopped());
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_live_batch_cap_is_read_at_the_next_take() {
+  struct CapWork {
+    hold_gate: AsyncGate,
+    first_turn_gate: AsyncGate,
+    sizes: Arc<Mutex<Vec<usize>>>,
+  }
+  impl AsyncWork for CapWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let hold_gate = self.hold_gate.clone();
+      let first_turn_gate = self.first_turn_gate.clone();
+      let sizes = Arc::clone(&self.sizes);
+      async move {
+        if turn.items()[0].id == 0 {
+          hold_gate.wait().await;
+          let _ = turn.answer(0, 0);
+          return Ok(());
+        }
+        let turn_num = {
+          let mut sizes = lock(&sizes);
+          sizes.push(turn.items().len());
+          sizes.len()
+        };
+        if turn_num == 1 {
+          first_turn_gate.wait().await;
+        }
+        for (at, item) in turn.items().iter().enumerate() {
+          let _ = turn.answer(at, item.id);
+        }
+        Ok(())
+      }
+    }
+  }
+  struct CapBuild {
+    hold_gate: AsyncGate,
+    first_turn_gate: AsyncGate,
+    sizes: Arc<Mutex<Vec<usize>>>,
+  }
+  impl AsyncBuild for CapBuild {
+    type State = CapWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(CapWork {
+        hold_gate: self.hold_gate.clone(),
+        first_turn_gate: self.first_turn_gate.clone(),
+        sizes: Arc::clone(&self.sizes),
+      }))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(16, &log);
+  let observer = EventLog::new();
+  let hold_gate = AsyncGate::new();
+  let mut hold_guard = OpenAsyncOnDrop::new(hold_gate.clone());
+  let first_turn_gate = AsyncGate::new();
+  let mut gate_guard = OpenAsyncOnDrop::new(first_turn_gate.clone());
+  let batch_sizes = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 4, 4, 16);
+  let parts = Parts::new(
+    CapBuild {
+      hold_gate,
+      first_turn_gate,
+      sizes: Arc::clone(&batch_sizes),
+    },
+    below.edge(),
+    observer,
+  );
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+  settle().await;
+
+  let _s0 = send_item(&producer, Priority::Interactive, 0, &log).await;
+  settle().await;
+  let mut stubs = Vec::new();
+  for id in 1..=8u64 {
+    stubs.push(send_item(&producer, Priority::Batch, id, &log).await);
+  }
+  hold_guard.open();
+  settle().await;
+  assert_eq!(*lock(&batch_sizes), [4]);
+
+  producer
+    .live()
+    .set_batch(Priority::Batch, nz(1))
+    .expect("cap <= ceiling succeeds");
+  gate_guard.open();
+  settle().await;
+
+  assert_eq!(*lock(&batch_sizes), [4, 1, 1, 1, 1]);
+  for (idx, stub) in stubs.iter().enumerate() {
+    assert_eq!(stub.outcome(), Some(Ok((idx + 1) as u64)));
+  }
+
+  drop(producer);
+  let _ = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_cap_above_its_ceiling_is_refused() {
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 2, 4, 8);
+  let parts = Parts::new(async_answer_build(), below.edge(), observer);
+  let Staffed { team, producer } =
+    pooled::tasks::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
+      .await
+      .expect("launch succeeds");
+
+  let live = producer.live();
+  assert!(live.set_batch(Priority::Batch, nz(4)).is_ok());
+  let above = live
+    .set_batch(Priority::Batch, nz(5))
+    .expect_err("cap 5 above ceiling 4 must be refused");
+  assert_eq!(above, AboveCeiling::new(1, nz(5), nz(4)).unwrap());
+
+  live.set_pass_limit(Priority::Batch, NonZeroU32::new(4));
+  live.set_max_wait(Priority::Batch, Some(Duration::from_secs(2)));
+  live.set_restart_limit(3);
+  live.set_backoff(Duration::from_secs(2));
+  live.set_max_backoff(Duration::from_secs(10));
+  live.set_stall_notice(Some(Duration::from_secs(3)));
+  live.set_stall_timeout(Limit::After(Duration::from_secs(5)));
+  live.clear_stall_timeout();
+  live.set_build_timeout(Limit::After(Duration::from_secs(5)));
+  live.clear_build_timeout();
+
+  drop(producer);
+  advance_secs(2).await;
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+  drop(live);
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_snapshot_reads_the_members_as_last_sampled() {
+  struct SnapWork {
+    who: Member,
+    m0_gate: AsyncGate,
+    m1_gate: AsyncGate,
+  }
+  impl AsyncWork for SnapWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let who = self.who;
+      let m0_gate = self.m0_gate.clone();
+      let m1_gate = self.m1_gate.clone();
+      async move {
+        if turn.items()[0].id >= 100 {
+          if who.index() == MemberIndex::new(0) {
+            m0_gate.wait().await;
+          } else {
+            m1_gate.wait().await;
+          }
+        }
+        for (at, item) in turn.items().iter().enumerate() {
+          let _ = turn.answer(at, item.id);
+        }
+        Ok(())
+      }
+    }
+  }
+  struct SnapBuild {
+    m0_gate: AsyncGate,
+    m1_gate: AsyncGate,
+  }
+  impl AsyncBuild for SnapBuild {
+    type State = SnapWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(SnapWork {
+        who,
+        m0_gate: self.m0_gate.clone(),
+        m1_gate: self.m1_gate.clone(),
+      }))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let m0_gate = AsyncGate::new();
+  let m1_gate = AsyncGate::new();
+  let mut m0_guard = OpenAsyncOnDrop::new(m0_gate.clone());
+  let mut m1_guard = OpenAsyncOnDrop::new(m1_gate.clone());
+
+  let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(SnapBuild { m0_gate, m1_gate }, below.edge(), observer);
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+  settle().await;
+
+  let snap = team.snapshot();
+  assert_eq!(snap.phase(), Phase::Running);
+  assert_eq!(snap.in_service(), 2);
+  assert_eq!(snap.members().len(), 2);
+  assert_eq!(snap.lanes().len(), 2);
+  assert_eq!(snap.lanes()[0].name(), "interactive");
+  assert_eq!(snap.lanes()[0].index(), 0);
+  assert_eq!(snap.lanes()[1].name(), "batch");
+  assert_eq!(snap.lanes()[1].index(), 1);
+  assert_eq!(snap.lanes()[1].remaining(), 8);
+  assert_eq!(snap.open_streams(), 0);
+  assert_eq!(snap.unassigned(), 0);
+  assert_eq!(snap.tombstones(), 0);
+  assert_eq!(snap.tracked_keys(), 0);
+  assert_eq!(snap.quarantined(), 0);
+  assert_eq!(snap.suspects(), 0);
+
+  // Occupy both members on setup items, queue 2 batch items, verify lane snapshot readings.
+  let _s100 = send_item(&producer, Priority::Interactive, 100, &log).await;
+  let _s101 = send_item(&producer, Priority::Interactive, 101, &log).await;
+  settle().await;
+  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+  let s2 = send_item(&producer, Priority::Batch, 2, &log).await;
+  let queued_snap = team.snapshot();
+  assert_eq!(queued_snap.lanes()[1].queued(), 2);
+  assert_eq!(queued_snap.lanes()[1].remaining(), 6);
+
+  // Release member 0 so member 0 serves both batch items, then sample once.
+  m0_guard.open();
+  settle().await;
+  assert_eq!(s1.outcome(), Some(Ok(1)));
+  assert_eq!(s2.outcome(), Some(Ok(2)));
+
+  team
+    .live()
+    .set_stall_timeout(Limit::After(Duration::from_secs(9)));
+  assert_eq!(team.snapshot().stall_timeout().value(), Limit::Unlimited);
+  advance_secs(1).await;
+  let after = team.snapshot();
+  assert_eq!(
+    after.stall_timeout().value(),
+    Limit::After(Duration::from_secs(9))
+  );
+  assert_eq!(after.stall_timeout().tier(), Tier::Live);
+  assert_eq!(after.members()[0].state(), MemberState::Serving);
+  assert_eq!(after.members()[0].generation(), Generation::new(0));
+  assert_eq!(after.members()[0].turns(), 3);
+  assert_eq!(after.members()[0].items(), 3);
+  assert_eq!(after.members()[0].losses(), 0);
+  assert_eq!(after.members()[0].consecutive_losses(), 0);
+  assert_eq!(after.members()[0].activity(), Activity::Idle);
+  assert!(after.members()[0].last_loss().is_none());
+
+  m1_guard.open();
+  drop(producer);
+  advance_secs(2).await;
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn task_a_supervisor_dropped_by_its_runtime_aborts_the_team() {
+  struct DropTrackWork {
+    hold_gate: AsyncGate,
+    batch_calls: Arc<AtomicUsize>,
+    drops: Arc<AtomicUsize>,
+  }
+  impl Drop for DropTrackWork {
+    fn drop(&mut self) {
+      self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+  impl AsyncWork for DropTrackWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let hold_gate = self.hold_gate.clone();
+      let batch_calls = Arc::clone(&self.batch_calls);
+      async move {
+        if turn.items()[0].id >= 100 {
+          hold_gate.wait().await;
+        } else {
+          batch_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        for (at, item) in turn.items().iter().enumerate() {
+          let _ = turn.answer(at, item.id);
+        }
+        Ok(())
+      }
+    }
+  }
+  struct DropTrackBuild {
+    hold_gate: AsyncGate,
+    batch_calls: Arc<AtomicUsize>,
+    drops: Arc<AtomicUsize>,
+  }
+  impl AsyncBuild for DropTrackBuild {
+    type State = DropTrackWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(DropTrackWork {
+        hold_gate: self.hold_gate.clone(),
+        batch_calls: Arc::clone(&self.batch_calls),
+        drops: Arc::clone(&self.drops),
+      }))
+    }
+  }
+
+  let rt = tokio::runtime::Builder::new_current_thread()
+    .enable_time()
+    .start_paused(true)
+    .build()
+    .expect("build runtime");
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let hold_gate = AsyncGate::new();
+  let mut hold_guard = OpenAsyncOnDrop::new(hold_gate.clone());
+  let batch_calls = Arc::new(AtomicUsize::new(0));
+  let state_drops = Arc::new(AtomicUsize::new(0));
+
+  let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(
+    DropTrackBuild {
+      hold_gate,
+      batch_calls: Arc::clone(&batch_calls),
+      drops: Arc::clone(&state_drops),
+    },
+    below.edge(),
+    observer,
+  );
+
+  let (team, producer, stub) = rt.block_on(async {
+    let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+      .await
+      .expect("launch succeeds");
+    settle().await;
+    let _s100 = send_item(&producer, Priority::Interactive, 100, &log).await;
+    let _s101 = send_item(&producer, Priority::Interactive, 101, &log).await;
+    settle().await;
+    let stub = send_item(&producer, Priority::Batch, 1, &log).await;
+    (team, producer, stub)
+  });
+
+  drop(rt);
+  hold_guard.open();
+
+  assert!(matches!(
+    producer.try_reserve(Priority::Batch),
+    Err(TryRefused::Refused(Refused::Stopped(Stopping::Aborting)))
+  ));
+  assert_eq!(state_drops.load(Ordering::SeqCst), 2);
+  assert_eq!(batch_calls.load(Ordering::SeqCst), 0);
+  assert_eq!(stub.outcome(), Some(Err(Unanswered::Dropped)));
+
+  let mut stop = Box::pin(team.shutdown(Shutdown::Abort(Grace::after(Duration::ZERO))));
+  let mut cx = Context::from_waker(Waker::noop());
+  assert!(stop.as_mut().poll(&mut cx).is_ready());
+  drop(producer);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn task_a_flush_after_a_mark_that_hangs_blames_nobody() {
+  struct FlushHangWork {
+    hold_gate: AsyncGate,
+    armed: Arc<AtomicBool>,
+  }
+  impl AsyncWork for FlushHangWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let hold_gate = self.hold_gate.clone();
+      let armed = Arc::clone(&self.armed);
+      async move {
+        if turn.items()[0].id == 0 {
+          hold_gate.wait().await;
+          let _ = turn.answer(0, 0);
+          return Ok(());
+        }
+        assert_eq!(turn.items().len(), 2);
+        let id0 = turn.items()[0].id;
+        let id1 = turn.items()[1].id;
+        armed.store(true, Ordering::SeqCst);
+        // Answering item 0 tells its `settled` mark and runs one poll of `poll_flush`, which
+        // blocks Worker A on `sync_gate` while item 1 stays untouched in hand.
+        let _ = turn.answer(0, id0);
+        let _ = turn.answer(1, id1);
+        Ok(())
+      }
+    }
+  }
+  struct FlushHangBuild {
+    hold_gate: AsyncGate,
+    armed: Arc<AtomicBool>,
+  }
+  impl AsyncBuild for FlushHangBuild {
+    type State = FlushHangWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(FlushHangWork {
+        hold_gate: self.hold_gate.clone(),
+        armed: Arc::clone(&self.armed),
+      }))
+    }
+  }
+
+  let rt = tokio::runtime::Builder::new_multi_thread()
+    .worker_threads(2)
+    .enable_time()
+    .build()
+    .expect("build 2-worker runtime");
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let hold_gate = AsyncGate::new();
+  let mut hold_guard = OpenAsyncOnDrop::new(hold_gate.clone());
+  let sync_gate = SyncGate::new();
+  let mut sync_guard = OpenSyncOnDrop::new(sync_gate.clone());
+  let armed = Arc::new(AtomicBool::new(false));
+
+  let armed_flush = Arc::clone(&armed);
+  let gate_flush = sync_gate.clone();
+  below.on_flush(move || {
+    if armed_flush.swap(false, Ordering::SeqCst) {
+      gate_flush.wait();
+    }
+  });
+
+  let team = team_opts(
+    1,
+    Limit::After(Duration::from_millis(400)),
+    Limit::Unlimited,
+  )
+  .with_sample_period(Duration::from_millis(100));
+  let resolved = resolve_opts(team, 2, 2, 8);
+  let parts = Parts::new(
+    FlushHangBuild { hold_gate, armed },
+    below.edge(),
+    observer.clone(),
+  );
+
+  rt.block_on(async {
+    let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+      .await
+      .expect("launch succeeds");
+
+    let _s0 = send_item(&producer, Priority::Interactive, 0, &log).await;
+    wait_until(
+      Duration::from_secs(5),
+      || team.snapshot().lanes()[0].queued() == 0,
+      "member 0 took setup item 0",
+    );
+    let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+    let s2 = send_item(&producer, Priority::Batch, 2, &log).await;
+    hold_guard.open();
+
+    wait_until(
+      Duration::from_secs(5),
+      || s1.outcome().is_some() && s2.outcome().is_some(),
+      "hung flush after mark fenced at stall timeout",
+    );
+    assert_eq!(s1.outcome(), Some(Ok(1)));
+    match s2.outcome() {
+      Some(Err(Unanswered::Displaced(Displacement::Lost(loss)))) => {
+        assert_eq!(loss.kind(), LossKind::Stalled);
+      }
+      other => {
+        panic!("hung flush under Emitting must displace item 2 (never blame), got {other:?}");
+      }
+    }
+
+    sync_guard.open();
+    drop(producer);
+    let _ = team
+      .shutdown(Shutdown::Abort(Grace::after(Duration::ZERO)))
+      .await;
+  });
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_is_given_up_reads_what_the_team_settled() {
+  struct GivenUpWork {
+    hold_gate: AsyncGate,
+    observed: Arc<Mutex<Option<([bool; 3], [bool; 3])>>>,
+  }
+  impl AsyncWork for GivenUpWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let hold_gate = self.hold_gate.clone();
+      let observed = Arc::clone(&self.observed);
+      async move {
+        if turn.items()[0].id == 0 {
+          hold_gate.wait().await;
+          let _ = turn.answer(0, 0);
+          return Ok(());
+        }
+        assert_eq!(turn.items().len(), 3);
+        let id0 = turn.items()[0].id;
+        let id1 = turn.items()[1].id;
+        assert!(turn.answer(0, id0).is_ok());
+        let second = turn.emit(1, (id1, 0)).await;
+        assert!(
+          matches!(second, Err(EmitError::Stopping((o, 0))) if o == id1),
+          "expected Stopping(({id1}, 0)), got {second:?}"
+        );
+        let given_up = [
+          turn.is_given_up(0),
+          turn.is_given_up(1),
+          turn.is_given_up(2),
+        ];
+        let answered = [
+          turn.is_answered(0),
+          turn.is_answered(1),
+          turn.is_answered(2),
+        ];
+        *lock(&observed) = Some((given_up, answered));
+        Ok(())
+      }
+    }
+  }
+  struct GivenUpBuild {
+    hold_gate: AsyncGate,
+    observed: Arc<Mutex<Option<([bool; 3], [bool; 3])>>>,
+  }
+  impl AsyncBuild for GivenUpBuild {
+    type State = GivenUpWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(GivenUpWork {
+        hold_gate: self.hold_gate.clone(),
+        observed: Arc::clone(&self.observed),
+      }))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(0, &log);
+  let observer = EventLog::new();
+  let hold_gate = AsyncGate::new();
+  let mut hold_guard = OpenAsyncOnDrop::new(hold_gate.clone());
+  let observed = Arc::new(Mutex::new(None::<([bool; 3], [bool; 3])>));
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 3, 3, 8);
+  let parts = Parts::new(
+    GivenUpBuild {
+      hold_gate,
+      observed: Arc::clone(&observed),
+    },
+    below.edge(),
+    observer,
+  );
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+  settle().await;
+
+  let _s0 = send_item(&producer, Priority::Interactive, 0, &log).await;
+  settle().await;
+  let _ = send_item(&producer, Priority::Batch, 1, &log).await;
+  let _ = send_item(&producer, Priority::Batch, 2, &log).await;
+  let _ = send_item(&producer, Priority::Batch, 3, &log).await;
+  hold_guard.open();
+  settle().await;
+
+  let mut stop = pin!(team.shutdown(Shutdown::Abort(Grace::after(Duration::from_secs(5)))));
+  let _ = poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await;
+  advance_secs(2).await;
+  let report = stop.await;
+  assert_eq!(report.detached(), 0);
+
+  let (given_up, answered) = lock(&observed).expect("body inspected turn flags");
+  assert_eq!(given_up, [false, true, false]);
+  assert_eq!(answered, [true, true, false]);
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_dead_downstream_is_named() {
+  struct DeadDownstreamWork(AsyncGate);
+  impl AsyncWork for DeadDownstreamWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let hold_gate = self.0.clone();
+      async move {
+        if turn.items()[0].id == 100 {
+          hold_gate.wait().await;
+          let _ = turn.answer(0, 100);
+          return Ok(());
+        }
+        let ids: Vec<u64> = turn.items().iter().map(|item| item.id).collect();
+        for (at, id) in ids.into_iter().enumerate() {
+          let _ = turn.emit(at, (id, 0)).await;
+          let _ = turn.answer(at, id);
+        }
+        Ok(())
+      }
+    }
+  }
+  struct DeadDownstreamBuild(AsyncGate);
+  impl AsyncBuild for DeadDownstreamBuild {
+    type State = DeadDownstreamWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(DeadDownstreamWork(self.0.clone())))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let hold_gate = AsyncGate::new();
+  let mut hold_guard = OpenAsyncOnDrop::new(hold_gate.clone());
+
+  let team = team_opts(1, Limit::Unlimited, Limit::Unlimited).with_restart_limit(3);
+  let resolved = resolve_opts(team, 1, 1, 8);
+  let downstream = ControlledDownstream::panic_every_send(below.edge());
+  let parts = Parts::new(DeadDownstreamBuild(hold_gate), downstream, observer.clone());
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+
+  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+  settle().await;
+  advance_secs(1).await;
+  let s2 = send_item(&producer, Priority::Batch, 2, &log).await;
+  settle().await;
+  advance_secs(1).await;
+  let s3 = send_item(&producer, Priority::Batch, 3, &log).await;
+  settle().await;
+
+  let _s100 = send_item(&producer, Priority::Interactive, 100, &log).await;
+  settle().await;
+  let s4 = send_item(&producer, Priority::Batch, 4, &log).await;
+  advance_secs(1).await;
+
+  for stub in [&s1, &s2, &s3] {
+    assert_eq!(
+      stub.outcome(),
+      Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+    );
+  }
+  let death = observer
+    .died()
+    .expect("observer must hear Event::Died within one sample period");
+  assert_eq!(death.cause(), &DeathCause::Downstream);
+  assert_eq!(death.member(), member(0, 0));
+  assert_eq!(s4.outcome(), Some(Err(Unanswered::Stranded(death.clone()))));
+  assert!(matches!(
+    producer.try_reserve(Priority::Batch),
+    Err(TryRefused::Refused(Refused::Stranded(ref d))) if d == &death
+  ));
+  assert!(observer.losses().is_empty());
+  assert_eq!(
+    team.snapshot().members()[0].generation(),
+    Generation::new(0)
+  );
+
+  hold_guard.open();
+  let _ = shutdown_after(team, Shutdown::Abort(Grace::after(Duration::ZERO)), 2).await;
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn task_the_node_below_sees_the_end_after_every_act() {
+  struct EmitAndAnswerWork;
+  impl AsyncWork for EmitAndAnswerWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      async move {
+        let ids: Vec<u64> = turn.items().iter().map(|item| item.id).collect();
+        for (at, id) in ids.into_iter().enumerate() {
+          let _ = turn.emit(at, (id, 0)).await;
+          let _ = turn.answer(at, id);
+        }
+        Ok(())
+      }
+    }
+  }
+  struct EmitAndAnswerBuild;
+  impl AsyncBuild for EmitAndAnswerBuild {
+    type State = EmitAndAnswerWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(EmitAndAnswerWork))
+    }
+  }
+
+  let rt = tokio::runtime::Builder::new_multi_thread()
+    .worker_threads(2)
+    .enable_time()
+    .build()
+    .expect("build 2-worker runtime");
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(4, &log);
+  let observer = EventLog::new();
+  let send_gate = SyncGate::new();
+  let mut send_guard = OpenSyncOnDrop::new(send_gate.clone());
+  let entered_send = Arc::new(AtomicBool::new(false));
+
+  let team =
+    team_opts(1, Limit::Unlimited, Limit::Unlimited).with_sample_period(Duration::from_millis(100));
+  let resolved = resolve_opts(team, 1, 1, 8);
+  let parts = Parts::new(EmitAndAnswerBuild, below.edge(), observer);
+
+  rt.block_on(async {
+    let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+      .await
+      .expect("launch succeeds");
+
+    let entered_b = Arc::clone(&entered_send);
+    let gate_b = send_gate.clone();
+    below.on_send(move || {
+      entered_b.store(true, Ordering::SeqCst);
+      gate_b.wait();
+    });
+
+    let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+    wait_until(
+      Duration::from_secs(5),
+      || entered_send.load(Ordering::SeqCst),
+      "member 0 entered Downstream::send",
+    );
+
+    let report = team
+      .shutdown(Shutdown::Abort(Grace::after(Duration::ZERO)))
+      .await;
+    assert_eq!(report.detached(), 0);
+    assert_eq!(
+      s1.outcome(),
+      Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+    );
+
+    wait_until_async(
+      Duration::from_secs(5),
+      || below.clones() == 1,
+      "only in-flight member clone remains",
+    )
+    .await;
+    assert!(!below.ended());
+
+    send_guard.open();
+    wait_until_async(
+      Duration::from_secs(5),
+      || below.ended(),
+      "node below saw producer end after in-flight send returned",
+    )
+    .await;
+
+    assert_eq!(below.clones(), 0);
+    let entries = log.entries();
+    assert!(
+      entries
+        .iter()
+        .any(|e| matches!(e, Entry::Sent(f) if f.origin == 1)),
+      "log must contain item 1's output: {entries:?}"
+    );
+    assert!(
+      !entries
+        .iter()
+        .any(|e| matches!(e, Entry::Mark(Mark::Settled(_), f) if f.origin == 1)),
+      "withheld mark whose act returned after finish must not be told: {entries:?}"
+    );
+    drop(producer);
+  });
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_member_whose_downstream_panicked_serves_on_through_a_fresh_clone() {
+  struct EmitAndAnswerWork;
+  impl AsyncWork for EmitAndAnswerWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      async move {
+        let ids: Vec<u64> = turn.items().iter().map(|item| item.id).collect();
+        for (at, id) in ids.into_iter().enumerate() {
+          let _ = turn.emit(at, (id, 0)).await;
+          let _ = turn.answer(at, id);
+        }
+        Ok(())
+      }
+    }
+  }
+  struct CountBuild(Arc<AtomicUsize>);
+  impl AsyncBuild for CountBuild {
+    type State = EmitAndAnswerWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      self.0.fetch_add(1, Ordering::SeqCst);
+      ready(Ok(EmitAndAnswerWork))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let builds = Arc::new(AtomicUsize::new(0));
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(CountBuild(Arc::clone(&builds)), below.edge(), observer);
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+  settle().await;
+
+  let made_before = below.clones_made();
+  let dropped_before = below.clones_dropped();
+  assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+  below.panic_next_send();
+  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+  settle().await;
+  assert_eq!(
+    s1.outcome(),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
+
+  let s2 = send_item(&producer, Priority::Batch, 2, &log).await;
+  advance_secs(2).await;
+
+  assert_eq!(s2.outcome(), Some(Ok(2)));
+  assert!(below.sent().iter().any(|&(_, (item, _))| item == 2));
+  assert_eq!(
+    team.snapshot().members()[0].generation(),
+    Generation::new(0)
+  );
+  assert_eq!(builds.load(Ordering::SeqCst), 1);
+  assert_eq!(below.clones_dropped(), dropped_before + 1);
+  assert_eq!(below.clones_made(), made_before + 1);
+
+  drop(producer);
+  let _ = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
 }

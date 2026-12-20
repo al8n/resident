@@ -3,7 +3,7 @@
 
 use core::{
   fmt,
-  future::{Future, poll_fn},
+  future::{Future, poll_fn, ready},
   num::NonZeroUsize,
   pin::pin,
   task::{Context, Poll, Waker},
@@ -11,7 +11,7 @@ use core::{
 };
 use std::{
   sync::{
-    Arc, Mutex, MutexGuard, PoisonError,
+    Arc, Condvar, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicUsize, Ordering},
   },
   task::Wake,
@@ -20,9 +20,10 @@ use std::{
 use fairlane::LaneOptions;
 
 use crate::{
-  Build, Built, CallbackKind, Death, Downstream, DownstreamClosed, Event, Fate, Fault, Fingerprint,
-  Generation, Limit, LossReport, Machine, Member, MemberIndex, Observer, Parent, Priority,
-  Retirement, Shutdown, ShutdownReport, Stall, Team, TeamOptions, Turn, Unbuilt, Width, Work,
+  AsyncBuild, AsyncTurn, AsyncWork, Build, Built, CallbackKind, Death, Downstream,
+  DownstreamClosed, Event, Fate, Fault, Fingerprint, Generation, Limit, LossReport, Machine,
+  Member, MemberIndex, Observer, Parent, Priority, Retirement, Shutdown, ShutdownReport, Stall,
+  Team, TeamOptions, Turn, Unbuilt, Width, Work,
   fixtures::{Item, LABEL, Log, Stub, Ticket, fingerprint},
   pooled::{self, Producer, Resolved},
   stepper::Gate,
@@ -150,6 +151,106 @@ impl OpenOnDrop {
 }
 
 impl Drop for OpenOnDrop {
+  fn drop(&mut self) {
+    self.open();
+  }
+}
+
+/// Async one-shot gate over a mutex and waker list, requiring no extra runtime features.
+#[derive(Clone, Default)]
+pub(super) struct AsyncGate(Arc<Mutex<(bool, Vec<Waker>)>>);
+
+impl AsyncGate {
+  pub(super) fn new() -> Self {
+    Self::default()
+  }
+
+  pub(super) fn open(&self) {
+    let wakers = {
+      let mut guard = lock(&self.0);
+      guard.0 = true;
+      core::mem::take(&mut guard.1)
+    };
+    for waker in wakers {
+      waker.wake();
+    }
+  }
+
+  pub(super) fn wait(&self) -> impl Future<Output = ()> + Send + use<> {
+    let inner = Arc::clone(&self.0);
+    poll_fn(move |cx| {
+      let mut guard = lock(&inner);
+      if guard.0 {
+        Poll::Ready(())
+      } else {
+        guard.1.push(cx.waker().clone());
+        Poll::Pending
+      }
+    })
+  }
+}
+
+/// RAII opener that opens an [`AsyncGate`] on drop.
+pub(super) struct OpenAsyncOnDrop(Option<AsyncGate>);
+
+impl OpenAsyncOnDrop {
+  pub(super) const fn new(gate: AsyncGate) -> Self {
+    Self(Some(gate))
+  }
+
+  pub(super) fn open(&mut self) {
+    if let Some(gate) = self.0.take() {
+      gate.open();
+    }
+  }
+}
+
+impl Drop for OpenAsyncOnDrop {
+  fn drop(&mut self) {
+    self.open();
+  }
+}
+
+/// Blocking one-shot gate for synchronous hooks on two-worker task tests.
+#[derive(Clone, Default)]
+pub(super) struct SyncGate(Arc<(Mutex<bool>, Condvar)>);
+
+impl SyncGate {
+  pub(super) fn new() -> Self {
+    Self::default()
+  }
+
+  pub(super) fn wait(&self) {
+    let (mutex, cv) = &*self.0;
+    let mut open = lock(mutex);
+    while !*open {
+      open = cv.wait(open).unwrap_or_else(PoisonError::into_inner);
+    }
+  }
+
+  pub(super) fn open(&self) {
+    let (mutex, cv) = &*self.0;
+    *lock(mutex) = true;
+    cv.notify_all();
+  }
+}
+
+/// RAII opener that opens a [`SyncGate`] on drop.
+pub(super) struct OpenSyncOnDrop(Option<SyncGate>);
+
+impl OpenSyncOnDrop {
+  pub(super) const fn new(gate: SyncGate) -> Self {
+    Self(Some(gate))
+  }
+
+  pub(super) fn open(&mut self) {
+    if let Some(gate) = self.0.take() {
+      gate.open();
+    }
+  }
+}
+
+impl Drop for OpenSyncOnDrop {
   fn drop(&mut self) {
     self.open();
   }
@@ -424,6 +525,52 @@ impl Build for AnswerBuild {
 /// Convenience builder for a team whose members simply answer every item with its id.
 pub(super) const fn answer_build() -> AnswerBuild {
   AnswerBuild
+}
+
+/// Stateless async work body that answers every item with its id.
+pub(super) struct AsyncAnswerWork;
+
+impl AsyncWork for AsyncAnswerWork {
+  type Item = Item;
+  type Output = (u64, u64);
+  type Answer = u64;
+  type Fault = &'static str;
+  type Stream = ();
+
+  fn work(
+    &mut self,
+    _stream: &mut (),
+    turn: &mut AsyncTurn<'_, Self>,
+  ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+    for (at, item) in turn.items().iter().enumerate() {
+      let _ = turn.answer(at, item.id);
+    }
+    ready(Ok(()))
+  }
+
+  fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
+    fingerprint(item)
+  }
+}
+
+/// Stateless async build factory producing [`AsyncAnswerWork`].
+pub(super) struct AsyncAnswerBuild;
+
+impl AsyncBuild for AsyncAnswerBuild {
+  type State = AsyncAnswerWork;
+  type Error = &'static str;
+
+  fn build(
+    &self,
+    _member: Member,
+  ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+    ready(Ok(AsyncAnswerWork))
+  }
+}
+
+/// Convenience builder for a task team whose members simply answer every item with its id.
+pub(super) const fn async_answer_build() -> AsyncAnswerBuild {
+  AsyncAnswerBuild
 }
 
 /// Waker that panics whenever woken.

@@ -1,7 +1,8 @@
 //! Public-surface stress scenarios generic over [`agnostic_lite::RuntimeLite`].
 
 use core::{
-  future::Future,
+  convert::Infallible,
+  future::{Future, poll_fn},
   num::NonZeroUsize,
   task::{Context, Poll, Waker},
   time::Duration,
@@ -18,9 +19,9 @@ use std::{
 
 use agnostic_lite::RuntimeLite;
 use resident::{
-  Build, Claim, Deadline, Downstream, DownstreamClosed, Event, Fate, Fault, Limit, Machine, Member,
-  Observer, Outcome, Parent, Parts, Priority, Shutdown, Staffed, TeamOptions, Turn, Unanswered,
-  Unbuilt, Width, Work,
+  Activity, AsyncBuild, AsyncTurn, AsyncWork, Build, Claim, Deadline, Downstream, DownstreamClosed,
+  Event, Fate, Fault, Grace, Limit, LossKind, Machine, Member, Observer, Outcome, Parent, Parts,
+  Phase, Priority, Shutdown, Staffed, TeamOptions, Turn, Unanswered, Unbuilt, Width, Work,
   fairlane::{self, LaneOptions},
   pooled,
 };
@@ -450,13 +451,13 @@ impl Wake for BlockingWaker {
   }
 }
 
-/// Runs `scenario` on a fresh multi-thread tokio runtime and waits up to [`LIMIT`] on a std
-/// channel for completion, panicking by `name` if the limit expires.
+/// Runs `scenario` on a fresh multi-thread tokio runtime with `workers` threads and waits up to
+/// [`LIMIT`] on a std channel for completion, panicking by `name` if the limit expires.
 #[allow(
   dead_code,
   reason = "used by the stress lane; strict wraps its own bounded runtime"
 )]
-pub fn run_bounded<F, Fut>(name: &'static str, scenario: F)
+pub fn run_bounded_workers<F, Fut>(name: &'static str, workers: usize, scenario: F)
 where
   F: FnOnce() -> Fut + Send + 'static,
   Fut: Future<Output = ()>,
@@ -467,7 +468,7 @@ where
     .spawn(move || {
       let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
-          .worker_threads(4)
+          .worker_threads(workers)
           .enable_time()
           .build()
           .expect("build multi-thread tokio runtime");
@@ -489,6 +490,19 @@ where
     Ok(Err(panic_msg)) => panic!("stress scenario `{name}` panicked: {panic_msg}"),
     Err(_) => panic!("stress scenario `{name}` exceeded {LIMIT:?} limit"),
   }
+}
+
+/// Runs `scenario` on a fresh 4-worker multi-thread tokio runtime with [`LIMIT`].
+#[allow(
+  dead_code,
+  reason = "used by the stress lane; strict wraps its own bounded runtime"
+)]
+pub fn run_bounded<F, Fut>(name: &'static str, scenario: F)
+where
+  F: FnOnce() -> Fut + Send + 'static,
+  Fut: Future<Output = ()>,
+{
+  run_bounded_workers(name, 4, scenario);
 }
 
 fn wait_until_clones_zero(below: &Below) {
@@ -827,4 +841,526 @@ pub async fn hung_threads_way_to_the_node_below<R: RuntimeLite>(runtime: R) {
   assert!(below.ended());
 
   hang_guard.open();
+}
+
+/// Async one-shot gate over a mutex and waker list, requiring no extra runtime features.
+#[derive(Clone, Default)]
+struct AsyncGate(Arc<Mutex<(bool, Vec<Waker>)>>);
+
+impl AsyncGate {
+  fn new() -> Self {
+    Self::default()
+  }
+
+  fn open(&self) {
+    let wakers = {
+      let mut guard = lock(&self.0);
+      guard.0 = true;
+      core::mem::take(&mut guard.1)
+    };
+    for waker in wakers {
+      waker.wake();
+    }
+  }
+
+  fn wait(&self) -> impl Future<Output = ()> + Send + use<> {
+    let inner = Arc::clone(&self.0);
+    poll_fn(move |cx| {
+      let mut guard = lock(&inner);
+      if guard.0 {
+        Poll::Ready(())
+      } else {
+        guard.1.push(cx.waker().clone());
+        Poll::Pending
+      }
+    })
+  }
+}
+
+/// Three tasks on two tokio workers: a spawned sender wakes one idle member into its worker's
+/// unstealable LIFO slot and blocks that worker; another member takes and answers the item via
+/// `PassOn` while the stall timeout is unlimited, then enabling a stall timeout fences the starved
+/// member as `Starved` with nobody blamed.
+pub async fn woken_task_that_is_not_run_is_passed_over<R: RuntimeLite>(runtime: R) {
+  struct PassWork {
+    setup_gate: AsyncGate,
+    busy_tx: Arc<Mutex<mpsc::Sender<()>>>,
+  }
+
+  impl AsyncWork for PassWork {
+    type Item = u64;
+    type Output = u64;
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<&'static str>>> + Send {
+      let setup_gate = self.setup_gate.clone();
+      let busy_tx = Arc::clone(&self.busy_tx);
+      async move {
+        let is_setup = turn.items().iter().any(|&id| id >= 100);
+        if is_setup {
+          let _ = lock(&busy_tx).send(());
+          setup_gate.wait().await;
+        }
+        for (at, &id) in turn.items().iter().enumerate() {
+          let _ = turn.answer(at, id);
+        }
+        Ok(())
+      }
+    }
+  }
+
+  struct PassBuild {
+    setup_gate: AsyncGate,
+    busy_tx: Arc<Mutex<mpsc::Sender<()>>>,
+  }
+
+  impl AsyncBuild for PassBuild {
+    type State = PassWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _member: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      let setup_gate = self.setup_gate.clone();
+      let busy_tx = Arc::clone(&self.busy_tx);
+      async move {
+        Ok(PassWork {
+          setup_gate,
+          busy_tx,
+        })
+      }
+    }
+  }
+
+  let below = Below::new(16);
+  let (observer, events_rx) = ChannelObserver::new();
+  let setup_gate = AsyncGate::new();
+  let (busy_tx, busy_rx) = mpsc::channel();
+  let build = PassBuild {
+    setup_gate: setup_gate.clone(),
+    busy_tx: Arc::new(Mutex::new(busy_tx)),
+  };
+
+  let team = TeamOptions::new(
+    "stress-task-pass",
+    Width::Fixed(nz(3)),
+    Limit::Unlimited,
+    Limit::Unlimited,
+  )
+  .with_sample_period(Duration::from_millis(200));
+  let lanes = fairlane::Options::<Priority>::from_fn(|_| LaneOptions::new(nz(16)));
+  let resolved = pooled::Options::new(team, lanes)
+    .with_batch(Priority::Batch, nz(1))
+    .resolve(&Machine::with_cores(NonZeroUsize::MIN))
+    .expect("options resolve");
+
+  let Staffed { team, producer } =
+    pooled::tasks(runtime, resolved, Parts::new(build, below.edge(), observer))
+      .await
+      .expect("launch succeeds");
+
+  // Run one setup item on each of the 3 members so all 3 are enlisted and then park idle in the
+  // receive line.
+  let (setup_done_tx, setup_done_rx) = mpsc::channel();
+  for id in 100..103u64 {
+    let (ticket, _stub) = Ticket::new(id, Some(setup_done_tx.clone()));
+    producer
+      .reserve(Priority::Batch)
+      .await
+      .expect("reserve setup")
+      .send(id, ticket)
+      .expect("send setup");
+  }
+  for _ in 0..3 {
+    busy_rx
+      .recv_timeout(LIMIT)
+      .expect("all three task members entered setup");
+  }
+  setup_gate.open();
+  for _ in 0..3 {
+    setup_done_rx
+      .recv_timeout(LIMIT)
+      .expect("setup items answered");
+  }
+
+  let start = std::time::Instant::now();
+  loop {
+    let snap = team.snapshot();
+    if snap
+      .members()
+      .iter()
+      .all(|m| m.turns() >= 1 && m.activity() == Activity::Idle)
+    {
+      break;
+    }
+    assert!(
+      start.elapsed() < LIMIT,
+      "timed out waiting for all 3 task members to park idle"
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  tokio::time::sleep(Duration::from_millis(50)).await;
+
+  // Send item 1 from a spawned task on one tokio worker and immediately block that worker so the
+  // woken head waiter stays trapped in that worker's unstealable LIFO slot.
+  let (s1_tx, s1_rx) = mpsc::channel();
+  let (ticket1, stub1) = Ticket::new(1, Some(s1_tx));
+  let permit = producer
+    .reserve_owned(Priority::Batch)
+    .await
+    .expect("reserve item 1");
+  let blocker_gate = Gate::new();
+  let mut blocker_guard = OpenOnDrop::new(blocker_gate.clone());
+  let blocker = tokio::spawn(async move {
+    permit.send(1, ticket1).expect("send item 1");
+    blocker_gate.wait();
+  });
+
+  // With `stall_timeout == Unlimited`, ONLY `PassOn` can deliver item 1 to another member while
+  // the blocker gate stays shut.
+  let passed_over = s1_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+  if !passed_over {
+    blocker_guard.open();
+    let _ = blocker.await;
+    panic!("woken task trapped in LIFO slot was not passed over within 5s");
+  }
+  assert_eq!(stub1.outcome(), Some(Ok(1)));
+
+  // Now arm a stall timeout while the blocker gate stays shut: the starved waiter must be fenced
+  // with `LossKind::Starved` and nobody blamed.
+  team
+    .live()
+    .set_stall_timeout(Limit::After(Duration::from_secs(2)));
+  let deadline = std::time::Instant::now() + Duration::from_secs(12);
+  let mut saw_starved = false;
+  while std::time::Instant::now() < deadline {
+    let remaining = deadline
+      .checked_duration_since(std::time::Instant::now())
+      .unwrap_or(Duration::ZERO);
+    match events_rx.recv_timeout(remaining) {
+      Ok(Event::Lost(report)) if report.loss().kind() == LossKind::Starved => {
+        saw_starved = true;
+        break;
+      }
+      Ok(_) => {}
+      Err(_) => break,
+    }
+  }
+
+  blocker_guard.open();
+  blocker.await.expect("blocker task joined");
+  assert!(
+    saw_starved,
+    "woken task that never ran must be fenced with LossKind::Starved"
+  );
+
+  drop(producer);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+  stub1.assert_settled_once_not_dropped(1);
+  assert_eq!(stub1.outcome(), Some(Ok(1)));
+  wait_until_clones_zero(&below);
+  assert!(below.ended());
+}
+
+/// On two tokio workers: gen 0 fails so gen 1 emits `Fact::Recovered` right before taking item 3
+/// and blocking its worker synchronously. Because the task yields after `Recovered`, the
+/// supervisor escapes that worker's LIFO slot, fences gen 1, and names it `OutOfService` one
+/// stall timeout later.
+pub async fn task_that_holds_the_supervisors_wake<R: RuntimeLite>(runtime: R) {
+  struct HoldWakeWork {
+    generation: u64,
+    in_item2_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+    item2_gate: AsyncGate,
+    hang_gate: Gate,
+  }
+
+  impl AsyncWork for HoldWakeWork {
+    type Item = u64;
+    type Output = Infallible;
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<&'static str>>> + Send {
+      let generation = self.generation;
+      let in_item2_tx = Arc::clone(&self.in_item2_tx);
+      let item2_gate = self.item2_gate.clone();
+      let hang_gate = self.hang_gate.clone();
+      async move {
+        let id = turn.items()[0];
+        if generation == 0 {
+          return Err(Fault::Fatal("trigger rebuild to gen 1"));
+        }
+        if id == 2 {
+          if let Some(tx) = lock(&in_item2_tx).take() {
+            let _ = tx.send(());
+          }
+          item2_gate.wait().await;
+          let _ = turn.answer(0, id);
+          return Ok(());
+        }
+        // Item 3 runs right after `Recovered` on gen 1 and blocks the worker synchronously.
+        hang_gate.wait();
+        let _ = turn.answer(0, id);
+        Ok(())
+      }
+    }
+  }
+
+  struct HoldWakeBuild {
+    in_item2_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+    item2_gate: AsyncGate,
+    hang_gate: Gate,
+  }
+
+  impl AsyncBuild for HoldWakeBuild {
+    type State = HoldWakeWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      member: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      let generation = member.generation().get();
+      let in_item2_tx = Arc::clone(&self.in_item2_tx);
+      let item2_gate = self.item2_gate.clone();
+      let hang_gate = self.hang_gate.clone();
+      async move {
+        Ok(HoldWakeWork {
+          generation,
+          in_item2_tx,
+          item2_gate,
+          hang_gate,
+        })
+      }
+    }
+  }
+
+  let (observer, events_rx) = ChannelObserver::new();
+  let (in_item2_tx, in_item2_rx) = mpsc::channel();
+  let item2_gate = AsyncGate::new();
+  let hang_gate = Gate::new();
+  let mut hang_guard = OpenOnDrop::new(hang_gate.clone());
+
+  let build = HoldWakeBuild {
+    in_item2_tx: Arc::new(Mutex::new(Some(in_item2_tx))),
+    item2_gate: item2_gate.clone(),
+    hang_gate,
+  };
+
+  let team = TeamOptions::new(
+    "stress-hold-wake",
+    Width::Fixed(nz(1)),
+    Limit::After(Duration::from_secs(2)),
+    Limit::Unlimited,
+  )
+  .with_sample_period(Duration::from_millis(500))
+  .with_backoff(Duration::ZERO)
+  .with_restart_limit(5);
+  let lanes = fairlane::Options::<Priority>::from_fn(|_| LaneOptions::new(nz(8)));
+  let resolved = pooled::Options::new(team, lanes)
+    .with_batch(Priority::Batch, nz(1))
+    .resolve(&Machine::with_cores(NonZeroUsize::MIN))
+    .expect("options resolve");
+
+  let Staffed { team, producer } =
+    pooled::tasks(runtime, resolved, Parts::new(build, (), observer))
+      .await
+      .expect("launch succeeds");
+
+  // Trigger fatal loss on gen 0 so gen 1 builds and will send `Fact::Recovered` after item 2.
+  let (ticket1, _stub1) = Ticket::new(1, None);
+  producer
+    .reserve(Priority::Batch)
+    .await
+    .expect("reserve 1")
+    .send(1, ticket1)
+    .expect("send 1");
+
+  let deadline = std::time::Instant::now() + Duration::from_secs(10);
+  loop {
+    let remaining = deadline
+      .checked_duration_since(std::time::Instant::now())
+      .expect("gen 1 did not build in time");
+    if let Ok(Event::Built(built)) = events_rx.recv_timeout(remaining)
+      && built.member().generation().get() == 1
+    {
+      break;
+    }
+  }
+
+  // Send item 2 and wait until gen 1 is inside `work` on item 2, then queue item 3 behind it.
+  let (ticket2, stub2) = Ticket::new(2, None);
+  producer
+    .reserve(Priority::Batch)
+    .await
+    .expect("reserve 2")
+    .send(2, ticket2)
+    .expect("send 2");
+  in_item2_rx
+    .recv_timeout(Duration::from_secs(10))
+    .expect("gen 1 entered item 2");
+
+  let (ticket3, stub3) = Ticket::new(3, None);
+  producer
+    .reserve(Priority::Batch)
+    .await
+    .expect("reserve 3")
+    .send(3, ticket3)
+    .expect("send 3");
+
+  // Wait for one sample tick while gen 1 holds item 2 so the supervisor is parked in `race`.
+  let wait_sample = std::time::Instant::now();
+  while team.snapshot().members()[0].activity() != Activity::Working {
+    assert!(
+      wait_sample.elapsed() < Duration::from_secs(5),
+      "supervisor did not sample gen 1 working on item 2"
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+
+  // Release item 2: gen 1 sends `Fact::Recovered`, yields (escaping the supervisor from its LIFO
+  // slot), then takes item 3 and blocks its worker synchronously.
+  item2_gate.open();
+
+  let deadline = std::time::Instant::now() + Duration::from_secs(15);
+  let mut saw_oos = false;
+  while std::time::Instant::now() < deadline {
+    let remaining = deadline
+      .checked_duration_since(std::time::Instant::now())
+      .unwrap_or(Duration::ZERO);
+    match events_rx.recv_timeout(remaining) {
+      Ok(Event::OutOfService(stall)) if stall.member().generation().get() == 1 => {
+        saw_oos = true;
+        break;
+      }
+      Ok(_) => {}
+      Err(_) => break,
+    }
+  }
+
+  hang_guard.open();
+  assert!(
+    saw_oos,
+    "task that never yields after Recovered must be fenced and named OutOfService"
+  );
+  assert_eq!(stub2.outcome(), Some(Ok(2)));
+
+  drop(producer);
+  let _report = team
+    .shutdown(Shutdown::Abort(Grace::after(Duration::ZERO)))
+    .await;
+  stub3.assert_settled_once_not_dropped(3);
+}
+
+/// On two tokio workers: a caller task raises a stop via `Team::shutdown` and immediately blocks
+/// its worker thread synchronously; because stopping sets a flag without waking the supervisor
+/// directly, the supervisor still wakes on the other worker at its sample tick and stops the team.
+pub async fn stop_from_a_caller_that_then_hangs<R: RuntimeLite>(runtime: R) {
+  struct IdleWork;
+
+  impl AsyncWork for IdleWork {
+    type Item = u64;
+    type Output = Infallible;
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<&'static str>>> + Send {
+      for (at, &id) in turn.items().iter().enumerate() {
+        let _ = turn.answer(at, id);
+      }
+      core::future::ready(Ok(()))
+    }
+  }
+
+  struct IdleBuild;
+
+  impl AsyncBuild for IdleBuild {
+    type State = IdleWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _member: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      core::future::ready(Ok(IdleWork))
+    }
+  }
+
+  let (observer, events_rx) = ChannelObserver::new();
+  let team = TeamOptions::new(
+    "stress-stop-hang",
+    Width::Fixed(nz(1)),
+    Limit::Unlimited,
+    Limit::Unlimited,
+  )
+  .with_sample_period(Duration::from_millis(200));
+  let lanes = fairlane::Options::<Priority>::from_fn(|_| LaneOptions::new(nz(8)));
+  let resolved = pooled::Options::new(team, lanes)
+    .resolve(&Machine::with_cores(NonZeroUsize::MIN))
+    .expect("options resolve");
+
+  let Staffed { team, producer } =
+    pooled::tasks::<_, _, Ticket, _, _, _>(runtime, resolved, Parts::new(IdleBuild, (), observer))
+      .await
+      .expect("launch succeeds");
+
+  // Ensure the supervisor is parked in `race(facts_rx.recv(), sleep(200ms))`.
+  assert_eq!(team.snapshot().phase(), Phase::Running);
+  tokio::time::sleep(Duration::from_millis(50)).await;
+
+  let caller_gate = Gate::new();
+  let mut caller_guard = OpenOnDrop::new(caller_gate.clone());
+  let caller = tokio::spawn(async move {
+    let mut stop = Box::pin(team.shutdown(Shutdown::Abort(Grace::after(Duration::ZERO))));
+    let mut cx = Context::from_waker(Waker::noop());
+    let _ = stop.as_mut().poll(&mut cx);
+    caller_gate.wait();
+    stop.await
+  });
+
+  // The team must stop and report `Event::Stopped` while the caller worker stays blocked.
+  let deadline = std::time::Instant::now() + Duration::from_secs(5);
+  let mut saw_stopped = false;
+  while std::time::Instant::now() < deadline {
+    let remaining = deadline
+      .checked_duration_since(std::time::Instant::now())
+      .unwrap_or(Duration::ZERO);
+    match events_rx.recv_timeout(remaining) {
+      Ok(Event::Stopped(_)) => {
+        saw_stopped = true;
+        break;
+      }
+      Ok(_) => {}
+      Err(_) => break,
+    }
+  }
+
+  caller_guard.open();
+  let report = caller.await.expect("caller task joined");
+  drop(producer);
+  assert!(
+    saw_stopped,
+    "team must stop even while the caller that raised the stop hangs"
+  );
+  assert_eq!(report.detached(), 0);
 }

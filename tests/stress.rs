@@ -35,3 +35,30 @@ fn a_hung_threads_way_to_the_node_below() {
     common::hung_threads_way_to_the_node_below(TokioRuntime)
   });
 }
+
+#[test]
+#[ignore = "the stress lane's"]
+#[cfg_attr(miri, ignore)]
+fn a_woken_task_that_is_not_run_is_passed_over() {
+  common::run_bounded_workers("a_woken_task_that_is_not_run_is_passed_over", 2, || {
+    common::woken_task_that_is_not_run_is_passed_over(TokioRuntime)
+  });
+}
+
+#[test]
+#[ignore = "the stress lane's"]
+#[cfg_attr(miri, ignore)]
+fn a_task_that_holds_the_supervisors_wake() {
+  common::run_bounded_workers("a_task_that_holds_the_supervisors_wake", 2, || {
+    common::task_that_holds_the_supervisors_wake(TokioRuntime)
+  });
+}
+
+#[test]
+#[ignore = "the stress lane's"]
+#[cfg_attr(miri, ignore)]
+fn a_stop_from_a_caller_that_then_hangs() {
+  common::run_bounded_workers("a_stop_from_a_caller_that_then_hangs", 2, || {
+    common::stop_from_a_caller_that_then_hangs(TokioRuntime)
+  });
+}

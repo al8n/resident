@@ -2628,3 +2628,121 @@ fn a_send_that_returns_clears_the_downstreams_count() {
   assert_eq!(displaced, 20);
   end(&mut sim);
 }
+
+#[test]
+fn a_door_its_body_holds_open_and_no_longer_polls() {
+  let (x, y) = (1, 2);
+  let gate = Gate(1);
+  let mut plan = Plan::standing(MemberKind::Task, 3)
+    .batch(1)
+    .room(0)
+    .acts(x, &[Act::PollEmit, Act::Await(gate)])
+    .acts(y, &[Act::Emit]);
+  plan.stall_timeout = secs(5);
+  let mut sim = Sim::new(plan);
+  sim.launch();
+
+  sim.send(Priority::Batch, x);
+  sim.settle();
+  sim.send(Priority::Batch, y);
+  sim.settle();
+  assert_eq!(sim.below().permits(), 2);
+
+  // Downstream grants one unit to the member holding `x`, which wakes and parks on its own gate
+  // without polling its emit door again.
+  sim.advance(millis(500));
+  sim.below().widen(1);
+  sim.settle();
+  assert_eq!(sim.below().idle_grants().len(), 1);
+
+  // Within two sample periods `PassOn` passes the unit to the other member, which answers `y`.
+  sim.advance(secs(2));
+  assert_eq!(
+    sim.outcome(y),
+    Some(Ok(y)),
+    "another producer must take the unit within two sample periods"
+  );
+  assert!(sim.below().idle_grants().is_empty());
+
+  // At the stall timeout, B is fenced with `Stalled` and nobody is blamed.
+  sim.advance(secs(7));
+  let Some(Err(Unanswered::Displaced(Displacement::Lost(lost)))) = sim.outcome(x) else {
+    panic!(
+      "item in a door left unpolled must be displaced, not blamed: {:?}",
+      sim.outcome(x)
+    );
+  };
+  assert_eq!(lost, loss(lost.member(), LossKind::Stalled, 1, ""));
+  assert!(nobody_blamed(&sim, &[x, y]));
+  end(&mut sim);
+}
+
+#[test]
+fn a_cancellation_is_two_instants() {
+  let (x, y) = (1, 2);
+  let gate = Gate(1);
+  let mut plan = Plan::standing(MemberKind::Task, 1)
+    .batch(1)
+    .room(8)
+    .acts(x, &[Act::Stall(gate)])
+    .acts(y, &[]);
+  plan.stall_timeout = secs(5);
+  plan.backoff = Duration::ZERO;
+  let mut sim = Sim::new(plan);
+  sim.launch();
+
+  let m0 = MemberIndex::new(0);
+  sim.advance(millis(500));
+  sim.send(Priority::Batch, x);
+  sim.settle();
+  let g0 = sim.current(m0);
+
+  // Advance to 5 s (4 s silence since 1 s sample), then fire the 6 s sample and stop right after
+  // `Action::Fence` sets the fence mark — before `Input::Fenced` / `Action::Reclaim` / `Cancel`.
+  sim.advance(secs(5));
+  sample_to_fence(&mut sim, at(6), m0);
+  assert!(sim.driver_step(), "fence runs on {m0}");
+  sim.audit("the driver");
+
+  // Queue `y` and let gen 0's poll run on beside the supervisor while its cells are still open:
+  // its `answer` and `CallEnd` meet the fence, so it settles nothing, takes nothing, and ends
+  // before gen 1 is spawned.
+  sim.send(Priority::Batch, y);
+  sim.open(gate);
+  while sim.can_move(g0) {
+    sim.member_step(g0);
+    sim.audit("a member");
+  }
+  assert!(sim.gens[g0].ended, "fenced task poll ran to its own end");
+  assert_eq!(
+    sim.gens.len(),
+    1,
+    "next generation must not start before the cancelled task ends"
+  );
+  assert_eq!(
+    sim.outcome(x),
+    None,
+    "fenced task poll must not answer its item"
+  );
+  assert_eq!(
+    sim.outcome(y),
+    None,
+    "fenced task poll must take nothing new"
+  );
+
+  // Now let the supervisor reclaim `x` as `Blamed(Stalled)`, cancel `g0`, receive `g0`'s end, and
+  // build gen 1 to serve `y`.
+  sim.settle();
+  assert!(
+    matches!(
+      sim.outcome(x),
+      Some(Err(Unanswered::Blamed(ref lost))) if lost.kind() == LossKind::Stalled
+    ),
+    "driver must settle fenced item as Blamed(Stalled): {:?}",
+    sim.outcome(x)
+  );
+  assert_eq!(sim.outcome(y), Some(Ok(y)));
+  assert_eq!(sim.worker(y), Some(Member::new(m0, Generation::new(1))));
+  assert_eq!(sim.gens.len(), 2);
+  end(&mut sim);
+}

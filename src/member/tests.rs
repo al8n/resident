@@ -5166,3 +5166,448 @@ fn repeated_cleanup_clone_panics_forward_without_retaining_payloads() {
   assert_eq!(forwarded.load(Ordering::SeqCst), rounds);
   assert!(doors.caught().is_empty());
 }
+
+/// Shared harness for hand-polling the shipped [`task_loop`] future directly with a counting waker.
+struct HandTask {
+  tx: Tx,
+  facts_rx: futures_channel::mpsc::UnboundedReceiver<Fact>,
+  _record_token: crate::driver::Counted,
+}
+
+fn hand_task<B>(
+  member: Member,
+  resolved: &Resolved<Priority>,
+  below: &Below<u64>,
+  build: B,
+) -> (
+  core::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
+  HandTask,
+)
+where
+  B: AsyncBuild,
+  B::State: AsyncWork<Item = Item, Output = u64, Answer = u64, Fault = &'static str, Stream = ()>,
+  B::Error: fmt::Display + Send + 'static,
+{
+  let (tx, rx): (Tx, Rx) =
+    fairlane::channel(resolved.bands().clone()).expect("resolved channel builds");
+  let (record, record_token) = Record::new();
+  let member_waker = MemberWaker::task();
+  let waker = Waker::from(Arc::clone(&member_waker));
+  let words = Arc::new(Words::new(waker));
+  let receiver = Arc::new(ReceiverCell::new());
+  assert!(receiver.fill(rx, &mut Vec::new()).is_ok());
+  let downstream = Arc::new(DownstreamCell::new());
+  assert!(downstream.fill(below.edge(), &mut Vec::new()).is_ok());
+  let (facts_tx, facts_rx) = futures_channel::mpsc::unbounded();
+  let exit_guard = ExitGuard::new(
+    facts_tx.clone(),
+    member,
+    MemberKind::Task,
+    Arc::clone(&words),
+  );
+  let shares = Shares {
+    claims: Arc::new(Claims::new()),
+    downstream,
+    quarantine: Arc::new(Quarantine::new(8)),
+    suspects: Box::new(tx.clone()),
+    flusher: Waker::noop().clone(),
+    late: Arc::new(LateMarks::new()),
+    lends: Arc::new(LateLends::new()),
+    record,
+    fingerprint,
+  };
+  let args = TaskArgs {
+    member,
+    label: Utf8Bytes::from_static(LABEL),
+    words,
+    member_waker,
+    receiver,
+    caps: Arc::new(Caps::new(resolved)),
+    shares,
+    facts: facts_tx,
+    exit_guard,
+    observer: Arc::new(()),
+    build: Arc::new(build),
+    launch_error: None,
+  };
+  let task = Box::pin(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _, _, _>(args));
+  (
+    task,
+    HandTask {
+      tx,
+      facts_rx,
+      _record_token: record_token,
+    },
+  )
+}
+
+fn enqueue_hand_item(tx: &Tx, id: u64, log: &Log) -> Arc<Stub> {
+  let (ticket, stub) = Ticket::new(id, log);
+  let permit = tx
+    .try_reserve(Band::Work(Priority::Batch))
+    .expect("batch lane has room");
+  assert!(pooled::send(permit, Envelope::new(Item::new(id), ticket)).is_ok());
+  stub
+}
+
+#[test]
+fn p28_a_task_yields_after_built_and_after_each_recovered() {
+  struct CountingWork {
+    calls: Arc<AtomicUsize>,
+  }
+
+  impl AsyncWork for CountingWork {
+    type Item = Item;
+    type Output = u64;
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<&'static str>>> + Send {
+      self.calls.fetch_add(1, Ordering::SeqCst);
+      for (at, item) in turn.items().iter().enumerate() {
+        assert!(turn.answer(at, item.id).is_ok());
+      }
+      core::future::ready(Ok(()))
+    }
+  }
+
+  struct CountingBuild {
+    calls: Arc<AtomicUsize>,
+  }
+
+  impl AsyncBuild for CountingBuild {
+    type State = CountingWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _member: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      let calls = Arc::clone(&self.calls);
+      core::future::ready(Ok(CountingWork { calls }))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let resolved = fixtures::resolved(1, 1);
+  // Generation 1 triggers `Fact::Recovered` after its first `Ok(())` turn.
+  let member = Member::new(MemberIndex::new(0), Generation::new(1));
+  let calls = Arc::new(AtomicUsize::new(0));
+  let (mut task, mut hand) = hand_task(
+    member,
+    &resolved,
+    &below,
+    CountingBuild {
+      calls: Arc::clone(&calls),
+    },
+  );
+  let stub1 = enqueue_hand_item(&hand.tx, 1, &log);
+  let stub2 = enqueue_hand_item(&hand.tx, 2, &log);
+
+  let (counter, waker) = Counter::waker();
+  let mut cx = Context::from_waker(&waker);
+
+  // Poll 1: builds state, sends `Fact::Built`, and yields before calling the body.
+  assert!(task.as_mut().poll(&mut cx).is_pending());
+  assert_eq!(hand.facts_rx.try_recv().ok(), Some(Fact::Built(member)));
+  assert_eq!(counter.wakes(), 1);
+  assert_eq!(
+    calls.load(Ordering::SeqCst),
+    0,
+    "poll that sends Built must yield before calling the body"
+  );
+
+  // Poll 2: enlists, takes and answers item 1, sends `Fact::Recovered`, and yields before item 2.
+  assert!(task.as_mut().poll(&mut cx).is_pending());
+  assert_eq!(
+    hand.facts_rx.try_recv().ok(),
+    Some(Fact::Recovered {
+      member,
+      stage: Stage::Work,
+    })
+  );
+  assert_eq!(counter.wakes(), 2);
+  assert_eq!(
+    calls.load(Ordering::SeqCst),
+    1,
+    "poll that sends Recovered must yield before taking the next item"
+  );
+  assert_eq!(stub1.outcome(), Some(Ok(1)));
+  assert_eq!(stub2.outcome(), None);
+
+  // Poll 3: takes and answers item 2, then parks on the empty queue.
+  assert!(task.as_mut().poll(&mut cx).is_pending());
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+  assert_eq!(stub2.outcome(), Some(Ok(2)));
+
+  // Close the channel and poll to clean exit.
+  assert!(hand.tx.close());
+  assert!(task.as_mut().poll(&mut cx).is_ready());
+  assert_eq!(
+    hand.facts_rx.try_recv().ok(),
+    Some(Fact::Exited {
+      member,
+      stopping: Stopping::Graceful,
+    })
+  );
+}
+
+#[test]
+fn p28_a_task_takes_work_a_bounded_number_of_times_in_one_poll() {
+  struct FastWork {
+    calls: Arc<AtomicUsize>,
+  }
+
+  impl AsyncWork for FastWork {
+    type Item = Item;
+    type Output = u64;
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<&'static str>>> + Send {
+      self.calls.fetch_add(1, Ordering::SeqCst);
+      for (at, item) in turn.items().iter().enumerate() {
+        assert!(turn.answer(at, item.id).is_ok());
+      }
+      core::future::ready(Ok(()))
+    }
+  }
+
+  struct FastBuild {
+    calls: Arc<AtomicUsize>,
+  }
+
+  impl AsyncBuild for FastBuild {
+    type State = FastWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _member: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      let calls = Arc::clone(&self.calls);
+      core::future::ready(Ok(FastWork { calls }))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let one = NonZeroUsize::new(1).expect("non-zero");
+  let cap = NonZeroUsize::new(1024).expect("non-zero");
+  let team = TeamOptions::new(LABEL, Width::Fixed(one), Limit::Unlimited, Limit::Unlimited);
+  let lanes = fairlane::Options::<Priority>::from_fn(|_| fairlane::LaneOptions::new(cap));
+  let resolved = pooled::Options::new(team, lanes)
+    .with_batch(Priority::Batch, one)
+    .resolve(&crate::Machine::with_cores(one))
+    .expect("options resolve");
+
+  let member = Member::new(MemberIndex::new(0), Generation::new(0));
+  let calls = Arc::new(AtomicUsize::new(0));
+  let (mut task, mut hand) = hand_task(
+    member,
+    &resolved,
+    &below,
+    FastBuild {
+      calls: Arc::clone(&calls),
+    },
+  );
+  let mut stubs = Vec::with_capacity(1000);
+  for id in 1..=1000u64 {
+    stubs.push((id, enqueue_hand_item(&hand.tx, id, &log)));
+  }
+
+  let (counter, waker) = Counter::waker();
+  let mut cx = Context::from_waker(&waker);
+
+  // Poll 1: builds and yields.
+  assert!(task.as_mut().poll(&mut cx).is_pending());
+  assert_eq!(hand.facts_rx.try_recv().ok(), Some(Fact::Built(member)));
+  assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+  let mut work_polls = 0usize;
+  while calls.load(Ordering::SeqCst) < 1000 {
+    let before = calls.load(Ordering::SeqCst);
+    assert!(task.as_mut().poll(&mut cx).is_pending());
+    let after = calls.load(Ordering::SeqCst);
+    let worked = after - before;
+    assert!(
+      worked <= TAKES_PER_POLL,
+      "one poll took {worked} times, exceeding TAKES_PER_POLL ({TAKES_PER_POLL})"
+    );
+    assert!(worked > 0, "poll made no progress with items still queued");
+    work_polls += 1;
+    assert!(work_polls <= 100, "unexpectedly many polls for 1000 items");
+  }
+
+  assert!(work_polls >= 1000 / TAKES_PER_POLL);
+  assert!(counter.wakes() >= work_polls);
+  for (id, stub) in stubs {
+    assert_eq!(stub.outcome(), Some(Ok(id)));
+  }
+
+  assert!(hand.tx.close());
+  assert!(task.as_mut().poll(&mut cx).is_ready());
+}
+
+#[test]
+fn p33_a_door_that_is_let_go_leaves_nothing_behind() {
+  struct DropDoorWork {
+    downstream: Arc<DownstreamCell<Edge<u64>, u64>>,
+    words: Arc<Words>,
+  }
+
+  impl AsyncWork for DropDoorWork {
+    type Item = Item;
+    type Output = u64;
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<&'static str>>> + Send {
+      let downstream = Arc::clone(&self.downstream);
+      let words = Arc::clone(&self.words);
+      async move {
+        let mut dropped = false;
+        poll_fn(|cx| {
+          if !dropped {
+            let mut emit = pin!(turn.emit(0, 70));
+            assert!(
+              emit.as_mut().poll(cx).is_pending(),
+              "zero room below must leave emit pending"
+            );
+            // Letting go of the polled pending door here must clean up its parked wait between
+            // polls of the body's future.
+            dropped = true;
+            return Poll::Pending;
+          }
+          assert!(
+            !downstream.is_parked(),
+            "cell must read no wait parked on the body's next poll"
+          );
+          assert_eq!(words.heartbeat().read().activity, Activity::Working);
+          let id = turn.items()[0].id;
+          assert!(turn.answer(0, id).is_ok());
+          Poll::Ready(Ok(()))
+        })
+        .await
+      }
+    }
+  }
+
+  struct DropDoorBuild {
+    downstream: Arc<DownstreamCell<Edge<u64>, u64>>,
+    words: Arc<Mutex<Option<Arc<Words>>>>,
+  }
+
+  impl AsyncBuild for DropDoorBuild {
+    type State = DropDoorWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _member: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      let downstream = Arc::clone(&self.downstream);
+      let words = lock(&self.words)
+        .clone()
+        .expect("words initialized before polling task");
+      core::future::ready(Ok(DropDoorWork { downstream, words }))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::new(0, &log);
+  let resolved = fixtures::resolved(1, 1);
+  let member = Member::new(MemberIndex::new(0), Generation::new(0));
+  let shared_words = Arc::new(Mutex::new(None));
+
+  let (tx, rx): (Tx, Rx) =
+    fairlane::channel(resolved.bands().clone()).expect("resolved channel builds");
+  let (record, _record_token) = Record::new();
+  let member_waker = MemberWaker::task();
+  let waker = Waker::from(Arc::clone(&member_waker));
+  let words = Arc::new(Words::new(waker));
+  *lock(&shared_words) = Some(Arc::clone(&words));
+  let receiver = Arc::new(ReceiverCell::new());
+  assert!(receiver.fill(rx, &mut Vec::new()).is_ok());
+  let downstream = Arc::new(DownstreamCell::new());
+  assert!(downstream.fill(below.edge(), &mut Vec::new()).is_ok());
+  let (facts_tx, mut facts_rx) = futures_channel::mpsc::unbounded();
+  let exit_guard = ExitGuard::new(
+    facts_tx.clone(),
+    member,
+    MemberKind::Task,
+    Arc::clone(&words),
+  );
+  let shares = Shares {
+    claims: Arc::new(Claims::new()),
+    downstream: Arc::clone(&downstream),
+    quarantine: Arc::new(Quarantine::new(8)),
+    suspects: Box::new(tx.clone()),
+    flusher: Waker::noop().clone(),
+    late: Arc::new(LateMarks::new()),
+    lends: Arc::new(LateLends::new()),
+    record,
+    fingerprint,
+  };
+  let args = TaskArgs {
+    member,
+    label: Utf8Bytes::from_static(LABEL),
+    words: Arc::clone(&words),
+    member_waker,
+    receiver,
+    caps: Arc::new(Caps::new(&resolved)),
+    shares,
+    facts: facts_tx,
+    exit_guard,
+    observer: Arc::new(()),
+    build: Arc::new(DropDoorBuild {
+      downstream: Arc::clone(&downstream),
+      words: shared_words,
+    }),
+    launch_error: None,
+  };
+  let mut task = Box::pin(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _, _, _>(args));
+  let stub1 = enqueue_hand_item(&tx, 1, &log);
+
+  let (_, rt_waker) = Counter::waker();
+  let mut cx = Context::from_waker(&rt_waker);
+
+  // Poll 1: builds and yields.
+  assert!(task.as_mut().poll(&mut cx).is_pending());
+  assert_eq!(facts_rx.try_recv().ok(), Some(Fact::Built(member)));
+
+  // Poll 2: takes item 1, polls `turn.emit` to Pending, drops the door, and yields Pending.
+  // Between polls, `park::in_call` must replace the parked clone and write `Working`.
+  assert!(task.as_mut().poll(&mut cx).is_pending());
+  assert!(
+    !downstream.is_parked(),
+    "a let-go door must leave no parked wait in the downstream cell"
+  );
+  let reading = words.heartbeat().read();
+  assert_eq!(reading.activity, Activity::Working);
+  assert!(!reading.door);
+  assert_eq!(below.clones(), 1);
+
+  // Poll 3: body finishes and answers item 1.
+  assert!(task.as_mut().poll(&mut cx).is_pending());
+  assert_eq!(stub1.outcome(), Some(Ok(1)));
+
+  assert!(tx.close());
+  assert!(task.as_mut().poll(&mut cx).is_ready());
+}
