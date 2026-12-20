@@ -60,13 +60,13 @@ fn a_wake_inside_a_run_is_kept() {
   });
 
   // First step runs turn 1 until the second park.
-  assert!(step_timed(&core, Waker::noop().clone(), |ready| {
+  assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
     assert_eq!(ready, [r]);
     ready[0]
   }));
 
   // Second step must still see `r` as runnable (not parked).
-  let second = step_timed(&core, Waker::noop().clone(), |ready| {
+  let second = step_timed(&core, Waker::noop().clone(), move |ready| {
     assert_eq!(ready, [r]);
     ready[0]
   });
@@ -112,7 +112,7 @@ fn a_held_resident_is_never_chosen() {
   core.runnable(r1);
 
   let (wakes, task_waker) = Counter::waker();
-  assert!(step_timed(&core, task_waker.clone(), |ready| {
+  assert!(step_timed(&core, task_waker.clone(), move |ready| {
     assert_eq!(ready, [r2]);
     ready[0]
   }));
@@ -129,7 +129,7 @@ fn a_held_resident_is_never_chosen() {
   let before = wakes.wakes();
   core.let_run(r1);
   assert_eq!(wakes.wakes(), before + 1);
-  assert!(step_timed(&core, task_waker, |ready| {
+  assert!(step_timed(&core, task_waker, move |ready| {
     assert_eq!(ready, [r1]);
     ready[0]
   }));
@@ -165,7 +165,7 @@ fn a_gate_holds_a_resident_as_parked() {
 
   // Step 1 runs r into `gate.wait()`, releasing the stepper.
   let (wakes, task_waker) = Counter::waker();
-  assert!(step_timed(&core, task_waker.clone(), |ready| {
+  assert!(step_timed(&core, task_waker.clone(), move |ready| {
     assert_eq!(ready, [r]);
     ready[0]
   }));
@@ -184,7 +184,7 @@ fn a_gate_holds_a_resident_as_parked() {
   h_other.join().expect("non-resident thread joined");
 
   // Resident r still waits to be chosen by `step`, then resumes and ends.
-  assert!(step_timed(&core, task_waker, |ready| {
+  assert!(step_timed(&core, task_waker, move |ready| {
     assert_eq!(ready, [r]);
     ready[0]
   }));
@@ -298,7 +298,7 @@ fn a_wake_at_a_gate_keeps_the_resident_there() {
   });
 
   // Step 1 puts r at the gate.
-  assert!(step_timed(&core, Waker::noop().clone(), |ready| {
+  assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
     assert_eq!(ready, [r]);
     ready[0]
   }));
@@ -311,11 +311,11 @@ fn a_wake_at_a_gate_keeps_the_resident_there() {
 
   // Once the gate opens, r runs to its next park and remains runnable because of the earlier wake.
   gate.open();
-  assert!(step_timed(&core, Waker::noop().clone(), |ready| {
+  assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
     assert_eq!(ready, [r]);
     ready[0]
   }));
-  assert!(step_timed(&core, Waker::noop().clone(), |ready| {
+  assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
     assert_eq!(ready, [r]);
     ready[0]
   }));

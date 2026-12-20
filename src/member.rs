@@ -2875,6 +2875,7 @@ fn drain_hands<I, G: Claim, D: Downstream<G::Origin, O>, O>(
 impl<I, G: Claim, D: Downstream<G::Origin, O>, O, L: TeamLane, Y: Policy<Band<L>>>
   Loop<I, G, D, O, L, Y>
 where
+  I: Send + 'static,
   G::Fault: fmt::Display,
 {
   /// A generation's loop, ready to ask its runner to build the body's state.

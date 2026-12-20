@@ -1427,6 +1427,31 @@ fn panicked_calls(sim: &Sim) -> Vec<CallbackKind> {
     .collect()
 }
 
+/// Comparable summary of one `emit` reply for test assertions.
+#[derive(Debug, PartialEq, Eq)]
+enum EmitReply {
+  Ok,
+  Answered(Out),
+  Closed(Out),
+  Stopping(Out),
+  GivenUp(Out),
+}
+
+/// Recorded `emit` replies for item `id`, in comparable form.
+fn emit_replies(sim: &Sim, id: u64) -> Vec<EmitReply> {
+  sim
+    .emit_replies(id)
+    .iter()
+    .map(|reply| match *reply {
+      Ok(()) => EmitReply::Ok,
+      Err(EmitError::Answered(out)) => EmitReply::Answered(out),
+      Err(EmitError::Closed(out)) => EmitReply::Closed(out),
+      Err(EmitError::Stopping(out)) => EmitReply::Stopping(out),
+      Err(EmitError::GivenUp(out)) => EmitReply::GivenUp(out),
+    })
+    .collect()
+}
+
 /// Position of the first `Entry::Sent` and first `Entry::Mark(Mark::Settled(_), _)` for item `id`
 /// in `sim.log`.
 fn sent_and_settled_positions(sim: &Sim, id: u64) -> (Option<usize>, Option<(usize, Fate)>) {
@@ -1647,7 +1672,7 @@ fn p25_a_spin_on_a_refused_door_is_silent() {
     sim.run_to(m, At::SpinEmit);
     // First try reads `Closed`, writes `Working` once, and gives the item up.
     sim.step_spin_try(m, At::SpinEmit);
-    assert_eq!(sim.emit_replies(x), [Err(EmitError::Closed((x, 0)))]);
+    assert_eq!(emit_replies(&sim, x), [EmitReply::Closed((x, 0))]);
     let count_after_first = sim.heartbeat(m).count;
 
     for t in 1..=8 {
@@ -2018,8 +2043,8 @@ fn a_downstream_panic_gives_its_item_up() {
     assert_eq!(panicked_calls(&sim), [kind_call]);
     if expect_first_ok {
       assert_eq!(
-        sim.emit_replies(x),
-        [Ok(()), Err(EmitError::GivenUp((x, 1)))],
+        emit_replies(&sim, x),
+        [EmitReply::Ok, EmitReply::GivenUp((x, 1))],
         "{kind_call:?}"
       );
       let (sent, settled) = sent_and_settled_positions(&sim, x);
@@ -2029,11 +2054,8 @@ fn a_downstream_panic_gives_its_item_up() {
       assert_eq!(fate, Fate::GivenUp(OutcomeKind::Displaced));
     } else {
       assert_eq!(
-        sim.emit_replies(x),
-        [
-          Err(EmitError::GivenUp((x, 0))),
-          Err(EmitError::GivenUp((x, 1))),
-        ],
+        emit_replies(&sim, x),
+        [EmitReply::GivenUp((x, 0)), EmitReply::GivenUp((x, 1)),],
         "{kind_call:?}"
       );
       assert_eq!(
@@ -2104,11 +2126,8 @@ fn a_downstream_panic_gives_its_item_up() {
     assert!(losses(&sim).is_empty());
     assert_eq!(panicked_calls(&sim), [CallbackKind::Clone]);
     assert_eq!(
-      sim.emit_replies(x),
-      [
-        Err(EmitError::GivenUp((x, 0))),
-        Err(EmitError::GivenUp((x, 1))),
-      ]
+      emit_replies(&sim, x),
+      [EmitReply::GivenUp((x, 0)), EmitReply::GivenUp((x, 1)),]
     );
     assert_eq!(sim.answer_replies(x), [Err(x)]);
     assert_eq!(sim.given_up_reads(x), [true]);
@@ -2156,7 +2175,7 @@ fn an_item_whose_output_was_refused_never_reads_answered() {
 
     sim.stop(Stopping::Aborting, Some(secs(5)));
     sim.advance(secs(1));
-    assert_eq!(sim.emit_replies(x), [Err(EmitError::Stopping((x, 0)))]);
+    assert_eq!(emit_replies(&sim, x), [EmitReply::Stopping((x, 0))]);
     assert_eq!(
       sim.outcome(x),
       Some(Err(Unanswered::Stopped(Stopping::Aborting)))
@@ -2186,11 +2205,8 @@ fn an_item_whose_output_was_refused_never_reads_answered() {
     sim.settle();
 
     assert_eq!(
-      sim.emit_replies(x),
-      [
-        Err(EmitError::Closed((x, 0))),
-        Err(EmitError::GivenUp((x, 1))),
-      ]
+      emit_replies(&sim, x),
+      [EmitReply::Closed((x, 0)), EmitReply::GivenUp((x, 1)),]
     );
     assert_eq!(
       sim.outcome(x),
@@ -2223,7 +2239,7 @@ fn an_item_whose_output_was_refused_never_reads_answered() {
 
     sim.below().panic_next_clone();
     sim.advance(secs(1));
-    assert_eq!(sim.emit_replies(x), [Err(EmitError::GivenUp((x, 0)))]);
+    assert_eq!(emit_replies(&sim, x), [EmitReply::GivenUp((x, 0))]);
     assert_eq!(
       sim.outcome(x),
       Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
@@ -2272,7 +2288,7 @@ fn an_item_whose_output_was_refused_never_reads_answered() {
     // Now the member's door runs on its closed cell with nothing to hand back.
     sim.release(m);
     sim.settle();
-    assert_eq!(sim.emit_replies(x), [Ok(())]);
+    assert_eq!(emit_replies(&sim, x), [EmitReply::Ok]);
     assert_eq!(
       sim.outcome(x),
       Some(Err(Unanswered::Stopped(Stopping::Aborting)))

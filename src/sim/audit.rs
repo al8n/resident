@@ -433,7 +433,7 @@ impl Sim {
       return;
     }
     for &id in self.stubs.keys() {
-      if self.withdrawn.contains(id) || self.unsent.contains(id) || self.left_out.contains(id) {
+      if self.withdrawn.contains(&id) || self.unsent.contains(&id) || self.left_out.contains(&id) {
         continue;
       }
       let plain = matches!(self.plan.acts_of(id), [] | [Act::Emit]);

@@ -42,7 +42,7 @@ use crate::{
   claim::{Claims, LateLends, let_go, wake_caught},
   driver::{self, Counted, Enlisted, Fact, Raised, Reach, Record, TeamWords},
   event::tell,
-  fixtures::{Below, Edge, Item, LABEL, Log, Stub, Ticket},
+  fixtures::{Below, Edge, Item, Log, Stub, Ticket},
   flusher::{self, Flusher, Round, RoundLists},
   heartbeat::{Reading, Standing},
   member::{Caught, Hands, Loop},

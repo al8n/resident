@@ -200,9 +200,10 @@ impl Core {
     let wake = {
       let mut state = lock(&self.state);
       let mut wake = None;
+      let released = state.released;
       if let Some(entry) = state.rows.get_mut(&key(resident)) {
         entry.held = false;
-        if !state.released && matches!(entry.state, Row::Runnable) {
+        if !released && matches!(entry.state, Row::Runnable) {
           wake = state.task_waker.take();
         }
       }
