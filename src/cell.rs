@@ -752,7 +752,7 @@ impl<D, Origin> DownstreamCell<D, Origin> {
   }
 
   /// Whether a flush waiter or refill waiter is currently stored in this cell.
-  #[cfg(all(test, not(loom)))]
+  #[allow(dead_code, reason = "read by between-poll cleanup for joined doors")]
   pub(crate) fn has_waiter(&self) -> bool {
     matches!(
       &*lock(&self.state),

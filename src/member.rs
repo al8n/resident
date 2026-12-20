@@ -2139,6 +2139,9 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
       RequestStep::StartReserve => self.start_request_reserve(cx, request, stage),
       RequestStep::ReserveWrite => {
         if self.stop.is_raised() {
+          let _ = self
+            .heartbeat
+            .set(self.beat, Activity::Requesting, stage, true, false);
           request.set_step(RequestStep::StopTake);
           return Stepped::Go;
         }
@@ -2156,6 +2159,9 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
       RequestStep::PollReserve => self.poll_request_reserve(cx, request, stage),
       RequestStep::ReplyWrite => {
         if self.stop.is_raised() {
+          let _ = self
+            .heartbeat
+            .set(self.beat, Activity::Requesting, stage, true, false);
           request.set_step(RequestStep::StopTake);
           return Stepped::Go;
         }
@@ -3357,10 +3363,22 @@ impl<'a, D, Origin> Cleanup<'a, D, Origin> {
   {
     let emit_dropped = self.dropped.load(Ordering::Relaxed);
     let request_dropped = self.request_dropped.load(Ordering::Relaxed);
+    let kept = self.beat.reading();
     if !emit_dropped && !request_dropped {
+      if !kept.door {
+        if self.request.has_parked() {
+          return self
+            .heartbeat
+            .set(self.beat, Activity::Requesting, kept.stage, kept.call, true);
+        }
+        if self.way.cell.is_parked() || self.way.cell.has_waiter() {
+          return self
+            .heartbeat
+            .set(self.beat, Activity::Emitting, kept.stage, kept.call, true);
+        }
+      }
       return Ok(());
     }
-    let kept = self.beat.reading();
     let live_request = !request_dropped
       && ((kept.activity == Activity::Requesting && kept.door) || self.request.has_parked());
     let live_emit = !emit_dropped

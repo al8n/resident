@@ -1282,7 +1282,7 @@ fn driver_drop_closes_every_generation_before_dropping_parked_replies() {
     type Item = crate::fixtures::Message;
     type Output = u64;
     type Answer = u64;
-    type Fault = core::convert::Infallible;
+    type Fault = &'static str;
     type Stream = ();
 
     fn work(&mut self, _: &mut (), _: &mut Turn<'_, Self>) -> Result<(), Fault<Self::Fault>> {
@@ -1492,4 +1492,265 @@ fn driver_drop_closes_every_generation_before_dropping_parked_replies() {
     "every generation's receiver and parked reserve must close before reply destructors run"
   );
   assert_eq!(drop_panics.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn framed_driver_drop_releases_parked_reserves_before_flusher_clone_drops() {
+  use std::sync::{
+    Mutex as StdMutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+  };
+
+  use crate::{
+    Build, Downstream, DownstreamClosed, Event, Fault, Member, Observer, Parent, Priority, Turn,
+    Unbuilt, Work,
+    requests::{ErasedReply, ErasedReserve, ParkedRequest, ReleaseReserve, ServiceCell},
+  };
+
+  struct NoopWork;
+  impl Work for NoopWork {
+    type Item = crate::fixtures::Message;
+    type Output = u64;
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(&mut self, _: &mut (), _: &mut Turn<'_, Self>) -> Result<(), Fault<Self::Fault>> {
+      Ok(())
+    }
+  }
+
+  struct NoopBuild;
+  impl Build for NoopBuild {
+    type State = NoopWork;
+    type Error = core::convert::Infallible;
+
+    fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(NoopWork)
+    }
+  }
+
+  struct CountingObserver {
+    drop_panics: std::sync::Arc<AtomicUsize>,
+  }
+
+  impl Observer for CountingObserver {
+    fn observe(&self, event: &Event) {
+      if let Event::CallbackPanicked(panicked) = event
+        && panicked.call() == crate::CallbackKind::Drop
+      {
+        self.drop_panics.fetch_add(1, Ordering::SeqCst);
+      }
+    }
+  }
+
+  struct TokenReserve(Option<Counted>);
+
+  impl ReleaseReserve for TokenReserve {
+    fn release(mut self, _caught: &mut Vec<crate::member::Caught>) {
+      drop(self.0.take());
+    }
+  }
+
+  #[derive(Clone)]
+  struct CheckingDownstream {
+    tag: &'static str,
+    service_record: Arc<Record>,
+    order: std::sync::Arc<StdMutex<Vec<&'static str>>>,
+    saw_zero_inputs: std::sync::Arc<AtomicBool>,
+    panic_on_drop: bool,
+  }
+
+  impl Drop for CheckingDownstream {
+    fn drop(&mut self) {
+      if self.tag == "flusher_clone" {
+        self.saw_zero_inputs.store(
+          self.service_record.inputs.load(Ordering::SeqCst) == 0,
+          Ordering::SeqCst,
+        );
+      }
+      self.order.lock().unwrap().push(self.tag);
+      if self.panic_on_drop {
+        panic!("downstream clone drop panicked");
+      }
+    }
+  }
+
+  impl Downstream<u64, u64> for CheckingDownstream {
+    fn poll_ready(
+      &mut self,
+      _: &mut core::task::Context<'_>,
+      _: Parent<'_, u64>,
+    ) -> core::task::Poll<Result<(), DownstreamClosed<()>>> {
+      core::task::Poll::Ready(Ok(()))
+    }
+
+    fn send(&mut self, _: Parent<'_, u64>, _: u64) -> Result<(), DownstreamClosed<u64>> {
+      Ok(())
+    }
+
+    fn poll_flush(&mut self, _: &mut core::task::Context<'_>) -> core::task::Poll<()> {
+      core::task::Poll::Ready(())
+    }
+  }
+
+  let (service_record, service_token) = Record::new();
+  assert_eq!(service_record.inputs.load(Ordering::SeqCst), 1);
+
+  let order = std::sync::Arc::new(StdMutex::new(Vec::<&'static str>::new()));
+  let flusher_saw_zero_inputs = std::sync::Arc::new(AtomicBool::new(false));
+  let drop_panics = std::sync::Arc::new(AtomicUsize::new(0));
+
+  let resolved = crate::fixtures::resolved(2, 1);
+  let policy =
+    crate::policy::TeamPolicy::new(crate::policy::TeamClock::monotonic(), |_| None, |_| None);
+  let (tx, rx) = fairlane::channel_with(resolved.bands().clone(), policy).expect("channel");
+  let (record, _team_token) = Record::new();
+  let quarantine = Arc::new(crate::quarantine::Quarantine::new(0));
+  let caps = Arc::new(crate::pooled::Caps::new(&resolved));
+  let late = Arc::new(LateMarks::new());
+  let lends = Arc::new(crate::claim::LateLends::new());
+  let flusher = Arc::new(crate::flusher::Flusher::new());
+  let services = Arc::new(ServiceCell::empty());
+  assert!(
+    flusher
+      .cell()
+      .fill(CheckingDownstream {
+        tag: "flusher_clone",
+        service_record: Arc::clone(&service_record),
+        order: std::sync::Arc::clone(&order),
+        saw_zero_inputs: std::sync::Arc::clone(&flusher_saw_zero_inputs),
+        panic_on_drop: true,
+      })
+      .is_ok()
+  );
+
+  let (facts_tx, facts_rx) = futures_channel::mpsc::unbounded();
+  let (launch_tx, _launch_rx) = futures_channel::oneshot::channel();
+  let (shutdown_tx, mut shutdown_rx) = futures_channel::oneshot::channel();
+  let (supervisor, initial_actions) = crate::supervisor::Supervisor::launch(
+    resolved.team(),
+    resolved.width(),
+    crate::supervisor::MemberKind::Thread,
+    fairlane::Moment::from_nanos(0),
+  );
+  let observer: std::sync::Arc<dyn Observer> = std::sync::Arc::new(CountingObserver {
+    drop_panics: std::sync::Arc::clone(&drop_panics),
+  });
+
+  let frame = FrameGuard {
+    active: true,
+    services: Arc::clone(&services),
+    inlet: None,
+    record: Arc::clone(&record),
+    late: Arc::clone(&late),
+    lends: Arc::clone(&lends),
+    flusher: Arc::clone(&flusher),
+    finished: Arc::new(crate::team::Finished::new()),
+    stops: vec![None, None],
+    member_handles: vec![None, None],
+    flusher_handle: None,
+    shutdown_tx: Some(shutdown_tx),
+    launch_tx: Some(launch_tx),
+    launch_slots: vec![
+      crate::member::LaunchSlot::new(),
+      crate::member::LaunchSlot::new(),
+    ],
+  };
+
+  let mut driver = Driver::<
+    agnostic_lite::tokio::TokioRuntime,
+    NoopBuild,
+    Ticket,
+    CheckingDownstream,
+    Priority,
+    crate::policy::TeamPolicy<crate::pooled::Band<Priority>>,
+  >::new(DriverConfig {
+    launch: tokio::time::Instant::now(),
+    team_options: resolved.team().clone(),
+    supervisor,
+    initial_actions,
+    facts_tx,
+    facts_rx,
+    tx,
+    rx,
+    caps,
+    quarantine,
+    record,
+    late,
+    lends,
+    flusher: Arc::clone(&flusher),
+    services,
+    driver_clone: CheckingDownstream {
+      tag: "driver_clone",
+      service_record: Arc::clone(&service_record),
+      order: std::sync::Arc::clone(&order),
+      saw_zero_inputs: std::sync::Arc::clone(&flusher_saw_zero_inputs),
+      panic_on_drop: false,
+    },
+    build: std::sync::Arc::new(NoopBuild),
+    observer,
+    #[cfg(all(feature = "test-util", not(loom)))]
+    stepper: None,
+  });
+
+  let reach0 = PoolReach::new(
+    Member::new(MemberIndex::new(0), Generation::new(1)),
+    crate::park::MemberWaker::thread(),
+  );
+  let reach1 = PoolReach::new(
+    Member::new(MemberIndex::new(1), Generation::new(1)),
+    crate::park::MemberWaker::thread(),
+  );
+  assert!(
+    reach0
+      .request()
+      .park(
+        ParkedRequest::Reserve(ErasedReserve::new(TokenReserve(Some(service_token)))),
+        Waker::noop().clone(),
+      )
+      .is_ok()
+  );
+  assert!(
+    reach1
+      .request()
+      .park(
+        ParkedRequest::Reply(ErasedReply::new(crate::fixtures::DropsWith::new({
+          let order = std::sync::Arc::clone(&order);
+          move || {
+            order.lock().unwrap().push("reply");
+            panic!("reply destructor panicked");
+          }
+        }))),
+        Waker::noop().clone(),
+      )
+      .is_ok()
+  );
+
+  driver.places[0] = Some(DriverPlace {
+    reach: reach0,
+    enlisted: true,
+    closed: false,
+  });
+  driver.places[1] = Some(DriverPlace {
+    reach: reach1,
+    enlisted: true,
+    closed: false,
+  });
+
+  let framed = FramedDriver { frame, driver };
+  let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(framed)));
+  assert!(unwound.is_ok());
+  assert_eq!(service_record.inputs.load(Ordering::SeqCst), 0);
+  assert!(
+    flusher_saw_zero_inputs.load(Ordering::SeqCst),
+    "parked request reserve holding the final service input token must release before flusher clone drops"
+  );
+  assert!(shutdown_rx.try_recv().expect("shutdown report").is_some());
+  assert_eq!(
+    *order.lock().unwrap(),
+    vec!["flusher_clone", "driver_clone", "reply"]
+  );
+  assert_eq!(drop_panics.load(Ordering::SeqCst), 2);
 }

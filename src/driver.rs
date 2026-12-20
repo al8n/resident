@@ -1312,36 +1312,30 @@ pub(crate) struct FrameGuard<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E,
   pub(crate) launch_slots: Vec<Arc<LaunchSlot<E>>>,
 }
 
-impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> Drop
-  for FrameGuard<I, G, L, Y, D, E, R>
+impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite>
+  FrameGuard<I, G, L, Y, D, E, R>
 {
-  fn drop(&mut self) {
-    if !self.active {
-      return;
-    }
-    self.services.close();
+  /// Closes the team's inlet so future sends are refused and any caught wake payloads are
+  /// disposed without unwinding.
+  fn close_inlet(&mut self) {
     let mut payloads = Vec::new();
     if let Some(inlet) = self.inlet.take() {
       inlet.close(&mut payloads);
       discard(inlet);
     }
     payloads.drain(..).for_each(dispose);
+  }
 
-    let mut caught = Vec::new();
+  /// Raises every live member's stop signal, collecting any waker panics in `caught`.
+  fn raise_stops(&mut self, caught: &mut Vec<Caught>) {
     for words in self.stops.iter().flatten() {
-      words.stop().raise(&mut caught);
+      words.stop().raise(caught);
     }
-    for item in caught {
-      dispose(item.into_payload());
-    }
+  }
 
-    for owed in self.late.close() {
-      discard(owed.origin);
-    }
-    drop(self.lends.close());
-    if let Some(clone) = self.flusher.cell().close() {
-      discard(clone);
-    }
+  /// Aborts remaining task handles, closes the launch oneshot, marks the team stopped and
+  /// detached, and answers any pending shutdown waiter. Never unwinds.
+  fn finish_cancelled(&mut self) {
     for handle in self.member_handles.drain(..).flatten() {
       if let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort())) {
         dispose(payload);
@@ -1351,11 +1345,6 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> Drop
       && let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort()))
     {
       dispose(payload);
-    }
-    for slot in &self.launch_slots {
-      if let Some(error) = slot.close_and_take() {
-        discard(error);
-      }
     }
     if let Some(tx) = self.launch_tx.take() {
       discard(tx);
@@ -1369,6 +1358,38 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> Drop
         dispose(payload);
       }
     }
+  }
+}
+
+impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> Drop
+  for FrameGuard<I, G, L, Y, D, E, R>
+{
+  fn drop(&mut self) {
+    if !self.active {
+      return;
+    }
+    self.services.close();
+    self.close_inlet();
+
+    let mut caught = Vec::new();
+    self.raise_stops(&mut caught);
+    for item in caught {
+      dispose(item.into_payload());
+    }
+
+    for owed in self.late.close() {
+      discard(owed.origin);
+    }
+    drop(self.lends.close());
+    if let Some(clone) = self.flusher.cell().close() {
+      discard(clone);
+    }
+    for slot in &self.launch_slots {
+      if let Some(error) = slot.close_and_take() {
+        discard(error);
+      }
+    }
+    self.finish_cancelled();
   }
 }
 
@@ -1448,6 +1469,37 @@ pub(crate) struct FramedDriver<
 {
   pub(crate) frame: DriverFrame<B, G, L, Y, D, R>,
   pub(crate) driver: Driver<R, B, G, D, L, Y>,
+}
+
+impl<R: RuntimeLite, B: Build, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>> Drop
+  for FramedDriver<R, B, G, D, L, Y>
+where
+  B::State: Work,
+  <B::State as Work>::Item: Send + 'static,
+{
+  /// Never unwinds: closes services, inlet, member stops, every generation's cells (releasing
+  /// every parked reserve), and shared cells before destroying any caller-owned value through
+  /// [`Guard`].
+  fn drop(&mut self) {
+    if !self.frame.active {
+      return;
+    }
+    self.frame.active = false;
+    self.frame.services.close();
+    self.driver.services.close();
+    self.frame.close_inlet();
+    let mut caught = Vec::new();
+    self.frame.raise_stops(&mut caught);
+    self.driver.close_places(&mut caught);
+    self.driver.close_shared_cells();
+    for slot in &self.frame.launch_slots {
+      if let Some(error) = slot.close_and_take() {
+        self.driver.untaken_errors.push(error);
+      }
+    }
+    self.frame.finish_cancelled();
+    self.driver.drop_collected(caught);
+  }
 }
 
 /// Maximum consecutive flusher spawns performed inside one driver poll before deferring further
@@ -1532,30 +1584,46 @@ where
   stepper: Option<std::sync::Arc<crate::stepper::Core>>,
 }
 
-impl<R: RuntimeLite, B: Build, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>> Drop
-  for Driver<R, B, G, D, L, Y>
+impl<R: RuntimeLite, B: Build, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>>
+  Driver<R, B, G, D, L, Y>
 where
   B::State: Work,
   <B::State as Work>::Item: Send + 'static,
 {
-  /// Never unwinds: if the supervisor's future is dropped unpolled or cancelled mid-run, every
-  /// caller-owned value is let go in `Guard`'s order (downstream clones first, observer last),
-  /// each under a catch of its own.
-  fn drop(&mut self) {
-    self.services.close();
-    let mut caught = Vec::new();
+  /// Closes every remaining open generation's downstream, request (releasing parked reserves at
+  /// once and collecting parked replies), and receiver cells without running caller destructors.
+  fn close_places(&mut self, caught: &mut Vec<Caught>) {
     for place in self.places.drain(..).flatten() {
       if !place.closed {
-        let closing = place.reach.downstream().close(&mut caught);
+        let closing = place.reach.downstream().close(caught);
         if let Some(clone) = closing.rested {
           self.letting.clones.push(clone);
         }
-        if let Some(reply) = place.reach.request().close(&mut caught) {
+        if let Some(reply) = place.reach.request().close(caught) {
           self.letting.replies.push(reply);
         }
-        place.reach.receiver().close(&mut caught);
+        place.reach.receiver().close(caught);
       }
     }
+  }
+
+  /// Closes the shared flusher, late-marks, and late-lends cells into `self.letting` without
+  /// running caller destructors yet, placing the flusher clone ahead of other clones.
+  fn close_shared_cells(&mut self) {
+    if let Some(clone) = self.flusher.cell().close() {
+      self.letting.clones.insert(0, clone);
+    }
+    let left_marks = self.late.close();
+    self
+      .letting
+      .origins
+      .extend(left_marks.into_iter().map(|owed| owed.origin));
+    self.letting.lends.extend(self.lends.close());
+  }
+
+  /// Destroys all collected caller values in [`Guard`]'s order (reporting panics to the observer
+  /// when still present), then drops the remaining internal channel ends under catches.
+  fn drop_collected(&mut self, caught: Vec<Caught>) {
     if let Some(clone) = self.driver_clone.take() {
       self.letting.clones.push(clone);
     }
@@ -1604,6 +1672,24 @@ where
     if let Some(facts) = self.facts_rx.take() {
       discard(facts);
     }
+  }
+}
+
+impl<R: RuntimeLite, B: Build, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>> Drop
+  for Driver<R, B, G, D, L, Y>
+where
+  B::State: Work,
+  <B::State as Work>::Item: Send + 'static,
+{
+  /// Never unwinds: if the supervisor's future is dropped unpolled or cancelled mid-run, every
+  /// caller-owned value is let go in `Guard`'s order (downstream clones first, observer last),
+  /// each under a catch of its own.
+  fn drop(&mut self) {
+    self.services.close();
+    let mut caught = Vec::new();
+    self.close_places(&mut caught);
+    self.close_shared_cells();
+    self.drop_collected(caught);
   }
 }
 

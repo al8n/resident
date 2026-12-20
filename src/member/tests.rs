@@ -6563,3 +6563,263 @@ fn cleanup_preserves_a_different_live_doors_heartbeat() {
     assert!(reading.door);
   }
 }
+
+#[test]
+fn cleanup_restores_pending_sibling_after_joined_door_completes() {
+  use crate::requests::Request;
+
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  // 1. Request parks on Reply, then emit completes in the same poll (writing Working(door=false)).
+  //    Neither door was dropped, and Cleanup::run restores Requesting(door=true).
+  {
+    let log = Log::default();
+    let below = Below::new(8, &log);
+    let mut turn = by_hand(&[7], &log);
+    let cell = filled(&below);
+    let heartbeat = Arc::new(Heartbeat::new());
+    let beat = Beat::new();
+    assert!(
+      heartbeat
+        .set(&beat, Activity::Working, Some(Stage::Work), true, false)
+        .is_ok()
+    );
+    let ctrl = ScriptedControl::new();
+    ctrl.ready.store(true, Ordering::SeqCst);
+    let services = services_with(&ctrl);
+    let request_cell = crate::requests::GenRequestCell::new();
+    let mut closed = false;
+    let vacated = AtomicBool::new(false);
+    let dropped = AtomicBool::new(false);
+    let request_dropped = AtomicBool::new(false);
+    let way = Downward {
+      cell: &cell,
+      late: &turn.late,
+      flusher: Waker::noop(),
+      record: &turn.record,
+    };
+    let cleanup = Cleanup {
+      heartbeat: &heartbeat,
+      beat: &beat,
+      way,
+      dropped: &dropped,
+      vacated: &vacated,
+      request: &request_cell,
+      request_dropped: &request_dropped,
+    };
+    {
+      let mut doors = MemberDoors::new(
+        &mut turn.ledger,
+        &turn.claims,
+        way,
+        &turn.filed,
+        DoorState {
+          heartbeat: &heartbeat,
+          beat: &beat,
+          stop: &turn.doors.stop,
+          closed: &mut closed,
+          vacated: &vacated,
+          dropped: &dropped,
+          request: &request_cell,
+          services: &services,
+          request_dropped: &request_dropped,
+        },
+      );
+      let mut req = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(1));
+      assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req).is_pending());
+      assert!(!request_cell.is_parked());
+      assert!(request_cell.has_parked());
+
+      let mut emit = Emit::new(0, 70);
+      assert!(matches!(
+        doors.poll_emit(cx, &mut emit),
+        Poll::Ready(Ok(()))
+      ));
+      let after_emit = heartbeat.read();
+      assert_eq!(after_emit.activity, Activity::Working);
+      assert!(!after_emit.door);
+    }
+    assert!(cleanup.run(|_| {}).is_ok());
+    let reading = heartbeat.read();
+    assert_eq!(reading.activity, Activity::Requesting);
+    assert!(reading.door);
+  }
+
+  // 2. Reverse order: emit parks on poll_ready, then request completes (writing Working(door=false)).
+  //    Neither door was dropped, and Cleanup::run restores Emitting(door=true).
+  {
+    let log = Log::default();
+    let below = Below::new(0, &log);
+    let mut turn = by_hand(&[7], &log);
+    let cell = filled(&below);
+    let heartbeat = Arc::new(Heartbeat::new());
+    let beat = Beat::new();
+    assert!(
+      heartbeat
+        .set(&beat, Activity::Working, Some(Stage::Work), true, false)
+        .is_ok()
+    );
+    let ctrl = ScriptedControl::new();
+    ctrl.ready.store(true, Ordering::SeqCst);
+    *ctrl.answer.lock().unwrap() = Some(Ok(77));
+    let services = services_with(&ctrl);
+    let request_cell = crate::requests::GenRequestCell::new();
+    let mut closed = false;
+    let vacated = AtomicBool::new(false);
+    let dropped = AtomicBool::new(false);
+    let request_dropped = AtomicBool::new(false);
+    let way = Downward {
+      cell: &cell,
+      late: &turn.late,
+      flusher: Waker::noop(),
+      record: &turn.record,
+    };
+    let cleanup = Cleanup {
+      heartbeat: &heartbeat,
+      beat: &beat,
+      way,
+      dropped: &dropped,
+      vacated: &vacated,
+      request: &request_cell,
+      request_dropped: &request_dropped,
+    };
+    {
+      let mut doors = MemberDoors::new(
+        &mut turn.ledger,
+        &turn.claims,
+        way,
+        &turn.filed,
+        DoorState {
+          heartbeat: &heartbeat,
+          beat: &beat,
+          stop: &turn.doors.stop,
+          closed: &mut closed,
+          vacated: &vacated,
+          dropped: &dropped,
+          request: &request_cell,
+          services: &services,
+          request_dropped: &request_dropped,
+        },
+      );
+      let mut emit = Emit::new(0, 70);
+      assert!(doors.poll_emit(cx, &mut emit).is_pending());
+      assert!(cell.is_parked());
+
+      let mut req = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(2));
+      assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req).is_ready());
+      assert_eq!(req.take_answer().unwrap(), 77);
+      let after_req = heartbeat.read();
+      assert_eq!(after_req.activity, Activity::Working);
+      assert!(!after_req.door);
+    }
+    assert!(cleanup.run(|_| {}).is_ok());
+    let reading = heartbeat.read();
+    assert_eq!(reading.activity, Activity::Emitting);
+    assert!(reading.door);
+  }
+}
+
+#[test]
+fn a_stopped_request_writes_requesting_before_stop_take_on_repoll() {
+  use crate::{RequestError, requests::Request};
+
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  // Check both parked Reserve and parked Reply when stop is raised between polls after another
+  // door wrote Emitting(door=true).
+  for reply_phase in [false, true] {
+    let log = Log::default();
+    let below = Below::new(0, &log);
+    let mut turn = by_hand(&[7], &log);
+    let cell = filled(&below);
+    let heartbeat = Arc::new(Heartbeat::new());
+    let beat = Beat::new();
+    assert!(
+      heartbeat
+        .set(&beat, Activity::Working, Some(Stage::Work), true, false)
+        .is_ok()
+    );
+    let ctrl = ScriptedControl::new();
+    ctrl.ready.store(reply_phase, Ordering::SeqCst);
+    let seen_at_release = Arc::new(Mutex::new(None));
+    {
+      let heartbeat = Arc::clone(&heartbeat);
+      let seen = Arc::clone(&seen_at_release);
+      *ctrl.on_release.lock().unwrap() = Some(Box::new(move || {
+        let reading = heartbeat.read();
+        *seen.lock().unwrap() = Some((reading.activity, reading.door));
+      }));
+    }
+    let services = services_with(&ctrl);
+    let request_cell = crate::requests::GenRequestCell::new();
+    let stop = StopSignal::new(Waker::noop().clone());
+    let mut closed = false;
+    let vacated = AtomicBool::new(false);
+    let dropped = AtomicBool::new(false);
+    let request_dropped = AtomicBool::new(false);
+    let mut doors = MemberDoors::new(
+      &mut turn.ledger,
+      &turn.claims,
+      Downward {
+        cell: &cell,
+        late: &turn.late,
+        flusher: Waker::noop(),
+        record: &turn.record,
+      },
+      &turn.filed,
+      DoorState {
+        heartbeat: &heartbeat,
+        beat: &beat,
+        stop: &stop,
+        closed: &mut closed,
+        vacated: &vacated,
+        dropped: &dropped,
+        request: &request_cell,
+        services: &services,
+        request_dropped: &request_dropped,
+      },
+    );
+
+    let mut req = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(1));
+    assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req).is_pending());
+
+    // Simulate a joined emit writing Emitting(door=true) before stop is raised.
+    let mut emit = Emit::new(0, 70);
+    assert!(doors.poll_emit(cx, &mut emit).is_pending());
+    assert_eq!(heartbeat.read().activity, Activity::Emitting);
+    assert!(heartbeat.read().door);
+
+    stop.raise(&mut Vec::new());
+
+    // Step 1 on repoll (ReserveWrite or ReplyWrite): writes Requesting(door=false) BEFORE StopTake.
+    assert!(matches!(
+      Doors::<u64, u64>::request_step(&mut doors, cx, &mut req),
+      Stepped::Go
+    ));
+    let before_take = heartbeat.read();
+    assert_eq!(before_take.activity, Activity::Requesting);
+    assert!(!before_take.door);
+    assert!(request_cell.has_parked());
+    assert_eq!(ctrl.released.load(Ordering::SeqCst), 0);
+
+    // Finish remaining stop steps: StopTake -> StopWrite -> StopDrop.
+    assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req).is_ready());
+    assert!(matches!(
+      req.take_answer(),
+      Err(RequestError::Unanswered(Unanswered::Withdrawn))
+    ));
+    assert!(!request_cell.has_parked());
+    if !reply_phase {
+      assert_eq!(
+        *seen_at_release.lock().unwrap(),
+        Some((Activity::Requesting, false)),
+        "reserve release on stop repoll must run under Requesting(door=false)"
+      );
+    } else {
+      assert_eq!(ctrl.reply_dropped.load(Ordering::SeqCst), 1);
+    }
+    let final_reading = heartbeat.read();
+    assert_eq!(final_reading.activity, Activity::Working);
+    assert!(!final_reading.door);
+  }
+}
