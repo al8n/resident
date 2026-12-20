@@ -13,6 +13,12 @@ use crate::OutcomeKind;
 /// No door blocks, and neither does `clone` or a clone's drop. A clone starts with nothing
 /// pending. An output that [`send`](Self::send) took is never one clone's alone: a clone that is
 /// dropped while another lives loses none of them.
+///
+/// The team drops its last clone of a downstream only after every call on any clone has returned.
+/// Two kinds of item are told no [`settled`](Self::settled): one whose member is still inside this
+/// downstream's own code when the team's last flush is made; and one whose member held the item's
+/// claim when the team gave that member up, and came back after the team's last flush. At its
+/// producer's end, an item that has a mark or an output and no `settled` was given up.
 pub trait Downstream<Origin, O>: Clone + Send + 'static {
   /// Whether one output filed under `parent` can be sent without waiting.
   ///
@@ -63,7 +69,10 @@ pub trait Downstream<Origin, O>: Clone + Send + 'static {
   /// [`Fate::GivenUp`] with the name of the outcome its claim read.
   ///
   /// It is told once for an item, after its claim was settled, and after every output and every
-  /// other mark of that item.
+  /// other mark of that item, except for the two kinds of item named on [`Downstream`]: an item
+  /// whose member is still inside this downstream's own code when the team's last flush is made,
+  /// or whose member held the item's claim when the team gave that member up and came back after
+  /// the team's last flush.
   ///
   /// A panic here is caught, and told to the observer; the member goes on.
   fn settled(&mut self, parent: Parent<'_, Origin>, fate: Fate) {

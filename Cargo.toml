@@ -18,7 +18,6 @@ exclude = ["/.github/", "/ci/", "/.codecov.yml", "/deny.toml"]
 default = []
 # The runtime 0.1 is tested on: `resident::runtime::TokioRuntime`.
 tokio = ["dep:tokio", "agnostic-lite/tokio"]
-tracing = ["dep:tracing"]
 serde = ["dep:serde_core", "smol-bytes/serde", "fairlane/serde"]
 # The `Tape`.
 replay = ["dep:serde", "smol-bytes/serde"]
@@ -39,7 +38,6 @@ typenum = "1"
 hashbrown = { version = "0.16", default-features = false }
 # A duration's text: `fmt::friendly`.
 jiff = { version = "1", default-features = false, features = ["std"] }
-tracing = { version = "0.1", optional = true, default-features = false }
 # The options' `Serialize` and `Deserialize`, written by hand. `std`, so that a refusal's message
 # survives in `serde_core::de::value::Error`.
 serde_core = { version = "1", optional = true, default-features = false, features = ["std"] }

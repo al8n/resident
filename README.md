@@ -20,12 +20,110 @@ One node's workers: a team of resident threads, or of tasks, under one supervisi
 
 `resident` runs one node's workers: a team of resident threads, or of tasks, that serves the items of a bounded queue of several lanes, under one rule for a member whose state is lost. It is built on `fairlane`. Version 0.1 is under construction, and is not published.
 
+## Example
+
+A pooled team of resident threads that is built, sent into, and stopped gracefully:
+
+```rust
+use core::{convert::Infallible, num::NonZeroUsize, time::Duration};
+use std::sync::{Arc, Mutex};
+
+use resident::{
+  Build, Claim, Deadline, Fault, Limit, Machine, Member, Outcome, Parts, Priority, Shutdown,
+  Staffed, TeamOptions, Turn, Unbuilt, Width, Work,
+  fairlane::{self, LaneOptions},
+  pooled,
+  runtime::RuntimeLite,
+};
+
+struct Double;
+
+impl Work for Double {
+  type Item = u64;
+  type Output = Infallible;
+  type Answer = u64;
+  type Fault = &'static str;
+  type Stream = ();
+
+  fn work(
+    &mut self,
+    _: &mut (),
+    items: &[u64],
+    turn: &mut Turn<'_, Infallible, u64>,
+  ) -> Result<(), Fault<&'static str>> {
+    for (at, &item) in items.iter().enumerate() {
+      let _ = turn.answer(at, item * 2);
+    }
+    Ok(())
+  }
+}
+
+struct DoubleBuild;
+
+impl Build for DoubleBuild {
+  type State = Double;
+  type Error = &'static str;
+
+  fn build(&self, _: Member) -> Result<Double, Unbuilt<&'static str>> {
+    Ok(Double)
+  }
+}
+
+struct Reply(Arc<Mutex<Option<Outcome<u64, &'static str>>>>);
+
+impl Claim for Reply {
+  type Answer = u64;
+  type Fault = &'static str;
+  type Origin = ();
+
+  fn origin(&self) {}
+
+  fn is_withdrawn(&self) -> bool {
+    false
+  }
+
+  fn settle(self, outcome: Outcome<u64, &'static str>) {
+    *self.0.lock().unwrap() = Some(outcome);
+  }
+}
+
+async fn run<R: RuntimeLite>(runtime: R) {
+  let team = TeamOptions::new(
+    "double",
+    Width::Fixed(NonZeroUsize::new(2).unwrap()),
+    Limit::After(Duration::from_secs(30)),
+    Limit::After(Duration::from_secs(30)),
+  );
+  let lanes = fairlane::Options::<Priority>::from_fn(|_| {
+    LaneOptions::new(NonZeroUsize::new(16).unwrap())
+  });
+  let resolved = pooled::Options::new(team, lanes)
+    .resolve(&Machine::probe())
+    .unwrap();
+
+  let Staffed { team, producer } =
+    pooled::threads(runtime, resolved, Parts::new(DoubleBuild, (), ()))
+      .await
+      .unwrap();
+
+  let answer = Arc::new(Mutex::new(None));
+  let permit = producer.reserve(Priority::Interactive).await.unwrap();
+  permit.send(21, Reply(Arc::clone(&answer))).unwrap();
+
+  drop(producer);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+  assert!(matches!(&*answer.lock().unwrap(), Some(Outcome::Answered(42))));
+}
+```
+
 ## Features
 
 | Feature | Default | What it adds |
 | --- | --- | --- |
 | `tokio` | no | The runtime 0.1 is tested on: `resident::runtime::TokioRuntime` |
-| `tracing` | no | A team's events and spans through `tracing` |
 | `serde` | no | `Serialize` and `Deserialize` for the options, `TeamOptions` and each kind's `Options`, in JSON, YAML or TOML. A `Limit` is its one string: `unlimited`, or a duration in `jiff`'s friendly format |
 | `replay` | no | The `Tape`: a recorded run of one team's supervisor, played again |
 | `test-util` | no | The test tools; a team's `ManualClock`. It turns on `tokio` |

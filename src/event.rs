@@ -13,6 +13,9 @@ use crate::{
 /// Who hears a team's own facts, as they happen.
 pub trait Observer: Send + Sync + 'static {
   /// Hears one fact. It must not block.
+  ///
+  /// It is called on a member's thread or task, on the team's supervisor, on its flusher, on a
+  /// blocking thread, and on a sender's own thread inside its `send`.
   fn observe(&self, event: &Event) {
     let _ = event;
   }
