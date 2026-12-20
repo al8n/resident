@@ -306,6 +306,17 @@ impl<O> Emit<O> {
   pub(crate) const fn is_at_poll(&self) -> bool {
     matches!(self.step, EmitStep::Poll)
   }
+
+  /// An emit whose output has already gone below and whose flush is pending, for tests and models.
+  #[cfg(test)]
+  pub(crate) const fn flushing(at: usize) -> Self {
+    Self {
+      at,
+      output: None,
+      polled: true,
+      step: EmitStep::Begin,
+    }
+  }
 }
 
 impl<O> Drop for Emit<O> {

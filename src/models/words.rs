@@ -19,16 +19,19 @@ use loom::{
 
 use super::model;
 use crate::{
-  Activity, Claim, Generation, Member, MemberIndex, Outcome, Stopping, Unanswered,
-  cell::{DownstreamCell, Taken},
+  Activity, Claim, Downstream, DownstreamClosed, Generation, Member, MemberIndex, Outcome, Parent,
+  Stopping, Unanswered,
+  cell::{DownstreamCell, LateMarks, Taken},
   claim::{Claims, Guarded},
-  driver::{self, Fact},
+  driver::{self, Fact, Record},
   heartbeat::{Beat, Fenced, Heartbeat},
-  ledger::Stage,
-  member::ExitGuard,
+  ledger::{Input as LedgerInput, Ledger, Stage, TurnKind},
+  member::{DoorState, Downward, ExitGuard, Filed, MemberDoors},
   park::{MemberWaker, attended, park, park_on, rest},
   stop::StopSignal,
   supervisor::MemberKind,
+  sync::AtomicBool as SyncAtomicBool,
+  work::Doors,
 };
 
 /// A claim that counts its settlements.
@@ -115,6 +118,156 @@ fn r17_a_builds_end() {
 #[test]
 fn r17_the_write_that_begins_a_poll_of_a_wait() {
   r17(|heartbeat, beat| heartbeat.set(beat, Activity::Emitting, Some(Stage::Work), true, true));
+}
+
+/// A downstream that accepts nothing and does nothing, for models over [`MemberDoors`].
+#[derive(Clone)]
+struct Noop;
+
+impl Downstream<(), ()> for Noop {
+  fn poll_ready(
+    &mut self,
+    _: &mut core::task::Context<'_>,
+    _: Parent<'_, ()>,
+  ) -> core::task::Poll<Result<(), fairlane::Closed>> {
+    core::task::Poll::Ready(Ok(()))
+  }
+
+  fn send(&mut self, _: Parent<'_, ()>, (): ()) -> Result<(), DownstreamClosed<()>> {
+    Ok(())
+  }
+
+  fn poll_flush(&mut self, _: &mut core::task::Context<'_>) -> core::task::Poll<()> {
+    core::task::Poll::Ready(())
+  }
+}
+
+/// Outcome tag recorded by [`Recorded`].
+const UNSETTLED: usize = 0;
+const ANSWERED: usize = 1;
+const STOPPED: usize = 2;
+const OTHER: usize = 3;
+
+/// A claim that records its settlement count and outcome kind in loom atomics.
+struct Recorded {
+  count: Arc<AtomicUsize>,
+  kind: Arc<AtomicUsize>,
+}
+
+impl Claim for Recorded {
+  type Answer = ();
+  type Fault = ();
+  type Origin = ();
+
+  fn origin(&self) {}
+
+  fn settle(self, outcome: Outcome<(), ()>) {
+    self.count.fetch_add(1, Ordering::SeqCst);
+    let tag = match outcome {
+      Outcome::Answered(()) => ANSWERED,
+      Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)) => STOPPED,
+      Outcome::Unanswered(_) => OTHER,
+    };
+    self.kind.store(tag, Ordering::SeqCst);
+  }
+}
+
+/// The member calls the shipped [`MemberDoors::answer`] door for one item while the driver fences
+/// from the word before it and closes the claims where the fence won. Where the fence won, the
+/// item reads the driver's outcome and `answer` handed its answer back.
+#[test]
+fn r17_an_answer_writes_before_it_takes() {
+  model(|| {
+    let heartbeat = Arc::new(Heartbeat::new());
+    let count = Arc::new(AtomicUsize::new(0));
+    let kind = Arc::new(AtomicUsize::new(UNSETTLED));
+    let claims = Arc::new(Claims::new());
+    let mut lent = vec![Guarded::new(Recorded {
+      count: Arc::clone(&count),
+      kind: Arc::clone(&kind),
+    })];
+    assert!(claims.lend(&mut lent).is_none());
+    let before = heartbeat.read();
+    let cell = Arc::new(DownstreamCell::<Noop, ()>::new());
+    let late = Arc::new(LateMarks::new());
+    let (record, _input) = Record::new();
+
+    let member = {
+      let heartbeat = Arc::clone(&heartbeat);
+      let claims = Arc::clone(&claims);
+      let cell = Arc::clone(&cell);
+      let late = Arc::clone(&late);
+      let record = Arc::clone(&record);
+      thread::spawn(move || {
+        let member_id = Member::new(MemberIndex::new(0), Generation::new(0));
+        let mut ledger = Ledger::new(member_id);
+        let mut actions = Vec::new();
+        ledger.handle(
+          LedgerInput::Began {
+            kind: TurnKind::Fresh,
+            second: false,
+            entries: vec![None],
+          },
+          &mut actions,
+        );
+        let beat = Beat::new();
+        let stop = StopSignal::new(Waker::noop().clone());
+        let flusher = Waker::noop().clone();
+        let way = Downward {
+          cell: &cell,
+          late: &late,
+          flusher: &flusher,
+          record: &record,
+        };
+        let filed = [Filed::new((), (0, 0))];
+        let mut closed = false;
+        let vacated = SyncAtomicBool::new(false);
+        let dropped = SyncAtomicBool::new(false);
+        let state = DoorState {
+          heartbeat: &heartbeat,
+          beat: &beat,
+          stop: &stop,
+          closed: &mut closed,
+          vacated: &vacated,
+          dropped: &dropped,
+        };
+        let mut doors = MemberDoors::new(&mut ledger, &claims, way, &filed, state);
+        Doors::<(), ()>::answer(&mut doors, 0, ()).is_ok()
+      })
+    };
+    let driver = {
+      let heartbeat = Arc::clone(&heartbeat);
+      let claims = Arc::clone(&claims);
+      thread::spawn(move || {
+        let fenced = heartbeat.fence(before);
+        if fenced {
+          let stopped = Unanswered::Stopped(Stopping::Aborting);
+          for claim in claims.close(stopped.clone(), &mut Vec::new()) {
+            claim.settle(Outcome::Unanswered(stopped.clone().cast()), &mut Vec::new());
+          }
+        }
+        fenced
+      })
+    };
+
+    let answered = member.join().unwrap();
+    let fenced = driver.join().unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1, "item is settled once");
+    if fenced {
+      assert!(
+        !answered,
+        "where the fence won, `answer` must hand its answer back"
+      );
+      assert_eq!(
+        kind.load(Ordering::SeqCst),
+        STOPPED,
+        "where the fence won, the item must read the driver's outcome"
+      );
+    } else {
+      assert!(answered, "where the fence lost, `answer` settles the item");
+      assert_eq!(kind.load(Ordering::SeqCst), ANSWERED);
+    }
+  });
 }
 
 /// The words of one sleeper: its news, whether it saw it, and the model's `done`.

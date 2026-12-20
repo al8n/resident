@@ -19,9 +19,18 @@ use loom::{
 
 use super::model;
 use crate::{
-  Downstream, DownstreamClosed, Fate, OutcomeKind, Parent,
+  Claim, Downstream, DownstreamClosed, EmitError, Fate, Generation, Member, MemberIndex, Outcome,
+  OutcomeKind, Parent, Stopping, Unanswered,
   cell::{Back, DownstreamCell, LateMarks, Moved, Owed, ReceiverCell, Slot, Taken},
+  claim::{Claims, Guarded},
+  driver::Record,
+  heartbeat::{Beat, Heartbeat},
+  ledger::{Input as LedgerInput, Ledger, TurnKind},
+  member::{DoorState, Downward, Filed, MemberDoors},
   park::{MemberWaker, park},
+  stop::StopSignal,
+  sync::AtomicBool as SyncAtomicBool,
+  work::{Doors, Emit},
 };
 
 /// A thing that counts its own drop, in loom's atomics.
@@ -156,6 +165,186 @@ fn r22_a_mark_follows_the_act_in_flight() {
     let log = log.lock().unwrap().clone();
     assert!(log == ["mark"] || log == ["act", "mark"], "{log:?}");
   });
+}
+
+/// A downstream that does nothing, for models over [`MemberDoors`].
+#[derive(Clone)]
+struct Dummy;
+
+impl Downstream<(), u8> for Dummy {
+  fn poll_ready(&mut self, _: &mut Context<'_>, _: Parent<'_, ()>) -> Poll<Result<(), Closed>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn send(&mut self, _: Parent<'_, ()>, _: u8) -> Result<(), DownstreamClosed<u8>> {
+    Ok(())
+  }
+
+  fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<()> {
+    Poll::Ready(())
+  }
+}
+
+/// Outcome tags recorded by [`TicketCell`].
+const CELL_UNSETTLED: usize = 0;
+const CELL_ANSWERED: usize = 1;
+const CELL_STOPPED: usize = 2;
+const CELL_OTHER: usize = 3;
+
+/// A claim that records its settlement count and outcome kind in loom atomics.
+struct TicketCell {
+  count: Arc<AtomicUsize>,
+  kind: Arc<AtomicUsize>,
+}
+
+impl Claim for TicketCell {
+  type Answer = u8;
+  type Fault = ();
+  type Origin = ();
+
+  fn origin(&self) {}
+
+  fn settle(self, outcome: Outcome<u8, ()>) {
+    self.count.fetch_add(1, Ordering::SeqCst);
+    let tag = match outcome {
+      Outcome::Answered(_) => CELL_ANSWERED,
+      Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)) => CELL_STOPPED,
+      Outcome::Unanswered(_) => CELL_OTHER,
+    };
+    self.kind.store(tag, Ordering::SeqCst);
+  }
+}
+
+/// Runs R22's third arm: the cell is already closed (as after a reclaim's first close) and the
+/// stop is raised; the driver closes the claims with `Stopped(Aborting)` and tells the mark of any
+/// claim or owed mark that comes back; the member runs the shipped `poll_emit` door (either with
+/// an unsent output when `!output_left`, or with the output already below and only its flush
+/// pending when `output_left`), and then the shipped `answer` door.
+fn r22_closed_cell_door(output_left: bool) {
+  model(move || {
+    let cell = Arc::new(DownstreamCell::<Dummy, ()>::new());
+    assert!(cell.fill(Dummy, &mut Vec::new()).is_ok());
+    drop(cell.close(&mut Vec::new()).rested);
+    let stop = Arc::new(StopSignal::new(Waker::noop().clone()));
+    stop.raise(&mut Vec::new());
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let kind = Arc::new(AtomicUsize::new(CELL_UNSETTLED));
+    let claims = Arc::new(Claims::new());
+    let mut lent = vec![Guarded::new(TicketCell {
+      count: Arc::clone(&count),
+      kind: Arc::clone(&kind),
+    })];
+    assert!(claims.lend(&mut lent).is_none());
+
+    let late = Arc::new(LateMarks::new());
+    let (record, _input) = Record::new();
+    let driver_marks = Arc::new(AtomicUsize::new(0));
+
+    let member = {
+      let cell = Arc::clone(&cell);
+      let stop = Arc::clone(&stop);
+      let claims = Arc::clone(&claims);
+      let late = Arc::clone(&late);
+      let record = Arc::clone(&record);
+      thread::spawn(move || {
+        let member_id = Member::new(MemberIndex::new(0), Generation::new(0));
+        let mut ledger = Ledger::new(member_id);
+        let mut actions = Vec::new();
+        ledger.handle(
+          LedgerInput::Began {
+            kind: TurnKind::Fresh,
+            second: false,
+            entries: vec![None],
+          },
+          &mut actions,
+        );
+        let heartbeat = Heartbeat::new();
+        let beat = Beat::new();
+        let flusher = Waker::noop().clone();
+        let way = Downward {
+          cell: &cell,
+          late: &late,
+          flusher: &flusher,
+          record: &record,
+        };
+        let filed = [Filed::new((), (0, 0))];
+        let mut closed = false;
+        let vacated = SyncAtomicBool::new(false);
+        let dropped = SyncAtomicBool::new(false);
+        let state = DoorState {
+          heartbeat: &heartbeat,
+          beat: &beat,
+          stop: &stop,
+          closed: &mut closed,
+          vacated: &vacated,
+          dropped: &dropped,
+        };
+        let mut doors = MemberDoors::new(&mut ledger, &claims, way, &filed, state);
+        let mut emit = if output_left {
+          Emit::flushing(0)
+        } else {
+          Emit::new(0, 7_u8)
+        };
+        let emitted = Doors::<u8, u8>::poll_emit(
+          &mut doors,
+          &mut Context::from_waker(Waker::noop()),
+          &mut emit,
+        );
+        let answered = Doors::<u8, u8>::answer(&mut doors, 0, 99_u8);
+        (emitted, answered.is_err())
+      })
+    };
+    let driver = {
+      let claims = Arc::clone(&claims);
+      let driver_marks = Arc::clone(&driver_marks);
+      thread::spawn(move || {
+        let stopped = Unanswered::Stopped(Stopping::Aborting);
+        let mut owed = Vec::new();
+        for claim in claims.close(stopped.clone(), &mut owed) {
+          claim.settle(Outcome::Unanswered(stopped.clone().cast()), &mut Vec::new());
+          driver_marks.fetch_add(1, Ordering::SeqCst);
+        }
+        driver_marks.fetch_add(owed.len(), Ordering::SeqCst);
+      })
+    };
+
+    let (emitted, answer_refused) = member.join().unwrap();
+    driver.join().unwrap();
+
+    assert_eq!(count.load(Ordering::SeqCst), 1, "ticket settled once");
+    assert_eq!(
+      kind.load(Ordering::SeqCst),
+      CELL_STOPPED,
+      "ticket must read Stopped(Aborting) in every run"
+    );
+    if output_left {
+      assert!(
+        matches!(emitted, Poll::Ready(Ok(()))),
+        "door whose output left must answer Ok: {emitted:?}"
+      );
+    } else {
+      assert!(
+        matches!(emitted, Poll::Ready(Err(EmitError::GivenUp(7)))),
+        "door at a closed cell must hand its output back as GivenUp: {emitted:?}"
+      );
+    }
+    assert!(answer_refused, "answer after give-up must be refused");
+
+    let mut late_marks = Vec::new();
+    late.drain(&mut late_marks);
+    assert_eq!(
+      driver_marks.load(Ordering::SeqCst) + late_marks.len(),
+      1,
+      "settled mark must be told by driver or owed in late marks, once"
+    );
+  });
+}
+
+#[test]
+fn r22_a_door_at_a_closed_cell_gives_its_item_up() {
+  r22_closed_cell_door(false);
+  r22_closed_cell_door(true);
 }
 
 /// A channel's receive cell of the models', and the wait for work that its member parks in it.

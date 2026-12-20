@@ -285,6 +285,12 @@ pub(crate) struct Filed<Origin> {
 
 #[allow(dead_code, reason = "driven from step 2")]
 impl<Origin> Filed<Origin> {
+  /// Builds a filing for a test or model driving [`MemberDoors`] directly.
+  #[cfg(test)]
+  pub(crate) const fn new(origin: Origin, first: (usize, u64)) -> Self {
+    Self { origin, first }
+  }
+
   /// The parent the item's outputs, and its marks, are filed under.
   fn parent(&self) -> Parent<'_, Origin> {
     Parent::filed(&self.origin, self.first)
