@@ -1596,13 +1596,13 @@ where
 
       let now = self.now();
       match raced.raced {
-        Ok(Raced::First(Some(fact))) => {
+        Ok(Raced::First(Ok(fact))) => {
           self.note_fact(&fact);
           self.feed(now, Input::Fact(fact), &mut frame);
           self.drain_facts(now, &mut frame);
           self.fire_due(now, &mut frame);
         }
-        Ok(Raced::First(None)) => {
+        Ok(Raced::First(Err(_))) => {
           self.fire_due(now, &mut frame);
           if self.timers.deadline(self.launch).is_none() {
             break;
@@ -1874,7 +1874,8 @@ where
     #[cfg(all(feature = "test-util", not(loom)))]
     let member_waker = if let Some(stepper) = self.stepper.as_ref() {
       stepper.enroll(member);
-      let stepping: std::sync::Arc<dyn crate::park::Stepping> = std::sync::Arc::clone(stepper);
+      let stepping: std::sync::Arc<dyn crate::park::Stepping> =
+        std::sync::Arc::clone(stepper) as std::sync::Arc<dyn crate::park::Stepping>;
       MemberWaker::stepped(stepping, member)
     } else {
       MemberWaker::thread()

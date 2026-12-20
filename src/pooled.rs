@@ -13,7 +13,7 @@ use core::{
 };
 use std::panic::{catch_unwind, resume_unwind};
 
-use agnostic_lite::{JoinHandle as _, RuntimeLite, time::Instant as _};
+use agnostic_lite::{JoinHandle as _, RuntimeLite};
 use fairlane::{
   Lane, LaneOptions, Malformed, Moment, OwnedPermit, PerLane, Permit, Policy, Quota, Receiver,
   SendError, Sender, TryReserveError, TrySendError,
