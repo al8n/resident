@@ -1,6 +1,11 @@
 use core::{task::Waker, time::Duration};
 use std::{
-  sync::{Arc, mpsc},
+  sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+  },
+  task::Wake,
   thread,
 };
 
@@ -58,6 +63,7 @@ fn a_wake_inside_a_run_is_kept() {
     let _ = done_tx.send(());
     core_thread.ended(r);
   });
+  core.activate(r);
 
   // First step runs turn 1 until the second park.
   assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
@@ -107,6 +113,8 @@ fn a_held_resident_is_never_chosen() {
     let _ = r2_tx.send(());
     core2.ended(r2);
   });
+  core.activate(r1);
+  core.activate(r2);
 
   // A wake on a held resident still does not make it selectable.
   core.runnable(r1);
@@ -154,6 +162,7 @@ fn a_gate_holds_a_resident_as_parked() {
     let _ = resumed_tx.send(());
     core_res.ended(r);
   });
+  core.activate(r);
 
   // A non-resident thread waiting on the same gate also blocks until open.
   let (other_tx, other_rx) = mpsc::channel();
@@ -236,6 +245,9 @@ fn a_dropped_stepper_releases_every_resident() {
     let _ = r3_done_tx.send(());
     core3.ended(r3);
   });
+  core.activate(r1);
+  core.activate(r2);
+  core.activate(r3);
 
   // Drive all three to their waits (r1 parked, r2 at gate, r3 parked).
   for target in [r1, r2, r3] {
@@ -296,6 +308,7 @@ fn a_wake_at_a_gate_keeps_the_resident_there() {
     let _ = done_tx.send(());
     core_res.ended(r);
   });
+  core.activate(r);
 
   // Step 1 puts r at the gate.
   assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
@@ -326,11 +339,23 @@ fn a_wake_at_a_gate_keeps_the_resident_there() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn an_unstarted_resident_is_never_chosen() {
+  // Arm 1: thread creation failed before activation; `ended` removes the `Starting` registration.
   let core = Core::new();
   let r = resident(0);
   core.enroll(r);
-  // Thread never started: driver ends the enrolled row at once.
   core.ended(r);
+  assert_eq!(core.row_count(), 0);
+  assert!(!step_timed(&core, Waker::noop().clone(), |ready| {
+    ready[0]
+  }));
+
+  // Arm 2: activated resident ended before its first poll; `ended` removes the `Runnable` row.
+  let core = Core::new();
+  let r = resident(1);
+  core.enroll(r);
+  core.activate(r);
+  core.ended(r);
+  assert_eq!(core.row_count(), 0);
   assert!(!step_timed(&core, Waker::noop().clone(), |ready| {
     ready[0]
   }));
@@ -356,6 +381,7 @@ fn a_wake_between_gate_open_and_reselection_is_kept() {
     let _ = done_tx.send(());
     core_res.ended(r);
   });
+  core.activate(r);
 
   // Step 1 puts `r` at the gate.
   assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
@@ -403,6 +429,7 @@ fn a_selector_may_reenter_core_without_deadlocking() {
       let _ = done0_tx.send(());
       core0.ended(r0);
     });
+    core.activate(r0);
 
     assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
       assert_eq!(ready, [r0]);
@@ -417,6 +444,7 @@ fn a_selector_may_reenter_core_without_deadlocking() {
       let _ = done1_tx.send(());
       core1.ended(r1);
     });
+    core.activate(r1);
 
     let core_sel = Arc::clone(&core);
     let gate_sel = gate.clone();
@@ -448,6 +476,7 @@ fn a_selector_may_reenter_core_without_deadlocking() {
     let core = Core::new();
     let r = resident(0);
     core.enroll(r);
+    core.activate(r);
     let (wakes, task_waker) = Counter::waker();
     let core_sel = Arc::clone(&core);
     assert!(!step_timed(&core, task_waker, move |ready| {
@@ -468,6 +497,7 @@ fn release_after_selection_before_first_park_unblocks_resident() {
   let core = Core::new();
   let r = resident(0);
   core.enroll(r);
+  core.activate(r);
 
   // Select `r` as `Running` BEFORE its thread even reaches its first `parked`.
   let core_step = Arc::clone(&core);
@@ -536,6 +566,8 @@ fn migrated_turn_preserves_gate_ownership_for_home_thread() {
     let _ = done1_tx.send(());
     core1.ended(r1);
   });
+  core.activate(r0);
+  core.activate(r1);
 
   // Step 1: A spawns B; B parks `r0`.
   assert!(step_timed(&core, Waker::noop().clone(), move |_| r0));
@@ -649,6 +681,9 @@ fn delegated_helper_gate_before_first_park_and_unrelated_wait_after_handback() {
     gate_home2.open();
     core2.ended(r2);
   });
+  core.activate(r0);
+  core.activate(r1);
+  core.activate(r2);
 
   // Step 1: A hands off to B; B takes delegation and waits at `gate_first` before its first park.
   assert!(step_timed(&core, Waker::noop().clone(), move |_| r0));
@@ -702,4 +737,139 @@ fn dropped_gates_do_not_accumulate_registry_entries() {
     g.open();
   }
   assert_eq!(core.gate_count(), 0);
+}
+
+/// A scheduler waker that drives [`Core::step`] synchronously inline inside `wake`.
+struct InlineStep {
+  core: Arc<Core>,
+  stepped: Arc<AtomicUsize>,
+}
+
+impl Wake for InlineStep {
+  fn wake(self: Arc<Self>) {
+    self.wake_by_ref();
+  }
+
+  fn wake_by_ref(self: &Arc<Self>) {
+    while self.core.step(Waker::noop(), |ready| ready[0]) {
+      self.stepped.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn inline_stepper_waker_does_not_deadlock_during_enrollment() {
+  // Arm 1: an idle `Core::step` stores an inline waker that drives `Core::step` synchronously on
+  // `wake()`. Enrolling before spawning leaves the row ineligible and does not wake; activating
+  // after spawning wakes the inline scheduler, which steps the already-started resident cleanly.
+  {
+    let core = Core::new();
+    let stepped = Arc::new(AtomicUsize::new(0));
+    let inline_waker = Waker::from(Arc::new(InlineStep {
+      core: Arc::clone(&core),
+      stepped: Arc::clone(&stepped),
+    }));
+    assert!(!core.step(&inline_waker, |ready| ready[0]));
+
+    let r = resident(0);
+    let (ran_tx, ran_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let core_spawner = Arc::clone(&core);
+    let stepped_spawner = Arc::clone(&stepped);
+    let spawner = thread::spawn(move || {
+      core_spawner.enroll(r);
+      assert_eq!(
+        stepped_spawner.load(Ordering::SeqCst),
+        0,
+        "enroll must not wake an inline scheduler before the thread starts"
+      );
+      assert_eq!(core_spawner.row_count(), 1);
+      let core_res = Arc::clone(&core_spawner);
+      let handle = thread::spawn(move || {
+        core_res.parked(r);
+        let _ = ran_tx.send(());
+        core_res.ended(r);
+      });
+      core_spawner.activate(r);
+      handle.join().expect("resident thread joined");
+      let _ = done_tx.send(());
+    });
+    if done_rx.recv_timeout(LIMIT).is_err() {
+      core.release();
+      panic!("inline stepper waker deadlocked during enrollment/activation");
+    }
+    spawner.join().expect("spawner thread joined");
+    assert_eq!(ran_rx.recv_timeout(LIMIT), Ok(()));
+    assert_eq!(stepped.load(Ordering::SeqCst), 1);
+    assert_eq!(core.row_count(), 0);
+  }
+
+  // Arm 2: failed thread creation removes the `Starting` registration without disturbing the
+  // stored inline waker, which still fires when a subsequent resident activates.
+  {
+    let core = Core::new();
+    let stepped = Arc::new(AtomicUsize::new(0));
+    let inline_waker = Waker::from(Arc::new(InlineStep {
+      core: Arc::clone(&core),
+      stepped: Arc::clone(&stepped),
+    }));
+    assert!(!core.step(&inline_waker, |ready| ready[0]));
+
+    let failed = resident(0);
+    core.enroll(failed);
+    core.ended(failed);
+    assert_eq!(stepped.load(Ordering::SeqCst), 0);
+    assert_eq!(core.row_count(), 0);
+
+    let r = resident(1);
+    let (ran_tx, ran_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let core_spawner = Arc::clone(&core);
+    let spawner = thread::spawn(move || {
+      core_spawner.enroll(r);
+      let core_res = Arc::clone(&core_spawner);
+      let handle = thread::spawn(move || {
+        core_res.parked(r);
+        let _ = ran_tx.send(());
+        core_res.ended(r);
+      });
+      core_spawner.activate(r);
+      handle.join().expect("resident thread joined");
+      let _ = done_tx.send(());
+    });
+    if done_rx.recv_timeout(LIMIT).is_err() {
+      core.release();
+      panic!("inline stepper waker did not run subsequent resident");
+    }
+    spawner.join().expect("spawner thread joined");
+    assert_eq!(ran_rx.recv_timeout(LIMIT), Ok(()));
+    assert_eq!(stepped.load(Ordering::SeqCst), 1);
+    assert_eq!(core.row_count(), 0);
+  }
+
+  // Arm 3: `release()` while a spawned resident is still in `Starting` unblocks its first park and
+  // leaves its subsequent post-release park waiting for an explicit wake.
+  {
+    let core = Core::new();
+    let r = resident(0);
+    core.enroll(r);
+    let (first_tx, first_rx) = mpsc::channel();
+    let (second_tx, second_rx) = mpsc::channel();
+    let core_res = Arc::clone(&core);
+    let handle = thread::spawn(move || {
+      core_res.parked(r);
+      let _ = first_tx.send(());
+      core_res.parked(r);
+      let _ = second_tx.send(());
+      core_res.ended(r);
+    });
+    core.release();
+    assert_eq!(first_rx.recv_timeout(LIMIT), Ok(()));
+    assert!(second_rx.try_recv().is_err());
+    core.activate(r);
+    core.runnable(r);
+    assert_eq!(second_rx.recv_timeout(LIMIT), Ok(()));
+    handle.join().expect("resident thread joined");
+  }
 }

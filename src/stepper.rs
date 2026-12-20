@@ -38,6 +38,8 @@ const fn key(member: Member) -> (MemberIndex, Generation) {
 /// The state of one enrolled resident.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Row {
+  /// Registered before thread creation; ineligible until [`Core::activate`] succeeds.
+  Starting,
   /// Parked at the seam, waiting for a wake.
   Parked,
   /// Eligible to be chosen by [`Core::step`] to enter a fresh poll.
@@ -139,30 +141,49 @@ impl Core {
     })
   }
 
-  /// Enrolls `resident` before its thread is started. Its row begins runnable so it waits for its
-  /// first poll turn.
+  /// Registers `resident` before its thread is started. Its row stays ineligible until
+  /// [`activate`](Self::activate) runs after thread creation succeeds, so a synchronous scheduler
+  /// waker cannot select the resident before its thread exists. If thread creation fails, call
+  /// [`ended`](Stepping::ended) to remove the registration.
   pub(crate) fn enroll(&self, resident: Member) {
+    let mut state = lock(&self.state);
+    let released = state.released;
+    state.rows.insert(
+      key(resident),
+      Entry {
+        member: resident,
+        state: Row::Starting,
+        held: false,
+        woken: released,
+        started: false,
+        home: None,
+        delegated: Vec::new(),
+      },
+    );
+    if released {
+      self.condvar.notify_all();
+    }
+  }
+
+  /// Activates an enrolled `resident` after its thread has started, making its row runnable and
+  /// waking the stepper task if the resident is not held.
+  ///
+  /// Calling this on a resident that was already activated, ended before activation, or is held
+  /// does not wake the scheduler.
+  pub(crate) fn activate(&self, resident: Member) {
     let wake = {
       let mut state = lock(&self.state);
       let released = state.released;
-      state.rows.insert(
-        key(resident),
-        Entry {
-          member: resident,
-          state: Row::Runnable,
-          held: false,
-          woken: released,
-          started: false,
-          home: None,
-          delegated: Vec::new(),
-        },
-      );
-      if released {
-        self.condvar.notify_all();
-        None
-      } else {
-        state.task_waker.take()
+      let mut wake = None;
+      if let Some(entry) = state.rows.get_mut(&key(resident))
+        && matches!(entry.state, Row::Starting)
+      {
+        entry.state = Row::Runnable;
+        if !released && !entry.held {
+          wake = state.task_waker.take();
+        }
       }
+      wake
     };
     if let Some(waker) = wake {
       waker.wake();
@@ -199,7 +220,9 @@ impl Core {
           wake_caller = true;
           break false;
         };
+        let stale = state.task_waker.take();
         drop(state);
+        drop(stale);
         let chosen = selector(&runnable);
         let mut state = lock(&self.state);
         if state.released {
@@ -279,7 +302,10 @@ impl Core {
       let mut state = lock(&self.state);
       state.released = true;
       for entry in state.rows.values_mut() {
-        if entry.state.is_eligible() || (matches!(entry.state, Row::Running) && !entry.started) {
+        if entry.state.is_eligible()
+          || matches!(entry.state, Row::Starting)
+          || (matches!(entry.state, Row::Running) && !entry.started)
+        {
           entry.woken = true;
         }
       }
@@ -376,7 +402,7 @@ impl Stepping for Core {
           Row::GateReady => {
             entry.woken = true;
           }
-          Row::Runnable => {}
+          Row::Starting | Row::Runnable => {}
         }
       }
       wake
@@ -425,15 +451,21 @@ impl Stepping for Core {
     {
       state = wait(&self.condvar, state);
     }
-    if !state.released
-      && let Some(entry) = state.rows.get_mut(&key(resident))
-      && matches!(entry.state, Row::Running)
+    if !state.released {
+      if let Some(entry) = state.rows.get_mut(&key(resident))
+        && matches!(entry.state, Row::Running)
+      {
+        entry.started = true;
+        if entry.home.is_none() {
+          entry.home = Some(me);
+        }
+        state.running = Some(resident);
+      }
+    } else if let Some(entry) = state.rows.get_mut(&key(resident))
+      && !entry.started
     {
       entry.started = true;
-      if entry.home.is_none() {
-        entry.home = Some(me);
-      }
-      state.running = Some(resident);
+      entry.woken = false;
     }
   }
 
