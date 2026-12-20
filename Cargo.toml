@@ -68,6 +68,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)', 'cfg(loom)'] }
 [lib]
 bench = false
 
+[[test]]
+name = "cost"
+harness = false
+
 [profile.bench]
 opt-level = 3
 debug = false
