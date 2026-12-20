@@ -2090,9 +2090,7 @@ fn a_downstream_panic_gives_its_item_up() {
       "{kind_call:?}"
     );
     assert!(
-      sim
-        .downstream(sim.current(MemberIndex::new(0)))
-        .is_vacated(),
+      sim.downstream(MemberIndex::new(0)).is_vacated(),
       "{kind_call:?}: panicked clone must vacate the cell"
     );
     assert_eq!(
@@ -2168,9 +2166,7 @@ fn a_downstream_panic_gives_its_item_up() {
       ]
     );
     assert!(
-      sim
-        .downstream(sim.current(MemberIndex::new(0)))
-        .is_vacated(),
+      sim.downstream(MemberIndex::new(0)).is_vacated(),
       "clone panic must vacate the cell"
     );
     assert_eq!(
