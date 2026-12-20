@@ -148,10 +148,11 @@ async fn a_build_that_says_no_is_reported() {
   // retires member 0 and kills the team.
   advance_secs(3).await;
 
-  assert!(matches!(
-    s1.outcome(),
-    Some(Err(Unanswered::Displaced(Displacement::Lost(_))))
-  ));
+  let death = observer
+    .died()
+    .expect("team died after sole member retired");
+  assert!(matches!(death.cause(), DeathCause::Retired(_)));
+  assert_eq!(s1.outcome(), Some(Err(Unanswered::Stranded(death))));
   let losses = observer.losses();
   assert!(losses.iter().any(|r| r.loss().kind() == LossKind::Declared));
   assert!(losses.iter().any(|r| {
@@ -163,10 +164,6 @@ async fn a_build_that_says_no_is_reported() {
     retired[0].cause(),
     &RetirementCause::Never("permanent build refusal".into())
   );
-  let death = observer
-    .died()
-    .expect("team died after sole member retired");
-  assert!(matches!(death.cause(), DeathCause::Retired(_)));
 
   let _ = shutdown_after(team, Shutdown::Abort(Grace::after(Duration::ZERO)), 2).await;
   assert!(observer.has_stopped());
@@ -233,10 +230,11 @@ async fn a_timer_is_fired_at_its_moment_or_later() {
   let stall_gate = stepper.gate();
   let mut stall_guard = OpenOnDrop::new(stall_gate.clone());
 
-  let build = FnBuild::new(move |_| {
+  let build = FnBuild::new(move |who: Member| {
     let gate = stall_gate.clone();
     Ok(FnWork::<(u64, u64)>::new(move |turn| {
-      if turn.items()[0].id <= 2 {
+      if who.generation().get() < 2 {
+        let _ = turn.answer(0, turn.items()[0].id);
         return Err(Fault::Fatal("trigger backoff"));
       }
       gate.wait();
@@ -284,7 +282,7 @@ async fn a_timer_is_fired_at_its_moment_or_later() {
   );
 
   // Item 3 stalls at the gate: notice at >= 3s, OutOfService at >= 5s.
-  let call_start = observer.timed().last().map_or(Duration::ZERO, |(t, _)| *t);
+  let call_start = Duration::from_nanos(fairlane::Clock::now(&stepper.clock()).as_nanos());
   let _ = send_item(&producer, Priority::Batch, 3, &log).await;
   settle().await;
   advance_secs(7).await;
@@ -1234,10 +1232,10 @@ async fn a_downstream_that_cannot_be_cloned_costs_a_rebuild() {
     "gen 0 state must drop before gen 1 builds: {steps:?}"
   );
 
-  // Hold member 0 so member 1 (generation 1) serves the item.
+  // Hold member 0 so member 1 (generation 1) serves the item once PassOn wakes it.
   stepper.hold(member(0, 0));
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
-  settle().await;
+  advance_secs(2).await;
   assert_eq!(s1.outcome(), Some(Ok(1)));
   assert!(lock(&served_by).contains(&member(1, 1)));
 
@@ -2110,4 +2108,427 @@ async fn a_member_whose_downstream_panicked_serves_on_through_a_fresh_clone() {
 
   drop(producer);
   let _ = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn unpolled_driver_future_drops_clones_before_observer_without_unwinding() {
+  use agnostic_lite::time::Instant as _;
+
+  struct PanicOnDropDownstream {
+    tag: &'static str,
+    order: Arc<Mutex<Vec<&'static str>>>,
+  }
+
+  impl Clone for PanicOnDropDownstream {
+    fn clone(&self) -> Self {
+      Self {
+        tag: self.tag,
+        order: Arc::clone(&self.order),
+      }
+    }
+  }
+
+  impl Drop for PanicOnDropDownstream {
+    fn drop(&mut self) {
+      lock(&self.order).push(self.tag);
+      panic!("downstream drop panic: {}", self.tag);
+    }
+  }
+
+  impl crate::Downstream<u64, (u64, u64)> for PanicOnDropDownstream {
+    fn poll_ready(
+      &mut self,
+      _cx: &mut Context<'_>,
+      _parent: crate::Parent<'_, u64>,
+    ) -> Poll<Result<(), fairlane::Closed>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn send(
+      &mut self,
+      _parent: crate::Parent<'_, u64>,
+      _output: (u64, u64),
+    ) -> Result<(), crate::DownstreamClosed<(u64, u64)>> {
+      Ok(())
+    }
+
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
+      Poll::Ready(())
+    }
+  }
+
+  struct PanicOnDropBuild {
+    order: Arc<Mutex<Vec<&'static str>>>,
+  }
+
+  impl Drop for PanicOnDropBuild {
+    fn drop(&mut self) {
+      lock(&self.order).push("build");
+      panic!("build drop panic");
+    }
+  }
+
+  impl crate::Build for PanicOnDropBuild {
+    type State = FnWork<(u64, u64)>;
+    type Error = &'static str;
+
+    fn build(&self, _who: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Err(Unbuilt::Never("unused"))
+    }
+  }
+
+  struct PanicOnDropObserver {
+    order: Arc<Mutex<Vec<&'static str>>>,
+  }
+
+  impl Drop for PanicOnDropObserver {
+    fn drop(&mut self) {
+      lock(&self.order).push("observer");
+      panic!("observer drop panic");
+    }
+  }
+
+  impl crate::Observer for PanicOnDropObserver {
+    fn observe(&self, _event: &Event) {}
+  }
+
+  let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let policy =
+    crate::policy::TeamPolicy::new(crate::policy::TeamClock::monotonic(), |_| None, |_| None);
+  let (tx, rx) = fairlane::channel_with(resolved.bands().clone(), policy).expect("channel");
+  let (record, _token) = crate::driver::Record::new();
+  let quarantine = Arc::new(crate::quarantine::Quarantine::new(0));
+  let caps = Arc::new(crate::pooled::Caps::new(&resolved));
+  let late = Arc::new(crate::cell::LateMarks::new());
+  let lends = Arc::new(crate::claim::LateLends::new());
+  let flusher = Arc::new(crate::flusher::Flusher::new());
+  assert!(
+    flusher
+      .cell()
+      .fill(PanicOnDropDownstream {
+        tag: "flusher_clone",
+        order: Arc::clone(&order),
+      })
+      .is_ok()
+  );
+  let finished = Arc::new(crate::team::Finished::new());
+  let (facts_tx, facts_rx) = futures_channel::mpsc::unbounded();
+  let (launch_tx, mut launch_rx) = futures_channel::oneshot::channel();
+  let (shutdown_tx, mut shutdown_rx) = futures_channel::oneshot::channel();
+  let (supervisor, initial_actions) = crate::supervisor::Supervisor::launch(
+    resolved.team(),
+    resolved.width(),
+    crate::supervisor::MemberKind::Thread,
+    fairlane::Moment::from_nanos(0),
+  );
+
+  let frame = crate::driver::FrameGuard {
+    active: true,
+    inlet: None,
+    record: Arc::clone(&record),
+    late: Arc::clone(&late),
+    lends: Arc::clone(&lends),
+    flusher: Arc::clone(&flusher),
+    finished,
+    stops: vec![None],
+    member_handles: vec![None],
+    flusher_handle: None,
+    shutdown_tx: Some(shutdown_tx),
+    launch_tx: Some(launch_tx),
+    launch_slots: vec![crate::member::LaunchSlot::new()],
+  };
+  let observer: Arc<dyn crate::Observer> = Arc::new(PanicOnDropObserver {
+    order: Arc::clone(&order),
+  });
+  let driver = crate::driver::Driver::<
+    TokioRuntime,
+    PanicOnDropBuild,
+    Ticket,
+    PanicOnDropDownstream,
+    Priority,
+    crate::policy::TeamPolicy<crate::pooled::Band<Priority>>,
+  >::new(crate::driver::DriverConfig {
+    launch: <TokioRuntime as agnostic_lite::RuntimeLite>::Instant::now(),
+    team_options: resolved.team().clone(),
+    supervisor,
+    initial_actions,
+    facts_tx,
+    facts_rx,
+    tx,
+    rx,
+    caps,
+    quarantine,
+    record,
+    late,
+    lends,
+    flusher,
+    driver_clone: PanicOnDropDownstream {
+      tag: "driver_clone",
+      order: Arc::clone(&order),
+    },
+    build: Arc::new(PanicOnDropBuild {
+      order: Arc::clone(&order),
+    }),
+    observer,
+    stepper: None,
+  });
+
+  // Drop the supervisor future without ever polling it.
+  let future = crate::driver::Driver::run_framed(crate::driver::FramedDriver { frame, driver });
+  drop(future);
+
+  assert!(matches!(
+    launch_rx.try_recv(),
+    Err(futures_channel::oneshot::Canceled)
+  ));
+  assert!(
+    shutdown_rx
+      .try_recv()
+      .expect("shutdown report sent")
+      .is_some()
+  );
+  assert_eq!(
+    *lock(&order),
+    vec!["flusher_clone", "driver_clone", "build", "observer"]
+  );
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn cancelled_launch_keeps_panicking_build_error_out_of_supervisor_unwind() {
+  struct PanicOnDropError(Arc<AtomicBool>);
+
+  impl core::fmt::Display for PanicOnDropError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+      f.write_str("panicking build error")
+    }
+  }
+
+  impl Drop for PanicOnDropError {
+    fn drop(&mut self) {
+      self.0.store(true, Ordering::SeqCst);
+      panic!("build error drop panic");
+    }
+  }
+
+  let stepper = Stepper::new(34);
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let build_gate = stepper.gate();
+  let mut gate_guard = OpenOnDrop::new(build_gate.clone());
+  let dropped = Arc::new(AtomicBool::new(false));
+
+  let dropped_b = Arc::clone(&dropped);
+  let build = FnBuild::with_error(move |_who| {
+    build_gate.wait();
+    Err::<FnWork<(u64, u64)>, _>(Unbuilt::Never(PanicOnDropError(Arc::clone(&dropped_b))))
+  });
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(build, below.edge(), observer.clone())
+    .with_clock(stepper.clock())
+    .with_stepper(stepper.core());
+  let mut launch = Box::pin(pooled::threads::<_, _, Ticket, _, _, _>(
+    TokioRuntime,
+    resolved,
+    parts,
+  ));
+  let _ = poll_fn(|cx| Poll::Ready(launch.as_mut().poll(cx))).await;
+  settle().await;
+
+  // Cancel the launch future before the member returns its error, then let the build return.
+  drop(launch);
+  gate_guard.open();
+  settle().await;
+  advance_secs(2).await;
+
+  wait_until_async(
+    Duration::from_secs(5),
+    || observer.has_stopped() && dropped.load(Ordering::SeqCst),
+    "cancelled launch error dropped via Guard",
+  )
+  .await;
+  assert!(observer.callback_panics().contains(&CallbackKind::Drop));
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn panicking_waker_on_launch_and_shutdown_oneshots_is_caught() {
+  let stepper = Stepper::new(35);
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(answer_build(), below.edge(), observer.clone())
+    .with_clock(stepper.clock())
+    .with_stepper(stepper.core());
+  let mut launch = Box::pin(pooled::threads::<_, _, Ticket, _, _, _>(
+    TokioRuntime,
+    resolved,
+    parts,
+  ));
+  let panicking = super::PanickingWaker::waker();
+  let mut cx = Context::from_waker(&panicking);
+  assert!(launch.as_mut().poll(&mut cx).is_pending());
+
+  settle().await;
+  let Staffed { team, producer } = launch.await.expect("launch succeeds after waker panic");
+
+  let mut stop = Box::pin(team.shutdown(Shutdown::Graceful(Deadline::unlimited())));
+  assert!(stop.as_mut().poll(&mut cx).is_pending());
+  drop(producer);
+  advance_secs(2).await;
+  let report = stop.await;
+  assert_eq!(report.detached(), 0);
+  assert!(observer.has_stopped());
+  assert!(
+    observer
+      .callback_panics()
+      .iter()
+      .filter(|&&kind| kind == CallbackKind::Waker)
+      .count()
+      >= 2
+  );
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn immediate_snapshot_after_launch_reports_running_and_in_service() {
+  let stepper = Stepper::new(36);
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+
+  let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(answer_build(), below.edge(), observer)
+    .with_clock(stepper.clock())
+    .with_stepper(stepper.core());
+  let Staffed { team, producer } =
+    pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
+      .await
+      .expect("launch succeeds");
+
+  let snap = team.snapshot();
+  assert_eq!(snap.phase(), Phase::Running);
+  assert_eq!(snap.in_service(), 2);
+  assert_eq!(snap.members().len(), 2);
+  assert!(
+    snap
+      .members()
+      .iter()
+      .all(|entry| entry.state() == MemberState::InService)
+  );
+
+  drop(producer);
+  let _ = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn stepper_releases_when_runtime_drops_and_yields_on_busy_resident() {
+  use crate::park::Stepping as _;
+
+  // Dropping the runtime while `Stepper` still lives must release parked residents.
+  let rt = tokio::runtime::Builder::new_current_thread()
+    .enable_time()
+    .build()
+    .expect("runtime");
+  let stepper = Stepper::spawn_on(rt.handle(), 100);
+  let core = stepper.core();
+  let m = member(0, 0);
+  core.enroll(m);
+  core.hold(m);
+  let entered = Arc::new(AtomicBool::new(false));
+  let entered_t = Arc::clone(&entered);
+  let core_t = Arc::clone(&core);
+  let handle = std::thread::spawn(move || {
+    entered_t.store(true, Ordering::Release);
+    core_t.parked(m);
+    core_t.ended(m);
+  });
+  wait_until(
+    Duration::from_secs(2),
+    || entered.load(Ordering::Acquire),
+    "resident thread reached parked",
+  );
+  std::thread::sleep(Duration::from_millis(20));
+  drop(rt);
+  handle.join().expect("resident unblocked on runtime drop");
+  drop(stepper);
+
+  // A continuously runnable resident must yield back to other runtime tasks every poll budget.
+  let rt = tokio::runtime::Builder::new_current_thread()
+    .enable_time()
+    .build()
+    .expect("runtime");
+  let stepper = Stepper::spawn_on(rt.handle(), 101);
+  let core = stepper.core();
+  let m = member(0, 0);
+  core.enroll(m);
+  let stop = Arc::new(AtomicBool::new(false));
+  let ticks = Arc::new(AtomicUsize::new(0));
+  let stop_t = Arc::clone(&stop);
+  let ticks_t = Arc::clone(&ticks);
+  let core_t = Arc::clone(&core);
+  let handle = std::thread::spawn(move || {
+    core_t.parked(m);
+    while !stop_t.load(Ordering::Acquire) {
+      ticks_t.fetch_add(1, Ordering::Relaxed);
+      core_t.runnable(m);
+      core_t.parked(m);
+    }
+    core_t.ended(m);
+  });
+  core.activate(m);
+  rt.block_on(async {
+    let mut yields = 0usize;
+    while ticks.load(Ordering::Relaxed) < 128 && yields < 10_000 {
+      tokio::task::yield_now().await;
+      yields += 1;
+    }
+    assert!(
+      ticks.load(Ordering::Relaxed) >= 128,
+      "busy resident must run across multiple stepper yield slices"
+    );
+    stop.store(true, Ordering::Release);
+  });
+  stepper.release();
+  handle.join().expect("busy resident thread exited");
+  drop(stepper);
+  drop(rt);
+}
+
+#[test]
+fn ledger_returned_recoverable_settles_batch_without_reordering() {
+  use crate::ledger::{Action, Input, Ledger, TurnKind};
+
+  let mut ledger = Ledger::new(member(0, 0));
+  let mut actions = Vec::new();
+  ledger.handle(
+    Input::Began {
+      kind: TurnKind::Fresh,
+      second: false,
+      entries: vec![None; 32],
+    },
+    &mut actions,
+  );
+  ledger.handle(Input::Answered(0), &mut actions);
+  ledger.handle(Input::Answered(15), &mut actions);
+  ledger.handle(Input::GivenUp(31), &mut actions);
+  ledger.handle(
+    Input::CallReturned(Err(Fault::Recoverable(()))),
+    &mut actions,
+  );
+
+  let mut expected = vec![Action::Lend];
+  for at in 0..32 {
+    if at != 0 && at != 15 && at != 31 {
+      expected.push(Action::Settle(at, OutcomeKind::Faulted));
+    }
+  }
+  assert_eq!(actions, expected);
 }
