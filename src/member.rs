@@ -4044,6 +4044,12 @@ async fn run_build<B: AsyncBuild>(
   .await
 }
 
+/// Runs a single-shot closure under [`catch_unwind`], constraining closure-kind inference to
+/// `FnOnce` before wrapping in [`AssertUnwindSafe`].
+fn catch_once<R>(f: impl FnOnce() -> R) -> Result<R, Box<dyn Any + Send>> {
+  catch_unwind(AssertUnwindSafe(f))
+}
+
 /// Steps one task member's loop inside [`attended`], returning how its generation ended.
 async fn drive_task<R, B, G, D, L, Y>(mut state: TaskState<B, G, D, L, Y>) -> End
 where
@@ -4107,10 +4113,12 @@ where
           let (items, doors) = lending.split();
           let mut unit = ();
           let mut turn = AsyncTurn::<B::State>::new(items, false, doors);
-          let unit_ref = &mut unit;
-          let turn_ref = &mut turn;
+          let call_args = (body, &mut unit, &mut turn);
           // The closure constructs the body's call future alone; no crate state is mutated.
-          match catch_unwind(AssertUnwindSafe(move || body.work(unit_ref, turn_ref))) {
+          match catch_once(move || {
+            let (body, unit, turn) = call_args;
+            body.work(unit, turn)
+          }) {
             Ok(future) => {
               let observer = &state.observer;
               let called = in_call(
