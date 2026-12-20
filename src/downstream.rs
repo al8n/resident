@@ -20,6 +20,9 @@ pub trait Downstream<Origin, O>: Clone + Send + 'static {
   /// on. The next call goes on from there, with the same `parent`. Dropping `self` lets go of what
   /// it took. It is drivable by any waker, on any thread.
   ///
+  /// A panic here is caught, and told to the observer: the item it was called for is given up, and
+  /// nobody is blamed; this clone is let go, and the member's next door goes through a fresh one.
+  ///
   /// # Errors
   ///
   /// [`fairlane::Closed`], where the downstream takes nothing more in: it took its queue away.
@@ -32,9 +35,10 @@ pub trait Downstream<Origin, O>: Clone + Send + 'static {
   /// Sends `output`, filed under `parent`. It never waits: `poll_ready` answered `Ready` for
   /// `parent` just before, with no call between.
   ///
-  /// A panic here goes on to the body, and the team counts the output as sent: the item reads as
-  /// one that emitted, and is never asked again. So an output that a send took before it panicked
-  /// is sent at most once.
+  /// A panic here is caught, and told to the observer: the output counts as sent, the item it was
+  /// called for is given up, and nobody is blamed; this clone is let go, and the member's next
+  /// door goes through a fresh one. So an output that a send took before it panicked is sent at
+  /// most once.
   ///
   /// # Errors
   ///

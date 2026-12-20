@@ -520,6 +520,8 @@ fn a_cell_closed_inside_a_send_that_panics_lets_its_clone_go_outside_the_unwind(
   let log = Log::default();
   let below = Below::new(8, &log);
   let mut turn = by_hand(&[7], &log);
+  let stub = Arc::clone(&turn.stubs[0]);
+  let record = Arc::clone(&turn.record);
   let cell = Arc::new(filled(&below));
   // A reclaim closes the cell while the door's clone is out, inside its `send`, which then takes
   // the output in and panics. The clone's drop panics too.
@@ -532,17 +534,30 @@ fn a_cell_closed_inside_a_send_that_panics_lets_its_clone_go_outside_the_unwind(
   });
   below.panic_next_send();
   below.shatter_edges();
-  let mut doors = doors_of(&mut turn, &cell, Waker::noop());
   let cx = &mut Context::from_waker(Waker::noop());
-
-  let said = unwound(|| Doors::<u64, u64>::poll_emit(&mut doors, cx, &mut Emit::new(0, 70)));
-  // The panic is the send's own. The clone was let go before it went on, under a catch that kept
-  // what its drop panicked with, and no drop ran inside the unwind.
-  assert_eq!(said.as_str(), "a send that panics");
-  assert_eq!(calls(&doors.caught()), [CallbackKind::Drop]);
+  let caught = {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(matches!(
+      Doors::<u64, u64>::poll_emit(&mut doors, cx, &mut Emit::new(0, 70)),
+      Poll::Ready(Ok(()))
+    ));
+    doors.caught()
+  };
+  // Both panics were caught, the clone went outside any unwind, and the item was given up.
+  assert_eq!(calls(&caught), [CallbackKind::Send, CallbackKind::Drop]);
+  assert_eq!(message(caught[0].payload()).as_str(), "a send that panics");
   assert_eq!(below.dropped_unwinding(), 0);
   assert_eq!(below.clones(), 0);
   assert_eq!(below.sent(), [(filing(7, 0), 70)]);
+  assert_eq!(record.faults(), 1);
+  assert_eq!(
+    stub.outcome(),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
+  assert_eq!(
+    owed(&turn.late),
+    [(7, (batch_lane(), 0), Fate::GivenUp(OutcomeKind::Displaced))]
+  );
 }
 
 /// An output that counts its drops, and whose drop panics where its test says so, but never in a
@@ -578,6 +593,8 @@ fn a_poll_ready_that_panics_goes_on_once_its_output_is_let_go() {
   let log = Log::default();
   let below = Below::<Fragile>::new(8, &log);
   let mut turn = by_hand(&[7], &log);
+  let stub = Arc::clone(&turn.stubs[0]);
+  let record = Arc::clone(&turn.record);
   let cell = DownstreamCell::new();
   assert!(cell.fill(below.edge(), &mut Vec::new()).is_ok());
   let drops = Arc::new(AtomicUsize::new(0));
@@ -586,31 +603,50 @@ fn a_poll_ready_that_panics_goes_on_once_its_output_is_let_go() {
     panics: true,
   };
   let mut emit = Emit::new(0, output);
-  let mut doors = MemberDoors::new(
-    &mut turn.ledger,
-    &turn.claims,
-    Downward {
-      cell: &cell,
-      late: &turn.late,
-      flusher: Waker::noop(),
-      record: &turn.record,
-    },
-    &turn.filed,
-    turn.doors.state(),
-  );
   let cx = &mut Context::from_waker(Waker::noop());
   below.panic_next_ready();
-
-  let said = unwound(|| Doors::<Fragile, u64>::poll_emit(&mut doors, cx, &mut emit));
-  // The panic is the downstream's own: the output's drop, which panics too, was caught.
-  assert_eq!(said.as_str(), "a poll_ready that panics");
-  assert_eq!(drops.load(Ordering::SeqCst), 1);
+  let (polled, caught) = {
+    let mut doors = MemberDoors::new(
+      &mut turn.ledger,
+      &turn.claims,
+      Downward {
+        cell: &cell,
+        late: &turn.late,
+        flusher: Waker::noop(),
+        record: &turn.record,
+      },
+      &turn.filed,
+      turn.doors.state(),
+    );
+    let polled = Doors::<Fragile, u64>::poll_emit(&mut doors, cx, &mut emit);
+    (polled, doors.caught())
+  };
+  let Poll::Ready(Err(EmitError::GivenUp(returned))) = polled else {
+    panic!("a poll_ready panic gives the item up and hands the output back");
+  };
+  assert_eq!(calls(&caught), [CallbackKind::PollReady]);
+  assert_eq!(
+    message(caught[0].payload()).as_str(),
+    "a poll_ready that panics"
+  );
   assert!(emit.output.is_none());
-  assert_eq!(calls(&doors.caught()), [CallbackKind::Drop]);
-  // The clone is back in its cell, as one that a wait may be pending in, and nothing was sent.
-  assert!(cell.is_parked());
-  assert_eq!(below.clones(), 1);
-  assert!(log.entries().is_empty());
+  assert_eq!(drops.load(Ordering::SeqCst), 0);
+  discard(returned);
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
+  // The clone was let go, the cell reads vacated, the count moved, and the item was given up.
+  assert!(cell.is_vacated());
+  assert!(!cell.is_parked());
+  assert_eq!(below.clones(), 0);
+  assert_eq!(record.faults(), 1);
+  assert!(turn.doors.vacated.load(Ordering::Relaxed));
+  assert_eq!(
+    stub.outcome(),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
+  assert_eq!(
+    owed(&turn.late),
+    [(7, (batch_lane(), 0), Fate::GivenUp(OutcomeKind::Displaced))]
+  );
 }
 
 #[test]
@@ -618,49 +654,73 @@ fn a_downstream_clone_that_panics_goes_on_once_the_output_is_let_go() {
   let log = Log::default();
   let below = Below::<Fragile>::new(0, &log);
   let mut turn = by_hand(&[7], &log);
+  let stub = Arc::clone(&turn.stubs[0]);
+  let record = Arc::clone(&turn.record);
   let cell = DownstreamCell::new();
   assert!(cell.fill(below.edge(), &mut Vec::new()).is_ok());
   let drops = Arc::new(AtomicUsize::new(0));
-  let mut doors = MemberDoors::new(
-    &mut turn.ledger,
-    &turn.claims,
-    Downward {
-      cell: &cell,
-      late: &turn.late,
-      flusher: Waker::noop(),
-      record: &turn.record,
-    },
-    &turn.filed,
-    turn.doors.state(),
-  );
   let cx = &mut Context::from_waker(Waker::noop());
+  let (polled, caught) = {
+    let mut doors = MemberDoors::new(
+      &mut turn.ledger,
+      &turn.claims,
+      Downward {
+        cell: &cell,
+        late: &turn.late,
+        flusher: Waker::noop(),
+        record: &turn.record,
+      },
+      &turn.filed,
+      turn.doors.state(),
+    );
+    // An earlier door, with no room below, leaves its wait in the clone.
+    let earlier = Fragile {
+      drops: Arc::clone(&drops),
+      panics: false,
+    };
+    let mut earlier = Emit::new(0, earlier);
+    assert!(Doors::<Fragile, u64>::poll_emit(&mut doors, cx, &mut earlier).is_pending());
+    assert!(cell.is_parked());
 
-  // An earlier door, with no room below, leaves its wait in the clone.
-  let earlier = Fragile {
-    drops: Arc::clone(&drops),
-    panics: false,
+    // The next door's first poll changes that clone for a fresh one, and the clone panics.
+    below.panic_next_clone();
+    let next = Fragile {
+      drops: Arc::clone(&drops),
+      panics: true,
+    };
+    let mut next = Emit::new(0, next);
+    let polled = Doors::<Fragile, u64>::poll_emit(&mut doors, cx, &mut next);
+    assert!(next.output.is_none());
+    (polled, doors.caught())
   };
-  let mut earlier = Emit::new(0, earlier);
-  assert!(Doors::<Fragile, u64>::poll_emit(&mut doors, cx, &mut earlier).is_pending());
-  assert!(cell.is_parked());
-
-  // The next door's first poll changes that clone for a fresh one, and the clone panics.
-  below.panic_next_clone();
-  let next = Fragile {
-    drops: Arc::clone(&drops),
-    panics: true,
+  let Poll::Ready(Err(EmitError::GivenUp(returned))) = polled else {
+    panic!("a clone panic gives the item up and hands the output back");
   };
-  let mut next = Emit::new(0, next);
-  let said = unwound(|| Doors::<Fragile, u64>::poll_emit(&mut doors, cx, &mut next));
-  // The panic is the downstream's own: the output's drop, which panics too, was caught.
-  assert_eq!(said.as_str(), "a clone of the downstream that panics");
+  assert_eq!(calls(&caught), [CallbackKind::Clone]);
+  assert_eq!(
+    message(caught[0].payload()).as_str(),
+    "a clone of the downstream that panics"
+  );
+  // Dropping `earlier` above dropped its Fragile (panics = false); `returned` is still live.
   assert_eq!(drops.load(Ordering::SeqCst), 1);
-  assert!(next.output.is_none());
-  assert_eq!(calls(&doors.caught()), [CallbackKind::Drop]);
-  // The clone that holds the earlier wait is back in its cell, parked, and no other was made.
-  assert!(cell.is_parked());
-  assert_eq!(below.clones(), 1);
-  assert_eq!(below.permits(), 1);
+  discard(returned);
+  assert_eq!(drops.load(Ordering::SeqCst), 2);
+  // The clone that held the earlier wait was let go, the cell reads vacated, and the item was
+  // given up.
+  assert!(cell.is_vacated());
+  assert!(!cell.is_parked());
+  assert_eq!(below.clones(), 0);
+  assert_eq!(below.permits(), 0);
+  assert_eq!(record.faults(), 1);
+  assert!(turn.doors.vacated.load(Ordering::Relaxed));
+  assert_eq!(
+    stub.outcome(),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
+  assert_eq!(
+    owed(&turn.late),
+    [(7, (batch_lane(), 0), Fate::GivenUp(OutcomeKind::Displaced))]
+  );
 }
 
 /// What the test of an emit let go while it waits counts of its output: the output's drops, and
@@ -1724,43 +1784,76 @@ fn hands_that_are_let_go_let_their_members_sender_go_under_a_catch() {
 
 #[test]
 fn a_send_that_takes_its_output_in_and_panics_counts_it_as_sent() {
+  // Part 1: unfenced `poll_emit` catches the panic, vacates the cell, gives item 0 up, and answers
+  // `Ok` because `send` took the output.
   let mut bench = Bench::new(None);
   let (mut hands, stubs) = bench.turn(&[Item::new(1), Item::new(2)]);
   bench.below.panic_next_send();
-  // The node below takes the first item's output in, and then its send panics: the panic goes on
-  // to the body.
-  let sent = catch_unwind(AssertUnwindSafe(|| {
-    hands.with_doors(bench.doors.state(), |_, doors| {
-      doors.poll_emit(
-        &mut Context::from_waker(Waker::noop()),
-        &mut Emit::new(0, 10_u64),
-      )
-    })
-  }));
-  let payload = sent.expect_err("the send's own panic goes on to the body");
-  assert_eq!(message(&*payload).as_str(), "a send that panics");
+  let cx = &mut Context::from_waker(Waker::noop());
+  let polled = hands.with_doors(bench.doors.state(), |_, doors| {
+    doors.poll_emit(cx, &mut Emit::new(0, 10_u64))
+  });
+  assert!(matches!(polled, Poll::Ready(Ok(()))));
   assert_eq!(bench.below.sent(), [(filing(1, 0), 10)]);
-  // The clone is back in its cell, as one that a wait may be pending in.
-  assert!(bench.cell.is_parked());
-  assert!(hands.caught().is_empty());
+  assert!(bench.cell.is_vacated());
+  assert!(!bench.cell.is_parked());
+  assert_eq!(bench.below.clones(), 0);
+  assert_eq!(bench.record.faults(), 1);
+  let caught = hands.caught();
+  assert_eq!(calls(&caught), [CallbackKind::Send]);
+  assert_eq!(message(caught[0].payload()).as_str(), "a send that panics");
+  assert_eq!(
+    stubs[0].outcome(),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
+  assert_eq!(
+    owed(&bench.late),
+    [(1, (batch_lane(), 0), Fate::GivenUp(OutcomeKind::Displaced))]
+  );
+  // Later doors for item 0 see it given up; its answer is refused.
+  let second = hands.with_doors(bench.doors.state(), |_, doors| {
+    let given_up = Doors::<u64, u64>::is_given_up(doors, 0);
+    let emitted = doors.poll_emit(cx, &mut Emit::new(0, 11_u64));
+    let answered = Doors::<u64, u64>::answer(doors, 0, 1).map_err(AlreadySettled::into_inner);
+    (given_up, emitted, answered)
+  });
+  assert!(second.0);
+  assert!(matches!(second.1, Poll::Ready(Err(EmitError::GivenUp(11)))));
+  assert_eq!(second.2, Err(1));
 
-  // The output counts as sent. At the turn's loss, the item that emitted is displaced, and is never
-  // asked again; the other is asked again alone.
-  hands.conclude(Ended::panicked(payload));
-  let (ran, _) = finish(&mut hands);
-  assert_eq!(ran, ["More", "More", "DropState", "Report", "Exit"]);
-  let lost = loss(LossKind::Panicked, 2, "a send that panics");
-  assert_eq!(stubs[0].outcome(), displaced(&lost));
-  let resent = bench.suspects.take();
-  assert_eq!(resent.len(), 1);
-  let (item, guard, _) = resent
-    .into_iter()
-    .next()
-    .expect("one suspect was sent")
-    .open();
-  assert_eq!(item.id, 2);
-  let _ = guard.into_claim(&mut Vec::new());
-  assert_eq!(bench.below.sent().len(), 1);
+  // Part 2: fenced right after `send` panics, before `GiveUpPanicked` runs, the ledger still
+  // recorded that item 0 emitted: at a loss it is displaced and never asked again, while item 1 is
+  // isolated.
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let mut turn = by_hand(&[1, 2], &log);
+  let cell = filled(&below);
+  below.panic_next_send();
+  let mut emit = Emit::new(0, 10_u64);
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    // Step 1: write `Emitting`.
+    assert!(matches!(doors.emit_step(cx, &mut emit), Stepped::Go));
+    // Step 2: poll `send`, which panics, records `Emitted(0)` and vacates the cell.
+    assert!(matches!(doors.emit_step(cx, &mut emit), Stepped::Go));
+  }
+  assert!(turn.doors.heartbeat.fence(turn.doors.heartbeat.read()));
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    // Step 3: `PanickedWrite` meets the fence and ends without taking the claim.
+    assert!(matches!(
+      doors.emit_step(cx, &mut emit),
+      Stepped::Done(Ok(()))
+    ));
+  }
+  let lost = handle(&mut turn.ledger, Input::Panicked);
+  assert_eq!(
+    lost[..2],
+    [
+      Action::Settle(0, OutcomeKind::Displaced),
+      Action::Isolate(1)
+    ]
+  );
 }
 
 #[test]
@@ -3769,6 +3862,55 @@ fn change_parked_clone_replaces_a_dropped_doors_clone_under_emitting() {
   assert!(!cell.is_parked());
   assert_eq!(below.permits(), 0);
   assert_eq!(below.clones(), 1);
+  let reading = turn.doors.heartbeat.read();
+  assert_eq!(reading.activity, Activity::Working);
+  assert!(!reading.door);
+}
+
+#[test]
+fn change_parked_clone_that_panics_vacates_the_cell_without_giving_up_an_item() {
+  let log = Log::default();
+  let below = Below::new(0, &log);
+  let mut turn = by_hand(&[7], &log);
+  let stub = Arc::clone(&turn.stubs[0]);
+  let cell = filled(&below);
+  let cx = &mut Context::from_waker(Waker::noop());
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    let mut emit = Emit::new(0, 70);
+    assert!(doors.poll_emit(cx, &mut emit).is_pending());
+    assert!(cell.is_parked());
+    Doors::<u64, u64>::door_dropped(&doors);
+  }
+  below.panic_next_clone();
+  let way = Downward {
+    cell: &cell,
+    late: &turn.late,
+    flusher: Waker::noop(),
+    record: &turn.record,
+  };
+  let mut caught = Vec::new();
+  assert_eq!(
+    change_parked_clone(
+      way,
+      &turn.doors.heartbeat,
+      &turn.doors.beat,
+      &turn.doors.dropped,
+      &turn.doors.vacated,
+      &mut caught,
+    ),
+    Ok(())
+  );
+  assert_eq!(calls(&caught), [CallbackKind::Clone]);
+  assert!(cell.is_vacated());
+  assert!(!cell.is_parked());
+  assert_eq!(below.clones(), 0);
+  assert_eq!(below.permits(), 0);
+  assert_eq!(turn.record.faults(), 1);
+  assert!(turn.doors.vacated.load(Ordering::Relaxed));
+  // No item was in a door: item 0 stays unsettled.
+  assert!(turn.claims.holds(0));
+  assert_eq!(stub.outcome(), None);
   let reading = turn.doors.heartbeat.read();
   assert_eq!(reading.activity, Activity::Working);
   assert!(!reading.door);

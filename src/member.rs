@@ -568,6 +568,27 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
       }
     }
   }
+
+  /// Vacates the cell after the clone's own code panicked: the clone does not go back.
+  ///
+  /// The cell reads vacated first (or closed, moving any mark left for this act to the late marks,
+  /// whose flusher is raised before any caller value is dropped); only then are the panicked
+  /// clone, any parked waker, and any finished origin let go under catches of their own.
+  fn vacate(mut self, caught: &mut Vec<Caught>) {
+    let clone = self.clone.take();
+    let parked = self.parked.take();
+    let origin = match self.way.cell.vacate(self.way.late) {
+      Ok(()) => None,
+      Err(mark) => ended(self.way, mark, caught),
+    };
+    if let Some(clone) = clone {
+      let_go(clone, CallbackKind::Drop, caught);
+    }
+    if let Some(parked) = parked {
+      let_go(parked, CallbackKind::Waker, caught);
+    }
+    let_go_origin(origin, caught);
+  }
 }
 
 impl<D, Origin> Drop for Out<'_, D, Origin> {
@@ -780,7 +801,9 @@ pub(crate) struct DoorState<'t> {
 /// heartbeat. Otherwise it writes `Emitting` with the door bit clear, replaces the parked clone
 /// with a fresh one under a catch (`Clone`), puts the fresh clone back before dropping the spent
 /// waker and the old clone under catches of their own, and writes `Working` with the door bit
-/// clear. A heartbeat write that meets the fence returns [`Fenced`] at once.
+/// clear. Where the fresh clone panics, the old clone is let go and the cell is vacated, moving
+/// the team's count without giving up any item. A heartbeat write that meets the fence returns
+/// [`Fenced`] at once.
 #[allow(
   dead_code,
   reason = "driven from the member's thread and the supervisor's driver"
@@ -790,7 +813,7 @@ pub(crate) fn change_parked_clone<D: Clone, Origin>(
   heartbeat: &Heartbeat,
   beat: &Beat,
   dropped: &AtomicBool,
-  _vacated: &AtomicBool,
+  vacated: &AtomicBool,
   caught: &mut Vec<Caught>,
 ) -> Result<(), Fenced> {
   if !dropped.swap(false, Ordering::Relaxed) || !way.cell.is_parked() {
@@ -816,7 +839,8 @@ pub(crate) fn change_parked_clone<D: Clone, Origin>(
       Err(payload) => {
         way.record.faulted();
         caught.push(Caught::new(CallbackKind::Clone, payload));
-        out.put(caught);
+        out.vacate(caught);
+        vacated.store(true, Ordering::Relaxed);
       }
     }
   } else {
@@ -937,42 +961,6 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
     Poll::Pending if !back => Flushed::Closed,
     Poll::Pending => Flushed::Pending,
   }
-}
-
-/// The downstream's own call in an `emit` unwound: its `poll_ready`, or its `clone`, which no door
-/// catches. Its panic goes on, as it was, once the clone is back in its cell as one that a wait may
-/// be pending in, and the output that was to be sent is let go under a catch, as a `Drop`. So no
-/// drop of the caller's runs inside that unwind, where a second panic would abort the process.
-#[allow(dead_code, reason = "driven from step 2")]
-fn uncaught<D, Origin, O>(
-  panic: Box<dyn Any + Send>,
-  out: Out<'_, D, Origin>,
-  output: O,
-  caught: &mut Vec<Caught>,
-) -> ! {
-  out.way.record.faulted();
-  out.put(caught);
-  let_go(output, CallbackKind::Drop, caught);
-  resume_unwind(panic)
-}
-
-/// The downstream's `send` unwound. It may have taken the output first, so the output counts as
-/// sent: `ledger` is told that the item at `at` emitted, as it is told of a send that returned,
-/// and the item is never asked again. Then the clone goes back as one that a wait may be pending
-/// in; where its cell was closed meanwhile, it is let go there, under a catch, as a `Drop`. Only
-/// then does the panic go on, as it was: so no drop of the caller's runs inside that unwind.
-#[allow(dead_code, reason = "driven from step 2")]
-fn unwound_send<D, Origin>(
-  panic: Box<dyn Any + Send>,
-  ledger: &mut Ledger,
-  at: usize,
-  out: Out<'_, D, Origin>,
-  caught: &mut Vec<Caught>,
-) -> ! {
-  out.way.record.faulted();
-  emitted(ledger, at);
-  out.put(caught);
-  resume_unwind(panic)
 }
 
 /// Tells `ledger` that the item at `at` emitted an output: at a loss, it is never asked again.
@@ -1217,10 +1205,18 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
     let caught = self.caught.get_mut();
     if !mem::replace(&mut emit.polled, true) && out.parked.is_some() {
       // An earlier door left its wait in this clone: this door polls a fresh one. The closure
-      // reads the clone, which goes back on every path.
+      // reads the clone, which is vacated on panic.
       let fresh = match catch_unwind(AssertUnwindSafe(|| D::clone(out.downstream()))) {
         Ok(fresh) => fresh,
-        Err(panic) => uncaught(panic, out, output, caught),
+        Err(payload) => {
+          self.way.record.faulted();
+          caught.push(Caught::new(CallbackKind::Clone, payload));
+          out.vacate(caught);
+          self.vacated.store(true, Ordering::Relaxed);
+          emit.output = Some(output);
+          emit.step = EmitStep::PanickedWrite;
+          return Stepped::Go;
+        }
       };
       let left = mem::replace(out.downstream(), fresh);
       out.spent(caught);
@@ -1263,11 +1259,19 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
       emit.step = EmitStep::ClosedCellWrite;
       return Stepped::Go;
     }
-    // The closure holds the clone, which goes back on every path, and the door's context.
+    // The closure holds the clone, which is vacated on panic, and the door's context.
     let ready = catch_unwind(AssertUnwindSafe(|| out.downstream().poll_ready(cx, parent)));
     let ready = match ready {
       Ok(ready) => ready,
-      Err(panic) => uncaught(panic, out, output, caught),
+      Err(payload) => {
+        self.way.record.faulted();
+        caught.push(Caught::new(CallbackKind::PollReady, payload));
+        out.vacate(caught);
+        self.vacated.store(true, Ordering::Relaxed);
+        emit.output = Some(output);
+        emit.step = EmitStep::PanickedWrite;
+        return Stepped::Go;
+      }
     };
     match ready {
       Poll::Pending => {
@@ -1307,8 +1311,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
       emit.step = EmitStep::ClosedCellWrite;
       return Stepped::Go;
     }
-    // The closure holds the clone, which goes back on every path, and the output, which the send
-    // takes.
+    // The closure holds the clone, which is vacated on panic, and the output, which the send takes.
     let sent = catch_unwind(AssertUnwindSafe(|| out.downstream().send(parent, output)));
     match sent {
       Ok(Ok(())) => self.way.record.sent(),
@@ -1320,7 +1323,15 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
         emit.step = EmitStep::ClosedWrite;
         return Stepped::Go;
       }
-      Err(panic) => unwound_send(panic, self.ledger, at, out, caught),
+      Err(payload) => {
+        self.way.record.faulted();
+        caught.push(Caught::new(CallbackKind::Send, payload));
+        emitted(self.ledger, at);
+        out.vacate(caught);
+        self.vacated.store(true, Ordering::Relaxed);
+        emit.step = EmitStep::PanickedWrite;
+        return Stepped::Go;
+      }
     }
     emitted(self.ledger, at);
     // The send has ended, and the wait that this door's `poll_ready` answered `Ready` from is
@@ -1500,6 +1511,25 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
         emit.step = EmitStep::Begin;
         Stepped::Done(match emit.output.take() {
           Some(output) => Err(EmitError::Closed(output)),
+          None => Ok(()),
+        })
+      }
+      EmitStep::PanickedWrite => {
+        if self
+          .heartbeat
+          .set(self.beat, Activity::Working, stage, true, false)
+          .is_err()
+        {
+          return Stepped::Done(finish_fenced(emit));
+        }
+        emit.step = EmitStep::GiveUpPanicked;
+        Stepped::Go
+      }
+      EmitStep::GiveUpPanicked => {
+        self.give_up::<O>(at, Unanswered::Displaced(Displacement::Undelivered));
+        emit.step = EmitStep::Begin;
+        Stepped::Done(match emit.output.take() {
+          Some(output) => Err(EmitError::GivenUp(output)),
           None => Ok(()),
         })
       }

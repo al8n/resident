@@ -15,3 +15,8 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - `CallbackKind` names three more of a downstream's calls: `PollReady`, `Send` and `Clone`.
 - `Displacement::Undelivered`: an output of the item did not go below as its door made it, and the
   team gave the item up at that door.
+- `EmitError::GivenUp`: the team gave the item up before this output, or at this output where the
+  team took this member's downstream away.
+- A panic of a downstream's `poll_ready`, `send` or `clone` inside an emit is caught and told to
+  the observer: the item is given up with `Displacement::Undelivered`, nobody is blamed, the clone
+  is let go, and the member's next door goes through a fresh one.

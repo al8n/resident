@@ -246,6 +246,10 @@ pub(crate) enum EmitStep {
   ClosedWrite,
   /// Finish a `Closed` refusal after its `Working` write.
   GiveUpClosed,
+  /// Write `Working` after a downstream panic was caught in `emit`, then give the item up.
+  PanickedWrite,
+  /// Give up the item after a downstream panic in `emit` and finish the door.
+  GiveUpPanicked,
   /// Write `Working` after a wait answered `Pending` beside a raised stop.
   StopWrite,
   /// Finish a `Stopping` refusal after its `Working` write.
