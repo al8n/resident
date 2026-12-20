@@ -1,13 +1,12 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index aacff44..2178f33 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -2085,7 +2085,7 @@ where
-         .as_ref()
+@@ -2209,7 +2209,7 @@ where
          .is_some_and(|(generation, _)| *generation == member.generation())
        && let Some((_, handle)) = slot.take()
--      && let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort()))
-+      && let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(handle)))
      {
-       let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
-       self.letting.payloads.push(payload);
+-      self.abort_handles.push(AbortHandle::new(TaskAbort(handle)));
++      drop(handle);
+     }
+   }
+ 

@@ -1,13 +1,12 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index aacff44..49f8732 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -2844,7 +2844,7 @@ where
-       if let Some(inlet) = frame.inlet.take() {
+@@ -2979,7 +2979,7 @@ where
          guard = guard.with_finish_inlet(Box::new(inlet));
        }
--      R::spawn_blocking(move || drop(guard)).detach();
-+      drop(R::spawn_blocking(move || drop(guard)));
-     }
-   }
- 
+       if let Err(payload) = catch_unwind(AssertUnwindSafe(move || {
+-        R::spawn_blocking(move || drop(guard)).detach();
++        drop(R::spawn_blocking(move || drop(guard)));
+       })) {
+         dispose(payload);
+       }

@@ -5522,3 +5522,853 @@ async fn task_a_member_whose_downstream_panicked_serves_on_through_a_fresh_clone
   drop(producer);
   let _ = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
 }
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_member_spawn_panic_does_not_unwind_the_supervisor() {
+  use agnostic_lite::{AsyncSpawner, LocalRuntimeLite, RuntimeLite, Yielder};
+
+  static LOCK: Mutex<()> = Mutex::new(());
+  static SPAWN_COUNT: AtomicUsize = AtomicUsize::new(0);
+  static PANIC_AT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+  #[derive(Debug, Clone, Copy, Default)]
+  struct PanicOnSpawnSpawner;
+
+  impl Yielder for PanicOnSpawnSpawner {
+    async fn yield_now() {
+      tokio::task::yield_now().await;
+    }
+
+    async fn yield_now_local() {
+      tokio::task::yield_now().await;
+    }
+  }
+
+  impl AsyncSpawner for PanicOnSpawnSpawner {
+    type JoinHandle<O>
+      = <<TokioRuntime as RuntimeLite>::Spawner as AsyncSpawner>::JoinHandle<O>
+    where
+      O: Send + 'static;
+
+    fn spawn<F>(future: F) -> Self::JoinHandle<F::Output>
+    where
+      F::Output: Send + 'static,
+      F: Future + Send + 'static,
+    {
+      let seq = SPAWN_COUNT.fetch_add(1, Ordering::SeqCst);
+      if seq == PANIC_AT.load(Ordering::SeqCst) {
+        panic!("spawn rejected by runtime");
+      }
+      <<TokioRuntime as RuntimeLite>::Spawner as AsyncSpawner>::spawn(future)
+    }
+  }
+
+  #[derive(Debug, Clone, Copy, Default)]
+  struct PanicOnSpawnRuntime;
+
+  impl LocalRuntimeLite for PanicOnSpawnRuntime {
+    type LocalSpawner = <TokioRuntime as LocalRuntimeLite>::LocalSpawner;
+    type BlockingSpawner = <TokioRuntime as LocalRuntimeLite>::BlockingSpawner;
+    type Instant = <TokioRuntime as LocalRuntimeLite>::Instant;
+    type LocalInterval = <TokioRuntime as LocalRuntimeLite>::LocalInterval;
+    type LocalSleep = <TokioRuntime as LocalRuntimeLite>::LocalSleep;
+    type LocalDelay<F>
+      = <TokioRuntime as LocalRuntimeLite>::LocalDelay<F>
+    where
+      F: Future;
+    type LocalTimeout<F>
+      = <TokioRuntime as LocalRuntimeLite>::LocalTimeout<F>
+    where
+      F: Future;
+
+    fn new() -> Self {
+      Self
+    }
+
+    fn name() -> &'static str {
+      "panic-on-spawn"
+    }
+
+    fn fqname() -> &'static str {
+      "panic-on-spawn"
+    }
+
+    fn block_on<F: Future>(f: F) -> F::Output {
+      <TokioRuntime as LocalRuntimeLite>::block_on(f)
+    }
+
+    fn interval_local(interval: Duration) -> Self::LocalInterval {
+      <TokioRuntime as LocalRuntimeLite>::interval_local(interval)
+    }
+
+    fn interval_local_at(start: Self::Instant, period: Duration) -> Self::LocalInterval {
+      <TokioRuntime as LocalRuntimeLite>::interval_local_at(start, period)
+    }
+
+    fn sleep_local(duration: Duration) -> Self::LocalSleep {
+      <TokioRuntime as LocalRuntimeLite>::sleep_local(duration)
+    }
+
+    fn sleep_local_until(instant: Self::Instant) -> Self::LocalSleep {
+      <TokioRuntime as LocalRuntimeLite>::sleep_local_until(instant)
+    }
+
+    fn delay_local<F: Future>(duration: Duration, fut: F) -> Self::LocalDelay<F> {
+      <TokioRuntime as LocalRuntimeLite>::delay_local(duration, fut)
+    }
+
+    fn delay_local_at<F: Future>(deadline: Self::Instant, fut: F) -> Self::LocalDelay<F> {
+      <TokioRuntime as LocalRuntimeLite>::delay_local_at(deadline, fut)
+    }
+
+    fn timeout_local<F: Future>(duration: Duration, future: F) -> Self::LocalTimeout<F> {
+      <TokioRuntime as LocalRuntimeLite>::timeout_local(duration, future)
+    }
+
+    fn timeout_local_at<F: Future>(deadline: Self::Instant, future: F) -> Self::LocalTimeout<F> {
+      <TokioRuntime as LocalRuntimeLite>::timeout_local_at(deadline, future)
+    }
+  }
+
+  impl RuntimeLite for PanicOnSpawnRuntime {
+    type Spawner = PanicOnSpawnSpawner;
+    type AfterSpawner = <TokioRuntime as RuntimeLite>::AfterSpawner;
+    type Interval = <TokioRuntime as RuntimeLite>::Interval;
+    type Sleep = <TokioRuntime as RuntimeLite>::Sleep;
+    type Delay<F>
+      = <TokioRuntime as RuntimeLite>::Delay<F>
+    where
+      F: Future + Send;
+    type Timeout<F>
+      = <TokioRuntime as RuntimeLite>::Timeout<F>
+    where
+      F: Future + Send;
+
+    async fn yield_now() {
+      tokio::task::yield_now().await;
+    }
+
+    fn interval(interval: Duration) -> Self::Interval {
+      <TokioRuntime as RuntimeLite>::interval(interval)
+    }
+
+    fn interval_at(start: Self::Instant, period: Duration) -> Self::Interval {
+      <TokioRuntime as RuntimeLite>::interval_at(start, period)
+    }
+
+    fn sleep(duration: Duration) -> Self::Sleep {
+      <TokioRuntime as RuntimeLite>::sleep(duration)
+    }
+
+    fn sleep_until(instant: Self::Instant) -> Self::Sleep {
+      <TokioRuntime as RuntimeLite>::sleep_until(instant)
+    }
+
+    fn delay<F: Future + Send>(duration: Duration, fut: F) -> Self::Delay<F> {
+      <TokioRuntime as RuntimeLite>::delay(duration, fut)
+    }
+
+    fn delay_at<F: Future + Send>(deadline: Self::Instant, fut: F) -> Self::Delay<F> {
+      <TokioRuntime as RuntimeLite>::delay_at(deadline, fut)
+    }
+
+    fn timeout<F: Future + Send>(duration: Duration, fut: F) -> Self::Timeout<F> {
+      <TokioRuntime as RuntimeLite>::timeout(duration, fut)
+    }
+
+    fn timeout_at<F: Future + Send>(deadline: Self::Instant, future: F) -> Self::Timeout<F> {
+      <TokioRuntime as RuntimeLite>::timeout_at(deadline, future)
+    }
+  }
+
+  // Part 1: panicking while spawning member 1 during launch refuses the launch for member 1
+  // cleanly instead of unwinding the supervisor.
+  let _guard = lock(&LOCK);
+  SPAWN_COUNT.store(0, Ordering::SeqCst);
+  // Spawn 0 is the supervisor task; spawn 1 is member 0; spawn 2 is member 1.
+  PANIC_AT.store(2, Ordering::SeqCst);
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(async_answer_build(), below.edge(), observer.clone());
+
+  let err = pooled::tasks::<_, _, Ticket, _, _, _>(PanicOnSpawnRuntime, resolved, parts)
+    .await
+    .expect_err("panicking member spawn must refuse launch");
+  match err.cause() {
+    LaunchFailure::Member(failure) => {
+      assert_eq!(failure.member(), MemberIndex::new(1));
+      match failure.cause() {
+        BuildFailure::Thread(io_err) => {
+          assert!(
+            io_err.to_string().contains("spawn rejected by runtime"),
+            "unexpected error text: {io_err}"
+          );
+        }
+        other => panic!("expected BuildFailure::Thread, got {other:?}"),
+      }
+    }
+    other => panic!("expected LaunchFailure::Member, got {other:?}"),
+  }
+  settle().await;
+  assert!(observer.has_stopped());
+
+  // Part 2: panicking while spawning a rebuild reports LossKind::Unspawned for that member while
+  // the sibling member keeps serving.
+  struct FatalOnceWork {
+    member: Member,
+    tripped: Arc<AtomicBool>,
+  }
+  impl AsyncWork for FatalOnceWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let member = self.member;
+      let tripped = Arc::clone(&self.tripped);
+      async move {
+        let id = turn.items()[0].id;
+        let _ = turn.answer(0, id);
+        if member.generation().is_first() && id == 1 && !tripped.swap(true, Ordering::SeqCst) {
+          return Err(Fault::Fatal("rebuild after item 1"));
+        }
+        Ok(())
+      }
+    }
+  }
+  struct FatalOnceBuild(Arc<AtomicBool>);
+  impl AsyncBuild for FatalOnceBuild {
+    type State = FatalOnceWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(FatalOnceWork {
+        member: who,
+        tripped: Arc::clone(&self.0),
+      }))
+    }
+  }
+
+  SPAWN_COUNT.store(0, Ordering::SeqCst);
+  PANIC_AT.store(usize::MAX, Ordering::SeqCst);
+
+  let log2 = Log::default();
+  let below2 = Below::<(u64, u64)>::new(8, &log2);
+  let observer2 = EventLog::new();
+  let team = team_opts(2, Limit::Unlimited, Limit::Unlimited)
+    .with_backoff(Duration::ZERO)
+    .with_restart_limit(5);
+  let resolved2 = resolve_opts(team, 1, 1, 8);
+  let parts2 = Parts::new(
+    FatalOnceBuild(Arc::new(AtomicBool::new(false))),
+    below2.edge(),
+    observer2.clone(),
+  );
+  let Staffed { team, producer } = pooled::tasks(PanicOnSpawnRuntime, resolved2, parts2)
+    .await
+    .expect("launch succeeds");
+  settle().await;
+
+  // Fail the next spawn (gen 1 rebuild of the member that declared fatal loss).
+  let next_spawn = SPAWN_COUNT.load(Ordering::SeqCst);
+  PANIC_AT.store(next_spawn, Ordering::SeqCst);
+
+  let s1 = send_item(&producer, Priority::Batch, 1, &log2).await;
+  advance_secs(1).await;
+  settle().await;
+
+  assert_eq!(s1.outcome(), Some(Ok(1)));
+  assert!(!observer2.has_stopped(), "supervisor must stay alive");
+  assert!(
+    observer2
+      .losses()
+      .iter()
+      .any(|report| report.loss().kind() == LossKind::Unspawned),
+    "rebuild spawn panic must be reported as LossKind::Unspawned: {:?}",
+    observer2.losses()
+  );
+
+  // Subsequent work is still served cleanly.
+  let s2 = send_item(&producer, Priority::Batch, 2, &log2).await;
+  advance_secs(2).await;
+  settle().await;
+  assert_eq!(s2.outcome(), Some(Ok(2)));
+
+  PANIC_AT.store(usize::MAX, Ordering::SeqCst);
+  drop(producer);
+  let _ = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
+  assert!(observer2.has_stopped());
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_pending_async_call_bounds_panic_payload_retention() {
+  use crate::{Downstream, DownstreamClosed, Parent};
+
+  struct LivePayload(Arc<AtomicUsize>);
+  impl Drop for LivePayload {
+    fn drop(&mut self) {
+      self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+  }
+
+  #[derive(Clone)]
+  struct PanickingFlushDownstream {
+    live_payloads: Arc<AtomicUsize>,
+    panic_flushes: Arc<AtomicBool>,
+  }
+
+  impl Downstream<u64, (u64, u64)> for PanickingFlushDownstream {
+    fn poll_ready(
+      &mut self,
+      _cx: &mut Context<'_>,
+      _parent: Parent<'_, u64>,
+    ) -> Poll<Result<(), DownstreamClosed>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn send(
+      &mut self,
+      _parent: Parent<'_, u64>,
+      output: (u64, u64),
+    ) -> Result<(), (DownstreamClosed, (u64, u64))> {
+      let _ = output;
+      Ok(())
+    }
+
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
+      if self.panic_flushes.load(Ordering::SeqCst) {
+        self.live_payloads.fetch_add(1, Ordering::SeqCst);
+        std::panic::panic_any(LivePayload(Arc::clone(&self.live_payloads)));
+      }
+      Poll::Ready(())
+    }
+
+    fn settled(&mut self, _parent: Parent<'_, u64>, _fate: Fate) {}
+  }
+
+  struct YieldEmitWork {
+    emitted_all: Arc<AtomicBool>,
+    release_gate: AsyncGate,
+  }
+  impl AsyncWork for YieldEmitWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let emitted_all = Arc::clone(&self.emitted_all);
+      let release_gate = self.release_gate.clone();
+      async move {
+        let id = turn.items()[0].id;
+        for seq in 0..20u64 {
+          let _ = turn.emit(0, (id, seq)).await;
+          tokio::task::yield_now().await;
+        }
+        emitted_all.store(true, Ordering::SeqCst);
+        release_gate.wait().await;
+        let _ = turn.answer(0, id);
+        Ok(())
+      }
+    }
+  }
+  struct YieldEmitBuild {
+    emitted_all: Arc<AtomicBool>,
+    release_gate: AsyncGate,
+  }
+  impl AsyncBuild for YieldEmitBuild {
+    type State = YieldEmitWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(YieldEmitWork {
+        emitted_all: Arc::clone(&self.emitted_all),
+        release_gate: self.release_gate.clone(),
+      }))
+    }
+  }
+
+  let log = Log::default();
+  let observer = EventLog::new();
+  let live_payloads = Arc::new(AtomicUsize::new(0));
+  let panic_flushes = Arc::new(AtomicBool::new(true));
+  let emitted_all = Arc::new(AtomicBool::new(false));
+  let release_gate = AsyncGate::new();
+  let mut release_guard = OpenAsyncOnDrop::new(release_gate.clone());
+
+  let downstream = PanickingFlushDownstream {
+    live_payloads: Arc::clone(&live_payloads),
+    panic_flushes: Arc::clone(&panic_flushes),
+  };
+  let team = team_opts(1, Limit::Unlimited, Limit::Unlimited).with_restart_limit(3);
+  let resolved = resolve_opts(team, 1, 1, 8);
+  let parts = Parts::new(
+    YieldEmitBuild {
+      emitted_all: Arc::clone(&emitted_all),
+      release_gate,
+    },
+    downstream,
+    observer.clone(),
+  );
+
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+  settle().await;
+
+  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+  wait_until_async(
+    Duration::from_secs(5),
+    || emitted_all.load(Ordering::SeqCst),
+    "async body completed 20 emitting yields while still pending",
+  )
+  .await;
+
+  // Before the async call returns, all 20 poll_flush panics must already have been forwarded and
+  // their payloads released.
+  assert_eq!(s1.outcome(), None, "call is still pending on release_gate");
+  let flush_panics = observer
+    .callback_panics()
+    .iter()
+    .filter(|&&kind| kind == CallbackKind::PollFlush)
+    .count();
+  assert_eq!(
+    flush_panics, 20,
+    "observer must hear every PollFlush panic before the async call finishes"
+  );
+  assert_eq!(
+    live_payloads.load(Ordering::SeqCst),
+    0,
+    "caught panic payloads must not accumulate while an async call remains pending"
+  );
+
+  panic_flushes.store(false, Ordering::SeqCst);
+  release_guard.open();
+  wait_until_async(
+    Duration::from_secs(5),
+    || s1.outcome().is_some(),
+    "item 1 answered after release",
+  )
+  .await;
+  assert_eq!(s1.outcome(), Some(Ok(1)));
+
+  drop(producer);
+  let _ = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn task_an_inline_abort_runs_caller_destructors_off_the_supervisor() {
+  use core::{cell::Cell, pin::Pin};
+
+  use agnostic_lite::{AsyncSpawner, JoinHandle, LocalRuntimeLite, RuntimeLite, Yielder};
+
+  type BoxedFuture<O> = Pin<Box<dyn Future<Output = O> + Send + 'static>>;
+
+  struct InlineSlot<O> {
+    future: Option<BoxedFuture<O>>,
+    aborted: bool,
+  }
+
+  type SharedSlot<O> = Arc<Mutex<InlineSlot<O>>>;
+
+  static INLINE_LOCK: Mutex<()> = Mutex::new(());
+  static INLINE_SPAWN_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+  thread_local! {
+    static IN_SUPERVISOR_POLL: Cell<bool> = const { Cell::new(false) };
+  }
+
+  struct SupervisorPollFlag;
+  impl SupervisorPollFlag {
+    fn enter() -> Self {
+      IN_SUPERVISOR_POLL.set(true);
+      Self
+    }
+  }
+  impl Drop for SupervisorPollFlag {
+    fn drop(&mut self) {
+      IN_SUPERVISOR_POLL.set(false);
+    }
+  }
+
+  struct InlineAbortHandle<O> {
+    inner: tokio::task::JoinHandle<O>,
+    slot: SharedSlot<O>,
+  }
+
+  impl<O> Future for InlineAbortHandle<O> {
+    type Output = Result<O, tokio::task::JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+      Pin::new(&mut self.inner).poll(cx)
+    }
+  }
+
+  impl<O: Send + 'static> JoinHandle<O> for InlineAbortHandle<O> {
+    type JoinError = tokio::task::JoinError;
+
+    fn abort(self) {
+      // Synchronously take and drop the parked future right inside `abort()`, outside the lock.
+      let future = {
+        let mut guard = lock(&self.slot);
+        guard.aborted = true;
+        guard.future.take()
+      };
+      drop(future);
+      self.inner.abort();
+    }
+
+    fn detach(self) {
+      drop(self.inner);
+    }
+  }
+
+  #[derive(Debug, Clone, Copy, Default)]
+  struct InlineAbortSpawner;
+
+  impl Yielder for InlineAbortSpawner {
+    async fn yield_now() {
+      tokio::task::yield_now().await;
+    }
+
+    async fn yield_now_local() {
+      tokio::task::yield_now().await;
+    }
+  }
+
+  impl AsyncSpawner for InlineAbortSpawner {
+    type JoinHandle<O>
+      = InlineAbortHandle<O>
+    where
+      O: Send + 'static;
+
+    fn spawn<F>(future: F) -> Self::JoinHandle<F::Output>
+    where
+      F::Output: Send + 'static,
+      F: Future + Send + 'static,
+    {
+      let is_supervisor = INLINE_SPAWN_SEQ.fetch_add(1, Ordering::SeqCst) == 0;
+      let slot: SharedSlot<F::Output> = Arc::new(Mutex::new(InlineSlot {
+        future: Some(Box::pin(future)),
+        aborted: false,
+      }));
+      let task_slot = Arc::clone(&slot);
+      let inner = tokio::task::spawn(async move {
+        poll_fn(move |cx| {
+          let mut fut = {
+            let mut guard = lock(&task_slot);
+            if guard.aborted {
+              return Poll::Pending;
+            }
+            match guard.future.take() {
+              Some(fut) => fut,
+              None => return Poll::Pending,
+            }
+          };
+          let _flag = is_supervisor.then(SupervisorPollFlag::enter);
+          match fut.as_mut().poll(cx) {
+            Poll::Ready(out) => Poll::Ready(out),
+            Poll::Pending => {
+              let drop_outside = {
+                let mut guard = lock(&task_slot);
+                if guard.aborted {
+                  Some(fut)
+                } else {
+                  guard.future = Some(fut);
+                  None
+                }
+              };
+              drop(drop_outside);
+              Poll::Pending
+            }
+          }
+        })
+        .await
+      });
+      InlineAbortHandle { inner, slot }
+    }
+  }
+
+  #[derive(Debug, Clone, Copy, Default)]
+  struct InlineAbortRuntime;
+
+  impl LocalRuntimeLite for InlineAbortRuntime {
+    type LocalSpawner = <TokioRuntime as LocalRuntimeLite>::LocalSpawner;
+    type BlockingSpawner = <TokioRuntime as LocalRuntimeLite>::BlockingSpawner;
+    type Instant = <TokioRuntime as LocalRuntimeLite>::Instant;
+    type LocalInterval = <TokioRuntime as LocalRuntimeLite>::LocalInterval;
+    type LocalSleep = <TokioRuntime as LocalRuntimeLite>::LocalSleep;
+    type LocalDelay<F>
+      = <TokioRuntime as LocalRuntimeLite>::LocalDelay<F>
+    where
+      F: Future;
+    type LocalTimeout<F>
+      = <TokioRuntime as LocalRuntimeLite>::LocalTimeout<F>
+    where
+      F: Future;
+
+    fn new() -> Self {
+      Self
+    }
+
+    fn name() -> &'static str {
+      "inline-abort"
+    }
+
+    fn fqname() -> &'static str {
+      "inline-abort"
+    }
+
+    fn block_on<F: Future>(f: F) -> F::Output {
+      <TokioRuntime as LocalRuntimeLite>::block_on(f)
+    }
+
+    fn interval_local(interval: Duration) -> Self::LocalInterval {
+      <TokioRuntime as LocalRuntimeLite>::interval_local(interval)
+    }
+
+    fn interval_local_at(start: Self::Instant, period: Duration) -> Self::LocalInterval {
+      <TokioRuntime as LocalRuntimeLite>::interval_local_at(start, period)
+    }
+
+    fn sleep_local(duration: Duration) -> Self::LocalSleep {
+      <TokioRuntime as LocalRuntimeLite>::sleep_local(duration)
+    }
+
+    fn sleep_local_until(instant: Self::Instant) -> Self::LocalSleep {
+      <TokioRuntime as LocalRuntimeLite>::sleep_local_until(instant)
+    }
+
+    fn delay_local<F: Future>(duration: Duration, fut: F) -> Self::LocalDelay<F> {
+      <TokioRuntime as LocalRuntimeLite>::delay_local(duration, fut)
+    }
+
+    fn delay_local_at<F: Future>(deadline: Self::Instant, fut: F) -> Self::LocalDelay<F> {
+      <TokioRuntime as LocalRuntimeLite>::delay_local_at(deadline, fut)
+    }
+
+    fn timeout_local<F: Future>(duration: Duration, future: F) -> Self::LocalTimeout<F> {
+      <TokioRuntime as LocalRuntimeLite>::timeout_local(duration, future)
+    }
+
+    fn timeout_local_at<F: Future>(deadline: Self::Instant, future: F) -> Self::LocalTimeout<F> {
+      <TokioRuntime as LocalRuntimeLite>::timeout_local_at(deadline, future)
+    }
+  }
+
+  impl RuntimeLite for InlineAbortRuntime {
+    type Spawner = InlineAbortSpawner;
+    type AfterSpawner = <TokioRuntime as RuntimeLite>::AfterSpawner;
+    type Interval = <TokioRuntime as RuntimeLite>::Interval;
+    type Sleep = <TokioRuntime as RuntimeLite>::Sleep;
+    type Delay<F>
+      = <TokioRuntime as RuntimeLite>::Delay<F>
+    where
+      F: Future + Send;
+    type Timeout<F>
+      = <TokioRuntime as RuntimeLite>::Timeout<F>
+    where
+      F: Future + Send;
+
+    async fn yield_now() {
+      tokio::task::yield_now().await;
+    }
+
+    fn interval(interval: Duration) -> Self::Interval {
+      <TokioRuntime as RuntimeLite>::interval(interval)
+    }
+
+    fn interval_at(start: Self::Instant, period: Duration) -> Self::Interval {
+      <TokioRuntime as RuntimeLite>::interval_at(start, period)
+    }
+
+    fn sleep(duration: Duration) -> Self::Sleep {
+      <TokioRuntime as RuntimeLite>::sleep(duration)
+    }
+
+    fn sleep_until(instant: Self::Instant) -> Self::Sleep {
+      <TokioRuntime as RuntimeLite>::sleep_until(instant)
+    }
+
+    fn delay<F: Future + Send>(duration: Duration, fut: F) -> Self::Delay<F> {
+      <TokioRuntime as RuntimeLite>::delay(duration, fut)
+    }
+
+    fn delay_at<F: Future + Send>(deadline: Self::Instant, fut: F) -> Self::Delay<F> {
+      <TokioRuntime as RuntimeLite>::delay_at(deadline, fut)
+    }
+
+    fn timeout<F: Future + Send>(duration: Duration, fut: F) -> Self::Timeout<F> {
+      <TokioRuntime as RuntimeLite>::timeout(duration, fut)
+    }
+
+    fn timeout_at<F: Future + Send>(deadline: Self::Instant, future: F) -> Self::Timeout<F> {
+      <TokioRuntime as RuntimeLite>::timeout_at(deadline, future)
+    }
+  }
+
+  struct SlowFutureDrop {
+    entered: Arc<AtomicBool>,
+    saw_supervisor: Arc<AtomicBool>,
+    gate: SyncGate,
+  }
+  impl Drop for SlowFutureDrop {
+    fn drop(&mut self) {
+      if IN_SUPERVISOR_POLL.get() {
+        self.saw_supervisor.store(true, Ordering::SeqCst);
+      }
+      self.entered.store(true, Ordering::SeqCst);
+      self.gate.wait();
+    }
+  }
+
+  struct SlowAbortWork {
+    entered_drop: Arc<AtomicBool>,
+    saw_supervisor: Arc<AtomicBool>,
+    drop_gate: SyncGate,
+  }
+  impl AsyncWork for SlowAbortWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let entered_drop = Arc::clone(&self.entered_drop);
+      let saw_supervisor = Arc::clone(&self.saw_supervisor);
+      let drop_gate = self.drop_gate.clone();
+      async move {
+        let id = turn.items()[0].id;
+        if id == 1 {
+          let _slow = SlowFutureDrop {
+            entered: entered_drop,
+            saw_supervisor,
+            gate: drop_gate,
+          };
+          core::future::pending::<()>().await;
+        }
+        let _ = turn.answer(0, id);
+        Ok(())
+      }
+    }
+  }
+  struct SlowAbortBuild {
+    entered_drop: Arc<AtomicBool>,
+    saw_supervisor: Arc<AtomicBool>,
+    drop_gate: SyncGate,
+  }
+  impl AsyncBuild for SlowAbortBuild {
+    type State = SlowAbortWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(SlowAbortWork {
+        entered_drop: Arc::clone(&self.entered_drop),
+        saw_supervisor: Arc::clone(&self.saw_supervisor),
+        drop_gate: self.drop_gate.clone(),
+      }))
+    }
+  }
+
+  let _guard = lock(&INLINE_LOCK);
+  INLINE_SPAWN_SEQ.store(0, Ordering::SeqCst);
+
+  let rt = tokio::runtime::Builder::new_multi_thread()
+    .worker_threads(2)
+    .enable_time()
+    .build()
+    .expect("build 2-worker runtime");
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let entered_drop = Arc::new(AtomicBool::new(false));
+  let saw_supervisor = Arc::new(AtomicBool::new(false));
+  let drop_gate = SyncGate::new();
+  let mut drop_guard = OpenSyncOnDrop::new(drop_gate.clone());
+
+  let team = team_opts(
+    2,
+    Limit::After(Duration::from_millis(300)),
+    Limit::Unlimited,
+  )
+  .with_sample_period(Duration::from_millis(100))
+  .with_backoff(Duration::ZERO);
+  let resolved = resolve_opts(team, 1, 1, 8);
+  let parts = Parts::new(
+    SlowAbortBuild {
+      entered_drop: Arc::clone(&entered_drop),
+      saw_supervisor: Arc::clone(&saw_supervisor),
+      drop_gate,
+    },
+    below.edge(),
+    observer.clone(),
+  );
+
+  rt.block_on(async {
+    let Staffed { team, producer } = pooled::tasks(InlineAbortRuntime, resolved, parts)
+      .await
+      .expect("launch succeeds");
+
+    let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+    wait_until(
+      Duration::from_secs(5),
+      || entered_drop.load(Ordering::SeqCst),
+      "inline abort entered stalled member future destructor",
+    );
+
+    assert!(
+      !saw_supervisor.load(Ordering::SeqCst),
+      "inline abort must not run caller future destructors inside the supervisor poll"
+    );
+    assert!(matches!(s1.outcome(), Some(Err(Unanswered::Blamed(_)))));
+
+    // While the cancelled member's destructor is blocked on `drop_gate`, the supervisor stays
+    // responsive and the healthy sibling serves new items.
+    let s2 = send_item(&producer, Priority::Batch, 2, &log).await;
+    wait_until(
+      Duration::from_secs(5),
+      || s2.outcome().is_some(),
+      "healthy member served item 2 while cancelled destructor remained blocked",
+    );
+    assert_eq!(s2.outcome(), Some(Ok(2)));
+
+    drop_guard.open();
+    drop(producer);
+    let _ = team
+      .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+      .await;
+    assert!(observer.has_stopped());
+  });
+  rt.shutdown_timeout(Duration::from_secs(5));
+}

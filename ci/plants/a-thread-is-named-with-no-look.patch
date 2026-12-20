@@ -1,8 +1,7 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index aacff44..8b13ae2 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -1468,13 +1468,7 @@ where
+@@ -1567,13 +1567,7 @@ where
      #[cfg(not(all(feature = "test-util", not(loom))))]
      let member_waker = MemberWaker::thread();
  
@@ -10,7 +9,7 @@ index aacff44..8b13ae2 100644
 -      Ok(name) => name,
 -      Err(error) => {
 -        member_waker.ended();
--        return Err(error);
+-        return Err(SpawnError::Io(error));
 -      }
 -    };
 +    let name = format!("{}/{}", options.label().as_str(), member.index());

@@ -1047,22 +1047,83 @@ fn tell_guard_caught(observer: &Held<std::sync::Arc<dyn Observer>>, caught: Caug
   }
 }
 
+/// Task handle that can be cancelled via `abort()` on a blocking worker.
+pub(crate) trait Abortable: Send + 'static {
+  fn abort_task(self);
+}
+
+impl Abortable for () {
+  fn abort_task(self) {}
+}
+
+/// Wrapper around `R`'s join handle so [`Guard`] can defer task `abort()` onto a blocking worker
+/// and keep any synchronous future drop off the supervisor task.
+pub(crate) struct TaskAbort<R: RuntimeLite>(TaskHandle<R>);
+
+impl<R: RuntimeLite> Abortable for TaskAbort<R> {
+  fn abort_task(self) {
+    self.0.abort();
+  }
+}
+
+/// Exactly-once guard holding an [`Abortable`] task handle so dropping it always calls `abort()`
+/// under a catch rather than plainly dropping the underlying join handle.
+pub(crate) struct AbortHandle<H: Abortable>(Option<H>);
+
+impl<H: Abortable> AbortHandle<H> {
+  /// Wraps `handle` so it is ended once by `abort()`.
+  pub(crate) const fn new(handle: H) -> Self {
+    Self(Some(handle))
+  }
+
+  /// Ends the wrapped handle via `abort()` under a catch, telling `observer` if `abort()` panics.
+  fn abort_telling(mut self, observer: &Held<std::sync::Arc<dyn Observer>>) {
+    if let Some(handle) = self.0.take()
+      && let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort_task()))
+    {
+      tell_guard_caught(observer, Caught::new(CallbackKind::Waker, payload));
+    }
+  }
+}
+
+impl<H: Abortable> Drop for AbortHandle<H> {
+  fn drop(&mut self) {
+    if let Some(handle) = self.0.take()
+      && let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort_task()))
+    {
+      dispose(payload);
+    }
+  }
+}
+
 /// What the supervisor's driver hands to `R::spawn_blocking` so no caller destructor runs on the
 /// supervisor's task.
 ///
 /// Its `Drop` lets every downstream clone go FIRST, then receivers, unserved claims, late lends,
-/// origins, swept items, untaken build errors, caught panic payloads, and the build factory — each
-/// under a catch of its own, telling the observer any panic — and lets the observer go last.
-pub(crate) struct Guard<T, L: Lane, Y: Policy<L>, G: Claim, D, I = (), E = (), B = ()> {
+/// origins, swept items, untaken build errors, caught panic payloads, deferred task aborts, and
+/// the build factory — each under a catch of its own, telling the observer any panic — and lets
+/// the observer go last.
+pub(crate) struct Guard<
+  T,
+  L: Lane,
+  Y: Policy<L>,
+  G: Claim,
+  D,
+  I = (),
+  E = (),
+  B = (),
+  H: Abortable = (),
+> {
   letting: Letting<T, L, Y, G, D>,
   items: Vec<I>,
   build_errors: Vec<BuildFailure<E>>,
   build: Option<std::sync::Arc<B>>,
+  abort_handles: Vec<AbortHandle<H>>,
   finish_inlet: Option<Box<dyn Any + Send>>,
   observer: Held<std::sync::Arc<dyn Observer>>,
 }
 
-impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Guard<T, L, Y, G, D, I, E, B> {
+impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Guard<T, L, Y, G, D, I, E, B, ()> {
   /// Builds a guard over everything one driver step or finish let go of.
   pub(crate) fn new(
     letting: Letting<T, L, Y, G, D>,
@@ -1071,11 +1132,29 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Guard<T, L, Y, G, D, I, E, 
     build: Option<std::sync::Arc<B>>,
     observer: std::sync::Arc<dyn Observer>,
   ) -> Self {
+    Self::with_aborts(letting, items, build_errors, build, Vec::new(), observer)
+  }
+}
+
+impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B, H: Abortable>
+  Guard<T, L, Y, G, D, I, E, B, H>
+{
+  /// Builds a guard over everything one driver step or finish let go of, including deferred task
+  /// handles to end via `abort()` on a blocking worker.
+  pub(crate) fn with_aborts(
+    letting: Letting<T, L, Y, G, D>,
+    items: Vec<I>,
+    build_errors: Vec<BuildFailure<E>>,
+    build: Option<std::sync::Arc<B>>,
+    abort_handles: Vec<AbortHandle<H>>,
+    observer: std::sync::Arc<dyn Observer>,
+  ) -> Self {
     Self {
       letting,
       items,
       build_errors,
       build,
+      abort_handles,
       finish_inlet: None,
       observer: Held::new(observer),
     }
@@ -1093,6 +1172,7 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Guard<T, L, Y, G, D, I, E, 
       && self.items.is_empty()
       && self.build_errors.is_empty()
       && self.build.is_none()
+      && self.abort_handles.is_empty()
       && self.finish_inlet.is_none()
   }
 }
@@ -1107,7 +1187,9 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Guard<T, L, Y, G, D> {
   }
 }
 
-impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Drop for Guard<T, L, Y, G, D, I, E, B> {
+impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B, H: Abortable> Drop
+  for Guard<T, L, Y, G, D, I, E, B, H>
+{
   /// Never unwinds: every downstream clone goes first, then the rest, each under a catch of its
   /// own; the observer goes last.
   fn drop(&mut self) {
@@ -1144,6 +1226,9 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Drop for Guard<T, L, Y, G, 
     }
     for payload in self.letting.payloads.drain(..) {
       drop_telling(payload, &self.observer);
+    }
+    for handle in self.abort_handles.drain(..) {
+      handle.abort_telling(&self.observer);
     }
     if let Some(build) = self.build.take() {
       drop_telling(build, &self.observer);
@@ -1209,9 +1294,20 @@ type PoolSender<I, G, L, Y> = Sender<Banded<I, G, L>, Band<L>, Y>;
 type PoolReceiver<I, G, L, Y> = Receiver<Banded<I, G, L>, Band<L>, Y>;
 /// The runtime's handle for a spawned async task.
 type TaskHandle<R> = <<R as RuntimeLite>::Spawner as AsyncSpawner>::JoinHandle<()>;
+/// Failure returned by [`DriverMode::spawn`].
+pub(crate) enum SpawnError {
+  /// OS thread spawn failure (or a NUL byte in the thread label).
+  Io(std::io::Error),
+  /// Runtime task submission panicked; the payload is retained for disposal off the supervisor.
+  Panicked {
+    error: std::io::Error,
+    payload: Box<dyn Any + Send>,
+  },
+}
+
 /// Result of starting one generation in a [`DriverMode`].
 type Spawned<I, G, L, Y, D, R> =
-  Result<(PoolReach<I, G, L, Y, D>, Option<TaskHandle<R>>), std::io::Error>;
+  Result<(PoolReach<I, G, L, Y, D>, Option<TaskHandle<R>>), SpawnError>;
 
 /// The supervisor driver's list of armed timers (at most `2w + 3` entries).
 #[derive(Debug, Default)]
@@ -1475,7 +1571,7 @@ where
       Ok(name) => name,
       Err(error) => {
         member_waker.ended();
-        return Err(error);
+        return Err(SpawnError::Io(error));
       }
     };
 
@@ -1521,7 +1617,7 @@ where
       }
       Err(error) => {
         member_waker.ended();
-        Err(error)
+        Err(SpawnError::Io(error))
       }
     }
   }
@@ -1614,8 +1710,19 @@ where
       build,
       launch_error,
     };
-    let handle = R::spawn(task_loop::<R, B, G, D, L, Y>(args));
-    Ok((reach, Some(handle)))
+    let future = task_loop::<R, B, G, D, L, Y>(args);
+    // The closure submits the member's task to the runtime alone; a panic drops `future` cleanly
+    // with an unfenced `ExitGuard` that sends no end fact.
+    match catch_unwind(AssertUnwindSafe(move || R::spawn(future))) {
+      Ok(handle) => Ok((reach, Some(handle))),
+      Err(payload) => {
+        let reason = crate::claim::message(&*payload);
+        Err(SpawnError::Panicked {
+          error: std::io::Error::other(reason.as_str()),
+          payload,
+        })
+      }
+    }
   }
 }
 
@@ -1750,6 +1857,7 @@ pub(crate) struct Driver<
   letting: PoolLetting<M::Item, G, L, Y, D>,
   swept_items: Vec<M::Item>,
   untaken_errors: Vec<BuildFailure<M::Error>>,
+  abort_handles: Vec<AbortHandle<TaskAbort<R>>>,
   sweep_batch: crate::pooled::Batch<M::Item, G, L>,
   finished: bool,
   #[cfg(all(feature = "test-util", not(loom)))]
@@ -1795,6 +1903,7 @@ impl<R: RuntimeLite, M: DriverMode, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>
     self.swept_items.drain(..).for_each(discard);
     self.untaken_errors.drain(..).for_each(discard);
     self.letting.payloads.drain(..).for_each(dispose);
+    self.abort_handles.drain(..).for_each(drop);
     if let Some(build) = self.build.take() {
       discard(build);
     }
@@ -1856,6 +1965,7 @@ where
       letting: Letting::default(),
       swept_items: Vec::new(),
       untaken_errors: Vec::new(),
+      abort_handles: Vec::new(),
       sweep_batch: Vec::new(),
       finished: false,
       #[cfg(all(feature = "test-util", not(loom)))]
@@ -1891,20 +2001,29 @@ where
 
   /// Hands everything let go so far to a blocking task, ended by `detach()`.
   fn hand_over(&mut self) {
-    if self.letting.is_empty() && self.swept_items.is_empty() && self.untaken_errors.is_empty() {
+    if self.letting.is_empty()
+      && self.swept_items.is_empty()
+      && self.untaken_errors.is_empty()
+      && self.abort_handles.is_empty()
+    {
       return;
     }
     let Some(observer) = self.observer.as_ref() else {
       return;
     };
-    let guard = Guard::new(
+    let guard = Guard::with_aborts(
       mem::take(&mut self.letting),
       mem::take(&mut self.swept_items),
       mem::take(&mut self.untaken_errors),
       None::<std::sync::Arc<M::Build>>,
+      mem::take(&mut self.abort_handles),
       std::sync::Arc::clone(observer),
     );
-    R::spawn_blocking(move || drop(guard)).detach();
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(move || {
+      R::spawn_blocking(move || drop(guard)).detach();
+    })) {
+      dispose(payload);
+    }
   }
 
   /// Writes the current supervisor state into the record's published snapshot rows.
@@ -2080,7 +2199,8 @@ where
     }
   }
 
-  /// Ends `member`'s task handle by `abort()`, if it is still the standing handle for that slot.
+  /// Transfers `member`'s task handle to the deferred abort list so `abort()` runs on a blocking
+  /// worker rather than synchronously inside the supervisor poll.
   fn cancel_member(&mut self, member: Member, frame: &mut DriverFrame<M, G, L, Y, D, R>) {
     let at = member.index().get() as usize;
     if let Some(slot) = frame.member_handles.get_mut(at)
@@ -2088,11 +2208,8 @@ where
         .as_ref()
         .is_some_and(|(generation, _)| *generation == member.generation())
       && let Some((_, handle)) = slot.take()
-      && let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort()))
     {
-      let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
-      self.letting.payloads.push(payload);
-      self.tell_event(&Event::CallbackPanicked(panicked));
+      self.abort_handles.push(AbortHandle::new(TaskAbort(handle)));
     }
   }
 
@@ -2338,11 +2455,10 @@ where
         if let Some(handle) = handle
           && let Some(slot) = frame.member_handles.get_mut(at)
           && let Some((_, previous)) = slot.replace((member.generation(), handle))
-          && let Err(payload) = catch_unwind(AssertUnwindSafe(move || previous.abort()))
         {
-          let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
-          self.letting.payloads.push(payload);
-          self.tell_event(&Event::CallbackPanicked(panicked));
+          self
+            .abort_handles
+            .push(AbortHandle::new(TaskAbort(previous)));
         }
         self.places[at] = Some(DriverPlace {
           reach,
@@ -2350,10 +2466,17 @@ where
           closed: false,
         });
       }
-      Err(error) => {
+      Err(SpawnError::Io(error)) => {
         if let Some(slot) = frame.stops.get_mut(at) {
           *slot = None;
         }
+        self.record_spawn_failure(member, error, frame);
+      }
+      Err(SpawnError::Panicked { error, payload }) => {
+        if let Some(slot) = frame.stops.get_mut(at) {
+          *slot = None;
+        }
+        self.letting.payloads.push(payload);
         self.record_spawn_failure(member, error, frame);
       }
     }
@@ -2532,12 +2655,10 @@ where
     let Some(generation) = generation else {
       return;
     };
-    if let Some(previous) = frame.flusher_handle.take()
-      && let Err(payload) = catch_unwind(AssertUnwindSafe(move || previous.abort()))
-    {
-      let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
-      self.letting.payloads.push(payload);
-      self.tell_event(&Event::CallbackPanicked(panicked));
+    if let Some(previous) = frame.flusher_handle.take() {
+      self
+        .abort_handles
+        .push(AbortHandle::new(TaskAbort(previous)));
     }
     self.flusher_generation = Some(generation);
     self.flusher_ended = false;
@@ -2585,7 +2706,11 @@ where
         if !spent.is_empty() || !payloads.is_empty() {
           if let Some(obs) = observer.get() {
             let drop_guard = FlusherDropGuard::new(spent, payloads, std::sync::Arc::clone(obs));
-            R::spawn_blocking(move || drop(drop_guard)).detach();
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(move || {
+              R::spawn_blocking(move || drop(drop_guard)).detach();
+            })) {
+              dispose(payload);
+            }
           } else {
             spent.into_iter().for_each(discard);
             payloads.into_iter().for_each(dispose);
@@ -2603,7 +2728,7 @@ where
     };
 
     let attended = flusher::attended(words, generation, inner);
-    let handle = R::spawn(async move {
+    let flusher_future = async move {
       let observer = outer_observer;
       if let Err(payload) = attended.await
         && let Some(payload) = payload.into_inner()
@@ -2615,13 +2740,23 @@ where
           tell_keeping(&**obs, &Event::CallbackPanicked(panicked), &mut payloads);
           let drop_guard =
             FlusherDropGuard::<G::Origin>::new(Vec::new(), payloads, std::sync::Arc::clone(obs));
-          R::spawn_blocking(move || drop(drop_guard)).detach();
+          if let Err(spawn_payload) = catch_unwind(AssertUnwindSafe(move || {
+            R::spawn_blocking(move || drop(drop_guard)).detach();
+          })) {
+            dispose(spawn_payload);
+          }
         } else {
           payloads.into_iter().for_each(dispose);
         }
       }
-    });
-    frame.flusher_handle = Some(handle);
+    };
+    match catch_unwind(AssertUnwindSafe(move || R::spawn(flusher_future))) {
+      Ok(handle) => frame.flusher_handle = Some(handle),
+      Err(payload) => {
+        self.letting.payloads.push(payload);
+        self.flusher_ended = true;
+      }
+    }
   }
 
   /// Sweeps every item still queued in the team's channel, settling each with `outcome` and
@@ -2772,22 +2907,17 @@ where
       self.letting.clones.push(clone);
     }
     for (_, handle) in frame.member_handles.drain(..).flatten() {
-      if let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort())) {
-        let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
-        self.letting.payloads.push(payload);
-        self.tell_event(&Event::CallbackPanicked(panicked));
-      }
+      self.abort_handles.push(AbortHandle::new(TaskAbort(handle)));
     }
     if let Some(handle) = frame.flusher_handle.take() {
-      let result = if self.flusher_flushed {
-        catch_unwind(AssertUnwindSafe(move || handle.detach()))
+      if self.flusher_flushed {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.detach())) {
+          let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+          self.letting.payloads.push(payload);
+          self.tell_event(&Event::CallbackPanicked(panicked));
+        }
       } else {
-        catch_unwind(AssertUnwindSafe(move || handle.abort()))
-      };
-      if let Err(payload) = result {
-        let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
-        self.letting.payloads.push(payload);
-        self.tell_event(&Event::CallbackPanicked(panicked));
+        self.abort_handles.push(AbortHandle::new(TaskAbort(handle)));
       }
     }
     for slot in &frame.launch_slots {
@@ -2837,17 +2967,22 @@ where
     self.finished = true;
 
     if let Some(observer) = self.observer.take() {
-      let mut guard = Guard::new(
+      let mut guard = Guard::with_aborts(
         mem::take(&mut self.letting),
         mem::take(&mut self.swept_items),
         mem::take(&mut self.untaken_errors),
         self.build.take(),
+        mem::take(&mut self.abort_handles),
         observer,
       );
       if let Some(inlet) = frame.inlet.take() {
         guard = guard.with_finish_inlet(Box::new(inlet));
       }
-      R::spawn_blocking(move || drop(guard)).detach();
+      if let Err(payload) = catch_unwind(AssertUnwindSafe(move || {
+        R::spawn_blocking(move || drop(guard)).detach();
+      })) {
+        dispose(payload);
+      }
     }
   }
 

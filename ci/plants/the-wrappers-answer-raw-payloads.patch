@@ -2,9 +2,9 @@ diff --git a/src/driver.rs b/src/driver.rs
 index aacff44..6cc6f05 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -2602,9 +2602,7 @@ where
+@@ -2730,9 +2730,7 @@ where
      let attended = flusher::attended(words, generation, inner);
-     let handle = R::spawn(async move {
+     let flusher_future = async move {
        let observer = outer_observer;
 -      if let Err(payload) = attended.await
 -        && let Some(payload) = payload.into_inner()

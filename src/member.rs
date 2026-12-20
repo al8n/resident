@@ -3700,6 +3700,80 @@ impl Drop for EndStepper {
   }
 }
 
+/// Wraps [`MemberDoors`] to forward and dispose caught panic payloads immediately after each door
+/// call so long-running or repeatedly yielding calls never retain unbounded panic payloads.
+struct ObservedDoors<'a, 't, G: Claim, D> {
+  doors: &'a mut MemberDoors<'t, G, D>,
+  observer: &'a Held<std::sync::Arc<dyn Observer>>,
+}
+
+impl<'a, 't, G: Claim, D> ObservedDoors<'a, 't, G, D> {
+  fn new(
+    doors: &'a mut MemberDoors<'t, G, D>,
+    observer: &'a Held<std::sync::Arc<dyn Observer>>,
+  ) -> Self {
+    Self { doors, observer }
+  }
+
+  fn flush_caught(&mut self) {
+    if !self.doors.caught.get_mut().is_empty() {
+      for caught in self.doors.caught() {
+        tell_caught(self.observer, caught);
+      }
+    }
+  }
+}
+
+impl<G: Claim, D: Downstream<G::Origin, O>, O> Doors<O, G::Answer> for ObservedDoors<'_, '_, G, D> {
+  fn is_answered(&self, at: usize) -> bool {
+    <MemberDoors<'_, G, D> as Doors<O, G::Answer>>::is_answered(self.doors, at)
+  }
+
+  fn is_given_up(&self, at: usize) -> bool {
+    <MemberDoors<'_, G, D> as Doors<O, G::Answer>>::is_given_up(self.doors, at)
+  }
+
+  fn is_withdrawn(&self, at: usize) -> bool {
+    let answer = <MemberDoors<'_, G, D> as Doors<O, G::Answer>>::is_withdrawn(self.doors, at);
+    let caught = {
+      let mut slot = self.doors.caught.borrow_mut();
+      if slot.is_empty() {
+        Vec::new()
+      } else {
+        mem::take(&mut *slot)
+      }
+    };
+    for item in caught {
+      tell_caught(self.observer, item);
+    }
+    answer
+  }
+
+  fn is_stopping(&self) -> bool {
+    <MemberDoors<'_, G, D> as Doors<O, G::Answer>>::is_stopping(self.doors)
+  }
+
+  fn door_dropped(&self) {
+    <MemberDoors<'_, G, D> as Doors<O, G::Answer>>::door_dropped(self.doors);
+  }
+
+  fn answer(&mut self, at: usize, answer: G::Answer) -> Result<(), AlreadySettled<G::Answer>> {
+    let reply = <MemberDoors<'_, G, D> as Doors<O, G::Answer>>::answer(self.doors, at, answer);
+    self.flush_caught();
+    reply
+  }
+
+  fn emit_step(
+    &mut self,
+    cx: &mut Context<'_>,
+    emit: &mut Emit<O>,
+  ) -> Stepped<Result<(), EmitError<O>>> {
+    let step = <MemberDoors<'_, G, D> as Doors<O, G::Answer>>::emit_step(self.doors, cx, emit);
+    self.flush_caught();
+    step
+  }
+}
+
 /// Tells `observer` about one caught panic of a caller's callback.
 fn tell_caught(observer: &Held<std::sync::Arc<dyn Observer>>, caught: Caught) {
   let call = caught.call;
@@ -3886,8 +3960,10 @@ where
               continue;
             };
             let (items, doors) = lending.split();
+            let mut observed = ObservedDoors::new(doors, &observer);
             let mut unit = ();
-            let mut turn = Turn::<B::State>::new(items, false, doors, &member_waker, &waker);
+            let mut turn =
+              Turn::<B::State>::new(items, false, &mut observed, &member_waker, &waker);
             // The closure runs the body's work call alone; `lending`'s drop returns caught panics.
             match catch_unwind(AssertUnwindSafe(|| body.work(&mut unit, &mut turn))) {
               Ok(returned) => Ended::returned(returned),
@@ -4121,8 +4197,9 @@ where
           };
           let cleanup = lending.cleanup();
           let (items, doors) = lending.split();
+          let mut observed = ObservedDoors::new(doors, &state.observer);
           let mut unit = ();
-          let mut turn = AsyncTurn::<B::State>::new(items, false, doors);
+          let mut turn = AsyncTurn::<B::State>::new(items, false, &mut observed);
           let call_args = (body, &mut unit, &mut turn);
           // The closure constructs the body's call future alone; no crate state is mutated.
           match catch_once(move || {
