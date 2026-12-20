@@ -1,0 +1,27 @@
+diff --git a/src/requests.rs b/src/requests.rs
+index eca396b..e216253 100644
+--- a/src/requests.rs
++++ b/src/requests.rs
+@@ -304,7 +304,7 @@ impl<Res, Rep> RequestCell<Res, Rep> {
+       return false;
+     };
+     reserve.release(caught);
+-    wake_parked(waker, caught);
++    let_go(waker, CallbackKind::Waker, caught);
+     true
+   }
+ 
+@@ -323,11 +323,11 @@ impl<Res, Rep> RequestCell<Res, Rep> {
+       RequestState::Empty | RequestState::Closed => None,
+       RequestState::Reserve(reserve, waker) => {
+         reserve.release(caught);
+-        wake_parked(waker, caught);
++        let_go(waker, CallbackKind::Waker, caught);
+         None
+       }
+       RequestState::Reply(reply, waker) => {
+-        wake_parked(waker, caught);
++        let_go(waker, CallbackKind::Waker, caught);
+         Some(reply)
+       }
+     }

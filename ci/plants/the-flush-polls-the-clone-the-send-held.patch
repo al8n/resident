@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index 41b64f3..7328451 100644
+index 5fa19d5..6726b4a 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1358,25 +1358,13 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+@@ -1498,25 +1498,13 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
      // named the item; only then is the waker let go. Its drop is another party's code: a reclaim
      // that lands inside it finds no act in flight, and tells that item's mark at once. The flush
      // takes the clone again, and a cell closed by then is called no more.
@@ -30,5 +30,5 @@ index 41b64f3..7328451 100644
 +    out.spent(caught);
 +    self.poll_flush_in_emit(cx, emit, out, Parks::Changed)
    }
- }
  
+   /// Restores `Working`, drops pending request values under a catch, and resumes a caught waker

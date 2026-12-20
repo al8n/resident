@@ -409,6 +409,12 @@ a-dead-downstream-is-not-judged.patch sim::tests::a_downstream_that_panics_at_ev
 a-returned-send-clears-nothing.patch sim::tests::a_send_that_returns_clears_the_downstreams_count
 a-close-names-no-act-in-flight.patch wiring::tests::the_node_below_sees_the_end_after_every_act
 a-sample-refills-no-vacated-cell.patch wiring::tests::a_member_whose_downstream_panicked_serves_on_through_a_fresh_clone
+a-request-cells-door-wakes-nobody.patch cell::tests::a_request_cells_pass_wakes_its_parked_reserve
+a-request-cells-door-wakes-nobody.patch cell::tests::a_request_cells_close_wakes_what_is_parked
+r27-a-reserve-is-parked-again-in-a-closed-cell.patch cell::tests::r27_a_reserve_brought_back_to_a_closed_request_cell_is_handed_back
+a-pass-leaves-the-request-cell.patch driver::tests::a_pass_releases_a_parked_request_reserve_and_leaves_a_reply
+a-request-writes-before-it-looks-its-service-up.patch member::tests::a_request_that_is_refused_writes_nothing
+a-stopped-request-drops-before-it-gives-back.patch member::tests::a_stopped_request_gives_back_before_it_drops
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
@@ -450,3 +456,6 @@ a-round-takes-the-flag-outside-the-cells-lock.patch models::flusher::r29_a_repla
 r17-an-answer-takes-before-it-writes.patch models::words::r17_an_answer_writes_before_it_takes loom
 a-door-at-a-closed-cell-takes-nothing.patch models::cell::r22_a_door_at_a_closed_cell_gives_its_item_up loom
 a-door-whose-output-left-takes-nothing.patch models::cell::r22_a_door_at_a_closed_cell_gives_its_item_up loom
+r27-a-reserve-is-parked-again-in-a-closed-cell.patch models::requests::r27_a_requests_reserve_against_a_reclaim loom
+r28-a-door-starts-its-reserve-from-a-clone-of-the-handle.patch models::requests::r28_the_service_cells_close_against_a_door loom
+a-pass-leaves-the-request-cell.patch models::requests::r26_a_grant_that_a_starved_member_keeps loom
