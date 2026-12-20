@@ -5818,7 +5818,7 @@ fn a_caught_door_unwind_flushes_and_releases_panics_before_pending() {
   impl Observer for KindRecorder {
     fn observe(&self, event: &Event) {
       if let Event::CallbackPanicked(panicked) = event {
-        lock(&self.0).push(panicked.kind());
+        lock(&self.0).push(panicked.call());
       }
     }
   }
