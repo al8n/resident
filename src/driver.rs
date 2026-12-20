@@ -2096,6 +2096,8 @@ where
     let shares = Shares {
       claims: Arc::clone(reach.claims()),
       downstream: Arc::clone(reach.downstream()),
+      request: Arc::clone(reach.request()),
+      services: Arc::clone(&self.services),
       quarantine: Arc::clone(&self.quarantine),
       suspects: Box::new(tx),
       flusher: self.flusher.waker().clone(),

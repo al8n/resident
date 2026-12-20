@@ -980,6 +980,7 @@ impl Sim {
       &self.late,
       &self.lends,
       &self.record,
+      &self.services,
     ));
   }
 

@@ -223,6 +223,9 @@ fn r17_an_answer_writes_before_it_takes() {
         let mut closed = false;
         let vacated = SyncAtomicBool::new(false);
         let dropped = SyncAtomicBool::new(false);
+        let request = crate::requests::GenRequestCell::new();
+        let services = crate::requests::ServiceCell::empty();
+        let request_dropped = SyncAtomicBool::new(false);
         let state = DoorState {
           heartbeat: &heartbeat,
           beat: &beat,
@@ -230,6 +233,9 @@ fn r17_an_answer_writes_before_it_takes() {
           closed: &mut closed,
           vacated: &vacated,
           dropped: &dropped,
+          request: &request,
+          services: &services,
+          request_dropped: &request_dropped,
         };
         let mut doors = MemberDoors::new(&mut ledger, &claims, way, &filed, state);
         Doors::<(), ()>::answer(&mut doors, 0, ()).is_ok()

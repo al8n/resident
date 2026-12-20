@@ -10,6 +10,7 @@ use crate::{
   claim::discard,
   member::Stepped,
   park::{MemberWaker, park},
+  requests::RequestDrive,
 };
 
 /// The body's contract, on a resident thread: a member's state, which works one turn of items at
@@ -346,6 +347,9 @@ pub(crate) trait Doors<O, A> {
   /// Notes that the body let go of a door that was polled before it answered, so its parked wait
   /// is cleaned up between polls.
   fn door_dropped(&self);
+  /// Notes that the body let go of a request door that was polled before it answered, so its
+  /// parked reserve or reply is cleaned up between polls.
+  fn request_dropped(&self);
   /// Settles the item at `at` with `answer`, or hands `answer` back where it was settled before.
   fn answer(&mut self, at: usize, answer: A) -> Result<(), AlreadySettled<A>>;
   /// One step of `emit`, which holds the door's own state: a refusal, a write of the heartbeat, or
@@ -366,6 +370,20 @@ pub(crate) trait Doors<O, A> {
         Stepped::Go => {}
         Stepped::Park => return Poll::Pending,
         Stepped::Done(answer) => return Poll::Ready(answer),
+      }
+    }
+  }
+  /// One step of `request`, which holds the door's own state: an immediate refusal, a write of the
+  /// heartbeat, or an act. Each runner steps it until [`Stepped::Park`] or [`Stepped::Done`].
+  fn request_step(&mut self, cx: &mut Context<'_>, request: &mut dyn RequestDrive) -> Stepped<()>;
+  /// One poll of `request`, stepping [`request_step`](Self::request_step) until it parks or
+  /// answers.
+  fn poll_request(&mut self, cx: &mut Context<'_>, request: &mut dyn RequestDrive) -> Poll<()> {
+    loop {
+      match self.request_step(cx, request) {
+        Stepped::Go => {}
+        Stepped::Park => return Poll::Pending,
+        Stepped::Done(()) => return Poll::Ready(()),
       }
     }
   }

@@ -162,6 +162,9 @@ struct Harness {
   closed: bool,
   vacated: AtomicBool,
   dropped: AtomicBool,
+  request: crate::requests::GenRequestCell,
+  services: crate::requests::ServiceCell,
+  request_dropped: AtomicBool,
 }
 
 fn member_waker() -> (Arc<MemberWaker>, Waker) {
@@ -184,6 +187,9 @@ impl Harness {
       closed: false,
       vacated: AtomicBool::new(false),
       dropped: AtomicBool::new(false),
+      request: crate::requests::GenRequestCell::new(),
+      services: crate::requests::ServiceCell::empty(),
+      request_dropped: AtomicBool::new(false),
     }
   }
 
@@ -209,6 +215,9 @@ impl Harness {
         closed: &mut self.closed,
         vacated: &self.vacated,
         dropped: &self.dropped,
+        request: &self.request,
+        services: &self.services,
+        request_dropped: &self.request_dropped,
       },
     )
   }
@@ -498,6 +507,10 @@ impl Doors<Infallible, Breaks> for Unreached {
     unreachable!("a misused position reaches no door")
   }
 
+  fn request_dropped(&self) {
+    unreachable!("a misused position reaches no door")
+  }
+
   fn answer(&mut self, _: usize, answer: Breaks) -> Result<(), AlreadySettled<Breaks>> {
     Err(AlreadySettled::new(answer))
   }
@@ -507,6 +520,10 @@ impl Doors<Infallible, Breaks> for Unreached {
     _: &mut Context<'_>,
     _: &mut Emit<Infallible>,
   ) -> Stepped<Result<(), EmitError<Infallible>>> {
+    unreachable!("a misused position reaches no door")
+  }
+
+  fn request_step(&mut self, _: &mut Context<'_>, _: &mut dyn RequestDrive) -> Stepped<()> {
     unreachable!("a misused position reaches no door")
   }
 }
@@ -573,6 +590,8 @@ impl Doors<Breaks, u32> for SteppingDoors {
 
   fn door_dropped(&self) {}
 
+  fn request_dropped(&self) {}
+
   fn answer(&mut self, _: usize, _: u32) -> Result<(), AlreadySettled<u32>> {
     Ok(())
   }
@@ -593,6 +612,10 @@ impl Doors<Breaks, u32> for SteppingDoors {
     }
     drop(emit.output.take());
     Stepped::Done(Ok(()))
+  }
+
+  fn request_step(&mut self, _: &mut Context<'_>, _: &mut dyn RequestDrive) -> Stepped<()> {
+    Stepped::Done(())
   }
 }
 
@@ -667,6 +690,8 @@ impl Doors<u32, u32> for PlainSteppingDoors {
 
   fn door_dropped(&self) {}
 
+  fn request_dropped(&self) {}
+
   fn answer(&mut self, _: usize, _: u32) -> Result<(), AlreadySettled<u32>> {
     Ok(())
   }
@@ -689,6 +714,10 @@ impl Doors<u32, u32> for PlainSteppingDoors {
       self.received.push(output);
     }
     Stepped::Done(Ok(()))
+  }
+
+  fn request_step(&mut self, _: &mut Context<'_>, _: &mut dyn RequestDrive) -> Stepped<()> {
+    Stepped::Done(())
   }
 }
 

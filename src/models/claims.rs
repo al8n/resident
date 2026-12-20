@@ -128,6 +128,9 @@ fn r1_of_an_answer_and_a_settlement_one_settles() {
         let mut closed = false;
         let vacated = AtomicBool::new(false);
         let dropped = AtomicBool::new(false);
+        let request = crate::requests::GenRequestCell::new();
+        let services = crate::requests::ServiceCell::empty();
+        let request_dropped = AtomicBool::new(false);
         let mut doors = MemberDoors::new(
           &mut ledger,
           &claims,
@@ -145,6 +148,9 @@ fn r1_of_an_answer_and_a_settlement_one_settles() {
             closed: &mut closed,
             vacated: &vacated,
             dropped: &dropped,
+            request: &request,
+            services: &services,
+            request_dropped: &request_dropped,
           },
         );
         <MemberDoors<'_, _, ()> as Doors<Infallible, _>>::answer(&mut doors, 0, ANSWER)

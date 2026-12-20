@@ -36,6 +36,10 @@ use crate::{
   park::{MemberWaker, park},
   pooled::{Band, Banded, Batch, Caps, Envelope, LiveQuota, Suspects, Unsent},
   quarantine::Quarantine,
+  requests::{
+    GenRequestCell, ParkError, ParkedRequest, PolledReserve, ReleaseReserve, RequestDrive,
+    RequestStep, ServiceCell,
+  },
   stop::StopSignal,
   supervisor::MemberKind,
   sync::{Arc, AtomicBool, Mutex, Ordering, lock},
@@ -813,6 +817,12 @@ pub(crate) struct DoorState<'t> {
   pub(crate) vacated: &'t AtomicBool,
   /// Whether the body let go of a polled door before it answered.
   pub(crate) dropped: &'t AtomicBool,
+  /// The generation's request cell.
+  pub(crate) request: &'t GenRequestCell,
+  /// The team's service cell.
+  pub(crate) services: &'t ServiceCell,
+  /// Whether the body let go of a polled request door before it answered.
+  pub(crate) request_dropped: &'t AtomicBool,
 }
 
 /// Cleans up after a door that ended or was let go while leaving a parked wait behind, between
@@ -886,6 +896,91 @@ pub(crate) fn change_parked_clone<D: Clone, Origin>(
     let_go(waiter, CallbackKind::Waker, caught);
   }
   Ok(())
+}
+
+/// Cleans up after a request door that its body let go while pending, between two polls of a
+/// body's future: over shared references alone, since the body's future still holds the turn's
+/// doors.
+///
+/// Where `request_dropped` is clear, this does nothing and writes no heartbeat. Where it is set
+/// and `request` holds a parked reserve or reply, it writes `Requesting` with the door bit clear
+/// so any hang in a service waiter's waker blames nobody, takes the parked wait out, releases a
+/// reserve under a `Waker` catch or drops a reply under a `Drop` catch, drops the parked waker
+/// under a `Waker` catch, and writes `Working` with the door bit clear. Where nothing rests in
+/// `request`, it restores `Working` with the door bit clear if needed. A heartbeat write that
+/// meets the fence returns [`Fenced`] at once.
+#[allow(
+  dead_code,
+  reason = "driven from the member's task and between-poll cleanup"
+)]
+pub(crate) fn clean_parked_request(
+  request: &GenRequestCell,
+  heartbeat: &Heartbeat,
+  beat: &Beat,
+  request_dropped: &AtomicBool,
+  caught: &mut Vec<Caught>,
+) -> Result<(), Fenced> {
+  if !request_dropped.swap(false, Ordering::Relaxed) {
+    return Ok(());
+  }
+  let kept = beat.reading();
+  if request.has_parked() {
+    heartbeat.set(beat, Activity::Requesting, kept.stage, kept.call, false)?;
+    match request.take() {
+      Taken::Held((ParkedRequest::Reserve(reserve), waker)) => {
+        reserve.release(caught);
+        let_go(waker, CallbackKind::Waker, caught);
+      }
+      Taken::Held((ParkedRequest::Reply(reply), waker)) => {
+        let_go(waker, CallbackKind::Waker, caught);
+        reply.drop_catching(caught);
+      }
+      Taken::Nothing | Taken::Closed => {}
+    }
+    return heartbeat.set(beat, Activity::Working, kept.stage, kept.call, false);
+  }
+  if kept.activity != Activity::Working || kept.door {
+    heartbeat.set(beat, Activity::Working, kept.stage, kept.call, false)?;
+  }
+  Ok(())
+}
+
+/// Takes any stale entry out of `cell` and releases or drops it under catch. Returns `false` if
+/// the cell is closed.
+fn evict_request_cell(cell: &GenRequestCell, caught: &mut Vec<Caught>) -> bool {
+  match cell.take() {
+    Taken::Held((ParkedRequest::Reserve(reserve), waker)) => {
+      reserve.release(caught);
+      let_go(waker, CallbackKind::Waker, caught);
+      true
+    }
+    Taken::Held((ParkedRequest::Reply(reply), waker)) => {
+      let_go(waker, CallbackKind::Waker, caught);
+      reply.drop_catching(caught);
+      true
+    }
+    Taken::Nothing => true,
+    Taken::Closed => false,
+  }
+}
+
+/// Releases or stashes a thing handed back by [`GenRequestCell::park`] alongside its waker.
+fn release_park_rejected(
+  thing: ParkedRequest<crate::requests::ErasedReserve, crate::requests::ErasedReply>,
+  waker: Waker,
+  request: &mut dyn RequestDrive,
+  caught: &mut Vec<Caught>,
+) {
+  match thing {
+    ParkedRequest::Reserve(reserve) => {
+      reserve.release(caught);
+      let_go(waker, CallbackKind::Waker, caught);
+    }
+    ParkedRequest::Reply(reply) => {
+      let_go(waker, CallbackKind::Waker, caught);
+      request.stash_reply(reply);
+    }
+  }
 }
 
 /// Whether a member parks on a poll of its flush, and with which waker.
@@ -1043,6 +1138,12 @@ pub(crate) struct MemberDoors<'t, G: Claim, D> {
   vacated: &'t AtomicBool,
   /// Whether the body let go of a polled door before it answered.
   dropped: &'t AtomicBool,
+  /// The generation's request cell.
+  request: &'t GenRequestCell,
+  /// The team's service cell.
+  services: &'t ServiceCell,
+  /// Whether the body let go of a polled request door before it answered.
+  request_dropped: &'t AtomicBool,
   /// What a caller's code panicked with, at these doors, each under the name of its call. It is
   /// the member's own, and shared with nobody: `is_withdrawn` has `&self`, and borrows it only to
   /// append what a reading caught, once the claim's code has returned.
@@ -1072,6 +1173,9 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
       closed: state.closed,
       vacated: state.vacated,
       dropped: state.dropped,
+      request: state.request,
+      services: state.services,
+      request_dropped: state.request_dropped,
       caught: RefCell::new(Vec::new()),
     }
   }
@@ -1414,6 +1518,261 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
       }
     }
   }
+
+  /// Restores `Working`, drops pending request values under a catch, and resumes a caught waker
+  /// or poll panic back to the body after every reserve or reply held out has been let go.
+  fn unwind_request(
+    &mut self,
+    stage: Option<Stage>,
+    request: &mut dyn RequestDrive,
+    payload: Box<dyn Any + Send>,
+  ) -> ! {
+    self.request_dropped.store(false, Ordering::Relaxed);
+    let _ = self
+      .heartbeat
+      .set(self.beat, Activity::Working, stage, true, false);
+    request.drop_pending(self.caught.get_mut());
+    resume_unwind(payload);
+  }
+
+  /// Starts an owned reserve under the service cell's lock and parks it in the request cell.
+  fn start_request_reserve(
+    &mut self,
+    cx: &mut Context<'_>,
+    request: &mut dyn RequestDrive,
+    stage: Option<Stage>,
+  ) -> Stepped<()> {
+    if self.request_dropped.swap(false, Ordering::Relaxed)
+      && !evict_request_cell(self.request, self.caught.get_mut())
+    {
+      request.set_step(RequestStep::StopWrite);
+      return Stepped::Go;
+    }
+    let reserve = match request.start_reserve(self.services) {
+      Ok(reserve) => reserve,
+      Err(refusal) => {
+        request.set_step(RequestStep::RefusedWrite(refusal));
+        return Stepped::Go;
+      }
+    };
+    let waker = match keep(None, cx.waker(), self.caught.get_mut()) {
+      Ok(waker) => waker,
+      Err((kept, payload)) => {
+        reserve.release(self.caught.get_mut());
+        if let Some(kept) = kept {
+          let_go(kept, CallbackKind::Waker, self.caught.get_mut());
+        }
+        self.unwind_request(stage, request, payload);
+      }
+    };
+    match self.request.park(ParkedRequest::Reserve(reserve), waker) {
+      Ok(()) => {
+        request.set_step(RequestStep::PollReserve);
+        Stepped::Go
+      }
+      Err(ParkError::Closed(thing, waker)) => {
+        release_park_rejected(thing, waker, request, self.caught.get_mut());
+        request.set_step(RequestStep::StopWrite);
+        Stepped::Go
+      }
+      Err(ParkError::Occupied(thing, waker)) => {
+        if evict_request_cell(self.request, self.caught.get_mut()) {
+          match self.request.park(thing, waker) {
+            Ok(()) => {
+              request.set_step(RequestStep::PollReserve);
+              Stepped::Go
+            }
+            Err(ParkError::Closed(thing, waker) | ParkError::Occupied(thing, waker)) => {
+              release_park_rejected(thing, waker, request, self.caught.get_mut());
+              request.set_step(RequestStep::StopWrite);
+              Stepped::Go
+            }
+          }
+        } else {
+          release_park_rejected(thing, waker, request, self.caught.get_mut());
+          request.set_step(RequestStep::StopWrite);
+          Stepped::Go
+        }
+      }
+    }
+  }
+
+  /// Takes the parked reserve out of the request cell, polls it under a catch, sends when ready,
+  /// and parks the reserve or the reply receiver back in the cell.
+  fn poll_request_reserve(
+    &mut self,
+    cx: &mut Context<'_>,
+    request: &mut dyn RequestDrive,
+    stage: Option<Stage>,
+  ) -> Stepped<()> {
+    let (mut reserve, kept) = match self.request.take() {
+      Taken::Closed => {
+        request.set_step(RequestStep::StopWrite);
+        return Stepped::Go;
+      }
+      Taken::Nothing => {
+        if self.stop.is_raised() {
+          request.set_step(RequestStep::StopWrite);
+        } else {
+          request.set_step(RequestStep::StartReserve);
+        }
+        return Stepped::Go;
+      }
+      Taken::Held((ParkedRequest::Reserve(reserve), kept)) => (reserve, kept),
+      Taken::Held((ParkedRequest::Reply(reply), kept)) => {
+        let_go(kept, CallbackKind::Waker, self.caught.get_mut());
+        request.stash_reply(reply);
+        request.set_step(RequestStep::StopWrite);
+        return Stepped::Go;
+      }
+    };
+    let polled = {
+      let caught = self.caught.get_mut();
+      // The closure polls the parked reserve and may send through it; `reserve` stays intact on
+      // unwind so it is released outside the unwind before the panic goes on to the body.
+      catch_unwind(AssertUnwindSafe(|| {
+        request.poll_reserve(cx, &mut reserve, caught)
+      }))
+    };
+    match polled {
+      Err(payload) => {
+        reserve.release(self.caught.get_mut());
+        let_go(kept, CallbackKind::Waker, self.caught.get_mut());
+        self.unwind_request(stage, request, payload);
+      }
+      Ok(PolledReserve::Pending) => {
+        let waker = match keep(Some(kept), cx.waker(), self.caught.get_mut()) {
+          Ok(waker) => waker,
+          Err((kept, payload)) => {
+            reserve.release(self.caught.get_mut());
+            if let Some(kept) = kept {
+              let_go(kept, CallbackKind::Waker, self.caught.get_mut());
+            }
+            self.unwind_request(stage, request, payload);
+          }
+        };
+        match self.request.park(ParkedRequest::Reserve(reserve), waker) {
+          Ok(()) => {
+            if self.stop.is_raised() {
+              request.set_step(RequestStep::StopTake);
+              Stepped::Go
+            } else {
+              self.request_dropped.store(false, Ordering::Relaxed);
+              request.set_step(RequestStep::ReserveWrite);
+              Stepped::Park
+            }
+          }
+          Err(ParkError::Closed(thing, waker) | ParkError::Occupied(thing, waker)) => {
+            release_park_rejected(thing, waker, request, self.caught.get_mut());
+            request.set_step(RequestStep::StopWrite);
+            Stepped::Go
+          }
+        }
+      }
+      Ok(PolledReserve::Refused(refusal)) => {
+        reserve.release(self.caught.get_mut());
+        let_go(kept, CallbackKind::Waker, self.caught.get_mut());
+        request.set_step(RequestStep::RefusedWrite(refusal));
+        Stepped::Go
+      }
+      Ok(PolledReserve::Sent(reply)) => {
+        reserve.release(self.caught.get_mut());
+        let waker = match keep(Some(kept), cx.waker(), self.caught.get_mut()) {
+          Ok(waker) => waker,
+          Err((kept, payload)) => {
+            reply.drop_catching(self.caught.get_mut());
+            if let Some(kept) = kept {
+              let_go(kept, CallbackKind::Waker, self.caught.get_mut());
+            }
+            self.unwind_request(stage, request, payload);
+          }
+        };
+        match self.request.park(ParkedRequest::Reply(reply), waker) {
+          Ok(()) => {
+            if self.stop.is_raised() {
+              request.set_step(RequestStep::StopTake);
+            } else {
+              request.set_step(RequestStep::PollReply);
+            }
+            Stepped::Go
+          }
+          Err(ParkError::Closed(thing, waker) | ParkError::Occupied(thing, waker)) => {
+            release_park_rejected(thing, waker, request, self.caught.get_mut());
+            request.set_step(RequestStep::StopWrite);
+            Stepped::Go
+          }
+        }
+      }
+    }
+  }
+
+  /// Takes the parked reply receiver out of the request cell, polls it under a catch, and either
+  /// moves to the final `Working` write or re-parks it.
+  fn poll_request_reply(
+    &mut self,
+    cx: &mut Context<'_>,
+    request: &mut dyn RequestDrive,
+    stage: Option<Stage>,
+  ) -> Stepped<()> {
+    let (mut reply, kept) = match self.request.take() {
+      Taken::Closed | Taken::Nothing => {
+        request.set_step(RequestStep::StopWrite);
+        return Stepped::Go;
+      }
+      Taken::Held((ParkedRequest::Reply(reply), kept)) => (reply, kept),
+      Taken::Held((ParkedRequest::Reserve(reserve), kept)) => {
+        reserve.release(self.caught.get_mut());
+        let_go(kept, CallbackKind::Waker, self.caught.get_mut());
+        request.set_step(RequestStep::StopWrite);
+        return Stepped::Go;
+      }
+    };
+    // The closure polls the parked reply receiver alone; `reply` stays intact on unwind so it is
+    // dropped on this thread under a `Drop` catch before the panic goes on to the body.
+    let polled = catch_unwind(AssertUnwindSafe(|| request.poll_reply(cx, &mut reply)));
+    match polled {
+      Err(payload) => {
+        reply.drop_catching(self.caught.get_mut());
+        let_go(kept, CallbackKind::Waker, self.caught.get_mut());
+        self.unwind_request(stage, request, payload);
+      }
+      Ok(Poll::Ready(())) => {
+        let_go(kept, CallbackKind::Waker, self.caught.get_mut());
+        reply.drop_catching(self.caught.get_mut());
+        request.set_step(RequestStep::AnsweredWrite);
+        Stepped::Go
+      }
+      Ok(Poll::Pending) => {
+        let waker = match keep(Some(kept), cx.waker(), self.caught.get_mut()) {
+          Ok(waker) => waker,
+          Err((kept, payload)) => {
+            reply.drop_catching(self.caught.get_mut());
+            if let Some(kept) = kept {
+              let_go(kept, CallbackKind::Waker, self.caught.get_mut());
+            }
+            self.unwind_request(stage, request, payload);
+          }
+        };
+        match self.request.park(ParkedRequest::Reply(reply), waker) {
+          Ok(()) => {
+            if self.stop.is_raised() {
+              request.set_step(RequestStep::StopTake);
+              Stepped::Go
+            } else {
+              self.request_dropped.store(false, Ordering::Relaxed);
+              request.set_step(RequestStep::ReplyWrite);
+              Stepped::Park
+            }
+          }
+          Err(ParkError::Closed(thing, waker) | ParkError::Occupied(thing, waker)) => {
+            release_park_rejected(thing, waker, request, self.caught.get_mut());
+            request.set_step(RequestStep::StopWrite);
+            Stepped::Go
+          }
+        }
+      }
+    }
+  }
 }
 
 impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoors<'_, G, D> {
@@ -1450,6 +1809,10 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
 
   fn door_dropped(&self) {
     self.dropped.store(true, Ordering::Relaxed);
+  }
+
+  fn request_dropped(&self) {
+    self.request_dropped.store(true, Ordering::Relaxed);
   }
 
   /// An item settled already hands its answer back with no heartbeat write. Otherwise the
@@ -1643,6 +2006,126 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
       }
     }
   }
+
+  /// One step of `request`: an immediate refusal without a write, one heartbeat write, or one act.
+  fn request_step(&mut self, cx: &mut Context<'_>, request: &mut dyn RequestDrive) -> Stepped<()> {
+    let stage = self.ledger.stage();
+    match request.take_step() {
+      RequestStep::Begin => {
+        if self.heartbeat.is_fenced() || self.stop.is_raised() || self.request.is_closed() {
+          request.drop_pending(self.caught.get_mut());
+          request.finish_withdrawn();
+          return Stepped::Done(());
+        }
+        if let Err(refusal) = request.probe(self.services) {
+          request.drop_pending(self.caught.get_mut());
+          request.finish_refused(refusal);
+          return Stepped::Done(());
+        }
+        if self
+          .heartbeat
+          .set(self.beat, Activity::Requesting, stage, true, true)
+          .is_err()
+        {
+          request.drop_pending(self.caught.get_mut());
+          request.finish_withdrawn();
+          return Stepped::Done(());
+        }
+        request.set_step(RequestStep::StartReserve);
+        Stepped::Go
+      }
+      RequestStep::StartReserve => self.start_request_reserve(cx, request, stage),
+      RequestStep::ReserveWrite => {
+        if self.stop.is_raised() {
+          request.set_step(RequestStep::StopTake);
+          return Stepped::Go;
+        }
+        if self
+          .heartbeat
+          .set(self.beat, Activity::Requesting, stage, true, true)
+          .is_err()
+        {
+          request.set_step(RequestStep::StopTake);
+          return Stepped::Go;
+        }
+        request.set_step(RequestStep::PollReserve);
+        Stepped::Go
+      }
+      RequestStep::PollReserve => self.poll_request_reserve(cx, request, stage),
+      RequestStep::ReplyWrite => {
+        if self.stop.is_raised() {
+          request.set_step(RequestStep::StopTake);
+          return Stepped::Go;
+        }
+        if self
+          .heartbeat
+          .set(self.beat, Activity::Requesting, stage, true, true)
+          .is_err()
+        {
+          request.set_step(RequestStep::StopTake);
+          return Stepped::Go;
+        }
+        request.set_step(RequestStep::PollReply);
+        Stepped::Go
+      }
+      RequestStep::PollReply => self.poll_request_reply(cx, request, stage),
+      RequestStep::AnsweredWrite => {
+        if self
+          .heartbeat
+          .set(self.beat, Activity::Working, stage, true, false)
+          .is_err()
+        {
+          request.drop_pending(self.caught.get_mut());
+          request.finish_withdrawn();
+        }
+        Stepped::Done(())
+      }
+      RequestStep::StopTake => {
+        match self.request.take() {
+          Taken::Held((ParkedRequest::Reserve(reserve), waker)) => {
+            reserve.release(self.caught.get_mut());
+            let_go(waker, CallbackKind::Waker, self.caught.get_mut());
+          }
+          Taken::Held((ParkedRequest::Reply(reply), waker)) => {
+            let_go(waker, CallbackKind::Waker, self.caught.get_mut());
+            request.stash_reply(reply);
+          }
+          Taken::Nothing | Taken::Closed => {}
+        }
+        request.set_step(RequestStep::StopWrite);
+        Stepped::Go
+      }
+      RequestStep::StopWrite => {
+        let _ = self
+          .heartbeat
+          .set(self.beat, Activity::Working, stage, true, false);
+        request.set_step(RequestStep::StopDrop);
+        Stepped::Go
+      }
+      RequestStep::StopDrop => {
+        request.drop_pending(self.caught.get_mut());
+        request.finish_withdrawn();
+        Stepped::Done(())
+      }
+      RequestStep::RefusedWrite(refusal) => {
+        if self
+          .heartbeat
+          .set(self.beat, Activity::Working, stage, true, false)
+          .is_err()
+        {
+          request.set_step(RequestStep::StopDrop);
+        } else {
+          request.set_step(RequestStep::RefusedDrop(refusal));
+        }
+        Stepped::Go
+      }
+      RequestStep::RefusedDrop(refusal) => {
+        request.drop_pending(self.caught.get_mut());
+        request.finish_refused(refusal);
+        Stepped::Done(())
+      }
+    }
+  }
 }
 
 /// What the `Defect` of a full suspects lane says.
@@ -1660,6 +2143,10 @@ pub(crate) struct Shares<I, G: Claim, D> {
   pub(crate) claims: Arc<Claims<G>>,
   /// The generation's downstream cell.
   pub(crate) downstream: Arc<DownstreamCell<D, G::Origin>>,
+  /// The generation's request cell.
+  pub(crate) request: Arc<GenRequestCell>,
+  /// The team's service cell.
+  pub(crate) services: Arc<ServiceCell>,
   /// The team's blamed fingerprints.
   pub(crate) quarantine: Arc<Quarantine>,
   /// The member's own sender on the team's channel, where a suspect is sent again.
@@ -2731,9 +3218,11 @@ pub(crate) struct Cleanup<'a, D, Origin> {
   way: Downward<'a, D, Origin>,
   dropped: &'a AtomicBool,
   vacated: &'a AtomicBool,
+  request: &'a GenRequestCell,
+  request_dropped: &'a AtomicBool,
 }
 
-// By hand: five shared references, which are `Copy` whatever `D` and `Origin` are.
+// By hand: seven shared references, which are `Copy` whatever `D` and `Origin` are.
 impl<D, Origin> Clone for Cleanup<'_, D, Origin> {
   fn clone(&self) -> Self {
     *self
@@ -2757,14 +3246,15 @@ impl<'a, D, Origin> Cleanup<'a, D, Origin> {
     self.beat
   }
 
-  /// Runs [`change_parked_clone`] over the generation's shared references, forwarding every caught
-  /// panic to `on_caught` before returning so none are retained across pending polls.
+  /// Runs [`change_parked_clone`] and [`clean_parked_request`] over the generation's shared
+  /// references, forwarding every caught panic to `on_caught` before returning so none are
+  /// retained across pending polls.
   pub(crate) fn run(&self, mut on_caught: impl FnMut(Caught)) -> Result<(), Fenced>
   where
     D: Clone,
   {
     let mut caught = Vec::new();
-    let result = change_parked_clone(
+    let emit = change_parked_clone(
       self.way,
       self.heartbeat,
       self.beat,
@@ -2772,10 +3262,21 @@ impl<'a, D, Origin> Cleanup<'a, D, Origin> {
       self.vacated,
       &mut caught,
     );
+    let request = if emit.is_ok() {
+      clean_parked_request(
+        self.request,
+        self.heartbeat,
+        self.beat,
+        self.request_dropped,
+        &mut caught,
+      )
+    } else {
+      Ok(())
+    };
     for item in caught {
       on_caught(item);
     }
-    result
+    emit.and(request)
   }
 }
 
@@ -2820,6 +3321,8 @@ impl<'a, I, G: Claim, D> Lending<'a, I, G, D> {
       way: self.doors.way,
       dropped: self.doors.dropped,
       vacated: self.doors.vacated,
+      request: self.doors.request,
+      request_dropped: self.doors.request_dropped,
     }
   }
 }
@@ -2901,6 +3404,7 @@ pub(crate) struct Loop<I, G: Claim, D, O, L: TeamLane, Y: Policy<Band<L>>> {
   closed: bool,
   vacated: AtomicBool,
   dropped: AtomicBool,
+  request_dropped: AtomicBool,
   state_built: bool,
   called: bool,
   aborting: bool,
@@ -2960,6 +3464,7 @@ where
       closed: false,
       vacated: AtomicBool::new(false),
       dropped: AtomicBool::new(false),
+      request_dropped: AtomicBool::new(false),
       state_built: false,
       called: false,
       aborting: false,
@@ -3372,6 +3877,9 @@ where
       closed: &mut self.closed,
       vacated: &self.vacated,
       dropped: &self.dropped,
+      request: &hands.shares.request,
+      services: &hands.shares.services,
+      request_dropped: &self.request_dropped,
     };
     Some(Lending {
       items: hands.items.as_slice(),

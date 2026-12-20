@@ -29,6 +29,7 @@ use crate::{
   park::{self, MemberWaker},
   pooled::Caps,
   quarantine::Quarantine,
+  requests::ServiceCell,
   supervisor::MemberKind,
   team::Finished,
   work::{Doors, Emit},
@@ -213,6 +214,7 @@ impl Gen {
     late: &Arc<LateMarks<u64>>,
     lends: &Arc<LateLends<Ticket>>,
     record: &Arc<Record>,
+    services: &Arc<ServiceCell>,
   ) -> Self {
     let member_waker = MemberWaker::task();
     let (wakes, counting_waker) = Counter::waker();
@@ -222,6 +224,8 @@ impl Gen {
     let shares = Shares {
       claims: Arc::clone(reach.claims()),
       downstream: Arc::clone(reach.downstream()),
+      request: Arc::clone(reach.request()),
+      services: Arc::clone(services),
       quarantine: Arc::clone(quarantine),
       suspects: Box::new(tx),
       flusher,

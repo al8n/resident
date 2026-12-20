@@ -730,3 +730,228 @@ impl Drop for ServiceCell {
     }
   }
 }
+
+/// Which step of a [`Request`] runs next. Each call of [`Doors::request_step`](crate::work::Doors::request_step)
+/// makes one immediate refusal, one write of the heartbeat, or one act, and moves this state to
+/// the step that follows.
+#[allow(dead_code, reason = "driven by request doors and member tests")]
+pub(crate) enum RequestStep {
+  /// Check immediate refusals without writing the heartbeat; otherwise write `Requesting`.
+  Begin,
+  /// Start an owned reserve under the service cell's lock and park it in the request cell.
+  StartReserve,
+  /// Check stop or fence on a resumed poll of a parked reserve, then write `Requesting`.
+  ReserveWrite,
+  /// Take the reserve out of the request cell, poll it under a catch, and send or re-park.
+  PollReserve,
+  /// Check stop or fence on a resumed poll of a parked reply, then write `Requesting`.
+  ReplyWrite,
+  /// Take the reply receiver out of the request cell, poll it under a catch, and answer or
+  /// re-park.
+  PollReply,
+  /// Write `Working` after a reply arrived, then hand the answer back.
+  AnsweredWrite,
+  /// Take any parked reserve or reply out of the request cell on a stop, letting a reserve go at
+  /// once and stashing a reply to drop after the `Working` write.
+  StopTake,
+  /// Write `Working` before dropping any stashed reply or unsent request on a stop.
+  StopWrite,
+  /// Drop any stashed reply or unsent request under a catch, then answer `Withdrawn`.
+  StopDrop,
+  /// Write `Working` after a service refusal that came after `Requesting` was written.
+  RefusedWrite(ServiceRefusal),
+  /// Drop the unsent request under a catch, then answer the refusal error.
+  RefusedDrop(ServiceRefusal),
+}
+
+/// Result of [`RequestDrive::poll_reserve`].
+#[allow(dead_code, reason = "driven by the member's request steps")]
+pub(crate) enum PolledReserve {
+  /// Still waiting for capacity in the service's lane.
+  Pending,
+  /// Capacity was granted and the request was sent; here is the reply receiver to park.
+  Sent(ErasedReply),
+  /// The service refused the reserve or the send.
+  Refused(ServiceRefusal),
+}
+
+/// Object-safe bridge between a typed [`Request<K>`] and [`Doors::request_step`](crate::work::Doors::request_step).
+///
+/// All state transitions, heartbeat writes, stop checks, and request-cell operations live in
+/// `MemberDoors::request_step`; this trait handles only the service-typed lookup, reserve start,
+/// poll, and payload drop.
+#[allow(dead_code, reason = "driven by the member's request steps")]
+pub(crate) trait RequestDrive {
+  /// Reads and replaces the next step of the request state machine.
+  fn take_step(&mut self) -> RequestStep;
+  /// Sets the next step of the request state machine.
+  fn set_step(&mut self, step: RequestStep);
+  /// Probes `services` for this request's service key without starting a reserve.
+  fn probe(&self, services: &ServiceCell) -> Result<(), ServiceRefusal>;
+  /// Starts an owned reserve under `services`'s lock and stores its poll entry point on `self`.
+  fn start_reserve(&mut self, services: &ServiceCell) -> Result<ErasedReserve, ServiceRefusal>;
+  /// Polls `reserve` once (and sends the request if ready), storing the reply poll entry point on
+  /// `self` when sent. Invoked under a catch by `MemberDoors::request_step`.
+  fn poll_reserve(
+    &mut self,
+    cx: &mut Context<'_>,
+    reserve: &mut ErasedReserve,
+    caught: &mut Vec<Caught>,
+  ) -> PolledReserve;
+  /// Polls `reply` once, storing the service's answer on `self` when ready. Invoked under a catch
+  /// by `MemberDoors::request_step`.
+  fn poll_reply(&mut self, cx: &mut Context<'_>, reply: &mut ErasedReply) -> Poll<()>;
+  /// Stashes a reply receiver taken out on a stop so [`drop_pending`](Self::drop_pending) drops it
+  /// after the `Working` write.
+  fn stash_reply(&mut self, reply: ErasedReply);
+  /// Drops any stashed reply receiver, unsent request, or discarded answer under a catch,
+  /// recording panics as [`CallbackKind::Drop`].
+  fn drop_pending(&mut self, caught: &mut Vec<Caught>);
+  /// Records `Err(RequestError::Unanswered(Unanswered::Withdrawn))` as the final answer.
+  fn finish_withdrawn(&mut self);
+  /// Records `Err(refusal.into_error())` as the final answer.
+  fn finish_refused(&mut self, refusal: ServiceRefusal);
+}
+
+/// One request in flight, held by its door across polls until
+/// [`Doors::request_step`](crate::work::Doors::request_step) answers.
+///
+/// Dropping it with an unsent request, stashed reply, or untaken answer discards each under a
+/// catch without unwinding.
+#[allow(dead_code, reason = "driven by request doors and member tests")]
+pub(crate) struct Request<K: Service> {
+  lane: K::Lane,
+  item: Option<K::Request>,
+  step: RequestStep,
+  poll_reserve: Option<PollReserveFn<K>>,
+  poll_reply: Option<PollReplyFn<K>>,
+  stashed_reply: Option<ErasedReply>,
+  answer: Option<Result<K::Response, RequestError<K::Error, K::Fault>>>,
+}
+
+#[allow(dead_code, reason = "driven by request doors and member tests")]
+impl<K: Service> Request<K> {
+  /// A new request for `item` on `lane`, ready at [`RequestStep::Begin`].
+  pub(crate) const fn new(lane: K::Lane, item: K::Request) -> Self {
+    Self {
+      lane,
+      item: Some(item),
+      step: RequestStep::Begin,
+      poll_reserve: None,
+      poll_reply: None,
+      stashed_reply: None,
+      answer: None,
+    }
+  }
+
+  /// Takes the final answer once [`Doors::request_step`](crate::work::Doors::request_step) has
+  /// returned [`Stepped::Done`](crate::member::Stepped::Done).
+  pub(crate) fn take_answer(&mut self) -> Result<K::Response, RequestError<K::Error, K::Fault>> {
+    self
+      .answer
+      .take()
+      .unwrap_or(Err(RequestError::Unanswered(Unanswered::Withdrawn)))
+  }
+}
+
+impl<K: Service> Drop for Request<K> {
+  /// Never unwinds: any stashed reply, unsent request, or untaken answer is discarded under a
+  /// catch.
+  fn drop(&mut self) {
+    if let Some(reply) = self.stashed_reply.take() {
+      discard(reply);
+    }
+    if let Some(item) = self.item.take() {
+      discard(item);
+    }
+    if let Some(answer) = self.answer.take() {
+      discard(answer);
+    }
+  }
+}
+
+impl<K: Service> RequestDrive for Request<K> {
+  fn take_step(&mut self) -> RequestStep {
+    mem::replace(&mut self.step, RequestStep::Begin)
+  }
+
+  fn set_step(&mut self, step: RequestStep) {
+    self.step = step;
+  }
+
+  fn probe(&self, services: &ServiceCell) -> Result<(), ServiceRefusal> {
+    services.probe::<K>()
+  }
+
+  fn start_reserve(&mut self, services: &ServiceCell) -> Result<ErasedReserve, ServiceRefusal> {
+    let started = services.reserve::<K>(self.lane)?;
+    self.poll_reserve = Some(started.poll_and_send);
+    Ok(started.reserve)
+  }
+
+  fn poll_reserve(
+    &mut self,
+    cx: &mut Context<'_>,
+    reserve: &mut ErasedReserve,
+    caught: &mut Vec<Caught>,
+  ) -> PolledReserve {
+    let (Some(poll_fn), Some(any)) = (self.poll_reserve, reserve.as_any_mut()) else {
+      return PolledReserve::Refused(ServiceRefusal::Refused(Box::new(Refused::Stopped(
+        Stopping::Aborting,
+      ))));
+    };
+    match poll_fn(any, cx, &mut self.item, caught) {
+      ReservePoll::Pending => PolledReserve::Pending,
+      ReservePoll::Sent(started) => {
+        self.poll_reserve = None;
+        self.poll_reply = Some(started.poll);
+        PolledReserve::Sent(started.reply)
+      }
+      ReservePoll::Refused(refused) => {
+        self.poll_reserve = None;
+        PolledReserve::Refused(ServiceRefusal::Refused(refused))
+      }
+    }
+  }
+
+  fn poll_reply(&mut self, cx: &mut Context<'_>, reply: &mut ErasedReply) -> Poll<()> {
+    let (Some(poll_fn), Some(any)) = (self.poll_reply, reply.as_any_mut()) else {
+      self.answer = Some(Err(RequestError::Unanswered(Unanswered::Dropped)));
+      return Poll::Ready(());
+    };
+    match poll_fn(any, cx) {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(answer) => {
+        self.poll_reply = None;
+        self.answer = Some(answer);
+        Poll::Ready(())
+      }
+    }
+  }
+
+  fn stash_reply(&mut self, reply: ErasedReply) {
+    if let Some(previous) = self.stashed_reply.replace(reply) {
+      discard(previous);
+    }
+  }
+
+  fn drop_pending(&mut self, caught: &mut Vec<Caught>) {
+    if let Some(reply) = self.stashed_reply.take() {
+      reply.drop_catching(caught);
+    }
+    if let Some(item) = self.item.take() {
+      let_go(item, CallbackKind::Drop, caught);
+    }
+    if let Some(answer) = self.answer.take() {
+      let_go(answer, CallbackKind::Drop, caught);
+    }
+  }
+
+  fn finish_withdrawn(&mut self) {
+    self.answer = Some(Err(RequestError::Unanswered(Unanswered::Withdrawn)));
+  }
+
+  fn finish_refused(&mut self, refusal: ServiceRefusal) {
+    self.answer = Some(Err(refusal.into_error()));
+  }
+}
