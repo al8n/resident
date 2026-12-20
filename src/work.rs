@@ -145,9 +145,13 @@ impl<F: fmt::Debug + fmt::Display> std::error::Error for Fault<F> {}
 pub enum EmitError<O> {
   /// The item it was made from was already answered.
   Answered(O),
-  /// An aborting stop has begun, or a graceful stop's deadline has passed.
+  /// An aborting stop has begun, or a graceful stop's deadline has passed: the output is handed
+  /// back, and its item is given up. It reads [`Stopped`](crate::Unanswered::Stopped), and a later
+  /// answer for it is refused.
   Stopping(O),
-  /// The downstream is closed.
+  /// The downstream took its queue away: the output is handed back, and its item is given up. It
+  /// reads [`Displaced`](crate::Unanswered::Displaced) with
+  /// [`Undelivered`](crate::Displacement::Undelivered).
   Closed(O),
   /// The team gave the item up before this output: at a loss, at a stop, or because an earlier
   /// output of it did not go below. Or the team took this member's downstream away, and the item
@@ -181,8 +185,12 @@ impl<O> fmt::Display for EmitError<O> {
 
 impl<O> std::error::Error for EmitError<O> {}
 
-/// An answer for an item that was already settled, handed back. The item was settled by the
-/// body's own answer, or by the supervisor at a stall.
+/// An answer for an item that was already settled, handed back.
+///
+/// The item was settled before: by the body's own answer, or by the team, which gave it up. That
+/// is so after every door that handed an output of the item back, whatever word that door
+/// answered. And an answer that the team's give-up overtakes while it is being made is handed back
+/// the same way: the item reads the team's outcome, and never both.
 pub struct AlreadySettled<A>(A);
 
 impl<A> AlreadySettled<A> {
@@ -412,7 +420,7 @@ impl<'t, W: Work + ?Sized> Turn<'t, W> {
   /// # Errors
   ///
   /// [`AlreadySettled`], with `answer` handed back, where the item was settled before: by an
-  /// earlier answer, or by the supervisor, which gave it up. Nothing is settled again.
+  /// earlier answer, or by the team, which gave it up. Nothing is settled again.
   ///
   /// # Panics
   ///

@@ -242,7 +242,7 @@ fn p30_a_pending_emit_rests_its_clone_in_its_cell() {
   assert_eq!(below.permits(), 0);
 
   match doors.poll_emit(cx, &mut emit) {
-    Poll::Ready(Err(EmitError::Stopping(output))) => assert_eq!(output, 70),
+    Poll::Ready(Err(EmitError::GivenUp(output))) => assert_eq!(output, 70),
     other => panic!("a closed cell hands the output back: {other:?}"),
   }
   assert!(below.sent().is_empty());
@@ -307,7 +307,7 @@ fn an_emit_is_refused_at_once_where_it_cannot_send() {
   let mut doors = doors_of(&mut turn, &cell, Waker::noop());
   assert!(matches!(
     doors.poll_emit(cx, &mut Emit::new(0, 70)),
-    Poll::Ready(Err(EmitError::Stopping(70)))
+    Poll::Ready(Err(EmitError::GivenUp(70)))
   ));
   assert!(below.sent().is_empty());
 
@@ -451,7 +451,7 @@ fn a_door_whose_clone_meets_a_closed_cell_answers_stopping_with_its_output() {
   assert_eq!(below.clones(), 1);
 
   match doors.poll_emit(cx, &mut Emit::new(0, 70)) {
-    Poll::Ready(Err(EmitError::Stopping(output))) => assert_eq!(output, 70),
+    Poll::Ready(Err(EmitError::GivenUp(output))) => assert_eq!(output, 70),
     other => panic!("a door whose clone met a closed cell hands its output back: {other:?}"),
   }
   // The clone was let go once, with the wait its `poll_ready` parked, and nothing was caught.
@@ -2262,12 +2262,22 @@ fn a_settled_mark_that_finds_no_clone_is_owed_to_the_team() {
 fn a_mark_left_for_the_act_in_flight_comes_back_with_its_clone_and_is_owed() {
   let log = Log::default();
   let below = Below::new(0, &log);
-  let mut turn = by_hand(&[7], &log);
-  let first = turn.filed[0].first;
+  let ByHand {
+    mut ledger,
+    claims,
+    filed,
+    late,
+    record,
+    mut doors,
+    ..
+  } = by_hand(&[7], &log);
+  let first = filed[0].first;
+  let claims = Arc::new(claims);
   let cell = Arc::new(filled(&below));
-  // A reclaim closes the cell while the door's clone is out, inside its `poll_ready`, and leaves
-  // that item's mark for the act in flight.
+  // A reclaim closes the cell while the door's clone is out, inside its `poll_ready`, closes the
+  // claims, and leaves that item's mark for the act in flight.
   let closing = Arc::clone(&cell);
+  let closing_claims = Arc::clone(&claims);
   below.on_pending_ready(move || {
     let closed = closing.close(&mut Vec::new());
     assert_eq!(
@@ -2275,26 +2285,42 @@ fn a_mark_left_for_the_act_in_flight_comes_back_with_its_clone_and_is_owed() {
       Some(first),
       "the close names the door's item"
     );
-    let owed = Owed {
-      origin: 7,
-      first,
-      fate: Fate::GivenUp(OutcomeKind::Stopped),
-    };
-    assert!(closing.withhold(owed).is_ok());
+    let stopped: Unanswered<Infallible> = Unanswered::Stopped(Stopping::Aborting);
+    for claim in closing_claims.close(stopped.clone(), &mut Vec::new()) {
+      let (origin, place) =
+        claim.settle_for_mark(Outcome::Unanswered(stopped.clone().cast()), &mut Vec::new());
+      let owed = Owed {
+        origin,
+        first: place.unwrap_or_default(),
+        fate: Fate::GivenUp(OutcomeKind::Stopped),
+      };
+      assert!(closing.withhold(owed).is_ok());
+    }
   });
   let (raised, flusher) = Counter::waker();
-  let mut doors = doors_of(&mut turn, &cell, &flusher);
+  let mut doors = MemberDoors::new(
+    &mut ledger,
+    &claims,
+    Downward {
+      cell: &cell,
+      late: &late,
+      flusher: &flusher,
+      record: &record,
+    },
+    &filed,
+    doors.state(),
+  );
   let cx = &mut Context::from_waker(Waker::noop());
 
   match doors.poll_emit(cx, &mut Emit::new(0, 70)) {
-    Poll::Ready(Err(EmitError::Stopping(70))) => {}
+    Poll::Ready(Err(EmitError::GivenUp(70))) => {}
     other => panic!("a door whose clone met a closed cell hands its output back: {other:?}"),
   }
   drop(doors);
   // The mark came back with the clone, after the act, and is owed to the team.
   assert_eq!(raised.wakes(), 1);
   assert_eq!(
-    owed(&turn.late),
+    owed(&late),
     [(7, first, Fate::GivenUp(OutcomeKind::Stopped))]
   );
   assert_eq!(below.clones(), 0);
@@ -3253,7 +3279,7 @@ fn a_reclaim_inside_a_changed_clones_drop_ends_the_door_before_its_poll() {
   });
 
   // The door calls the downstream no more: it hands its output back, and nothing panicked below.
-  assert!(matches!(polled, Poll::Ready(Err(EmitError::Stopping(20)))));
+  assert!(matches!(polled, Poll::Ready(Err(EmitError::GivenUp(20)))));
   assert_eq!(bench.record.faults(), 0);
   assert_eq!(
     stubs[0].outcome(),
@@ -3310,7 +3336,7 @@ fn a_reclaim_inside_a_ready_poll_ready_sends_nothing() {
   drop(doors);
 
   // The door calls the downstream no more: its output is handed back, and nothing went below.
-  assert!(matches!(polled, Poll::Ready(Err(EmitError::Stopping(70)))));
+  assert!(matches!(polled, Poll::Ready(Err(EmitError::GivenUp(70)))));
   assert!(below.sent().is_empty());
   assert_eq!(
     stubs[0].outcome(),
@@ -3914,4 +3940,246 @@ fn change_parked_clone_that_panics_vacates_the_cell_without_giving_up_an_item() 
   let reading = turn.doors.heartbeat.read();
   assert_eq!(reading.activity, Activity::Working);
   assert!(!reading.door);
+}
+
+#[test]
+fn a_closed_downstream_gives_each_item_up_and_later_tries_are_silent() {
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let mut turn = by_hand(&[7, 8], &log);
+  let stubs = [Arc::clone(&turn.stubs[0]), Arc::clone(&turn.stubs[1])];
+  let cell = filled(&below);
+  below.close();
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  // First item sees `Closed` from the downstream and is given up as `Displaced(Undelivered)`.
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(matches!(
+      doors.poll_emit(cx, &mut Emit::new(0, 70)),
+      Poll::Ready(Err(EmitError::Closed(70)))
+    ));
+    assert!(Doors::<u64, u64>::is_given_up(&doors, 0));
+    assert_eq!(
+      Doors::<u64, u64>::answer(&mut doors, 0, 7).map_err(AlreadySettled::into_inner),
+      Err(7)
+    );
+  }
+  assert_eq!(
+    stubs[0].outcome(),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
+
+  // Second item hits the kept refusal (no downstream poll), writes `Working`, gives up item 1, and
+  // answers `Closed`. A second try for item 1 answers `GivenUp` with no heartbeat write.
+  let before_second_item = turn.doors.heartbeat.read().count;
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(matches!(
+      doors.poll_emit(cx, &mut Emit::new(1, 80)),
+      Poll::Ready(Err(EmitError::Closed(80)))
+    ));
+  }
+  let after_first_try = turn.doors.heartbeat.read().count;
+  assert_eq!(after_first_try, before_second_item + 3);
+  assert_eq!(
+    stubs[1].outcome(),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(matches!(
+      doors.emit_step(cx, &mut Emit::new(1, 81)),
+      Stepped::Done(Err(EmitError::GivenUp(81)))
+    ));
+  }
+  assert_eq!(turn.doors.heartbeat.read().count, after_first_try);
+}
+
+#[test]
+fn a_raised_stop_gives_up_an_unsent_output_and_keeps_a_sent_one() {
+  // Pending `poll_ready` beside a raised stop: writes `Working`, gives up `Stopped(Aborting)`,
+  // answers `Stopping(output)`, and refuses a later `answer`.
+  let log = Log::default();
+  let below = Below::new(0, &log);
+  let mut turn = by_hand(&[7], &log);
+  let stub = Arc::clone(&turn.stubs[0]);
+  let cell = filled(&below);
+  turn.doors.stop.raise(&mut Vec::new());
+  let cx = &mut Context::from_waker(Waker::noop());
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(matches!(
+      doors.poll_emit(cx, &mut Emit::new(0, 70)),
+      Poll::Ready(Err(EmitError::Stopping(70)))
+    ));
+    assert!(Doors::<u64, u64>::is_given_up(&doors, 0));
+    assert_eq!(
+      Doors::<u64, u64>::answer(&mut doors, 0, 7).map_err(AlreadySettled::into_inner),
+      Err(7)
+    );
+  }
+  assert_eq!(
+    stub.outcome(),
+    Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+  );
+  let reading = turn.doors.heartbeat.read();
+  assert_eq!(reading.activity, Activity::Working);
+  assert!(!reading.door);
+
+  // Output already sent, flush pending, cell still open, stop raised: writes `Working`, answers
+  // `Ok(())`, and the item stands for the body to answer.
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  below.hold_flushes();
+  let mut turn = by_hand(&[7], &log);
+  let stub = Arc::clone(&turn.stubs[0]);
+  let cell = filled(&below);
+  turn.doors.stop.raise(&mut Vec::new());
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(matches!(
+      doors.poll_emit(cx, &mut Emit::new(0, 70)),
+      Poll::Ready(Ok(()))
+    ));
+    assert!(!Doors::<u64, u64>::is_given_up(&doors, 0));
+    assert!(Doors::<u64, u64>::answer(&mut doors, 0, 7).is_ok());
+  }
+  assert_eq!(stub.outcome(), Some(Ok(7)));
+  assert_eq!(below.sent(), [(filing(7, 0), 70)]);
+}
+
+#[test]
+fn a_closed_cell_gives_up_its_item_whether_the_output_left_or_not() {
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  // Unsent output at a closed cell with claims still open and stop raised: `Stopped(Aborting)` and
+  // `GivenUp(output)`.
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let mut turn = by_hand(&[7], &log);
+  let stub = Arc::clone(&turn.stubs[0]);
+  let cell = filled(&below);
+  drop(cell.close(&mut Vec::new()));
+  turn.doors.stop.raise(&mut Vec::new());
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(matches!(
+      doors.poll_emit(cx, &mut Emit::new(0, 70)),
+      Poll::Ready(Err(EmitError::GivenUp(70)))
+    ));
+    assert!(Doors::<u64, u64>::is_given_up(&doors, 0));
+    assert_eq!(
+      Doors::<u64, u64>::answer(&mut doors, 0, 7).map_err(AlreadySettled::into_inner),
+      Err(7)
+    );
+  }
+  assert_eq!(
+    stub.outcome(),
+    Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+  );
+  assert_eq!(
+    owed(&turn.late),
+    [(7, (batch_lane(), 0), Fate::GivenUp(OutcomeKind::Stopped))]
+  );
+
+  // Output already sent, flush pending, cell closed while claims are still open and stop raised:
+  // answers `Ok(())`, gives the item up as `Stopped(Aborting)`, and refuses a later `answer`.
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  below.hold_flushes();
+  let mut turn = by_hand(&[7], &log);
+  let stub = Arc::clone(&turn.stubs[0]);
+  let cell = filled(&below);
+  let mut emit = Emit::new(0, 70);
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(doors.poll_emit(cx, &mut emit).is_pending());
+  }
+  drop(cell.close(&mut Vec::new()));
+  turn.doors.stop.raise(&mut Vec::new());
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(matches!(
+      doors.poll_emit(cx, &mut emit),
+      Poll::Ready(Ok(()))
+    ));
+    assert!(Doors::<u64, u64>::is_given_up(&doors, 0));
+    assert_eq!(
+      Doors::<u64, u64>::answer(&mut doors, 0, 7).map_err(AlreadySettled::into_inner),
+      Err(7)
+    );
+  }
+  assert_eq!(
+    stub.outcome(),
+    Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+  );
+  assert_eq!(
+    owed(&turn.late),
+    [(7, (batch_lane(), 0), Fate::GivenUp(OutcomeKind::Stopped))]
+  );
+}
+
+#[test]
+fn a_vacated_cell_parks_until_filled_or_closed() {
+  // Vacated -> parks -> filled wakes -> next poll sends.
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = filled(&below);
+  let Taken::Held((clone, _)) = cell.take(None) else {
+    panic!("clone rests in cell");
+  };
+  drop(clone);
+  assert!(cell.vacate(&turn.late).is_ok());
+  let (wakes, waker) = Counter::waker();
+  let cx = &mut Context::from_waker(&waker);
+  let mut emit = Emit::new(0, 70);
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(doors.poll_emit(cx, &mut emit).is_pending());
+  }
+  assert!(cell.fill(below.edge(), &mut Vec::new()).is_ok());
+  assert_eq!(wakes.wakes(), 1);
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(matches!(
+      doors.poll_emit(cx, &mut emit),
+      Poll::Ready(Ok(()))
+    ));
+  }
+  assert_eq!(below.sent(), [(filing(7, 0), 70)]);
+
+  // Vacated -> closed while waiting -> gives up `Displaced(Undelivered)` and answers `GivenUp`.
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let mut turn = by_hand(&[7], &log);
+  let stub = Arc::clone(&turn.stubs[0]);
+  let cell = filled(&below);
+  let Taken::Held((clone, _)) = cell.take(None) else {
+    panic!("clone rests in cell");
+  };
+  drop(clone);
+  assert!(cell.vacate(&turn.late).is_ok());
+  let (wakes, waker) = Counter::waker();
+  let cx = &mut Context::from_waker(&waker);
+  let mut emit = Emit::new(0, 70);
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(doors.poll_emit(cx, &mut emit).is_pending());
+  }
+  drop(cell.close(&mut Vec::new()));
+  assert_eq!(wakes.wakes(), 1);
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(matches!(
+      doors.poll_emit(cx, &mut emit),
+      Poll::Ready(Err(EmitError::GivenUp(70)))
+    ));
+    assert!(Doors::<u64, u64>::is_given_up(&doors, 0));
+  }
+  assert_eq!(
+    stub.outcome(),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
 }

@@ -20,3 +20,5 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - A panic of a downstream's `poll_ready`, `send` or `clone` inside an emit is caught and told to
   the observer: the item is given up with `Displacement::Undelivered`, nobody is blamed, the clone
   is let go, and the member's next door goes through a fresh one.
+- An output handed back by an emit at a stop, a closed downstream, or a closed cell gives its item
+  up at that door, so a later answer for it is refused.

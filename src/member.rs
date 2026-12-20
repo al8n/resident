@@ -21,7 +21,7 @@ use smol_bytes::Utf8Bytes;
 use crate::{
   Activity, AlreadySettled, CallbackKind, Claim, Defect, Displacement, Downstream,
   DownstreamClosed, EmitError, Fate, Fault, Fingerprint, Loss, Outcome, OutcomeKind, Parent,
-  TeamLane, Unanswered,
+  Stopping, TeamLane, Unanswered,
   cell::{Back, DownstreamCell, LateMarks, Looked, Moved, Owed, Taken, clone_waker, keep},
   claim::{Claims, Guarded, LateLends, Owing, Settlement, discard, dispose, let_go, message},
   driver::{Fact, Record, Words, send_end},
@@ -1508,6 +1508,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
         Stepped::Go
       }
       EmitStep::GiveUpClosed => {
+        self.give_up::<O>(at, Unanswered::Displaced(Displacement::Undelivered));
         emit.step = EmitStep::Begin;
         Stepped::Done(match emit.output.take() {
           Some(output) => Err(EmitError::Closed(output)),
@@ -1549,6 +1550,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
         Stepped::Go
       }
       EmitStep::GiveUpStopping => {
+        self.give_up::<O>(at, Unanswered::Stopped(Stopping::Aborting));
         emit.step = EmitStep::Begin;
         Stepped::Done(match emit.output.take() {
           Some(output) => Err(EmitError::Stopping(output)),
@@ -1567,11 +1569,22 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
         Stepped::Go
       }
       EmitStep::GiveUpClosedCell => {
+        let outcome = if self.stop.is_raised() {
+          Unanswered::Stopped(Stopping::Aborting)
+        } else {
+          Unanswered::Displaced(Displacement::Undelivered)
+        };
         emit.step = EmitStep::Begin;
-        Stepped::Done(match emit.output.take() {
-          Some(output) => Err(EmitError::Stopping(output)),
-          None => Ok(()),
-        })
+        match emit.output.take() {
+          Some(output) => {
+            self.give_up::<O>(at, outcome);
+            Stepped::Done(Err(EmitError::GivenUp(output)))
+          }
+          None => {
+            self.give_up::<O>(at, outcome);
+            Stepped::Done(Ok(()))
+          }
+        }
       }
     }
   }

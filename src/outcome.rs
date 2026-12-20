@@ -59,8 +59,8 @@ pub enum Displacement {
   Capped,
   /// Its stream could not be opened: its queue or its state could not be made.
   Unopened,
-  /// An output of it did not go below as its door made it: the team gave the item up at that
-  /// door.
+  /// An output of it was refused below, or was sent by a call that panicked: the team gave the
+  /// item up at that door.
   Undelivered,
 }
 
