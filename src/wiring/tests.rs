@@ -2819,9 +2819,10 @@ async fn flusher_sync_drop_does_not_trap_driver_in_one_poll() {
     crate::driver::FramedDriver { frame, driver },
   ));
   let mut cx = Context::from_waker(Waker::noop());
+  // Generations are 0-indexed: two spawns per poll reach generation 1, then generation 3.
   assert!(future.as_mut().poll(&mut cx).is_pending());
-  assert_eq!(flusher.cell().standing(), Some(2));
+  assert_eq!(flusher.cell().standing(), Some(1));
   assert!(future.as_mut().poll(&mut cx).is_pending());
-  assert_eq!(flusher.cell().standing(), Some(4));
+  assert_eq!(flusher.cell().standing(), Some(3));
   drop(future);
 }
