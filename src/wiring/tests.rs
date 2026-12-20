@@ -5911,7 +5911,7 @@ async fn task_a_pending_async_call_bounds_panic_payload_retention() {
   let log = Log::default();
   let observer = EventLog::new();
   let live_payloads = Arc::new(AtomicUsize::new(0));
-  let panic_flushes = Arc::new(AtomicBool::new(true));
+  let panic_flushes = Arc::new(AtomicBool::new(false));
   let emitted_all = Arc::new(AtomicBool::new(false));
   let release_gate = AsyncGate::new();
   let mut release_guard = OpenAsyncOnDrop::new(release_gate.clone());
@@ -5935,6 +5935,7 @@ async fn task_a_pending_async_call_bounds_panic_payload_retention() {
     .await
     .expect("launch succeeds");
   settle().await;
+  panic_flushes.store(true, Ordering::SeqCst);
 
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
   wait_until_async(
