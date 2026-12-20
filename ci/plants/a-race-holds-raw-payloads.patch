@@ -1,5 +1,41 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index c2fcd99..feef711 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -1740,12 +1740,10 @@ where
+         self.flusher_replaces_in_poll = 0;
+       }
+ 
+-      for left in raced.left {
+-        if let Some(payload) = left.into_inner() {
+-          let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+-          self.letting.payloads.push(payload);
+-          self.tell_event(&Event::CallbackPanicked(panicked));
+-        }
++      for payload in raced.left {
++        let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
++        self.letting.payloads.push(payload);
++        self.tell_event(&Event::CallbackPanicked(panicked));
+       }
+ 
+       let now = self.now();
+@@ -1769,11 +1767,9 @@ where
+         }
+         Err(payload) => {
+           sleep_at = None;
+-          if let Some(payload) = payload.into_inner() {
+-            let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+-            self.letting.payloads.push(payload);
+-            self.tell_event(&Event::CallbackPanicked(panicked));
+-          }
++          let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
++          self.letting.payloads.push(payload);
++          self.tell_event(&Event::CallbackPanicked(panicked));
+           self.drain_facts(now, frame);
+           self.fire_due(now, frame);
+         }
 diff --git a/src/park.rs b/src/park.rs
-index 4a09a8c..6062ffb 100644
+index 62f5567..16460b8 100644
 --- a/src/park.rs
 +++ b/src/park.rs
 @@ -263,11 +263,11 @@ impl<'a, F> Pinned<'a, F> {
@@ -16,7 +52,7 @@ index 4a09a8c..6062ffb 100644
      }
    }
  }
-@@ -425,9 +425,9 @@ pub(crate) async fn rest() {
+@@ -458,9 +458,9 @@ pub(crate) async fn rest() {
  /// catch, and no drop of the answer unwinds.
  pub(crate) struct Race<A, B> {
    /// The answer, or what a poll panicked with.
@@ -28,7 +64,7 @@ index 4a09a8c..6062ffb 100644
  }
  
  /// Which of two futures answered first.
-@@ -478,7 +478,7 @@ pub(crate) fn race<A: Future, B: Future>(
+@@ -511,7 +511,7 @@ pub(crate) fn race<A: Future, B: Future>(
        let raced = match polled {
          Ok(Poll::Pending) => return Poll::Pending,
          Ok(Poll::Ready(raced)) => Ok(raced),
