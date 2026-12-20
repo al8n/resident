@@ -1,14 +1,10 @@
 diff --git a/src/member.rs b/src/member.rs
-index a747c34..fcfdd89 100644
+index 41b64f3..dcd40b8 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -767,8 +767,11 @@
-   /// handed back, and the ledger is told that the team gave the item up, and not that it was
-   /// answered.
-   fn answer(&mut self, at: usize, answer: G::Answer) -> Result<(), AlreadySettled<G::Answer>> {
-+    if !self.claims.holds(at) {
-+      return Err(AlreadySettled::new(answer));
-+    }
+@@ -1434,7 +1434,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+       return Err(AlreadySettled::new(answer));
+     }
      let Some(claim) = self.claims.take(at) else {
 -      return Err(AlreadySettled::new(answer));
 +      return Ok(());

@@ -367,6 +367,25 @@ a-pass-and-a-close-wake-one-waiter-twice.patch cell::tests::a_pass_and_a_close_w
 a-returned-act-raises-after-its-clone-and-waker-go.patch member::tests::a_returned_act_raises_the_flusher_before_its_wakers_drop
 a-waker-goes-before-the-next-waiter-is-woken.patch cell::tests::a_close_and_a_pass_wake_every_waiter_before_a_waker_goes
 a-started-flusher-is-raised-after-the-old-waker-goes.patch flusher::tests::a_started_flusher_is_raised_before_its_predecessors_waker_goes
+a-closed-cell-swallows-a-settled-mark.patch sim::tests::every_settled_item_is_told_settled_once
+a-close-names-no-act-in-flight.patch sim::tests::a_reclaimed_items_late_output_precedes_its_fate
+p25-a-refused-door-writes-the-heartbeat.patch sim::tests::p25_a_spin_on_a_refused_door_is_silent
+r17-a-report-is-sent-with-no-write.patch sim::tests::r17_a_report_follows_its_last_write
+r17-a-wait-is-polled-with-no-write.patch sim::tests::r17_a_fenced_member_takes_no_item
+p33-a-poll-inside-a-call-writes-nothing.patch sim::tests::p33_inside_a_call_the_heartbeat_is_the_bodys
+a-wake-inside-a-run-is-lost.patch stepper::tests::a_wake_inside_a_run_is_kept
+a-released-core-still-holds-its-residents.patch stepper::tests::a_dropped_stepper_releases_every_resident
+a-wake-opens-a-gate-row.patch stepper::tests::a_wake_at_a_gate_keeps_the_resident_there
+an-unstarted-resident-stays-enrolled.patch stepper::tests::an_unstarted_resident_is_never_chosen
+a-settled-mark-says-whole.patch sim::tests::settled_carries_the_items_fate
+a-mark-is-told-before-its-claim.patch sim::tests::settled_carries_the_items_fate
+a-send-that-panics-unwinds-the-body.patch sim::tests::a_downstream_panic_gives_its_item_up
+a-panicked-clone-is-put-back.patch sim::tests::a_downstream_panic_gives_its_item_up
+a-downstream-panic-leaves-its-item-to-the-body.patch sim::tests::a_downstream_panic_gives_its_item_up
+a-sample-refills-no-vacated-cell.patch sim::tests::a_downstream_panic_gives_its_item_up
+a-handed-back-output-leaves-its-item.patch sim::tests::an_item_whose_output_was_refused_never_reads_answered
+a-door-at-a-closed-cell-takes-nothing.patch sim::tests::an_item_whose_output_was_refused_never_reads_answered
+a-sample-retries-no-flusher-clone.patch sim::tests::a_flusher_whose_first_clone_panicked_tells_what_was_owed
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
@@ -403,3 +422,6 @@ a-flusher-generation-shares-one-run-word.patch models::flusher::r29_a_replaced_f
 a-member-takes-its-mark-before-its-clone.patch models::claims::r19_a_settled_mark_against_a_reclaim_is_told_once loom
 a-late-lend-settles-what-it-took.patch models::flusher::r24_a_late_lend_against_the_last_flush loom
 a-round-takes-the-flag-outside-the-cells-lock.patch models::flusher::r29_a_replaced_flusher_against_its_successors_last_raise loom
+r17-an-answer-takes-before-it-writes.patch models::words::r17_an_answer_writes_before_it_takes loom
+a-door-at-a-closed-cell-takes-nothing.patch models::cell::r22_a_door_at_a_closed_cell_gives_its_item_up loom
+a-door-whose-output-left-takes-nothing.patch models::cell::r22_a_door_at_a_closed_cell_gives_its_item_up loom

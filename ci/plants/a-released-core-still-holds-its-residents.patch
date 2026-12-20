@@ -1,0 +1,28 @@
+diff --git a/src/stepper.rs b/src/stepper.rs
+index f17f445..215c62e 100644
+--- a/src/stepper.rs
++++ b/src/stepper.rs
+@@ -215,22 +215,7 @@ impl Core {
+ 
+   /// Releases the core, as at the `Stepper`'s drop: every wait in progress returns, every gate is
+   /// treated as open, and subsequent parks wait on their own row's wakes.
+-  pub(crate) fn release(&self) {
+-    let wake = {
+-      let mut state = lock(&self.state);
+-      state.released = true;
+-      for entry in state.rows.values_mut() {
+-        if matches!(entry.state, Row::Runnable) {
+-          entry.woken = true;
+-        }
+-      }
+-      self.condvar.notify_all();
+-      state.task_waker.take()
+-    };
+-    if let Some(waker) = wake {
+-      waker.wake();
+-    }
+-  }
++  pub(crate) fn release(&self) {}
+ 
+   /// Creates a new closed [`Gate`] bound to this core.
+   pub(crate) fn gate(self: &Arc<Self>) -> Gate {

@@ -1,0 +1,20 @@
+diff --git a/src/member.rs b/src/member.rs
+index 41b64f3..edabafd 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1527,7 +1527,6 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+         Stepped::Go
+       }
+       EmitStep::GiveUpClosed => {
+-        self.give_up::<O>(at, Unanswered::Displaced(Displacement::Undelivered));
+         emit.step = EmitStep::Begin;
+         Stepped::Done(match emit.output.take() {
+           Some(output) => Err(EmitError::Closed(output)),
+@@ -1569,7 +1568,6 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+         Stepped::Go
+       }
+       EmitStep::GiveUpStopping => {
+-        self.give_up::<O>(at, Unanswered::Stopped(Stopping::Aborting));
+         emit.step = EmitStep::Begin;
+         Stepped::Done(match emit.output.take() {
+           Some(output) => Err(EmitError::Stopping(output)),

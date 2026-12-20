@@ -1,12 +1,20 @@
 diff --git a/src/member.rs b/src/member.rs
-index 479fc47..c3884fc 100644
+index 41b64f3..79efab3 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -924,7 +924,6 @@
-           // Then the output is let go under a catch, so that no drop of the caller's runs inside
-           // the unwind, and the panic goes on, as it was.
-           out.put(caught);
--          self.give_up::<O>(at, Unanswered::Displaced(Displacement::Undelivered));
-           let_go(output, CallbackKind::Drop, self.caught.get_mut());
-           resume_unwind(panic);
-         }
+@@ -1258,13 +1258,9 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+       // panic goes on, as it was.
+       out.put(caught);
+       let stage = self.ledger.stage();
+-      if self
++      let _ = self
+         .heartbeat
+-        .set(self.beat, Activity::Working, stage, true, false)
+-        .is_ok()
+-      {
+-        self.give_up::<O>(at, Unanswered::Displaced(Displacement::Undelivered));
+-      }
++        .set(self.beat, Activity::Working, stage, true, false);
+       let_go(output, CallbackKind::Drop, self.caught.get_mut());
+       resume_unwind(panic);
+     }

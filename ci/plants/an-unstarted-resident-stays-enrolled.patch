@@ -1,0 +1,15 @@
+diff --git a/src/stepper.rs b/src/stepper.rs
+index f17f445..a195b57 100644
+--- a/src/stepper.rs
++++ b/src/stepper.rs
+@@ -331,7 +331,9 @@ impl Stepping for Core {
+     if state.running.is_some_and(|(member, _)| member == resident) {
+       state.running = None;
+     }
+-    if let Some(entry) = state.rows.get_mut(&key(resident)) {
++    if let Some(entry) = state.rows.get_mut(&key(resident))
++      && entry.started
++    {
+       entry.state = Row::Gone;
+       entry.woken = false;
+     }

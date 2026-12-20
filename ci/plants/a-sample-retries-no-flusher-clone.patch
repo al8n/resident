@@ -1,0 +1,13 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index c5157df..da1b92d 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -727,7 +727,7 @@ pub(crate) fn first_clone<D>(
+   make_clone: impl FnOnce() -> D,
+   caught: &mut Vec<Caught>,
+ ) -> bool {
+-  if !flusher.cell.is_never_filled() {
++  if !flusher.cell.is_never_filled() || record.faults() > 0 {
+     return false;
+   }
+   // The closure runs the caller's clone alone, and touches nothing of the crate's.

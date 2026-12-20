@@ -1,17 +1,25 @@
 diff --git a/src/member.rs b/src/member.rs
-index 5c59b32..600ccae 100644
+index 41b64f3..9d8ffee 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -955,11 +955,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
-           return Poll::Ready(Err(EmitError::Stopping(output)));
-         }
-         // The closure holds the clone, which goes back on every path, and the door's context.
--        let ready = catch_unwind(AssertUnwindSafe(|| out.downstream().poll_ready(cx, parent)));
--        let ready = match ready {
--          Ok(ready) => ready,
--          Err(panic) => uncaught(panic, out, output, caught),
--        };
-+        let ready = out.downstream().poll_ready(cx, parent);
-         match ready {
-           Poll::Pending => {
-             // A clone that came back to a closed cell was let go with the wait its `poll_ready`
+@@ -1279,19 +1279,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+       return Stepped::Go;
+     }
+     // The closure holds the clone, which is vacated on panic, and the door's context.
+-    let ready = catch_unwind(AssertUnwindSafe(|| out.downstream().poll_ready(cx, parent)));
+-    let ready = match ready {
+-      Ok(ready) => ready,
+-      Err(payload) => {
+-        self.way.record.faulted();
+-        caught.push(Caught::new(CallbackKind::PollReady, payload));
+-        out.vacate(caught);
+-        self.vacated.store(true, Ordering::Relaxed);
+-        emit.output = Some(output);
+-        emit.step = EmitStep::PanickedWrite;
+-        return Stepped::Go;
+-      }
+-    };
++    let ready = out.downstream().poll_ready(cx, parent);
+     match ready {
+       Poll::Pending => {
+         // This live door is parking its wait in the cell: clear any dropped-door mark from an

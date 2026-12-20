@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index 41b64f3..401de24 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1596,7 +1596,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+         emit.step = EmitStep::Begin;
+         match emit.output.take() {
+           Some(output) => {
+-            self.give_up::<O>(at, outcome);
++            let _ = outcome;
+             Stepped::Done(Err(EmitError::GivenUp(output)))
+           }
+           None => {

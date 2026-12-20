@@ -1,15 +1,17 @@
 diff --git a/src/member.rs b/src/member.rs
-index d245d1e..1704df8 100644
+index 41b64f3..24c254e 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -735,9 +735,7 @@
-             // A clone that came back to a closed cell was let go with the wait its `poll_ready`
-             // parked, and nothing would wake this door: it hands its output back, as a door that
-             // finds its cell closed does.
--            if !out.put(caught) {
--              return Poll::Ready(Err(EmitError::Stopping(output)));
--            }
-+            mem::forget(out);
-             emit.output = Some(output);
-             return Poll::Pending;
-           }
+@@ -1299,11 +1299,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+         self.dropped.store(false, Ordering::Relaxed);
+         // A clone that came back to a closed cell was let go with the wait its `poll_ready`
+         // parked, and nothing would wake this door: it enters the closed-cell path.
+-        if !out.put(caught) {
+-          emit.output = Some(output);
+-          emit.step = EmitStep::ClosedCellWrite;
+-          return Stepped::Go;
+-        }
++        mem::forget(out);
+         emit.output = Some(output);
+         if self.stop.is_raised() {
+           emit.step = EmitStep::StopWrite;

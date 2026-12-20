@@ -1,29 +1,28 @@
 diff --git a/src/member.rs b/src/member.rs
-index 3f0fef4..886297b 100644
+index 41b64f3..70dcaf8 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -790,10 +790,8 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
+@@ -975,9 +975,9 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
        }
      }
    };
--  match polled {
--    Poll::Pending if !back => Poll::Ready(()),
--    poll => poll,
--  }
 +  let _ = back;
-+  polled
+   match polled {
+     Poll::Ready(()) => Flushed::Ready,
+-    Poll::Pending if !back => Flushed::Closed,
+     Poll::Pending => Flushed::Pending,
+   }
  }
- 
- /// The downstream's own call in an `emit` unwound: its `poll_ready`, or its `clone`, which no door
-@@ -1067,10 +1065,8 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
-             // A clone that came back to a closed cell was let go with the wait its `poll_ready`
-             // parked, and nothing would wake this door: it hands its output back, as a door that
-             // finds its cell closed does.
--            if !out.put(caught) {
--              return Poll::Ready(Err(EmitError::Stopping(output)));
--            }
-             emit.output = Some(output);
-+            out.put(caught);
-             return Poll::Pending;
-           }
-           Poll::Ready(Err(fairlane::Closed)) => {
+@@ -1299,11 +1299,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+         self.dropped.store(false, Ordering::Relaxed);
+         // A clone that came back to a closed cell was let go with the wait its `poll_ready`
+         // parked, and nothing would wake this door: it enters the closed-cell path.
+-        if !out.put(caught) {
+-          emit.output = Some(output);
+-          emit.step = EmitStep::ClosedCellWrite;
+-          return Stepped::Go;
+-        }
++        out.put(caught);
+         emit.output = Some(output);
+         if self.stop.is_raised() {
+           emit.step = EmitStep::StopWrite;

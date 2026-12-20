@@ -1,12 +1,12 @@
 diff --git a/src/member.rs b/src/member.rs
-index 7647c8a..11e8337 100644
+index 41b64f3..816032a 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -568,7 +568,6 @@
-   caught: &mut Vec<Caught>,
- ) -> ! {
-   out.way.record.faulted();
--  emitted(ledger, at);
-   out.put(caught);
-   resume_unwind(panic)
- }
+@@ -1345,7 +1345,6 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+       Err(payload) => {
+         self.way.record.faulted();
+         caught.push(Caught::new(CallbackKind::Send, payload));
+-        emitted(self.ledger, at);
+         out.vacate(caught);
+         self.vacated.store(true, Ordering::Relaxed);
+         emit.step = EmitStep::PanickedWrite;

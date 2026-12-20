@@ -1,22 +1,16 @@
 diff --git a/src/park.rs b/src/park.rs
-index ff67e0a..f6214f4 100644
+index e43fb90..7e05c00 100644
 --- a/src/park.rs
 +++ b/src/park.rs
-@@ -338,16 +338,7 @@
-     let call = pin!(call.into_inner());
-     let mut call = Pinned::new(call);
-     poll_fn(|cx| {
--      let kept = beat.reading();
--      if kept.call
--        && kept.activity != Activity::Working
--        && heartbeat
--          .set(beat, Activity::Working, kept.stage, true, kept.door)
--          .is_err()
--      {
--        call.let_go();
--        return Poll::Ready(Called::Fenced);
--      }
-+      let _ = (heartbeat, beat);
-       // The closure polls the pinned future alone: one that unwinds is let go below, whole or not.
-       let polled = catch_unwind(AssertUnwindSafe(|| match call.future() {
-         Some(future) => future.poll(cx),
+@@ -358,10 +358,7 @@ impl<T> Called<T> {
+ /// with the stage and the door bit as that word has them. A door that the body polls then writes
+ /// its wait's word again. A write that meets the fence answers [`Fenced`].
+ pub(crate) fn begin_call_poll(heartbeat: &Heartbeat, beat: &Beat) -> Result<(), Fenced> {
+-  let kept = beat.reading();
+-  if kept.call && kept.activity != Activity::Working {
+-    heartbeat.set(beat, Activity::Working, kept.stage, true, kept.door)?;
+-  }
++  let _ = (heartbeat, beat);
+   Ok(())
+ }
+ 

@@ -1,13 +1,19 @@
 diff --git a/src/member.rs b/src/member.rs
-index 3f0fef4..3fb54d0 100644
+index 41b64f3..8d104fc 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1122,6 +1122,8 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
-     };
-     // The door answers as its flush does: `Pending` while what the send made ready waits below,
-     // with the waker of this poll left in the cell for a close to wake.
-+    let mut out = out;
+@@ -1158,12 +1158,13 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+     &mut self,
+     cx: &mut Context<'_>,
+     emit: &mut Emit<O>,
+-    out: Out<'_, D, G::Origin>,
++    mut out: Out<'_, D, G::Origin>,
+     parks: Parks,
+   ) -> Stepped<Result<(), EmitError<O>>>
+   where
+     D: Downstream<G::Origin, O>,
+   {
 +    out.spent(self.caught.get_mut());
-     flush::<G::Origin, O, D>(out, cx, parks, self.caught.get_mut()).map(Ok)
-   }
- }
+     match flush::<G::Origin, O, D>(out, cx, parks, self.caught.get_mut()) {
+       Flushed::Ready => {
+         emit.step = EmitStep::SentWrite;
