@@ -2,7 +2,7 @@
 //! What a member, or the flusher, tells its supervisor; and the team's record of words, which its
 //! handles write and the supervisor's driver reads.
 
-use core::{convert::Infallible, panic::AssertUnwindSafe, task::Waker, time::Duration};
+use core::{any::Any, convert::Infallible, panic::AssertUnwindSafe, task::Waker, time::Duration};
 use std::panic::catch_unwind;
 
 use fairlane::{Lane, Policy, Receiver};
@@ -10,10 +10,11 @@ use futures_channel::mpsc::UnboundedSender;
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  CallbackKind, Claim, Downstream, Fate, Limit, LossKind, Member, Outcome, Parent, Stopping,
-  Unanswered, Unbuilt,
+  BuildFailure, CallbackKind, CallbackPanic, Claim, Downstream, Event, Fate, Limit, LossKind,
+  Member, Observer, Outcome, Parent, Stopping, Unanswered, Unbuilt,
   cell::{DownstreamCell, LateMarks, Owed, ReceiverCell},
-  claim::{Claims, Guarded, Unlent, discard, dispose, wake_caught},
+  claim::{Claims, Guarded, Unlent, discard, dispose, let_go, wake_caught},
+  event::tell,
   flusher::FlusherCell,
   heartbeat::{Heartbeat, Reading, RunWord, Sample, Standing},
   held::{Held, release},
@@ -892,6 +893,167 @@ fn tell_settled<T, L: Lane, Y: Policy<L>, G: Claim, D, O>(
     caught.push(Caught::new(CallbackKind::Mark, payload));
   }
   letting.origins.push(origin);
+}
+
+/// Drops `value` under a catch, telling `observer` as [`CallbackKind::Drop`] if its destructor
+/// panics.
+fn drop_telling<V>(value: V, observer: &Held<std::sync::Arc<dyn Observer>>) {
+  // The closure owns `value` alone; an unwind leaves no crate state half written.
+  if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
+    let panicked = CallbackPanic::caught(CallbackKind::Drop, payload);
+    if let Some(observer) = observer.get() {
+      tell(&**observer, &Event::CallbackPanicked(panicked));
+    }
+  }
+}
+
+/// Tells `observer` about one caught panic produced while settling claims inside a guard.
+fn tell_guard_caught(observer: &Held<std::sync::Arc<dyn Observer>>, caught: Caught) {
+  let call = caught.call;
+  let panicked = CallbackPanic::caught(call, caught.into_payload());
+  if let Some(observer) = observer.get() {
+    tell(&**observer, &Event::CallbackPanicked(panicked));
+  }
+}
+
+/// What the supervisor's driver hands to `R::spawn_blocking` so no caller destructor runs on the
+/// supervisor's task.
+///
+/// Its `Drop` lets every downstream clone go FIRST, then receivers, unserved claims, late lends,
+/// origins, swept items, untaken build errors, caught panic payloads, and the build factory — each
+/// under a catch of its own, telling the observer any panic — and lets the observer go last.
+pub(crate) struct Guard<T, L: Lane, Y: Policy<L>, G: Claim, D, I = (), E = (), B = ()> {
+  letting: Letting<T, L, Y, G, D>,
+  items: Vec<I>,
+  build_errors: Vec<BuildFailure<E>>,
+  build: Option<std::sync::Arc<B>>,
+  observer: Held<std::sync::Arc<dyn Observer>>,
+}
+
+impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Guard<T, L, Y, G, D, I, E, B> {
+  /// Builds a guard over everything one driver step or finish let go of.
+  pub(crate) fn new(
+    letting: Letting<T, L, Y, G, D>,
+    items: Vec<I>,
+    build_errors: Vec<BuildFailure<E>>,
+    build: Option<std::sync::Arc<B>>,
+    observer: std::sync::Arc<dyn Observer>,
+  ) -> Self {
+    Self {
+      letting,
+      items,
+      build_errors,
+      build,
+      observer: Held::new(observer),
+    }
+  }
+
+  /// Whether the guard holds nothing of a caller's to drop.
+  pub(crate) fn is_empty(&self) -> bool {
+    self.letting.is_empty()
+      && self.items.is_empty()
+      && self.build_errors.is_empty()
+      && self.build.is_none()
+  }
+}
+
+impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Guard<T, L, Y, G, D> {
+  /// Builds a guard over `letting` alone, with no swept items, build errors, or build factory.
+  pub(crate) fn from_letting(
+    letting: Letting<T, L, Y, G, D>,
+    observer: std::sync::Arc<dyn Observer>,
+  ) -> Self {
+    Self::new(letting, Vec::new(), Vec::new(), None, observer)
+  }
+}
+
+impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Drop for Guard<T, L, Y, G, D, I, E, B> {
+  /// Never unwinds: every downstream clone goes first, then the rest, each under a catch of its
+  /// own; the observer goes last.
+  fn drop(&mut self) {
+    for clone in self.letting.clones.drain(..) {
+      drop_telling(clone, &self.observer);
+    }
+    for receiver in self.letting.receivers.drain(..) {
+      drop_telling(receiver, &self.observer);
+    }
+    for claim in self.letting.claims.drain(..) {
+      let mut caught = Vec::new();
+      claim.settle(Outcome::Unanswered(Unanswered::Dropped), &mut caught);
+      for item in caught {
+        tell_guard_caught(&self.observer, item);
+      }
+    }
+    for unlent in self.letting.lends.drain(..) {
+      let mut caught = Vec::new();
+      if let Some(owed) = unlent.settle(&mut caught) {
+        let_go(owed.origin, CallbackKind::Drop, &mut caught);
+      }
+      for item in caught {
+        tell_guard_caught(&self.observer, item);
+      }
+    }
+    for origin in self.letting.origins.drain(..) {
+      drop_telling(origin, &self.observer);
+    }
+    for item in self.items.drain(..) {
+      drop_telling(item, &self.observer);
+    }
+    for error in self.build_errors.drain(..) {
+      drop_telling(error, &self.observer);
+    }
+    for payload in self.letting.payloads.drain(..) {
+      drop_telling(payload, &self.observer);
+    }
+    if let Some(build) = self.build.take() {
+      drop_telling(build, &self.observer);
+    }
+    if let Some(observer) = self.observer.take() {
+      discard(observer);
+    }
+  }
+}
+
+/// What the flusher's task hands to `R::spawn_blocking` so spent origins and caught panic payloads
+/// are dropped off the runtime's async workers.
+pub(crate) struct FlusherDropGuard<Origin> {
+  origins: Vec<Origin>,
+  payloads: Vec<Box<dyn Any + Send>>,
+  observer: Held<std::sync::Arc<dyn Observer>>,
+}
+
+impl<Origin> FlusherDropGuard<Origin> {
+  /// Builds a guard over spent `origins` and caught `payloads`.
+  pub(crate) fn new(
+    origins: Vec<Origin>,
+    payloads: Vec<Box<dyn Any + Send>>,
+    observer: std::sync::Arc<dyn Observer>,
+  ) -> Self {
+    Self {
+      origins,
+      payloads,
+      observer: Held::new(observer),
+    }
+  }
+
+  /// Whether there is nothing to drop.
+  pub(crate) fn is_empty(&self) -> bool {
+    self.origins.is_empty() && self.payloads.is_empty()
+  }
+}
+
+impl<Origin> Drop for FlusherDropGuard<Origin> {
+  fn drop(&mut self) {
+    for origin in self.origins.drain(..) {
+      drop_telling(origin, &self.observer);
+    }
+    for payload in self.payloads.drain(..) {
+      drop_telling(payload, &self.observer);
+    }
+    if let Some(observer) = self.observer.take() {
+      discard(observer);
+    }
+  }
 }
 
 #[cfg(all(test, not(loom)))]
