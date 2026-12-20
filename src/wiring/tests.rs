@@ -627,18 +627,17 @@ fn a_launch_whose_supervisor_is_dropped_is_refused() {
     .with_clock(stepper.clock())
     .with_stepper(stepper.core());
 
-  let mut launch = rt.block_on(async {
-    let mut launch = Box::pin(pooled::threads::<_, _, Ticket, _, _, _>(
-      TokioRuntime,
-      resolved,
-      parts,
-    ));
+  let mut launch = Box::pin(pooled::threads::<_, _, Ticket, _, _, _>(
+    TokioRuntime,
+    resolved,
+    parts,
+  ));
+  rt.block_on(async {
     let first = poll_fn(|cx| Poll::Ready(launch.as_mut().poll(cx))).await;
     assert!(first.is_pending());
     settle().await;
     assert!(m0_built.load(Ordering::SeqCst));
     assert!(m1_entered.load(Ordering::SeqCst));
-    launch
   });
 
   // Dropping the runtime drops the supervisor task while member 1 is still at its build gate.
@@ -1081,7 +1080,7 @@ async fn a_downstream_that_panics_in_emit_gives_its_item_up() {
       "{kind:?}"
     );
 
-    let mut stop = pin!(team.shutdown(Shutdown::Graceful(Deadline::unlimited())));
+    let stop = pin!(team.shutdown(Shutdown::Graceful(Deadline::unlimited())));
     drop(producer);
     advance_secs(2).await;
     let _ = stop.await;

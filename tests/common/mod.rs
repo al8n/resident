@@ -360,9 +360,12 @@ impl Observer for ChannelObserver {
   }
 }
 
+type StressWorkFn =
+  Box<dyn FnMut(&mut Turn<'_, StressWork>) -> Result<(), Fault<&'static str>> + Send>;
+
 /// Closure-backed [`Work`] body for stress scenarios.
 struct StressWork {
-  work: Box<dyn FnMut(&mut Turn<'_, Self>) -> Result<(), Fault<&'static str>> + Send>,
+  work: StressWorkFn,
 }
 
 impl StressWork {
@@ -737,7 +740,7 @@ pub async fn hung_threads_way_to_the_node_below<R: RuntimeLite>(runtime: R) {
     let hang_gate = hang_gate.clone();
     let hung_tx = Arc::clone(&hung_tx);
     Ok(StressWork::new(move |turn| {
-      if who.index().get() == 1 {
+      if who.index().to_string() == "1" {
         if let Some(tx) = lock(&hung_tx).take() {
           let _ = tx.send(());
         }
@@ -801,7 +804,7 @@ pub async fn hung_threads_way_to_the_node_below<R: RuntimeLite>(runtime: R) {
     let event = events_rx
       .recv_timeout(remaining)
       .expect("observer closed before OutOfService");
-    if matches!(event, Event::OutOfService(stall) if stall.member().index().get() == 1) {
+    if matches!(event, Event::OutOfService(stall) if stall.member().index().to_string() == "1") {
       break;
     }
   }

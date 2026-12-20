@@ -155,13 +155,15 @@ impl Drop for OpenOnDrop {
   }
 }
 
+type EventHook = Box<dyn FnMut(&Event) + Send>;
+
 /// Observer that records every event with its paused-clock offset from `launch`, plus an optional
 /// synchronous hook run at the exact moment an event is delivered.
 #[derive(Clone)]
 pub(super) struct EventLog {
   launch: Option<tokio::time::Instant>,
   events: Arc<Mutex<Vec<(Duration, Event)>>>,
-  hook: Arc<Mutex<Option<Box<dyn FnMut(&Event) + Send>>>>,
+  hook: Arc<Mutex<Option<EventHook>>>,
 }
 
 impl EventLog {
@@ -283,9 +285,11 @@ impl Observer for EventLog {
   }
 }
 
+type WorkFn<O> = Box<dyn FnMut(&mut Turn<'_, FnWork<O>>) -> Result<(), Fault<&'static str>> + Send>;
+
 /// Closure-backed [`Work`] state with an optional drop hook.
 pub(super) struct FnWork<O: Send + 'static = (u64, u64)> {
-  work: Box<dyn FnMut(&mut Turn<'_, Self>) -> Result<(), Fault<&'static str>> + Send>,
+  work: WorkFn<O>,
   on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -333,10 +337,12 @@ impl<O: Send + 'static> Work for FnWork<O> {
   }
 }
 
+type BuildPhantom<S, E> = core::marker::PhantomData<fn() -> Result<S, Unbuilt<E>>>;
+
 /// Closure-backed [`Build`] factory.
 pub(super) struct FnBuild<F, S, E = &'static str> {
   build: F,
-  _state: core::marker::PhantomData<fn() -> Result<S, Unbuilt<E>>>,
+  _state: BuildPhantom<S, E>,
 }
 
 impl<F, S> FnBuild<F, S, &'static str>
