@@ -1,19 +1,15 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 7b94b9c..e0c4bf0 100644
+index 3178056..2c19e53 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -1292,14 +1292,6 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> Drop
-     }
-     payloads.drain(..).for_each(dispose);
+@@ -1328,9 +1328,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite>
  
--    let mut caught = Vec::new();
+   /// Raises every live member's stop signal, collecting any waker panics in `caught`.
+   fn raise_stops(&mut self, caught: &mut Vec<Caught>) {
 -    for words in self.stops.iter().flatten() {
--      words.stop().raise(&mut caught);
+-      words.stop().raise(caught);
 -    }
--    for item in caught {
--      dispose(item.into_payload());
--    }
--
-     for owed in self.late.close() {
-       discard(owed.origin);
-     }
++    let _ = caught;
+   }
+ 
+   /// Aborts remaining task handles, closes the launch oneshot, marks the team stopped and
