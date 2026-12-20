@@ -164,6 +164,12 @@ struct Harness {
   dropped: AtomicBool,
 }
 
+fn member_waker() -> (Arc<MemberWaker>, Waker) {
+  let member = MemberWaker::thread();
+  let waker = Waker::from(Arc::clone(&member));
+  (member, waker)
+}
+
 impl Harness {
   fn new() -> Self {
     let (record, input) = Record::new();
@@ -215,9 +221,10 @@ fn an_answer_settles_at_once_and_the_end_forgets_the_rest() {
   let (mut ledger, claims) = lent(vec![first, second]);
   let items = [1_u32, 2];
   {
+    let (member, waker) = member_waker();
     let mut harness = Harness::new();
     let mut doors = harness.doors(&mut ledger, &claims);
-    let mut turn = Turn::<Body>::new(&items, false, &mut doors);
+    let mut turn = Turn::<Body>::new(&items, false, &mut doors, &member, &waker);
     assert!(turn.answer(0, 10).is_ok());
     assert_eq!(names(&first_log), [OutcomeKind::Answered]);
     assert!(names(&second_log).is_empty());
@@ -233,11 +240,13 @@ fn a_second_answer_is_handed_back() {
   let (only, log) = kept(Kept::default());
   let (mut ledger, claims) = lent(vec![only]);
   let items = [1_u32];
+  let (member, waker) = member_waker();
   let mut harness = Harness::new();
   let mut doors = harness.doors(&mut ledger, &claims);
-  let mut turn = Turn::<Body>::new(&items, false, &mut doors);
+  let mut turn = Turn::<Body>::new(&items, false, &mut doors, &member, &waker);
   assert!(turn.answer(0, 10).is_ok());
   assert!(turn.is_answered(0));
+  assert!(!turn.is_given_up(0));
   let again = turn.answer(0, 11).map_err(AlreadySettled::into_inner);
   assert_eq!(again, Err(11));
   assert_eq!(names(&log), [OutcomeKind::Answered]);
@@ -254,10 +263,12 @@ fn an_answer_after_a_settlement_by_the_supervisor_is_handed_back() {
     );
   }
   let items = [1_u32];
+  let (member, waker) = member_waker();
   let mut harness = Harness::new();
   let mut doors = harness.doors(&mut ledger, &claims);
-  let mut turn = Turn::<Body>::new(&items, false, &mut doors);
+  let mut turn = Turn::<Body>::new(&items, false, &mut doors, &member, &waker);
   assert!(turn.is_answered(0));
+  assert!(turn.is_given_up(0));
   let answered = turn.answer(0, 10).map_err(AlreadySettled::into_inner);
   assert_eq!(answered, Err(10));
   assert_eq!(names(&log), [OutcomeKind::Stopped]);
@@ -271,10 +282,11 @@ fn a_settle_that_panics_at_an_answer_leaves_the_call_whole_and_is_caught() {
   });
   let (mut ledger, claims) = lent(vec![only]);
   let items = [1_u32];
+  let (member, waker) = member_waker();
   let mut harness = Harness::new();
   let mut doors = harness.doors(&mut ledger, &claims);
   {
-    let mut turn = Turn::<Body>::new(&items, false, &mut doors);
+    let mut turn = Turn::<Body>::new(&items, false, &mut doors, &member, &waker);
     assert!(turn.answer(0, 10).is_ok());
     assert!(turn.is_answered(0));
   }
@@ -294,10 +306,11 @@ fn an_is_withdrawn_that_panics_reads_false_and_is_caught() {
   });
   let (mut ledger, claims) = lent(vec![panics, withdrawn]);
   let items = [1_u32, 2];
+  let (member, waker) = member_waker();
   let mut harness = Harness::new();
   let mut doors = harness.doors(&mut ledger, &claims);
   {
-    let turn = Turn::<Body>::new(&items, false, &mut doors);
+    let turn = Turn::<Body>::new(&items, false, &mut doors, &member, &waker);
     assert!(!turn.is_withdrawn(0));
     assert!(!turn.is_answered(0));
     assert!(turn.is_withdrawn(1));
@@ -311,10 +324,12 @@ fn a_position_past_the_end_panics() {
   let (only, _) = kept(Kept::default());
   let (mut ledger, claims) = lent(vec![only]);
   let items = [1_u32];
+  let (member, waker) = member_waker();
   let mut harness = Harness::new();
   let mut doors = harness.doors(&mut ledger, &claims);
-  let mut turn = Turn::<Body>::new(&items, false, &mut doors);
+  let mut turn = Turn::<Body>::new(&items, false, &mut doors, &member, &waker);
   assert!(catch_unwind(AssertUnwindSafe(|| turn.is_answered(1))).is_err());
+  assert!(catch_unwind(AssertUnwindSafe(|| turn.is_given_up(1))).is_err());
   assert!(catch_unwind(AssertUnwindSafe(|| turn.is_withdrawn(1))).is_err());
   assert!(catch_unwind(AssertUnwindSafe(|| turn.is_last(1))).is_err());
   assert!(catch_unwind(AssertUnwindSafe(|| turn.answer(1, 10))).is_err());
@@ -341,10 +356,11 @@ fn a_withdrawal_after_a_settlement_during_the_reading_reads_false() {
   assert!(claims.lend(&mut vec![claim]).is_none());
   claims.compact();
   let items = [1_u32];
+  let (member, waker) = member_waker();
   let mut harness = Harness::new();
   let mut doors = harness.doors(&mut ledger, &claims);
   {
-    let turn = Turn::<Body>::new(&items, false, &mut doors);
+    let turn = Turn::<Body>::new(&items, false, &mut doors, &member, &waker);
     assert!(!turn.is_withdrawn(0));
     assert!(turn.is_answered(0));
   }
@@ -366,9 +382,10 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
     ..Kept::default()
   });
   let (mut ledger, claims) = lent(vec![reading]);
+  let (member, waker) = member_waker();
   let mut harness = Harness::new();
   let mut doors = harness.doors(&mut ledger, &claims);
-  assert!(!Turn::<Body>::new(&items, false, &mut doors).is_withdrawn(0));
+  assert!(!Turn::<Body>::new(&items, false, &mut doors, &member, &waker).is_withdrawn(0));
   let caught = doors.caught();
   assert_eq!(calls(&caught), [CallbackKind::IsWithdrawn]);
   assert_eq!(
@@ -384,7 +401,7 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
   let mut harness = Harness::new();
   let mut doors = harness.doors(&mut ledger, &claims);
   assert!(
-    Turn::<Body>::new(&items, false, &mut doors)
+    Turn::<Body>::new(&items, false, &mut doors, &member, &waker)
       .answer(0, 10)
       .is_ok()
   );
@@ -416,10 +433,11 @@ fn a_caught_panic_keeps_the_name_of_its_call() {
   assert_eq!(began, [Action::Lend]);
   assert!(claims.lend(&mut vec![closing]).is_none());
   claims.compact();
+  let (member, waker) = member_waker();
   let mut harness = Harness::new();
   let mut doors = harness.doors(&mut ledger, &claims);
   {
-    let turn = Turn::<Body>::new(&items, false, &mut doors);
+    let turn = Turn::<Body>::new(&items, false, &mut doors, &member, &waker);
     assert!(!turn.is_withdrawn(0));
     assert!(turn.is_answered(0));
   }
@@ -496,8 +514,9 @@ impl Doors<Infallible, Breaks> for Unreached {
 #[test]
 fn an_answer_at_no_position_is_let_go_before_the_panic() {
   let items = [1_u32];
+  let (member, waker) = member_waker();
   let mut doors = Unreached;
-  let mut turn = Turn::<Breaking>::new(&items, false, &mut doors);
+  let mut turn = Turn::<Breaking>::new(&items, false, &mut doors, &member, &waker);
   let unwinding = Arc::new(std::sync::atomic::AtomicBool::new(true));
   let answer = Breaks(Arc::clone(&unwinding));
   let unwound = catch_unwind(AssertUnwindSafe(|| turn.answer(1, answer)));
@@ -510,4 +529,184 @@ fn an_answer_at_no_position_is_let_go_before_the_panic() {
     "the turn lends 1 items, and has none at position 1"
   );
   assert!(!unwinding.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+/// A body whose outputs are [`Breaks`], to test `emit`'s out-of-bounds cleanup and step loop.
+struct Emitting;
+
+impl Work for Emitting {
+  type Item = u32;
+  type Output = Breaks;
+  type Answer = u32;
+  type Fault = ();
+  type Stream = ();
+
+  fn work(&mut self, _: &mut (), _: &mut Turn<'_, Self>) -> Result<(), Fault<()>> {
+    Ok(())
+  }
+}
+
+/// Doors that step `emit` through `Go`, `Park`, and `Done` while tracking whether stopping is set.
+struct SteppingDoors {
+  stopping: bool,
+  parks_left: usize,
+  waker: Waker,
+  steps: usize,
+}
+
+impl Doors<Breaks, u32> for SteppingDoors {
+  fn is_answered(&self, _: usize) -> bool {
+    false
+  }
+
+  fn is_given_up(&self, _: usize) -> bool {
+    false
+  }
+
+  fn is_withdrawn(&self, _: usize) -> bool {
+    false
+  }
+
+  fn is_stopping(&self) -> bool {
+    self.stopping
+  }
+
+  fn door_dropped(&self) {}
+
+  fn answer(&mut self, _: usize, _: u32) -> Result<(), AlreadySettled<u32>> {
+    Ok(())
+  }
+
+  fn emit_step(
+    &mut self,
+    _: &mut Context<'_>,
+    emit: &mut Emit<Breaks>,
+  ) -> Stepped<Result<(), EmitError<Breaks>>> {
+    self.steps += 1;
+    if self.steps == 1 {
+      return Stepped::Go;
+    }
+    if self.parks_left > 0 {
+      self.parks_left -= 1;
+      self.waker.wake_by_ref();
+      return Stepped::Park;
+    }
+    drop(emit.output.take());
+    Stepped::Done(Ok(()))
+  }
+}
+
+#[test]
+fn emit_parks_until_done_and_reads_stopping() {
+  fn assert_send<T: Send>() {}
+  assert_send::<Turn<'_, Body>>();
+
+  let items = [1_u32];
+  let (member, waker) = member_waker();
+  let mut doors = SteppingDoors {
+    stopping: true,
+    parks_left: 1,
+    waker: waker.clone(),
+    steps: 0,
+  };
+  let mut turn = Turn::<Emitting>::new(&items, false, &mut doors, &member, &waker);
+  assert!(turn.is_stopping());
+  let unwinding = Arc::new(std::sync::atomic::AtomicBool::new(true));
+  let unwound = catch_unwind(AssertUnwindSafe(|| {
+    let output = Breaks(Arc::clone(&unwinding));
+    let _ = turn.emit(1, output);
+  }));
+  let Err(payload) = unwound else {
+    panic!("a position past the turn's end panics");
+  };
+  assert_eq!(
+    message(&*payload),
+    "the turn lends 1 items, and has none at position 1"
+  );
+  assert!(!unwinding.load(std::sync::atomic::Ordering::SeqCst));
+  assert_eq!(doors.steps, 0);
+}
+
+struct PlainEmitting;
+
+impl Work for PlainEmitting {
+  type Item = u32;
+  type Output = u32;
+  type Answer = u32;
+  type Fault = ();
+  type Stream = ();
+
+  fn work(&mut self, _: &mut (), _: &mut Turn<'_, Self>) -> Result<(), Fault<()>> {
+    Ok(())
+  }
+}
+
+struct PlainSteppingDoors {
+  parks_left: usize,
+  waker: Waker,
+  steps: usize,
+  received: Vec<u32>,
+}
+
+impl Doors<u32, u32> for PlainSteppingDoors {
+  fn is_answered(&self, _: usize) -> bool {
+    false
+  }
+
+  fn is_given_up(&self, _: usize) -> bool {
+    false
+  }
+
+  fn is_withdrawn(&self, _: usize) -> bool {
+    false
+  }
+
+  fn is_stopping(&self) -> bool {
+    false
+  }
+
+  fn door_dropped(&self) {}
+
+  fn answer(&mut self, _: usize, _: u32) -> Result<(), AlreadySettled<u32>> {
+    Ok(())
+  }
+
+  fn emit_step(
+    &mut self,
+    _: &mut Context<'_>,
+    emit: &mut Emit<u32>,
+  ) -> Stepped<Result<(), EmitError<u32>>> {
+    self.steps += 1;
+    if self.steps == 1 {
+      return Stepped::Go;
+    }
+    if self.parks_left > 0 {
+      self.parks_left -= 1;
+      self.waker.wake_by_ref();
+      return Stepped::Park;
+    }
+    if let Some(output) = emit.output.take() {
+      self.received.push(output);
+    }
+    Stepped::Done(Ok(()))
+  }
+}
+
+#[test]
+fn emit_steps_through_go_and_park_to_done() {
+  let items = [1_u32];
+  let (member, waker) = member_waker();
+  let mut doors = PlainSteppingDoors {
+    parks_left: 1,
+    waker: waker.clone(),
+    steps: 0,
+    received: Vec::new(),
+  };
+  {
+    let mut turn = Turn::<PlainEmitting>::new(&items, false, &mut doors, &member, &waker);
+    assert!(!turn.is_stopping());
+    assert!(turn.emit(0, 42).is_ok());
+  }
+  assert_eq!(doors.steps, 3);
+  assert_eq!(doors.received, [42]);
 }

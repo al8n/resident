@@ -3,10 +3,14 @@
 use core::{
   fmt,
   marker::PhantomData,
-  task::{Context, Poll},
+  task::{Context, Poll, Waker},
 };
 
-use crate::{claim::discard, member::Stepped};
+use crate::{
+  claim::discard,
+  member::Stepped,
+  park::{MemberWaker, park},
+};
 
 /// The body's contract, on a resident thread: a member's state, which works one turn of items at
 /// a time.
@@ -380,17 +384,28 @@ pub struct Turn<'t, W: Work + ?Sized> {
   /// Whether the turn's one item ends its stream: `false` in a pooled team.
   last: bool,
   doors: &'t mut (dyn Doors<W::Output, W::Answer> + Send),
+  member: &'t MemberWaker,
+  waker: &'t Waker,
 }
 
 impl<'t, W: Work + ?Sized> Turn<'t, W> {
-  /// The turn that lends `items` through `doors`. `last`: its one item ends its stream.
+  /// The turn that lends `items` through `doors`, parking on `member` and polling with `waker`.
+  /// `last`: its one item ends its stream.
   #[allow(dead_code, reason = "driven from step 2")]
   pub(crate) fn new(
     items: &'t [W::Item],
     last: bool,
     doors: &'t mut (dyn Doors<W::Output, W::Answer> + Send),
+    member: &'t MemberWaker,
+    waker: &'t Waker,
   ) -> Self {
-    Self { items, last, doors }
+    Self {
+      items,
+      last,
+      doors,
+      member,
+      waker,
+    }
   }
 
   /// The items the turn lends, in the order they left the team's queue. The slice outlives a
@@ -407,6 +422,18 @@ impl<'t, W: Work + ?Sized> Turn<'t, W> {
   pub fn is_answered(&self, at: usize) -> bool {
     self.assert_lent(at);
     self.doors.is_answered(at)
+  }
+
+  /// Whether the item at `at` is settled, and not by the body's answer: the team gave it up.
+  ///
+  /// A body that holds an outside effect for the item reads this before it commits.
+  ///
+  /// # Panics
+  ///
+  /// Where `at` is past the end of [`items`](Self::items).
+  pub fn is_given_up(&self, at: usize) -> bool {
+    self.assert_lent(at);
+    self.doors.is_given_up(at)
   }
 
   /// Whether the caller of the item at `at` let go of it since it was received. `false` once the
@@ -429,6 +456,48 @@ impl<'t, W: Work + ?Sized> Turn<'t, W> {
   pub fn is_last(&self, at: usize) -> bool {
     self.assert_lent(at);
     self.last
+  }
+
+  /// Whether an aborting stop has begun, or this member was taken out of service.
+  pub fn is_stopping(&self) -> bool {
+    self.doors.is_stopping()
+  }
+
+  /// Sends `output` downstream, filed under the item at `at`.
+  ///
+  /// Waits for room below, and then for the flush; an aborting stop ends either wait; it parks
+  /// whichever thread calls it. `Ok(())` says that the output went below. Where the team gave the
+  /// item up while its flush was pending, `Ok(())` stands beside that, and
+  /// [`is_given_up`](Self::is_given_up) says so.
+  ///
+  /// # Errors
+  ///
+  /// [`EmitError`], with `output` handed back: [`EmitError::Answered`] where the item was already
+  /// answered; [`EmitError::Stopping`] where an aborting stop began or a graceful stop's deadline
+  /// passed; [`EmitError::Closed`] where the downstream took its queue away; or
+  /// [`EmitError::GivenUp`] where the team gave the item up before or at this output. After
+  /// `Stopping` or `Closed`, the item is given up and a later [`answer`](Self::answer) for it is
+  /// refused.
+  ///
+  /// # Panics
+  ///
+  /// Where `at` is past the end of [`items`](Self::items).
+  pub fn emit(&mut self, at: usize, output: W::Output) -> Result<(), EmitError<W::Output>> {
+    if at >= self.items.len() {
+      // The output is the caller's: it is let go under a catch of its own before the panic, so
+      // that a drop of it that panics never runs inside that panic's unwind.
+      discard(output);
+      self.not_lent(at);
+    }
+    let mut emit = Emit::new(at, output);
+    let mut cx = Context::from_waker(self.waker);
+    loop {
+      match self.doors.emit_step(&mut cx, &mut emit) {
+        Stepped::Go => {}
+        Stepped::Park => park(self.member),
+        Stepped::Done(answer) => return answer,
+      }
+    }
   }
 
   /// Settles the item at `at` with the body's own word, at once: its caller has its reply while
