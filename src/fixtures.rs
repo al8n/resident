@@ -71,9 +71,14 @@ impl Wake for Counter {
 pub(crate) struct DropsWith(Mutex<Option<Box<dyn FnOnce() + Send>>>);
 
 impl DropsWith {
+  /// A value whose drop runs `hook` once.
+  pub(crate) fn new(hook: impl FnOnce() + Send + 'static) -> Self {
+    Self(Mutex::new(Some(Box::new(hook))))
+  }
+
   /// A waker whose last copy's drop runs `hook`.
   pub(crate) fn waker(hook: impl FnOnce() + Send + 'static) -> Waker {
-    Waker::from(Arc::new(Self(Mutex::new(Some(Box::new(hook))))))
+    Waker::from(Arc::new(Self::new(hook)))
   }
 }
 

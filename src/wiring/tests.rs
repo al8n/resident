@@ -2237,6 +2237,7 @@ async fn unpolled_driver_future_drops_clones_before_observer_without_unwinding()
 
   let frame = crate::driver::FrameGuard {
     active: true,
+    services: Arc::new(crate::requests::ServiceCell::empty()),
     inlet: None,
     record: Arc::clone(&record),
     late: Arc::clone(&late),
@@ -2275,6 +2276,7 @@ async fn unpolled_driver_future_drops_clones_before_observer_without_unwinding()
     late,
     lends,
     flusher,
+    services: Arc::new(crate::requests::ServiceCell::empty()),
     driver_clone: PanicOnDropDownstream {
       tag: "driver_clone",
       order: Arc::clone(&order),
@@ -2774,6 +2776,7 @@ async fn flusher_sync_drop_does_not_trap_driver_in_one_poll() {
 
   let frame = crate::driver::FrameGuard {
     active: true,
+    services: Arc::new(crate::requests::ServiceCell::empty()),
     inlet: None,
     record: Arc::clone(&record),
     late: Arc::clone(&late),
@@ -2809,6 +2812,7 @@ async fn flusher_sync_drop_does_not_trap_driver_in_one_poll() {
     late,
     lends,
     flusher: Arc::clone(&flusher),
+    services: Arc::new(crate::requests::ServiceCell::empty()),
     driver_clone: below.edge(),
     build: Arc::new(answer_build()),
     observer: Arc::new(observer),

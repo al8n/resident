@@ -48,6 +48,7 @@ use crate::{
   member::{Caught, Hands, Loop},
   pooled::{self, Band, Banded, Caps, Envelope, Resolved},
   quarantine::Quarantine,
+  requests::ServiceCell,
   supervisor::{Action, Input, Supervisor, Timer},
   team::Finished,
 };
@@ -147,6 +148,7 @@ struct Sim {
   // The other actors.
   gens: Vec<Gen>,
   flusher: Flusher<Edge<Out>>,
+  services: Arc<ServiceCell>,
   flusher_lists: RoundLists<Ticket>,
   flusher_ended: bool,
   flusher_last_clone_panicked: bool,
@@ -251,6 +253,7 @@ impl Sim {
       done: false,
       gens: Vec::new(),
       flusher: Flusher::new(),
+      services: Arc::new(ServiceCell::empty()),
       flusher_lists: RoundLists::new(),
       flusher_ended: false,
       flusher_last_clone_panicked: false,
@@ -838,6 +841,7 @@ impl Sim {
           self.gens[g].reach.heartbeat(),
           self.gens[g].reach.waker().run(),
           self.gens[g].reach.downstream(),
+          self.gens[g].reach.request(),
           &self.late,
           self.gens[g].reach.claims(),
           turns,
@@ -1133,10 +1137,16 @@ impl Sim {
   /// driver's own clone and the flusher's go to the guard; sender and receiver go; and `Stopped`
   /// is told.
   fn finish(&mut self, detached: usize) {
+    self.services.close();
     for generation in &self.gens {
       assert!(
         generation.closed,
         "the finish finds {:?}'s cells open",
+        generation.member
+      );
+      assert!(
+        generation.reach.request().is_closed(),
+        "the finish finds {:?}'s request cell open",
         generation.member
       );
       if let Some(origin) = generation.downstream().withheld_origin() {
@@ -1346,6 +1356,9 @@ impl Sim {
       if let Some(owed) = unlent.settle(&mut caught) {
         let_go(owed.origin, CallbackKind::Drop, &mut caught);
       }
+    }
+    for reply in batch.letting.replies.drain(..) {
+      reply.drop_catching(&mut caught);
     }
     for payload in batch.letting.payloads.drain(..) {
       let_go(payload, CallbackKind::Drop, &mut caught);

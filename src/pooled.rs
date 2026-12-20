@@ -37,7 +37,7 @@ use crate::{
   park::Pinned,
   policy::{TeamClock, TeamPolicy},
   quarantine::Quarantine,
-  requests::ReleaseReserve,
+  requests::{ReleaseReserve, ServiceCell},
   supervisor::{MemberKind, Supervisor},
   sync::{Arc, AtomicU64, AtomicUsize, Ordering},
   team::{ChannelSnapshot, Finished, LaneReading, UnpackedParts},
@@ -1651,6 +1651,7 @@ where
   let late = Arc::new(LateMarks::new());
   let lends = Arc::new(LateLends::new());
   let flusher = Arc::new(Flusher::new());
+  let services = Arc::new(ServiceCell::empty());
   let finished = Arc::new(Finished::new());
   let (facts_tx, facts_rx) = mpsc::unbounded();
   let (launch_tx, launch_rx) = oneshot::channel();
@@ -1674,6 +1675,7 @@ where
 
   let frame = FrameGuard {
     active: true,
+    services: Arc::clone(&services),
     inlet: Some(Arc::clone(&inlet)),
     record: Arc::clone(&record),
     late: Arc::clone(&late),
@@ -1702,6 +1704,7 @@ where
     late,
     lends,
     flusher,
+    services,
     driver_clone: downstream,
     build,
     observer,

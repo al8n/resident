@@ -185,11 +185,13 @@ fn d125_a_sample_reports_parked_only_between_two_equal_heartbeats() {
   );
 
   // Two equal readings: the wait reads parked.
+  let request = GenRequestCell::new();
   let sampled = sample(
     member,
     &heartbeat,
     &run,
     &cell,
+    &request,
     &LateMarks::new(),
     &claims,
     3,
@@ -217,6 +219,7 @@ fn d125_a_sample_reports_parked_only_between_two_equal_heartbeats() {
     &heartbeat,
     &run,
     &cell,
+    &request,
     &LateMarks::new(),
     &claims,
     3,
@@ -233,12 +236,14 @@ fn a_sample_reads_a_vacated_cell() {
   let run = RunWord::new();
   let claims = Claims::<Ticket>::new();
   let cell = DownstreamCell::<u32, u32>::new();
+  let request = GenRequestCell::new();
   // A cell that was never filled does not read vacated.
   let sampled = sample(
     member,
     &heartbeat,
     &run,
     &cell,
+    &request,
     &LateMarks::new(),
     &claims,
     0,
@@ -253,6 +258,7 @@ fn a_sample_reads_a_vacated_cell() {
     &heartbeat,
     &run,
     &cell,
+    &request,
     &LateMarks::new(),
     &claims,
     0,
@@ -879,12 +885,13 @@ fn a_samples_refill_takes_three_locks() {
   let mut drained = Vec::new();
   late.drain(&mut drained);
   assert_eq!(drained.len(), 1);
-  // The sample that refills the cell takes the cell's lock for its word, the claims' for their
-  // count, and the cell's again for its fill: three, and none of the late marks'.
+  // The sample that refills the cell takes the downstream cell's lock for its word, the request
+  // cell's lock for its parked-reserve word, the claims' lock for their count, and the downstream
+  // cell's lock again for its refill: four, and none of the late marks'.
   let fresh = below.edge();
   let before = crate::sync::locks_taken();
   let _ = reach.sample(0, move || fresh, &record, &late, &mut letting, &mut caught);
-  assert_eq!(crate::sync::locks_taken() - before, 3);
+  assert_eq!(crate::sync::locks_taken() - before, 4);
   assert!(!reach.downstream().is_vacated());
   assert!(caught.is_empty());
 }
@@ -930,4 +937,332 @@ fn an_enlistment_put_off_holds_nothing_of_the_callers() {
 /// Whether `value`'s drop returned, with no unwind.
 fn drops_whole<T>(value: T) -> bool {
   std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(value))).is_ok()
+}
+
+/// Reserve test fixture that runs a hook when released or dropped.
+struct HookReserve(Option<Box<dyn FnOnce() + Send>>);
+
+impl HookReserve {
+  fn new(hook: impl FnOnce() + Send + 'static) -> Self {
+    Self(Some(Box::new(hook)))
+  }
+}
+
+impl Drop for HookReserve {
+  fn drop(&mut self) {
+    if let Some(hook) = self.0.take() {
+      hook();
+    }
+  }
+}
+
+impl crate::requests::ReleaseReserve for HookReserve {
+  fn release(self, caught: &mut Vec<Caught>) {
+    let_go(self, CallbackKind::Waker, caught);
+  }
+}
+
+#[test]
+fn a_sample_reads_a_parked_request_reserve_and_not_a_reply() {
+  use crate::requests::{ErasedReply, ErasedReserve, ParkedRequest};
+
+  let member = Member::new(MemberIndex::new(0), Generation::new(0));
+  let heartbeat = std::sync::Arc::new(Heartbeat::new());
+  let beat = std::sync::Arc::new(Beat::new());
+  let run = RunWord::new();
+  let claims = Claims::<Ticket>::new();
+  let downstream = DownstreamCell::<u32, u32>::new();
+  let request = GenRequestCell::new();
+  assert_eq!(
+    heartbeat.set(&beat, Activity::Requesting, None, true, true),
+    Ok(())
+  );
+
+  // A parked request reserve reads parked when both heartbeat readings match.
+  assert!(
+    request
+      .park(
+        ParkedRequest::Reserve(ErasedReserve::new(HookReserve::new(|| {}))),
+        Waker::noop().clone(),
+      )
+      .is_ok()
+  );
+  let sampled = sample(
+    member,
+    &heartbeat,
+    &run,
+    &downstream,
+    &request,
+    &LateMarks::new(),
+    &claims,
+    1,
+  );
+  assert!(sampled.sample.parked);
+
+  // A heartbeat write between the two readings clears `parked`.
+  let writing = (
+    std::sync::Arc::clone(&heartbeat),
+    std::sync::Arc::clone(&beat),
+  );
+  BEFORE_THE_CELLS.with(|hook| {
+    *hook.borrow_mut() = Some(Box::new(move || {
+      let (heartbeat, beat) = writing;
+      assert_eq!(heartbeat.progress(&beat), Ok(()));
+    }));
+  });
+  let sampled = sample(
+    member,
+    &heartbeat,
+    &run,
+    &downstream,
+    &request,
+    &LateMarks::new(),
+    &claims,
+    1,
+  );
+  assert!(!sampled.sample.parked);
+
+  // Replace with a parked reply: a reply does not read parked.
+  let _ = request.take();
+  assert!(
+    request
+      .park(
+        ParkedRequest::Reply(ErasedReply::new(42_u32)),
+        Waker::noop().clone(),
+      )
+      .is_ok()
+  );
+  let sampled = sample(
+    member,
+    &heartbeat,
+    &run,
+    &downstream,
+    &request,
+    &LateMarks::new(),
+    &claims,
+    1,
+  );
+  assert!(!sampled.sample.parked);
+}
+
+#[test]
+fn a_pass_releases_a_parked_request_reserve_and_leaves_a_reply() {
+  use crate::requests::{ErasedReply, ErasedReserve, ParkedRequest};
+
+  let log = crate::fixtures::Log::default();
+  let below = crate::fixtures::Below::new(8, &log);
+  let flusher = flusher_of(&below);
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (_tx, rx) = crate::fixtures::channel(&resolved);
+  let reach = generation();
+  let (record, _input) = Record::new();
+  let mut letting = Letting::default();
+  let mut caught = Vec::new();
+  assert!(matches!(
+    reach.enlist(
+      flusher.cell(),
+      below.edge(),
+      rx.clone(),
+      &mut letting,
+      &mut caught,
+    ),
+    Enlisted::Done
+  ));
+
+  let released = std::sync::Arc::new(AtomicUsize::new(0));
+  let (wakes, waker) = crate::fixtures::Counter::waker();
+  assert!(
+    reach
+      .request()
+      .park(
+        ParkedRequest::Reserve(ErasedReserve::new(HookReserve::new({
+          let released = std::sync::Arc::clone(&released);
+          move || {
+            released.fetch_add(1, Ordering::SeqCst);
+          }
+        }))),
+        waker.clone(),
+      )
+      .is_ok()
+  );
+  let clones = below.clones();
+  reach.pass_on(
+    Standing::Parked,
+    || rx.clone(),
+    || below.edge(),
+    TeamWords {
+      flusher: flusher.waker(),
+      record: &record,
+    },
+    &mut letting,
+    &mut caught,
+  );
+  assert_eq!(released.load(Ordering::SeqCst), 1);
+  assert_eq!(wakes.wakes(), 1);
+  assert!(!reach.request().is_parked());
+  assert_eq!(below.clones(), clones);
+  assert!(!flusher.words().is_raised());
+  assert!(letting.is_empty());
+
+  // A parked reply stays on pass_on, and wakes nobody.
+  assert!(
+    reach
+      .request()
+      .park(ParkedRequest::Reply(ErasedReply::new(7_u32)), waker)
+      .is_ok()
+  );
+  reach.pass_on(
+    Standing::InPoll,
+    || rx.clone(),
+    || below.edge(),
+    TeamWords {
+      flusher: flusher.waker(),
+      record: &record,
+    },
+    &mut letting,
+    &mut caught,
+  );
+  assert_eq!(wakes.wakes(), 1);
+  assert!(reach.request().has_parked());
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_reclaim_closes_the_request_cell_after_claims_and_before_receiver() {
+  use crate::requests::{ErasedReply, ErasedReserve, ParkedRequest};
+
+  let log = crate::fixtures::Log::default();
+  let below = crate::fixtures::Below::new(8, &log);
+  let flusher = flusher_of(&below);
+  let resolved = crate::fixtures::resolved(1, 4);
+  let (_tx, rx) = crate::fixtures::channel(&resolved);
+  let reach = generation();
+  let (record, _input) = Record::new();
+  let mut letting = Letting::default();
+  let mut caught = Vec::new();
+  assert!(matches!(
+    reach.enlist(
+      flusher.cell(),
+      below.edge(),
+      rx.clone(),
+      &mut letting,
+      &mut caught,
+    ),
+    Enlisted::Done
+  ));
+
+  // Park a wait in the receiver cell with a waker that records when the receiver cell closes.
+  let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+  let recv_waker = {
+    let events = std::sync::Arc::clone(&events);
+    crate::fixtures::DropsWith::waker(move || {
+      events.lock().unwrap().push("receiver_closed");
+    })
+  };
+  let mut batch = Vec::new();
+  assert!(
+    reach
+      .receiver()
+      .poll_take(
+        &mut core::task::Context::from_waker(&recv_waker),
+        &mut batch,
+        &resolved.quota(),
+        0,
+        &mut caught,
+      )
+      .is_pending()
+  );
+  drop(recv_waker);
+
+  // Lend a claim so reclaim settles it before closing the request cell.
+  let (ticket, stub) = Ticket::new(7, &log);
+  let (mut guard, _origin) = crate::claim::Guarded::with_copy(ticket);
+  guard.receive(crate::Priority::Batch, 0);
+  assert!(reach.claims().lend(&mut vec![guard]).is_none());
+
+  // Park a reserve whose release observes that downstream is closed, claims are settled, and
+  // receiver is not yet closed.
+  let (req_wakes, req_waker) = crate::fixtures::Counter::waker();
+  assert!(
+    reach
+      .request()
+      .park(
+        ParkedRequest::Reserve(ErasedReserve::new(HookReserve::new({
+          let events = std::sync::Arc::clone(&events);
+          let downstream = Arc::clone(reach.downstream());
+          let stub = std::sync::Arc::clone(&stub);
+          move || {
+            assert!(downstream.is_closed(), "downstream closed before request");
+            assert!(stub.outcome().is_some(), "claims settled before request");
+            events.lock().unwrap().push("request_closed");
+          }
+        }))),
+        req_waker,
+      )
+      .is_ok()
+  );
+
+  let mut driver = below.edge();
+  let team = TeamWords {
+    flusher: flusher.waker(),
+    record: &record,
+  };
+  assert_eq!(
+    reach.reclaim(
+      Some(Unanswered::Stopped(Stopping::Aborting)),
+      &mut driver,
+      team,
+      &mut letting,
+      &mut caught,
+    ),
+    None
+  );
+  assert!(reach.request().is_closed());
+  assert_eq!(req_wakes.wakes(), 1);
+  assert!(letting.replies.is_empty(), "reserves never go to the guard");
+  assert_eq!(
+    *events.lock().unwrap(),
+    ["request_closed", "receiver_closed"]
+  );
+  assert!(caught.is_empty());
+
+  // Reclaiming over a parked reply moves the reply into `letting.replies` for the guard.
+  let reach2 = generation();
+  assert!(matches!(
+    reach2.enlist(flusher.cell(), below.edge(), rx, &mut letting, &mut caught),
+    Enlisted::Done
+  ));
+  let reply_dropped = std::sync::Arc::new(AtomicUsize::new(0));
+  let (reply_wakes, reply_waker) = crate::fixtures::Counter::waker();
+  assert!(
+    reach2
+      .request()
+      .park(
+        ParkedRequest::Reply(ErasedReply::new(crate::fixtures::DropsWith::new({
+          let reply_dropped = std::sync::Arc::clone(&reply_dropped);
+          move || {
+            reply_dropped.fetch_add(1, Ordering::SeqCst);
+          }
+        }))),
+        reply_waker,
+      )
+      .is_ok()
+  );
+  assert_eq!(
+    reach2.reclaim(
+      Some(Unanswered::Stopped(Stopping::Aborting)),
+      &mut driver,
+      team,
+      &mut letting,
+      &mut caught,
+    ),
+    None
+  );
+  assert!(reach2.request().is_closed());
+  assert_eq!(reply_wakes.wakes(), 1);
+  assert_eq!(letting.replies.len(), 1);
+  assert_eq!(reply_dropped.load(Ordering::SeqCst), 0);
+  drop(letting);
+  assert_eq!(reply_dropped.load(Ordering::SeqCst), 1);
+  assert!(caught.is_empty());
 }

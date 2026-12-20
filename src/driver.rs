@@ -35,6 +35,7 @@ use crate::{
   park::{self, MemberWaker, Raced},
   pooled::{Band, Banded, Caps, Inlet},
   quarantine::Quarantine,
+  requests::{ErasedReply, GenRequestCell, RequestCell, ServiceCell},
   stop::StopSignal,
   supervisor::{Action, Change, Input, Supervisor, Timer},
   sync::{Arc, AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering, lock},
@@ -518,17 +519,23 @@ pub(crate) struct Sampled {
 }
 
 /// A sample's one reading of `member`, whose count of turns is `turns`, in this order: its
-/// `heartbeat`; its `run` word; its cells' word, which is its `downstream` cell's, read with that
-/// cell's word "vacated", and whether the team's `late` marks were drained since its generation
-/// last owed them a mark, in one hold of its lock; its heartbeat again; and what its `claims` hold.
-/// It answers the second reading of the heartbeat, and a door's wait as parked only where the cells'
-/// word read set between two EQUAL readings of the heartbeat: a write between the two says that the
-/// member moved, and a wait it parked before that write may be gone.
-pub(crate) fn sample<D, Origin, G: Claim>(
+/// `heartbeat`; its `run` word; its cells' words — its `downstream` cell's (read with whether it
+/// is vacated and whether `late` marks were drained since its generation last owed them a mark, in
+/// one hold of its lock) and its `request` cell's parked-reserve word; its heartbeat again; and
+/// what its `claims` hold. It answers the second reading of the heartbeat, and a door's wait as
+/// parked only where either cell read a parked wait between two EQUAL readings of the heartbeat: a
+/// write between the two says that the member moved, and a wait it parked before that write may be
+/// gone.
+#[allow(
+  clippy::too_many_arguments,
+  reason = "one reading of a member's shared words and cells"
+)]
+pub(crate) fn sample<D, Origin, G: Claim, Res, Rep>(
   member: Member,
   heartbeat: &Heartbeat,
   run: &RunWord,
   downstream: &DownstreamCell<D, Origin>,
+  request: &RequestCell<Res, Rep>,
   late: &LateMarks<Origin>,
   claims: &Claims<G>,
   turns: u64,
@@ -538,13 +545,14 @@ pub(crate) fn sample<D, Origin, G: Claim>(
   #[cfg(all(test, not(loom)))]
   tests::before_the_cells();
   let word = downstream.word(late);
+  let request_parked = request.is_parked();
   let after = heartbeat.read();
   Sampled {
     sample: Sample {
       member,
       heartbeat: after,
       run,
-      parked: word.parked && before == after,
+      parked: (word.parked || request_parked) && before == after,
       turns,
       in_hand: claims.in_hand(),
     },
@@ -622,6 +630,7 @@ pub(crate) struct Reach<T, L: Lane, Y: Policy<L>, G: Claim, D> {
   claims: Arc<Claims<G>>,
   receiver: Arc<ReceiverCell<T, L, Y>>,
   downstream: Arc<DownstreamCell<D, G::Origin>>,
+  request: Arc<GenRequestCell>,
 }
 
 /// What the driver's acts let go of, each kind in a list of its own, for its caller's guard to drop,
@@ -638,6 +647,8 @@ pub(crate) struct Letting<T, L: Lane, Y: Policy<L>, G: Claim, D> {
   /// The claims that a late lend handed to the team, and that no round of the flusher settled
   /// before the team's finish: each is settled with its outcome where it is let go, with no mark.
   pub(crate) lends: Vec<Unlent<G>>,
+  /// Parked reply receivers handed back when a generation's request cell closes.
+  pub(crate) replies: Vec<ErasedReply>,
   /// What a caller's code panicked with on the driver's path, once its message was read.
   pub(crate) payloads: Vec<Box<dyn core::any::Any + Send>>,
 }
@@ -650,6 +661,7 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Letting<T, L, Y, G, D> {
       && self.origins.is_empty()
       && self.claims.is_empty()
       && self.lends.is_empty()
+      && self.replies.is_empty()
       && self.payloads.is_empty()
   }
 }
@@ -665,6 +677,7 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Drop for Letting<T, L, Y, G, D> {
     self.origins.drain(..).for_each(discard);
     self.claims.drain(..).for_each(drop);
     self.lends.drain(..).for_each(drop);
+    self.replies.drain(..).for_each(discard);
     self.payloads.drain(..).for_each(dispose);
   }
 }
@@ -677,6 +690,7 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Default for Letting<T, L, Y, G, D> {
       origins: Vec::new(),
       claims: Vec::new(),
       lends: Vec::new(),
+      replies: Vec::new(),
       payloads: Vec::new(),
     }
   }
@@ -714,6 +728,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
       claims: Arc::new(Claims::new()),
       receiver: Arc::new(ReceiverCell::new()),
       downstream: Arc::new(DownstreamCell::new()),
+      request: Arc::new(RequestCell::new()),
     }
   }
 
@@ -755,6 +770,11 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
   /// Its downstream cell.
   pub(crate) const fn downstream(&self) -> &Arc<DownstreamCell<D, G::Origin>> {
     &self.downstream
+  }
+
+  /// Its request cell.
+  pub(crate) const fn request(&self) -> &Arc<GenRequestCell> {
+    &self.request
   }
 
   /// The enlistment of `clone` and `receiver`: the receiver cell is filled FIRST, and the
@@ -841,6 +861,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
         }
       }
     }
+    self.request.pass_on(caught);
     if woken || changed {
       wake_caught(team.flusher, caught);
     }
@@ -908,6 +929,9 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
       };
       tell_settled(driver, owed, team.record, letting, caught);
     }
+    if let Some(reply) = self.request.close(caught) {
+      letting.replies.push(reply);
+    }
     self.receiver.close(caught);
     wake_caught(team.flusher, caught);
     defect
@@ -936,6 +960,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
       self.words.heartbeat(),
       self.waker.run(),
       &self.downstream,
+      &self.request,
       late,
       &self.claims,
       turns,
@@ -1133,6 +1158,13 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Drop for Guard<T, L, Y, G, 
     for origin in self.letting.origins.drain(..) {
       drop_telling(origin, &self.observer);
     }
+    for reply in self.letting.replies.drain(..) {
+      let mut caught = Vec::new();
+      reply.drop_catching(&mut caught);
+      for item in caught {
+        tell_guard_caught(&self.observer, item);
+      }
+    }
     for item in self.items.drain(..) {
       drop_telling(item, &self.observer);
     }
@@ -1265,6 +1297,7 @@ impl Timers {
 /// caller. It sets no fence and settles no in-flight or queued claims.
 pub(crate) struct FrameGuard<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> {
   pub(crate) active: bool,
+  pub(crate) services: Arc<ServiceCell>,
   pub(crate) inlet: Option<Arc<Inlet<I, G, L, Y>>>,
   pub(crate) record: Arc<Record>,
   pub(crate) late: Arc<LateMarks<G::Origin>>,
@@ -1286,6 +1319,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> Drop
     if !self.active {
       return;
     }
+    self.services.close();
     let mut payloads = Vec::new();
     if let Some(inlet) = self.inlet.take() {
       inlet.close(&mut payloads);
@@ -1382,6 +1416,7 @@ pub(crate) struct DriverConfig<
   pub(crate) late: Arc<LateMarks<G::Origin>>,
   pub(crate) lends: Arc<LateLends<G>>,
   pub(crate) flusher: Arc<Flusher<D>>,
+  pub(crate) services: Arc<ServiceCell>,
   pub(crate) driver_clone: D,
   pub(crate) build: std::sync::Arc<B>,
   pub(crate) observer: std::sync::Arc<dyn Observer>,
@@ -1474,6 +1509,7 @@ where
   late: Arc<LateMarks<G::Origin>>,
   lends: Arc<LateLends<G>>,
   flusher: Arc<Flusher<D>>,
+  services: Arc<ServiceCell>,
   flusher_generation: Option<u64>,
   flusher_ended: bool,
   flusher_flushed: bool,
@@ -1506,12 +1542,16 @@ where
   /// caller-owned value is let go in `Guard`'s order (downstream clones first, observer last),
   /// each under a catch of its own.
   fn drop(&mut self) {
+    self.services.close();
     let mut caught = Vec::new();
     for place in self.places.drain(..).flatten() {
       if !place.closed {
         let closing = place.reach.downstream().close(&mut caught);
         if let Some(clone) = closing.rested {
           discard(clone);
+        }
+        if let Some(reply) = place.reach.request().close(&mut caught) {
+          discard(reply);
         }
         place.reach.receiver().close(&mut caught);
       }
@@ -1533,6 +1573,7 @@ where
     self.letting.claims.drain(..).for_each(drop);
     self.letting.lends.drain(..).for_each(drop);
     self.letting.origins.drain(..).for_each(discard);
+    self.letting.replies.drain(..).for_each(discard);
     self.sweep_batch.drain(..).for_each(discard);
     self.swept_items.drain(..).for_each(discard);
     self.untaken_errors.drain(..).for_each(discard);
@@ -1586,6 +1627,7 @@ where
       late: config.late,
       lends: config.lends,
       flusher: config.flusher,
+      services: config.services,
       flusher_generation: None,
       flusher_ended: true,
       flusher_flushed: false,
@@ -1921,6 +1963,7 @@ where
           place.reach.heartbeat(),
           place.reach.waker().run(),
           place.reach.downstream(),
+          place.reach.request(),
           &self.late,
           place.reach.claims(),
           turns,
@@ -2497,12 +2540,16 @@ where
   /// under catch, tells `Stopped`, answers `shutdown`, disarms the frame guard, and hands all
   /// caller values (clones first, observer last) to `R::spawn_blocking`.
   fn finish(&mut self, now: Moment, detached: usize, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
+    self.services.close();
     let mut caught = Vec::new();
     for place in self.places.iter_mut().flatten() {
       if !place.closed {
         let closing = place.reach.downstream().close(&mut caught);
         if let Some(clone) = closing.rested {
           self.letting.clones.push(clone);
+        }
+        if let Some(reply) = place.reach.request().close(&mut caught) {
+          self.letting.replies.push(reply);
         }
         place.reach.receiver().close(&mut caught);
         place.closed = true;
