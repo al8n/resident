@@ -230,7 +230,7 @@ impl Ledger {
       !entries.is_empty() && (kind == TurnKind::Fresh || entries.len() == 1),
       "a turn works one item, or a fresh batch of them"
     );
-    let mut lent = Vec::new();
+    let mut lent = Vec::with_capacity(entries.len());
     for (at, against) in entries.into_iter().enumerate() {
       match against {
         None => lent.push(Lent::default()),
