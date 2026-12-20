@@ -20,18 +20,18 @@ use futures_channel::{
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  Activity, Build, BuildFailure, CallbackKind, CallbackPanic, Claim, Downstream, Effective, Event,
-  Fate, Generation, Limit, Loss, LossKind, Member, MemberIndex, MemberState, Observer, Outcome,
-  Parent, Phase, ShutdownReport, Stopping, TeamLane, TeamOptions, Tiered, Unanswered, Unbuilt,
-  Unstaffed, Work,
+  Activity, Build, BuildFailure, CallbackKind, CallbackPanic, Claim, Defect, Downstream, Effective,
+  Event, Fate, Generation, LaunchFailure, Limit, Loss, LossKind, Member, MemberFailure,
+  MemberIndex, MemberState, Observer, Outcome, Parent, Phase, ShutdownReport, Stopping, TeamLane,
+  TeamOptions, Tiered, Unanswered, Unbuilt, Unstaffed, Work,
   cell::{DownstreamCell, LateMarks, Owed, ReceiverCell},
   claim::{Claims, Guarded, LateLends, Unlent, discard, dispose, let_go, wake_caught},
   event::{tell, tell_keeping},
-  flusher::{self, Flusher, FlusherCell},
+  flusher::{self, Flusher, FlusherCell, FlusherGuard, Round, RoundLists},
   heartbeat::{Heartbeat, Reading, RunWord, Sample, Standing},
   held::{Held, release},
   ledger::{Stage, TurnKind},
-  member::{Caught, LaunchSlot},
+  member::{Caught, LaunchSlot, Shares, ThreadArgs, member_loop, thread_name},
   park::{self, MemberWaker, Raced},
   pooled::{Band, Banded, Caps, Inlet},
   quarantine::Quarantine,
@@ -1055,6 +1055,7 @@ pub(crate) struct Guard<T, L: Lane, Y: Policy<L>, G: Claim, D, I = (), E = (), B
   items: Vec<I>,
   build_errors: Vec<BuildFailure<E>>,
   build: Option<std::sync::Arc<B>>,
+  finish_inlet: Option<Box<dyn Any + Send>>,
   observer: Held<std::sync::Arc<dyn Observer>>,
 }
 
@@ -1072,8 +1073,15 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Guard<T, L, Y, G, D, I, E, 
       items,
       build_errors,
       build,
+      finish_inlet: None,
       observer: Held::new(observer),
     }
+  }
+
+  /// Attaches the driver's inlet handle to be dropped on the blocking thread at finish.
+  pub(crate) fn with_finish_inlet(mut self, inlet: Box<dyn Any + Send>) -> Self {
+    self.finish_inlet = Some(inlet);
+    self
   }
 
   /// Whether the guard holds nothing of a caller's to drop.
@@ -1082,6 +1090,7 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Guard<T, L, Y, G, D, I, E, 
       && self.items.is_empty()
       && self.build_errors.is_empty()
       && self.build.is_none()
+      && self.finish_inlet.is_none()
   }
 }
 
@@ -1135,6 +1144,9 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Drop for Guard<T, L, Y, G, 
     }
     if let Some(build) = self.build.take() {
       drop_telling(build, &self.observer);
+    }
+    if let Some(inlet) = self.finish_inlet.take() {
+      drop_telling(inlet, &self.observer);
     }
     if let Some(observer) = self.observer.take() {
       discard(observer);
@@ -1253,11 +1265,11 @@ impl Timers {
 /// caller. It sets no fence and settles no in-flight or queued claims.
 pub(crate) struct FrameGuard<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> {
   pub(crate) active: bool,
-  pub(crate) inlet: Arc<Inlet<I, G, L, Y>>,
+  pub(crate) inlet: Option<Arc<Inlet<I, G, L, Y>>>,
   pub(crate) record: Arc<Record>,
   pub(crate) late: Arc<LateMarks<G::Origin>>,
   pub(crate) lends: Arc<LateLends<G>>,
-  pub(crate) flusher_cell: Arc<FlusherCell<D>>,
+  pub(crate) flusher: Arc<Flusher<D>>,
   pub(crate) finished: Arc<Finished>,
   pub(crate) stops: Vec<Option<Arc<Words>>>,
   pub(crate) member_handles: Vec<Option<TaskHandle<R>>>,
@@ -1275,7 +1287,9 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> Drop
       return;
     }
     let mut payloads = Vec::new();
-    self.inlet.close(&mut payloads);
+    if let Some(inlet) = self.inlet.as_ref() {
+      inlet.close(&mut payloads);
+    }
     payloads.drain(..).for_each(dispose);
 
     let mut caught = Vec::new();
@@ -1290,7 +1304,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> Drop
       discard(owed.origin);
     }
     drop(self.lends.close());
-    if let Some(clone) = self.flusher_cell.close() {
+    if let Some(clone) = self.flusher.cell().close() {
       discard(clone);
     }
     for handle in self.member_handles.drain(..).flatten() {
@@ -1356,7 +1370,7 @@ pub(crate) struct DriverConfig<
   pub(crate) record: Arc<Record>,
   pub(crate) late: Arc<LateMarks<G::Origin>>,
   pub(crate) lends: Arc<LateLends<G>>,
-  pub(crate) flusher: Flusher<D>,
+  pub(crate) flusher: Arc<Flusher<D>>,
   pub(crate) driver_clone: D,
   pub(crate) build: std::sync::Arc<B>,
   pub(crate) observer: std::sync::Arc<dyn Observer>,
@@ -1383,7 +1397,7 @@ where
   record: Arc<Record>,
   late: Arc<LateMarks<G::Origin>>,
   lends: Arc<LateLends<G>>,
-  flusher: Flusher<D>,
+  flusher: Arc<Flusher<D>>,
   flusher_generation: Option<u64>,
   flusher_ended: bool,
   flusher_flushed: bool,
@@ -1838,17 +1852,580 @@ where
     }
   }
 
-  /// Placeholder for deferred enlistment retry; completed with the action table.
-  fn enlist_pending(&mut self) {}
+  /// Spawns one generation of `member` on a fresh OS thread named `<label>/<index>`.
+  fn spawn(
+    &mut self,
+    member: Member,
+    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
+  ) {
+    let at = member.index().get() as usize;
+    if at >= self.places.len() {
+      return;
+    }
+    if let Some(old) = self.places[at].take() {
+      self.totals[at].prior_turns = self.totals[at]
+        .prior_turns
+        .saturating_add(old.reach.words().turns());
+      self.totals[at].prior_items = self.totals[at]
+        .prior_items
+        .saturating_add(old.reach.words().items());
+    }
+
+    #[cfg(all(feature = "test-util", not(loom)))]
+    let member_waker = if let Some(stepper) = self.stepper.as_ref() {
+      stepper.enroll(member);
+      let stepping: std::sync::Arc<dyn crate::park::Stepping> = std::sync::Arc::clone(stepper);
+      MemberWaker::stepped(stepping, member)
+    } else {
+      MemberWaker::thread()
+    };
+    #[cfg(not(all(feature = "test-util", not(loom))))]
+    let member_waker = MemberWaker::thread();
+
+    let reach = Reach::new(member, std::sync::Arc::clone(&member_waker));
+    if let Some(slot) = frame.stops.get_mut(at) {
+      *slot = Some(Arc::clone(reach.words()));
+    }
+
+    let name = match thread_name(self.team_options.label().as_str(), member.index()) {
+      Ok(name) => name,
+      Err(error) => {
+        member_waker.ended();
+        if let Some(slot) = frame.stops.get_mut(at) {
+          *slot = None;
+        }
+        self.record_spawn_failure(member, error, frame);
+        return;
+      }
+    };
+
+    let (Some(tx), Some(build), Some(observer), Some(facts)) = (
+      self.tx.as_ref().cloned(),
+      self.build.as_ref().cloned(),
+      self.observer.as_ref().cloned(),
+      self.facts_tx.get().cloned(),
+    ) else {
+      member_waker.ended();
+      if let Some(slot) = frame.stops.get_mut(at) {
+        *slot = None;
+      }
+      return;
+    };
+    let end_facts = facts.clone();
+    let shares = Shares {
+      claims: Arc::clone(reach.claims()),
+      downstream: Arc::clone(reach.downstream()),
+      quarantine: Arc::clone(&self.quarantine),
+      suspects: Box::new(tx),
+      flusher: self.flusher.waker().clone(),
+      late: Arc::clone(&self.late),
+      lends: Arc::clone(&self.lends),
+      record: Arc::clone(&self.record),
+      fingerprint: <B::State as Work>::fingerprint,
+    };
+    let launch_error = if member.generation().is_first() {
+      frame.launch_slots.get(at).cloned()
+    } else {
+      None
+    };
+    let args = ThreadArgs {
+      member,
+      label: self.team_options.label().clone(),
+      words: Arc::clone(reach.words()),
+      member_waker: std::sync::Arc::clone(&member_waker),
+      receiver: Arc::clone(reach.receiver()),
+      caps: Arc::clone(&self.caps),
+      shares,
+      facts,
+      end_facts,
+      observer,
+      build,
+      launch_error,
+    };
+
+    let mut builder = std::thread::Builder::new().name(name);
+    if let Some(stack_size) = self.team_options.stack_size() {
+      builder = builder.stack_size(stack_size.get());
+    }
+    match builder.spawn(move || member_loop(args)) {
+      Ok(_handle) => {
+        #[cfg(all(feature = "test-util", not(loom)))]
+        if let Some(stepper) = self.stepper.as_ref() {
+          stepper.activate(member);
+        }
+        self.places[at] = Some(DriverPlace {
+          reach,
+          enlisted: false,
+          closed: false,
+        });
+      }
+      Err(error) => {
+        member_waker.ended();
+        if let Some(slot) = frame.stops.get_mut(at) {
+          *slot = None;
+        }
+        self.record_spawn_failure(member, error, frame);
+      }
+    }
+  }
+
+  /// Stores a thread-spawn `io::Error` into the launch slot (for generation 0) and queues
+  /// `Input::Unspawned` for immediate processing.
+  fn record_spawn_failure(
+    &mut self,
+    member: Member,
+    error: std::io::Error,
+    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
+  ) {
+    let reason = Utf8Bytes::from(error.to_string());
+    let at = member.index().get() as usize;
+    if member.generation().is_first()
+      && let Some(slot) = frame.launch_slots.get(at)
+      && let Some(returned) = slot.put(BuildFailure::Thread(error))
+    {
+      self.untaken_errors.push(returned);
+    }
+    self
+      .immediate_inputs
+      .push_back(Input::Unspawned { member, reason });
+  }
+
+  /// Defers enlistment while the flusher's cell holds no clone yet; otherwise enlists `member`.
+  fn enlist(&mut self, member: Member) {
+    if self.flusher.cell().is_never_filled() {
+      if !self.pending_enlist.contains(&member) {
+        self.pending_enlist.push_back(member);
+      }
+      return;
+    }
+    self.enlist_now(member);
+  }
+
+  /// Retries every deferred enlistment once the flusher holds its first clone.
+  fn enlist_pending(&mut self) {
+    while let Some(member) = self.pending_enlist.pop_front() {
+      if self.flusher.cell().is_never_filled() {
+        self.pending_enlist.push_front(member);
+        break;
+      }
+      self.enlist_now(member);
+    }
+  }
+
+  /// Enlists `member` now, cloning the driver's downstream under a catch.
+  fn enlist_now(&mut self, member: Member) {
+    let at = member.index().get() as usize;
+    let Some(place) = self.places.get_mut(at).and_then(Option::as_mut) else {
+      return;
+    };
+    if place.reach.member() != member || place.closed || place.enlisted {
+      return;
+    }
+    let (Some(driver), Some(rx)) = (self.driver_clone.as_ref(), self.rx.as_ref()) else {
+      return;
+    };
+    let mut caught = Vec::new();
+    // The closure clones the caller's downstream alone; no crate state is mutated.
+    match catch_unwind(AssertUnwindSafe(|| driver.clone())) {
+      Ok(clone) => {
+        let enlisted = place.reach.enlist(
+          self.flusher.cell(),
+          clone,
+          rx.clone(),
+          &mut self.letting,
+          &mut caught,
+        );
+        if matches!(enlisted, Enlisted::Done) {
+          place.enlisted = true;
+        }
+      }
+      Err(payload) => {
+        caught.push(Caught::new(CallbackKind::Clone, payload));
+        place
+          .reach
+          .enlist_failed(&self.record, &mut self.letting, &mut caught);
+      }
+    }
+    self.tell_caught(caught);
+  }
+
+  /// Reclaims `member` through [`Reach::reclaim`].
+  fn reclaim(&mut self, member: Member, outcome: Option<Unanswered<Infallible>>) {
+    let at = member.index().get() as usize;
+    let Some(place) = self.places.get_mut(at).and_then(Option::as_mut) else {
+      return;
+    };
+    if place.reach.member() != member {
+      return;
+    }
+    let Some(driver) = self.driver_clone.as_mut() else {
+      return;
+    };
+    let mut caught = Vec::new();
+    let team = TeamWords {
+      flusher: self.flusher.waker(),
+      record: &self.record,
+    };
+    let defect = place.reach.reclaim::<<B::State as Work>::Output>(
+      outcome,
+      driver,
+      team,
+      &mut self.letting,
+      &mut caught,
+    );
+    place.closed = true;
+    self.pending_enlist.retain(|&pending| pending != member);
+    self.tell_caught(caught);
+    if let Some(what) = defect {
+      self.tell_event(&Event::Defect(Defect::new(what)));
+    }
+  }
+
+  /// Passes on what `member`'s waits had parked through [`Reach::pass_on`].
+  fn pass_on(&mut self, member: Member, standing: Standing) {
+    let at = member.index().get() as usize;
+    let Some(place) = self.places.get(at).and_then(Option::as_ref) else {
+      return;
+    };
+    if place.reach.member() != member {
+      return;
+    }
+    let (Some(driver), Some(rx)) = (self.driver_clone.as_ref(), self.rx.as_ref()) else {
+      return;
+    };
+    let mut caught = Vec::new();
+    let team = TeamWords {
+      flusher: self.flusher.waker(),
+      record: &self.record,
+    };
+    place.reach.pass_on(
+      standing,
+      || rx.clone(),
+      || driver.clone(),
+      team,
+      &mut self.letting,
+      &mut caught,
+    );
+    self.tell_caught(caught);
+  }
+
+  /// Raises the flusher's flag, taking a fresh clone first if `last` and the cell was never filled.
+  fn flush(&mut self, last: bool) {
+    let mut caught = Vec::new();
+    if last {
+      if let Some(driver) = self.driver_clone.as_ref() {
+        flusher::last_flush(&self.flusher, &self.record, || driver.clone(), &mut caught);
+      } else {
+        self.flusher.flush(true, &mut caught);
+      }
+    } else {
+      self.flusher.flush(false, &mut caught);
+    }
+    self.tell_caught(caught);
+  }
+
+  /// Advances the flusher generation, fills its first clone if needed, aborts any prior flusher
+  /// handle, and spawns the new flusher task on `R`.
+  fn spawn_flusher(
+    &mut self,
+    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
+  ) {
+    let mut caught = Vec::new();
+    let generation = self.flusher.advance(&mut caught);
+    let filled = self.driver_clone.as_ref().is_some_and(|driver| {
+      flusher::first_clone(&self.flusher, &self.record, || driver.clone(), &mut caught)
+    });
+    self.tell_caught(caught);
+    if filled {
+      self.enlist_pending();
+    }
+    let Some(generation) = generation else {
+      return;
+    };
+    if let Some(previous) = frame.flusher_handle.take() {
+      previous.abort();
+    }
+    self.flusher_generation = Some(generation);
+    self.flusher_ended = false;
+    self.flusher_flushed = false;
+
+    let (Some(facts), Some(observer)) = (self.facts_tx.get().cloned(), self.observer.as_ref())
+    else {
+      return;
+    };
+    let guard = FlusherGuard::new(facts, generation);
+    let words = self.flusher.shared();
+    let flusher = Arc::clone(&self.flusher);
+    let late = Arc::clone(&self.late);
+    let lends = Arc::clone(&self.lends);
+    let record = Arc::clone(&self.record);
+    let observer = std::sync::Arc::clone(observer);
+    let task_observer = std::sync::Arc::clone(&observer);
+
+    let inner = async move {
+      let mut guard = guard;
+      let observer = Held::new(task_observer);
+      let mut lists = RoundLists::<G>::new();
+      let mut caught = Vec::new();
+      loop {
+        let outcome = flusher::round::<G, <B::State as Work>::Output, D>(
+          &flusher,
+          generation,
+          &late,
+          &lends,
+          &record,
+          &mut lists,
+          &mut caught,
+        );
+        let mut payloads = Vec::new();
+        for item in caught.drain(..) {
+          let call = item.call;
+          let payload = item.into_payload();
+          let panicked = CallbackPanic::read(call, &*payload);
+          payloads.push(payload);
+          if let Some(obs) = observer.get() {
+            tell_keeping(&**obs, &Event::CallbackPanicked(panicked), &mut payloads);
+          }
+        }
+        let spent: Vec<G::Origin> = lists.spent().drain(..).collect();
+        if !spent.is_empty() || !payloads.is_empty() {
+          if let Some(obs) = observer.get() {
+            let drop_guard = FlusherDropGuard::new(spent, payloads, std::sync::Arc::clone(obs));
+            R::spawn_blocking(move || drop(drop_guard)).detach();
+          } else {
+            spent.into_iter().for_each(discard);
+            payloads.into_iter().for_each(dispose);
+          }
+        }
+        match outcome {
+          Round::Rest => park::rest().await,
+          Round::Flushed => {
+            guard.flushed();
+            break;
+          }
+          Round::Ended => break,
+        }
+      }
+    };
+
+    let attended = flusher::attended(words, generation, inner);
+    let handle = R::spawn(async move {
+      let observer = Held::new(observer);
+      if let Err(payload) = attended.await
+        && let Some(payload) = payload.into_inner()
+      {
+        let mut payloads = Vec::new();
+        let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+        payloads.push(payload);
+        if let Some(obs) = observer.get() {
+          tell_keeping(&**obs, &Event::CallbackPanicked(panicked), &mut payloads);
+          let drop_guard =
+            FlusherDropGuard::<G::Origin>::new(Vec::new(), payloads, std::sync::Arc::clone(obs));
+          R::spawn_blocking(move || drop(drop_guard)).detach();
+        } else {
+          payloads.into_iter().for_each(dispose);
+        }
+      }
+    });
+    frame.flusher_handle = Some(handle);
+  }
+
+  /// Sweeps every item still queued in the team's channel, settling each with `outcome` and
+  /// telling its `settled` mark on the driver's downstream clone.
+  fn sweep(&mut self, outcome: &Unanswered<Infallible>) {
+    let mut caught = Vec::new();
+    if let Some(rx) = self.rx.as_ref() {
+      crate::cell::sweep(rx, &mut self.sweep_batch, &mut caught);
+    }
+    if let Some(driver) = self.driver_clone.as_mut() {
+      for received in self.sweep_batch.drain(..) {
+        let ordinal = received.ordinal();
+        let (envelope, lane) = match received.into_item() {
+          Banded::Work(lane, envelope) => (envelope, Some(lane)),
+          Banded::Suspect(envelope) => (envelope, None),
+          Banded::Wake => continue,
+        };
+        let (item, mut claim, origin) = envelope.open();
+        if let Some(lane) = lane {
+          claim.receive(lane, ordinal);
+        }
+        settle_and_mark::<_, _, _, _, _, <B::State as Work>::Output>(
+          claim,
+          Outcome::Unanswered(outcome.cast()),
+          driver,
+          &self.record,
+          &mut self.letting,
+          &mut caught,
+        );
+        self.letting.origins.push(origin);
+        self.swept_items.push(item);
+      }
+    } else {
+      for received in self.sweep_batch.drain(..) {
+        match received.into_item() {
+          Banded::Work(_, envelope) | Banded::Suspect(envelope) => {
+            let (item, claim, origin) = envelope.open();
+            self.letting.claims.push(claim);
+            self.letting.origins.push(origin);
+            self.swept_items.push(item);
+          }
+          Banded::Wake => {}
+        }
+      }
+    }
+    wake_caught(self.flusher.waker(), &mut caught);
+    self.tell_caught(caught);
+  }
+
+  /// Resolves the launch as staffed and moves any stray launch errors to the guard.
+  fn staff(&mut self, frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>) {
+    for slot in &frame.launch_slots {
+      if let Some(error) = slot.close_and_take() {
+        self.untaken_errors.push(error);
+      }
+    }
+    if let Some(tx) = frame.launch_tx.take() {
+      let _ = tx.send(Ok(()));
+    }
+  }
+
+  /// Resolves the launch as refused for `index`, keeping its typed failure and handing all other
+  /// members' untaken launch errors to the guard.
+  fn unstaff(
+    &mut self,
+    index: MemberIndex,
+    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
+  ) {
+    let at = index.get() as usize;
+    let failure = if let Some(limit) = self
+      .totals
+      .get_mut(at)
+      .and_then(|totals| totals.launch_timed_out.take())
+    {
+      if let Some(slot) = frame.launch_slots.get(at)
+        && let Some(error) = slot.close_and_take()
+      {
+        self.untaken_errors.push(error);
+      }
+      BuildFailure::TimedOut(limit)
+    } else if let Some(error) = frame
+      .launch_slots
+      .get(at)
+      .and_then(|slot| slot.close_and_take())
+    {
+      error
+    } else {
+      BuildFailure::Thread(std::io::Error::other("member did not build during launch"))
+    };
+    for (pos, slot) in frame.launch_slots.iter().enumerate() {
+      if pos != at
+        && let Some(error) = slot.close_and_take()
+      {
+        self.untaken_errors.push(error);
+      }
+    }
+    if let Some(tx) = frame.launch_tx.take() {
+      let unstaffed = Unstaffed::new(LaunchFailure::Member(MemberFailure::new(index, failure)));
+      let _ = tx.send(Err(unstaffed));
+    }
+  }
+
+  /// Finishes the team: closes remaining state, releases the flusher handle, drops channel ends
+  /// under catch, tells `Stopped`, answers `shutdown`, disarms the frame guard, and hands all
+  /// caller values (clones first, observer last) to `R::spawn_blocking`.
+  fn finish(
+    &mut self,
+    now: Moment,
+    detached: usize,
+    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
+  ) {
+    let mut caught = Vec::new();
+    for place in self.places.iter_mut().flatten() {
+      if !place.closed {
+        let closing = place.reach.downstream().close(&mut caught);
+        if let Some(clone) = closing.rested {
+          self.letting.clones.push(clone);
+        }
+        place.reach.receiver().close(&mut caught);
+        place.closed = true;
+      }
+    }
+    self.tell_caught(caught);
+
+    let left_marks = self.late.close();
+    self
+      .letting
+      .origins
+      .extend(left_marks.into_iter().map(|owed| owed.origin));
+    self.letting.lends.extend(self.lends.close());
+    if let Some(clone) = self.driver_clone.take() {
+      self.letting.clones.push(clone);
+    }
+    if let Some(clone) = self.flusher.cell().close() {
+      self.letting.clones.push(clone);
+    }
+    if let Some(handle) = frame.flusher_handle.take() {
+      if self.flusher_flushed {
+        handle.detach();
+      } else {
+        handle.abort();
+      }
+    }
+    for slot in &frame.launch_slots {
+      if let Some(error) = slot.close_and_take() {
+        self.untaken_errors.push(error);
+      }
+    }
+    drop(frame.launch_tx.take());
+    self.pending_enlist.clear();
+    self.owed_fences.clear();
+    self.immediate_inputs.clear();
+    frame.stops.clear();
+
+    if let Some(tx) = self.tx.take() {
+      discard(tx);
+    }
+    if let Some(rx) = self.rx.take() {
+      discard(rx);
+    }
+    if let Some(facts) = self.facts_tx.take() {
+      discard(facts);
+    }
+
+    let report = ShutdownReport::new(frame.finished.read(), detached);
+    self.tell_event(&Event::Stopped(report.clone()));
+    self.publish(now);
+    if let Some(tx) = frame.shutdown_tx.take() {
+      let _ = tx.send(report);
+    }
+    frame.active = false;
+    self.finished = true;
+
+    if let Some(observer) = self.observer.take() {
+      let mut guard = Guard::new(
+        mem::take(&mut self.letting),
+        mem::take(&mut self.swept_items),
+        mem::take(&mut self.untaken_errors),
+        self.build.take(),
+        observer,
+      );
+      if let Some(inlet) = frame.inlet.take() {
+        guard = guard.with_finish_inlet(Box::new(inlet));
+      }
+      R::spawn_blocking(move || drop(guard)).detach();
+    }
+  }
 
   /// Runs one action of the supervisor's.
   fn act(
     &mut self,
-    _now: Moment,
+    now: Moment,
     action: Action,
-    _frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
+    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
   ) {
     match action {
+      Action::Spawn(member) => self.spawn(member, frame),
+      Action::Enlist(member) => self.enlist(member),
       Action::Arm(timer, at) => self.timers.arm(timer, at),
       Action::Disarm(timer) => self.timers.disarm(timer),
       Action::Fence { member, from } => {
@@ -1867,6 +2444,32 @@ where
           self.owed_fences.push_back(member);
         }
       }
+      Action::Reclaim { member, outcome } => self.reclaim(member, outcome),
+      Action::PassOn { member, standing } => self.pass_on(member, standing),
+      Action::Flush { last } => self.flush(last),
+      Action::SpawnFlusher => self.spawn_flusher(frame),
+      Action::Cancel(_) => {}
+      Action::Signal(member) => {
+        let at = member.index().get() as usize;
+        if let Some(place) = self.places.get(at).and_then(Option::as_ref)
+          && place.reach.member() == member
+        {
+          let mut caught = Vec::new();
+          place.reach.signal(&mut caught);
+          self.tell_caught(caught);
+        }
+      }
+      Action::Refuse(outcome) => {
+        if let Some(inlet) = frame.inlet.as_ref() {
+          inlet.refuse(outcome);
+        }
+      }
+      Action::Close => {
+        if let Some(inlet) = frame.inlet.as_ref() {
+          inlet.close(&mut self.letting.payloads);
+        }
+      }
+      Action::Sweep(outcome) => self.sweep(&outcome),
       Action::Tell(event) => {
         if let Event::Lost(ref report) = event {
           let at = report.loss().member().index().get() as usize;
@@ -1877,20 +2480,9 @@ where
         }
         self.tell_event(&event);
       }
-      Action::Spawn(_)
-      | Action::Enlist(_)
-      | Action::Reclaim { .. }
-      | Action::PassOn { .. }
-      | Action::Flush { .. }
-      | Action::SpawnFlusher
-      | Action::Cancel(_)
-      | Action::Signal(_)
-      | Action::Refuse(_)
-      | Action::Close
-      | Action::Sweep(_)
-      | Action::Staff
-      | Action::Unstaff(_)
-      | Action::Finish { .. } => {}
+      Action::Staff => self.staff(frame),
+      Action::Unstaff(index) => self.unstaff(index, frame),
+      Action::Finish { detached } => self.finish(now, detached, frame),
     }
   }
 }

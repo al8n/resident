@@ -1593,5 +1593,30 @@ fn park<T: Send + 'static, L: Lane, Y: Policy<L>>(
   (wait, number)
 }
 
+/// Drains every queued item from `receiver` into `batch`, catching any producer waker panic under
+/// [`CallbackKind::Waker`].
+pub(crate) fn sweep<T, L: Lane, Y: Policy<L>>(
+  receiver: &Receiver<T, L, Y>,
+  batch: &mut Vec<Received<T, L>>,
+  caught: &mut Vec<Caught>,
+) {
+  let quota = Quota::<L>::up_to(64);
+  loop {
+    let before = batch.len();
+    // A take runs the wakers of producers it freed room for, and raises the first panic once all
+    // have run: the items it took are already in `batch`, and the receiver stays whole.
+    match catch_unwind(AssertUnwindSafe(|| receiver.try_recv_many(batch, &quota))) {
+      Ok(Ok(0) | Err(RecvManyError::Ended | RecvManyError::EmptyQuota)) => break,
+      Ok(Ok(_)) => {}
+      Err(payload) => {
+        caught.push(Caught::new(CallbackKind::Waker, payload));
+        if batch.len() == before {
+          break;
+        }
+      }
+    }
+  }
+}
+
 #[cfg(all(test, not(loom)))]
 pub(crate) mod tests;
