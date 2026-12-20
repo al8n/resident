@@ -2293,7 +2293,7 @@ async fn unpolled_driver_future_drops_clones_before_observer_without_unwinding()
   });
   let driver = crate::driver::Driver::<
     TokioRuntime,
-    PanicOnDropBuild,
+    crate::driver::ThreadMode<PanicOnDropBuild>,
     Ticket,
     PanicOnDropDownstream,
     Priority,
@@ -2322,6 +2322,7 @@ async fn unpolled_driver_future_drops_clones_before_observer_without_unwinding()
     }),
     observer,
     stepper: None,
+    mode: core::marker::PhantomData,
   });
 
   // Drop the supervisor future without ever polling it.
@@ -2827,7 +2828,7 @@ async fn flusher_sync_drop_does_not_trap_driver_in_one_poll() {
   };
   let driver = crate::driver::Driver::<
     DropSpawnRuntime,
-    super::AnswerBuild,
+    crate::driver::ThreadMode<super::AnswerBuild>,
     Ticket,
     Edge<(u64, u64)>,
     Priority,
@@ -2851,6 +2852,7 @@ async fn flusher_sync_drop_does_not_trap_driver_in_one_poll() {
     build: Arc::new(answer_build()),
     observer: Arc::new(observer),
     stepper: None,
+    mode: core::marker::PhantomData,
   });
 
   let mut future = Box::pin(crate::driver::Driver::run_framed(

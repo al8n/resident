@@ -832,10 +832,6 @@ pub(crate) struct DoorState<'t> {
 /// cell holds no parked readiness wait, it restores `Working` with the door bit clear if needed
 /// and clears any parked flush or refill waiter. A heartbeat write that meets the fence returns
 /// [`Fenced`] at once.
-#[allow(
-  dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
-)]
 pub(crate) fn change_parked_clone<D: Clone, Origin>(
   way: Downward<'_, D, Origin>,
   heartbeat: &Heartbeat,
@@ -2725,10 +2721,6 @@ pub(crate) enum CallEnd<F> {
 /// Shared references for [`park::in_call`](crate::park::in_call)'s between-poll cleanup of a door
 /// that its body let go, copied out of [`Lending`] so the body's future can hold the doors
 /// mutably while `in_call` holds this cleanup alongside it.
-#[allow(
-  dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
-)]
 pub(crate) struct Cleanup<'a, D, Origin> {
   heartbeat: &'a Heartbeat,
   beat: &'a Beat,
@@ -2746,10 +2738,6 @@ impl<D, Origin> Clone for Cleanup<'_, D, Origin> {
 
 impl<D, Origin> Copy for Cleanup<'_, D, Origin> {}
 
-#[allow(
-  dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
-)]
 impl<'a, D, Origin> Cleanup<'a, D, Origin> {
   /// The generation's heartbeat.
   pub(crate) const fn heartbeat(&self) -> &'a Heartbeat {
@@ -3937,7 +3925,6 @@ where
 ///
 /// The driver constructs [`ExitGuard`] before spawning and moves it in here so a future dropped
 /// unpolled by its runtime still drops its guard after letting go of everything the task owns.
-#[allow(dead_code, reason = "called from the task team driver")]
 pub(crate) struct TaskArgs<B: AsyncBuild, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>>
 where
   B::State: AsyncWork,
@@ -4162,7 +4149,6 @@ struct TaskRunner<F> {
 }
 
 /// Runs one generation of a pooled task member to completion, inside [`attended`].
-#[allow(dead_code, reason = "called from the task team driver")]
 pub(crate) fn task_loop<R, B, G, D, L, Y>(
   args: TaskArgs<B, G, D, L, Y>,
 ) -> impl Future<Output = ()> + Send

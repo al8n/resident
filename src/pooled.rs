@@ -5,6 +5,7 @@ use core::{
   convert::Infallible,
   fmt,
   future::{Future, poll_fn},
+  marker::PhantomData,
   num::{NonZeroU32, NonZeroUsize},
   panic::AssertUnwindSafe,
   pin::pin,
@@ -22,13 +23,16 @@ use futures_channel::{mpsc, oneshot};
 use typenum::Unsigned;
 
 use crate::{
-  AboveCeiling, Build, BuildFailure, CallbackKind, CallbackPanic, Claim, DEFAULT_BATCH, Downstream,
-  Effective, Event, Fingerprint, LaunchFailure, Limit, Loss, Machine, MemberFailure, Observer,
-  Parts, Refused, ResolveError, Returned, Staffed, Stopping, Team, TeamLane, TeamOptions,
-  TryRefused, Unanswered, Unstaffed, Work,
+  AboveCeiling, AsyncBuild, AsyncWork, Build, BuildFailure, CallbackKind, CallbackPanic, Claim,
+  DEFAULT_BATCH, Downstream, Effective, Event, Fingerprint, LaunchFailure, Limit, Loss, Machine,
+  MemberFailure, Observer, Parts, Refused, ResolveError, Returned, Staffed, Stopping, Team,
+  TeamLane, TeamOptions, TryRefused, Unanswered, Unstaffed, Work,
   cell::LateMarks,
   claim::{Guarded, LateLends, discard, dispose},
-  driver::{Counted, Driver, DriverConfig, FrameGuard, FramedDriver, Published, Raised, Record},
+  driver::{
+    Counted, Driver, DriverConfig, DriverMode, FrameGuard, FramedDriver, Published, Raised, Record,
+    TaskMode, ThreadMode,
+  },
   event::{tell, tell_keeping},
   flusher::Flusher,
   held::Held,
@@ -37,7 +41,7 @@ use crate::{
   park::Pinned,
   policy::{TeamClock, TeamPolicy},
   quarantine::Quarantine,
-  supervisor::{MemberKind, Supervisor},
+  supervisor::Supervisor,
   sync::{Arc, AtomicU64, AtomicUsize, Ordering},
   team::{ChannelSnapshot, Finished, LaneReading, UnpackedParts},
 };
@@ -1460,6 +1464,58 @@ where
   <B::State as Work>::Fault: fmt::Display,
   B::Error: fmt::Display + Send + 'static,
 {
+  launch::<R, ThreadMode<B>, G, D, Obs, L>(runtime, options, parts).await
+}
+
+/// Launches a pooled team of runtime tasks over one shared multi-lane queue.
+///
+/// Resolves once every member's first state stands, or the launch is refused. Where the build
+/// timeout is [`Limit::Unlimited`], a first build that never returns means this future never
+/// resolves. A launch whose runtime drops the team's supervisor before the launch completes is
+/// refused as well.
+///
+/// A body that computes without awaiting holds its runtime's worker; on a runtime of one thread it
+/// holds the team's supervisor too, and a member that never yields is then never named.
+///
+/// Dropping the future while the launch is in flight stops the launch with an immediate abort.
+///
+/// # Errors
+///
+/// [`Unstaffed`], carrying [`LaunchFailure::Queue`] if the team's channel could not be created, or
+/// [`LaunchFailure::Member`] naming the lowest member whose first state did not stand.
+pub async fn tasks<R, B, G, D, Obs, L>(
+  runtime: R,
+  options: Resolved<L>,
+  parts: Parts<B, D, Obs>,
+) -> Result<Staffed<Producer<<B::State as AsyncWork>::Item, G, L>>, Unstaffed<B::Error>>
+where
+  R: RuntimeLite,
+  B: AsyncBuild,
+  B::State: AsyncWork<Stream = ()>,
+  G: Claim<Answer = <B::State as AsyncWork>::Answer, Fault = <B::State as AsyncWork>::Fault>,
+  D: Downstream<G::Origin, <B::State as AsyncWork>::Output>,
+  Obs: Observer,
+  L: TeamLane,
+  <B::State as AsyncWork>::Item: Send + Sync + 'static,
+  <B::State as AsyncWork>::Fault: fmt::Display + Send + Sync,
+  B::Error: fmt::Display + Send + 'static,
+{
+  launch::<R, TaskMode<B>, G, D, Obs, L>(runtime, options, parts).await
+}
+
+async fn launch<R, M, G, D, Obs, L>(
+  runtime: R,
+  options: Resolved<L>,
+  parts: Parts<M::Build, D, Obs>,
+) -> Result<Staffed<Producer<M::Item, G, L>>, Unstaffed<M::Error>>
+where
+  R: RuntimeLite,
+  M: DriverMode,
+  G: Claim<Answer = M::Answer, Fault = M::Fault>,
+  D: Downstream<G::Origin, M::Output>,
+  Obs: Observer,
+  L: TeamLane,
+{
   let _ = runtime;
   let UnpackedParts {
     build,
@@ -1476,8 +1532,7 @@ where
   #[cfg(not(feature = "test-util"))]
   let team_clock = TeamClock::monotonic();
 
-  let Ok((tx, rx, policy)) = make_channel::<<B::State as Work>::Item, G, L>(&options, team_clock)
-  else {
+  let Ok((tx, rx, policy)) = make_channel::<M::Item, G, L>(&options, team_clock) else {
     return Err(Unstaffed::new(LaunchFailure::Queue));
   };
 
@@ -1491,7 +1546,7 @@ where
     tx.clone(),
     Arc::clone(&record),
     Arc::clone(&quarantine),
-    <B::State as Work>::fingerprint,
+    M::fingerprint,
     std::sync::Arc::clone(&observer),
   ));
   let channel_view: std::sync::Arc<dyn ChannelSnapshot> = std::sync::Arc::new(PooledChannelView {
@@ -1507,15 +1562,11 @@ where
   let (shutdown_tx, shutdown_rx) = oneshot::channel();
 
   let width = options.width();
-  let launch_slots: Vec<Arc<LaunchSlot<B::Error>>> =
+  let launch_slots: Vec<Arc<LaunchSlot<M::Error>>> =
     (0..width.get()).map(|_| LaunchSlot::new()).collect();
   let launch_instant = <R::Instant as agnostic_lite::time::Instant>::now();
-  let (supervisor, initial_actions) = Supervisor::launch(
-    options.team(),
-    width,
-    MemberKind::Thread,
-    Moment::from_nanos(0),
-  );
+  let (supervisor, initial_actions) =
+    Supervisor::launch(options.team(), width, M::kind(), Moment::from_nanos(0));
   record.publish(Published::initial(
     width.get(),
     supervisor.stall_timeout(),
@@ -1537,7 +1588,7 @@ where
     launch_tx: Some(launch_tx),
     launch_slots,
   };
-  let driver = Driver::<R, B, G, D, L, TeamPolicy<Band<L>>>::new(DriverConfig {
+  let driver = Driver::<R, M, G, D, L, TeamPolicy<Band<L>>>::new(DriverConfig {
     launch: launch_instant,
     team_options: options.team().clone(),
     supervisor,
@@ -1557,6 +1608,7 @@ where
     observer,
     #[cfg(all(feature = "test-util", not(loom)))]
     stepper,
+    mode: PhantomData,
   });
 
   R::spawn(Driver::run_framed(FramedDriver { frame, driver })).detach();

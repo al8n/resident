@@ -3,8 +3,8 @@
 //! handles write and the supervisor's driver reads.
 
 use core::{
-  any::Any, convert::Infallible, fmt, future::pending, mem, panic::AssertUnwindSafe, pin::pin,
-  task::Waker, time::Duration,
+  any::Any, convert::Infallible, fmt, future::pending, marker::PhantomData, mem,
+  panic::AssertUnwindSafe, pin::pin, task::Waker, time::Duration,
 };
 use std::{collections::VecDeque, panic::catch_unwind};
 
@@ -20,10 +20,10 @@ use futures_channel::{
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  Activity, Build, BuildFailure, CallbackKind, CallbackPanic, Claim, Defect, Downstream, Effective,
-  Event, Fate, Generation, LaunchFailure, Limit, Loss, LossKind, Member, MemberFailure,
-  MemberIndex, MemberState, Observer, Outcome, Parent, Phase, ShutdownReport, Stopping, TeamLane,
-  TeamOptions, Tiered, Unanswered, Unbuilt, Unstaffed, Work,
+  Activity, AsyncBuild, AsyncWork, Build, BuildFailure, CallbackKind, CallbackPanic, Claim, Defect,
+  Downstream, Effective, Event, Fate, Fingerprint, Generation, LaunchFailure, Limit, Loss,
+  LossKind, Member, MemberFailure, MemberIndex, MemberState, Observer, Outcome, Parent, Phase,
+  ShutdownReport, Stopping, TeamLane, TeamOptions, Tiered, Unanswered, Unbuilt, Unstaffed, Work,
   cell::{DownstreamCell, LateMarks, Owed, ReceiverCell},
   claim::{Claims, Guarded, LateLends, Unlent, discard, dispose, let_go, wake_caught},
   event::{tell, tell_keeping},
@@ -31,12 +31,15 @@ use crate::{
   heartbeat::{Heartbeat, Reading, RunWord, Sample, Standing},
   held::{Held, release},
   ledger::{Stage, TurnKind},
-  member::{Caught, LaunchSlot, Shares, ThreadArgs, member_loop, thread_name},
+  member::{
+    Caught, ExitGuard, LaunchSlot, Shares, TaskArgs, ThreadArgs, member_loop, task_loop,
+    thread_name,
+  },
   park::{self, MemberWaker, Raced},
   pooled::{Band, Banded, Caps, Inlet},
   quarantine::Quarantine,
   stop::StopSignal,
-  supervisor::{Action, Change, Input, Supervisor, Timer},
+  supervisor::{Action, Change, Input, MemberKind, Supervisor, Timer},
   sync::{Arc, AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering, lock},
   team::Finished,
 };
@@ -1272,7 +1275,7 @@ pub(crate) struct FrameGuard<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E,
   pub(crate) flusher: Arc<Flusher<D>>,
   pub(crate) finished: Arc<Finished>,
   pub(crate) stops: Vec<Option<Arc<Words>>>,
-  pub(crate) member_handles: Vec<Option<TaskHandle<R>>>,
+  pub(crate) member_handles: Vec<Option<(Generation, TaskHandle<R>)>>,
   pub(crate) flusher_handle: Option<TaskHandle<R>>,
   pub(crate) shutdown_tx: Option<oneshot::Sender<ShutdownReport>>,
   pub(crate) launch_tx: Option<oneshot::Sender<Result<(), Unstaffed<E>>>>,
@@ -1308,7 +1311,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> Drop
     if let Some(clone) = self.flusher.cell().close() {
       discard(clone);
     }
-    for handle in self.member_handles.drain(..).flatten() {
+    for (_, handle) in self.member_handles.drain(..).flatten() {
       if let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort())) {
         dispose(payload);
       }
@@ -1357,25 +1360,279 @@ struct MemberTotals {
   launch_timed_out: Option<Duration>,
 }
 
+/// How [`Driver`] builds and starts one generation of a member: OS threads ([`ThreadMode`]) or
+/// runtime tasks ([`TaskMode`]).
+pub(crate) trait DriverMode {
+  type Build: Send + Sync + 'static;
+  type Item: Send + 'static;
+  type Output;
+  type Answer;
+  type Fault: fmt::Display;
+  type Error: fmt::Display + Send + 'static;
+
+  fn kind() -> MemberKind;
+
+  fn fingerprint(item: &Self::Item) -> Option<Fingerprint>;
+
+  /// Starts one generation of `member`, returning its [`Reach`] and, for tasks, its join handle.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "internal spawn handoff bundling the generation's shares"
+  )]
+  fn spawn<R, G, D, L, Y>(
+    member: Member,
+    options: &TeamOptions,
+    tx: PoolSender<Self::Item, G, L, Y>,
+    caps: Arc<Caps<L>>,
+    quarantine: Arc<Quarantine>,
+    flusher: Waker,
+    late: Arc<LateMarks<G::Origin>>,
+    lends: Arc<LateLends<G>>,
+    record: Arc<Record>,
+    facts: UnboundedSender<Fact>,
+    observer: std::sync::Arc<dyn Observer>,
+    build: std::sync::Arc<Self::Build>,
+    launch_error: Option<Arc<LaunchSlot<Self::Error>>>,
+    #[cfg(all(feature = "test-util", not(loom)))] stepper: Option<
+      &std::sync::Arc<crate::stepper::Core>,
+    >,
+  ) -> Result<(PoolReach<Self::Item, G, L, Y, D>, Option<TaskHandle<R>>), std::io::Error>
+  where
+    R: RuntimeLite,
+    G: Claim<Answer = Self::Answer, Fault = Self::Fault>,
+    D: Downstream<G::Origin, Self::Output>,
+    L: TeamLane,
+    Y: Policy<Band<L>>;
+}
+
+/// [`DriverMode`] for a pooled team of resident OS threads.
+pub(crate) struct ThreadMode<B>(PhantomData<fn() -> B>);
+
+impl<B> DriverMode for ThreadMode<B>
+where
+  B: Build,
+  B::State: Work<Stream = ()>,
+  <B::State as Work>::Item: Send + 'static,
+  <B::State as Work>::Fault: fmt::Display,
+  B::Error: fmt::Display + Send + 'static,
+{
+  type Build = B;
+  type Item = <B::State as Work>::Item;
+  type Output = <B::State as Work>::Output;
+  type Answer = <B::State as Work>::Answer;
+  type Fault = <B::State as Work>::Fault;
+  type Error = B::Error;
+
+  fn kind() -> MemberKind {
+    MemberKind::Thread
+  }
+
+  fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
+    <B::State as Work>::fingerprint(item)
+  }
+
+  fn spawn<R, G, D, L, Y>(
+    member: Member,
+    options: &TeamOptions,
+    tx: PoolSender<Self::Item, G, L, Y>,
+    caps: Arc<Caps<L>>,
+    quarantine: Arc<Quarantine>,
+    flusher: Waker,
+    late: Arc<LateMarks<G::Origin>>,
+    lends: Arc<LateLends<G>>,
+    record: Arc<Record>,
+    facts: UnboundedSender<Fact>,
+    observer: std::sync::Arc<dyn Observer>,
+    build: std::sync::Arc<Self::Build>,
+    launch_error: Option<Arc<LaunchSlot<Self::Error>>>,
+    #[cfg(all(feature = "test-util", not(loom)))] stepper: Option<
+      &std::sync::Arc<crate::stepper::Core>,
+    >,
+  ) -> Result<(PoolReach<Self::Item, G, L, Y, D>, Option<TaskHandle<R>>), std::io::Error>
+  where
+    R: RuntimeLite,
+    G: Claim<Answer = Self::Answer, Fault = Self::Fault>,
+    D: Downstream<G::Origin, Self::Output>,
+    L: TeamLane,
+    Y: Policy<Band<L>>,
+  {
+    #[cfg(all(feature = "test-util", not(loom)))]
+    let member_waker = if let Some(stepper) = stepper {
+      stepper.enroll(member);
+      let stepping: std::sync::Arc<dyn crate::park::Stepping> =
+        std::sync::Arc::clone(stepper) as std::sync::Arc<dyn crate::park::Stepping>;
+      MemberWaker::stepped(stepping, member)
+    } else {
+      MemberWaker::thread()
+    };
+    #[cfg(not(all(feature = "test-util", not(loom))))]
+    let member_waker = MemberWaker::thread();
+
+    let name = match thread_name(options.label().as_str(), member.index()) {
+      Ok(name) => name,
+      Err(error) => {
+        member_waker.ended();
+        return Err(error);
+      }
+    };
+
+    let reach = Reach::new(member, std::sync::Arc::clone(&member_waker));
+    let end_facts = facts.clone();
+    let shares = Shares {
+      claims: Arc::clone(reach.claims()),
+      downstream: Arc::clone(reach.downstream()),
+      quarantine,
+      suspects: Box::new(tx),
+      flusher,
+      late,
+      lends,
+      record,
+      fingerprint: Self::fingerprint,
+    };
+    let args = ThreadArgs {
+      member,
+      label: options.label().clone(),
+      words: Arc::clone(reach.words()),
+      member_waker: std::sync::Arc::clone(&member_waker),
+      receiver: Arc::clone(reach.receiver()),
+      caps,
+      shares,
+      facts,
+      end_facts,
+      observer,
+      build,
+      launch_error,
+    };
+
+    let mut builder = std::thread::Builder::new().name(name);
+    if let Some(stack_size) = options.stack_size() {
+      builder = builder.stack_size(stack_size.get());
+    }
+    match builder.spawn(move || member_loop(args)) {
+      Ok(_handle) => {
+        #[cfg(all(feature = "test-util", not(loom)))]
+        if let Some(stepper) = stepper {
+          stepper.activate(member);
+        }
+        Ok((reach, None))
+      }
+      Err(error) => {
+        member_waker.ended();
+        Err(error)
+      }
+    }
+  }
+}
+
+/// [`DriverMode`] for a pooled team of runtime tasks.
+pub(crate) struct TaskMode<B>(PhantomData<fn() -> B>);
+
+impl<B> DriverMode for TaskMode<B>
+where
+  B: AsyncBuild,
+  B::State: AsyncWork<Stream = ()>,
+  <B::State as AsyncWork>::Item: Send + Sync + 'static,
+  <B::State as AsyncWork>::Fault: fmt::Display + Send + Sync,
+  B::Error: fmt::Display + Send + 'static,
+{
+  type Build = B;
+  type Item = <B::State as AsyncWork>::Item;
+  type Output = <B::State as AsyncWork>::Output;
+  type Answer = <B::State as AsyncWork>::Answer;
+  type Fault = <B::State as AsyncWork>::Fault;
+  type Error = B::Error;
+
+  fn kind() -> MemberKind {
+    MemberKind::Task
+  }
+
+  fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
+    <B::State as AsyncWork>::fingerprint(item)
+  }
+
+  fn spawn<R, G, D, L, Y>(
+    member: Member,
+    options: &TeamOptions,
+    tx: PoolSender<Self::Item, G, L, Y>,
+    caps: Arc<Caps<L>>,
+    quarantine: Arc<Quarantine>,
+    flusher: Waker,
+    late: Arc<LateMarks<G::Origin>>,
+    lends: Arc<LateLends<G>>,
+    record: Arc<Record>,
+    facts: UnboundedSender<Fact>,
+    observer: std::sync::Arc<dyn Observer>,
+    build: std::sync::Arc<Self::Build>,
+    launch_error: Option<Arc<LaunchSlot<Self::Error>>>,
+    #[cfg(all(feature = "test-util", not(loom)))] stepper: Option<
+      &std::sync::Arc<crate::stepper::Core>,
+    >,
+  ) -> Result<(PoolReach<Self::Item, G, L, Y, D>, Option<TaskHandle<R>>), std::io::Error>
+  where
+    R: RuntimeLite,
+    G: Claim<Answer = Self::Answer, Fault = Self::Fault>,
+    D: Downstream<G::Origin, Self::Output>,
+    L: TeamLane,
+    Y: Policy<Band<L>>,
+  {
+    #[cfg(all(feature = "test-util", not(loom)))]
+    let _ = stepper;
+
+    let member_waker = MemberWaker::task();
+    let reach = Reach::new(member, std::sync::Arc::clone(&member_waker));
+    let exit_guard = ExitGuard::new(
+      facts.clone(),
+      member,
+      MemberKind::Task,
+      Arc::clone(reach.words()),
+    );
+    let shares = Shares {
+      claims: Arc::clone(reach.claims()),
+      downstream: Arc::clone(reach.downstream()),
+      quarantine,
+      suspects: Box::new(tx),
+      flusher,
+      late,
+      lends,
+      record,
+      fingerprint: Self::fingerprint,
+    };
+    let args = TaskArgs {
+      member,
+      label: options.label().clone(),
+      words: Arc::clone(reach.words()),
+      member_waker,
+      receiver: Arc::clone(reach.receiver()),
+      caps,
+      shares,
+      facts,
+      exit_guard,
+      observer,
+      build,
+      launch_error,
+    };
+    let handle = R::spawn(task_loop::<R, B, G, D, L, Y>(args));
+    Ok((reach, Some(handle)))
+  }
+}
+
 /// Inputs bundled to construct [`Driver`].
 pub(crate) struct DriverConfig<
   R: RuntimeLite,
-  B: Build,
+  M: DriverMode,
   G: Claim,
   D,
   L: TeamLane,
   Y: Policy<Band<L>>,
-> where
-  B::State: Work,
-{
+> {
   pub(crate) launch: R::Instant,
   pub(crate) team_options: TeamOptions,
   pub(crate) supervisor: Supervisor,
   pub(crate) initial_actions: Vec<Action>,
   pub(crate) facts_tx: UnboundedSender<Fact>,
   pub(crate) facts_rx: UnboundedReceiver<Fact>,
-  pub(crate) tx: PoolSender<<B::State as Work>::Item, G, L, Y>,
-  pub(crate) rx: PoolReceiver<<B::State as Work>::Item, G, L, Y>,
+  pub(crate) tx: PoolSender<M::Item, G, L, Y>,
+  pub(crate) rx: PoolReceiver<M::Item, G, L, Y>,
   pub(crate) caps: Arc<Caps<L>>,
   pub(crate) quarantine: Arc<Quarantine>,
   pub(crate) record: Arc<Record>,
@@ -1383,36 +1640,33 @@ pub(crate) struct DriverConfig<
   pub(crate) lends: Arc<LateLends<G>>,
   pub(crate) flusher: Arc<Flusher<D>>,
   pub(crate) driver_clone: D,
-  pub(crate) build: std::sync::Arc<B>,
+  pub(crate) build: std::sync::Arc<M::Build>,
   pub(crate) observer: std::sync::Arc<dyn Observer>,
   #[cfg(all(feature = "test-util", not(loom)))]
   pub(crate) stepper: Option<std::sync::Arc<crate::stepper::Core>>,
+  pub(crate) mode: PhantomData<fn() -> M>,
 }
 
 /// Type alias simplifying driver place storage.
-type DriverPlaces<B, G, L, Y, D> =
-  Vec<Option<DriverPlace<<<B as Build>::State as Work>::Item, G, L, Y, D>>>;
+type DriverPlaces<M, G, L, Y, D> = Vec<Option<DriverPlace<<M as DriverMode>::Item, G, L, Y, D>>>;
 
 /// Type alias simplifying the driver's frame guard parameter.
-pub(crate) type DriverFrame<B, G, L, Y, D, R> =
-  FrameGuard<<<B as Build>::State as Work>::Item, G, L, Y, D, <B as Build>::Error, R>;
+pub(crate) type DriverFrame<M, G, L, Y, D, R> =
+  FrameGuard<<M as DriverMode>::Item, G, L, Y, D, <M as DriverMode>::Error, R>;
 
 /// Bundles the supervisor's frame guard ahead of its driver state so struct field drop order
 /// always runs [`FrameGuard::drop`] before [`Driver::drop`], whether the task future is dropped
 /// unpolled, cancelled mid-run, or completed normally.
 pub(crate) struct FramedDriver<
   R: RuntimeLite,
-  B: Build,
+  M: DriverMode,
   G: Claim,
   D,
   L: TeamLane,
   Y: Policy<Band<L>>,
-> where
-  B::State: Work,
-  <B::State as Work>::Item: Send + 'static,
-{
-  pub(crate) frame: DriverFrame<B, G, L, Y, D, R>,
-  pub(crate) driver: Driver<R, B, G, D, L, Y>,
+> {
+  pub(crate) frame: DriverFrame<M, G, L, Y, D, R>,
+  pub(crate) driver: Driver<R, M, G, D, L, Y>,
 }
 
 /// Maximum consecutive flusher spawns performed inside one driver poll before deferring further
@@ -1454,11 +1708,14 @@ async fn yield_once() {
 }
 
 /// The pooled team's supervisor driver task, running on `R`.
-pub(crate) struct Driver<R: RuntimeLite, B: Build, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>>
-where
-  B::State: Work,
-  <B::State as Work>::Item: Send + 'static,
-{
+pub(crate) struct Driver<
+  R: RuntimeLite,
+  M: DriverMode,
+  G: Claim,
+  D,
+  L: TeamLane,
+  Y: Policy<Band<L>>,
+> {
   launch: R::Instant,
   team_options: TeamOptions,
   supervisor: Supervisor,
@@ -1466,8 +1723,8 @@ where
   timers: Timers,
   facts_tx: Held<UnboundedSender<Fact>>,
   facts_rx: Held<UnboundedReceiver<Fact>>,
-  tx: Option<PoolSender<<B::State as Work>::Item, G, L, Y>>,
-  rx: Option<PoolReceiver<<B::State as Work>::Item, G, L, Y>>,
+  tx: Option<PoolSender<M::Item, G, L, Y>>,
+  rx: Option<PoolReceiver<M::Item, G, L, Y>>,
   caps: Arc<Caps<L>>,
   quarantine: Arc<Quarantine>,
   record: Arc<Record>,
@@ -1480,27 +1737,25 @@ where
   flusher_replaces_in_poll: usize,
   flusher_spawn_deferred: bool,
   driver_clone: Option<D>,
-  build: Option<std::sync::Arc<B>>,
+  build: Option<std::sync::Arc<M::Build>>,
   observer: Option<std::sync::Arc<dyn Observer>>,
-  places: DriverPlaces<B, G, L, Y, D>,
+  places: DriverPlaces<M, G, L, Y, D>,
   totals: Vec<MemberTotals>,
   pending_enlist: VecDeque<Member>,
   owed_fences: VecDeque<Member>,
   immediate_inputs: VecDeque<Input>,
-  letting: PoolLetting<<B::State as Work>::Item, G, L, Y, D>,
-  swept_items: Vec<<B::State as Work>::Item>,
-  untaken_errors: Vec<BuildFailure<B::Error>>,
-  sweep_batch: crate::pooled::Batch<<B::State as Work>::Item, G, L>,
+  letting: PoolLetting<M::Item, G, L, Y, D>,
+  swept_items: Vec<M::Item>,
+  untaken_errors: Vec<BuildFailure<M::Error>>,
+  sweep_batch: crate::pooled::Batch<M::Item, G, L>,
   finished: bool,
   #[cfg(all(feature = "test-util", not(loom)))]
   stepper: Option<std::sync::Arc<crate::stepper::Core>>,
+  _mode: PhantomData<fn() -> M>,
 }
 
-impl<R: RuntimeLite, B: Build, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>> Drop
-  for Driver<R, B, G, D, L, Y>
-where
-  B::State: Work,
-  <B::State as Work>::Item: Send + 'static,
+impl<R: RuntimeLite, M: DriverMode, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>> Drop
+  for Driver<R, M, G, D, L, Y>
 {
   /// Never unwinds: if the supervisor's future is dropped unpolled or cancelled mid-run, every
   /// caller-owned value is let go in `Guard`'s order (downstream clones first, observer last),
@@ -1552,21 +1807,17 @@ where
   }
 }
 
-impl<R, B, G, D, L, Y> Driver<R, B, G, D, L, Y>
+impl<R, M, G, D, L, Y> Driver<R, M, G, D, L, Y>
 where
   R: RuntimeLite,
-  B: Build,
-  B::State: Work<Stream = ()>,
-  <B::State as Work>::Item: Send + 'static,
-  <B::State as Work>::Fault: fmt::Display,
-  B::Error: fmt::Display + Send + 'static,
-  G: Claim<Answer = <B::State as Work>::Answer, Fault = <B::State as Work>::Fault>,
-  D: Downstream<G::Origin, <B::State as Work>::Output>,
+  M: DriverMode,
+  G: Claim<Answer = M::Answer, Fault = M::Fault>,
+  D: Downstream<G::Origin, M::Output>,
   L: TeamLane,
   Y: Policy<Band<L>>,
 {
   /// Creates the driver from its launch configuration.
-  pub(crate) fn new(config: DriverConfig<R, B, G, D, L, Y>) -> Self {
+  pub(crate) fn new(config: DriverConfig<R, M, G, D, L, Y>) -> Self {
     let width = config.supervisor.width();
     let places = (0..width).map(|_| None).collect();
     let totals = (0..width).map(|_| MemberTotals::default()).collect();
@@ -1606,6 +1857,7 @@ where
       finished: false,
       #[cfg(all(feature = "test-util", not(loom)))]
       stepper: config.stepper,
+      _mode: config.mode,
     }
   }
 
@@ -1646,7 +1898,7 @@ where
       mem::take(&mut self.letting),
       mem::take(&mut self.swept_items),
       mem::take(&mut self.untaken_errors),
-      None::<std::sync::Arc<B>>,
+      None::<std::sync::Arc<M::Build>>,
       std::sync::Arc::clone(observer),
     );
     R::spawn_blocking(move || drop(guard)).detach();
@@ -1696,12 +1948,12 @@ where
 
   /// Runs the supervisor driver task to completion, with `frame` held ahead of `driver` in the
   /// future's state.
-  pub(crate) async fn run_framed(mut framed: FramedDriver<R, B, G, D, L, Y>) {
+  pub(crate) async fn run_framed(mut framed: FramedDriver<R, M, G, D, L, Y>) {
     framed.driver.run(&mut framed.frame).await;
   }
 
   /// Runs the supervisor driver task to completion.
-  async fn run(&mut self, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
+  async fn run(&mut self, frame: &mut DriverFrame<M, G, L, Y, D, R>) {
     let initial = mem::take(&mut self.initial_actions);
     self.run_actions(Moment::from_nanos(0), initial, frame);
     self.drain_owed_and_immediate(Moment::from_nanos(0), frame);
@@ -1751,7 +2003,7 @@ where
       let now = self.now();
       match raced.raced {
         Ok(Raced::First(Ok(fact))) => {
-          self.note_fact(&fact);
+          self.note_fact(&fact, frame);
           self.feed(now, Input::Fact(fact), frame);
           self.drain_facts(now, frame);
           self.fire_due(now, frame);
@@ -1785,8 +2037,9 @@ where
     }
   }
 
-  /// Notes flusher end/flush facts before handing them to the supervisor.
-  fn note_fact(&mut self, fact: &Fact) {
+  /// Notes flusher end/flush facts and detaches task handles on member end facts before handing
+  /// them to the supervisor.
+  fn note_fact(&mut self, fact: &Fact, frame: &mut DriverFrame<M, G, L, Y, D, R>) {
     match *fact {
       Fact::Flushed(generation) => {
         if self.flusher_generation == Some(generation) {
@@ -1799,25 +2052,56 @@ where
           self.flusher_ended = true;
         }
       }
-      Fact::Built(_)
-      | Fact::Unbuilt(_, _)
-      | Fact::Lost { .. }
-      | Fact::Crashed(_)
-      | Fact::Recovered { .. }
-      | Fact::Late(_)
-      | Fact::Exited { .. } => {}
+      Fact::Unbuilt(member, _)
+      | Fact::Lost { member, .. }
+      | Fact::Crashed(member)
+      | Fact::Late(member)
+      | Fact::Exited { member, .. } => self.detach_member_handle(member, frame),
+      Fact::Built(_) | Fact::Recovered { .. } => {}
+    }
+  }
+
+  /// Ends `member`'s task handle by `detach()`, if it is still the standing handle for that slot.
+  fn detach_member_handle(&mut self, member: Member, frame: &mut DriverFrame<M, G, L, Y, D, R>) {
+    let at = member.index().get() as usize;
+    if let Some(slot) = frame.member_handles.get_mut(at)
+      && slot
+        .as_ref()
+        .is_some_and(|(generation, _)| *generation == member.generation())
+      && let Some((_, handle)) = slot.take()
+      && let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.detach()))
+    {
+      let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+      self.letting.payloads.push(payload);
+      self.tell_event(&Event::CallbackPanicked(panicked));
+    }
+  }
+
+  /// Ends `member`'s task handle by `abort()`, if it is still the standing handle for that slot.
+  fn cancel_member(&mut self, member: Member, frame: &mut DriverFrame<M, G, L, Y, D, R>) {
+    let at = member.index().get() as usize;
+    if let Some(slot) = frame.member_handles.get_mut(at)
+      && slot
+        .as_ref()
+        .is_some_and(|(generation, _)| *generation == member.generation())
+      && let Some((_, handle)) = slot.take()
+      && let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort()))
+    {
+      let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+      self.letting.payloads.push(payload);
+      self.tell_event(&Event::CallbackPanicked(panicked));
     }
   }
 
   /// Drains all facts currently queued in `facts_rx`, oldest first, before any timer.
-  fn drain_facts(&mut self, now: Moment, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
+  fn drain_facts(&mut self, now: Moment, frame: &mut DriverFrame<M, G, L, Y, D, R>) {
     while !self.finished {
       let Some(facts_rx) = self.facts_rx.get_mut() else {
         break;
       };
       match facts_rx.try_recv() {
         Ok(fact) => {
-          self.note_fact(&fact);
+          self.note_fact(&fact, frame);
           self.feed(now, Input::Fact(fact), frame);
         }
         Err(_) => break,
@@ -1826,7 +2110,7 @@ where
   }
 
   /// Fires every armed timer whose moment has arrived (`moment <= now`), earliest first.
-  fn fire_due(&mut self, now: Moment, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
+  fn fire_due(&mut self, now: Moment, frame: &mut DriverFrame<M, G, L, Y, D, R>) {
     while !self.finished {
       let Some((timer, moment)) = self.timers.next_due(now) else {
         break;
@@ -1843,7 +2127,7 @@ where
 
   /// Runs one complete sample tick at `now`: `Fired(Sample)`, then `Stop`, then each live
   /// `Changed`, then `Sampled`.
-  fn run_sample(&mut self, now: Moment, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
+  fn run_sample(&mut self, now: Moment, frame: &mut DriverFrame<M, G, L, Y, D, R>) {
     self.feed(now, Input::Fired(Timer::Sample), frame);
     if self.finished {
       return;
@@ -1948,7 +2232,7 @@ where
 
   /// Feeds one input to the supervisor, runs all resulting actions, drains any owed `Fenced` and
   /// immediate inputs in order, and publishes the updated snapshot rows.
-  fn feed(&mut self, now: Moment, input: Input, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
+  fn feed(&mut self, now: Moment, input: Input, frame: &mut DriverFrame<M, G, L, Y, D, R>) {
     if self.finished {
       return;
     }
@@ -1962,7 +2246,7 @@ where
 
   /// Runs every owed `Fenced` first, then any immediate input produced by an action (such as a
   /// failed spawn), before returning to the next fact or timer.
-  fn drain_owed_and_immediate(&mut self, now: Moment, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
+  fn drain_owed_and_immediate(&mut self, now: Moment, frame: &mut DriverFrame<M, G, L, Y, D, R>) {
     while !self.finished {
       if let Some(member) = self.owed_fences.pop_front() {
         let actions = self.supervisor.handle(now, Input::Fenced(member));
@@ -1983,7 +2267,7 @@ where
     &mut self,
     now: Moment,
     actions: Vec<Action>,
-    frame: &mut DriverFrame<B, G, L, Y, D, R>,
+    frame: &mut DriverFrame<M, G, L, Y, D, R>,
   ) {
     for action in actions {
       self.act(now, action, frame);
@@ -1993,8 +2277,8 @@ where
     }
   }
 
-  /// Spawns one generation of `member` on a fresh OS thread named `<label>/<index>`.
-  fn spawn(&mut self, member: Member, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
+  /// Spawns one generation of `member` via `M`.
+  fn spawn(&mut self, member: Member, frame: &mut DriverFrame<M, G, L, Y, D, R>) {
     let at = member.index().get() as usize;
     if at >= self.places.len() {
       return;
@@ -2008,88 +2292,54 @@ where
         .saturating_add(old.reach.words().items());
     }
 
-    #[cfg(all(feature = "test-util", not(loom)))]
-    let member_waker = if let Some(stepper) = self.stepper.as_ref() {
-      stepper.enroll(member);
-      let stepping: std::sync::Arc<dyn crate::park::Stepping> =
-        std::sync::Arc::clone(stepper) as std::sync::Arc<dyn crate::park::Stepping>;
-      MemberWaker::stepped(stepping, member)
-    } else {
-      MemberWaker::thread()
-    };
-    #[cfg(not(all(feature = "test-util", not(loom))))]
-    let member_waker = MemberWaker::thread();
-
-    let reach = Reach::new(member, std::sync::Arc::clone(&member_waker));
-    if let Some(slot) = frame.stops.get_mut(at) {
-      *slot = Some(Arc::clone(reach.words()));
-    }
-
-    let name = match thread_name(self.team_options.label().as_str(), member.index()) {
-      Ok(name) => name,
-      Err(error) => {
-        member_waker.ended();
-        if let Some(slot) = frame.stops.get_mut(at) {
-          *slot = None;
-        }
-        self.record_spawn_failure(member, error, frame);
-        return;
-      }
-    };
-
     let (Some(tx), Some(build), Some(observer), Some(facts)) = (
       self.tx.as_ref().cloned(),
       self.build.as_ref().cloned(),
       self.observer.as_ref().cloned(),
       self.facts_tx.get().cloned(),
     ) else {
-      member_waker.ended();
       if let Some(slot) = frame.stops.get_mut(at) {
         *slot = None;
       }
       return;
-    };
-    let end_facts = facts.clone();
-    let shares = Shares {
-      claims: Arc::clone(reach.claims()),
-      downstream: Arc::clone(reach.downstream()),
-      quarantine: Arc::clone(&self.quarantine),
-      suspects: Box::new(tx),
-      flusher: self.flusher.waker().clone(),
-      late: Arc::clone(&self.late),
-      lends: Arc::clone(&self.lends),
-      record: Arc::clone(&self.record),
-      fingerprint: <B::State as Work>::fingerprint,
     };
     let launch_error = if member.generation().is_first() {
       frame.launch_slots.get(at).cloned()
     } else {
       None
     };
-    let args = ThreadArgs {
+
+    let spawned = M::spawn::<R, G, D, L, Y>(
       member,
-      label: self.team_options.label().clone(),
-      words: Arc::clone(reach.words()),
-      member_waker: std::sync::Arc::clone(&member_waker),
-      receiver: Arc::clone(reach.receiver()),
-      caps: Arc::clone(&self.caps),
-      shares,
+      &self.team_options,
+      tx,
+      Arc::clone(&self.caps),
+      Arc::clone(&self.quarantine),
+      self.flusher.waker().clone(),
+      Arc::clone(&self.late),
+      Arc::clone(&self.lends),
+      Arc::clone(&self.record),
       facts,
-      end_facts,
       observer,
       build,
       launch_error,
-    };
+      #[cfg(all(feature = "test-util", not(loom)))]
+      self.stepper.as_ref(),
+    );
 
-    let mut builder = std::thread::Builder::new().name(name);
-    if let Some(stack_size) = self.team_options.stack_size() {
-      builder = builder.stack_size(stack_size.get());
-    }
-    match builder.spawn(move || member_loop(args)) {
-      Ok(_handle) => {
-        #[cfg(all(feature = "test-util", not(loom)))]
-        if let Some(stepper) = self.stepper.as_ref() {
-          stepper.activate(member);
+    match spawned {
+      Ok((reach, handle)) => {
+        if let Some(slot) = frame.stops.get_mut(at) {
+          *slot = Some(Arc::clone(reach.words()));
+        }
+        if let Some(handle) = handle
+          && let Some(slot) = frame.member_handles.get_mut(at)
+          && let Some((_, previous)) = slot.replace((member.generation(), handle))
+          && let Err(payload) = catch_unwind(AssertUnwindSafe(move || previous.abort()))
+        {
+          let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+          self.letting.payloads.push(payload);
+          self.tell_event(&Event::CallbackPanicked(panicked));
         }
         self.places[at] = Some(DriverPlace {
           reach,
@@ -2098,7 +2348,6 @@ where
         });
       }
       Err(error) => {
-        member_waker.ended();
         if let Some(slot) = frame.stops.get_mut(at) {
           *slot = None;
         }
@@ -2113,7 +2362,7 @@ where
     &mut self,
     member: Member,
     error: std::io::Error,
-    frame: &mut DriverFrame<B, G, L, Y, D, R>,
+    frame: &mut DriverFrame<M, G, L, Y, D, R>,
   ) {
     let reason = Utf8Bytes::from(error.to_string());
     let at = member.index().get() as usize;
@@ -2204,13 +2453,10 @@ where
       flusher: self.flusher.waker(),
       record: &self.record,
     };
-    let defect = place.reach.reclaim::<<B::State as Work>::Output>(
-      outcome,
-      driver,
-      team,
-      &mut self.letting,
-      &mut caught,
-    );
+    let defect =
+      place
+        .reach
+        .reclaim::<M::Output>(outcome, driver, team, &mut self.letting, &mut caught);
     place.closed = true;
     self.pending_enlist.retain(|&pending| pending != member);
     self.tell_caught(caught);
@@ -2264,7 +2510,7 @@ where
 
   /// Advances the flusher generation, fills its first clone if needed, aborts any prior flusher
   /// handle, and spawns the new flusher task on `R`.
-  fn spawn_flusher(&mut self, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
+  fn spawn_flusher(&mut self, frame: &mut DriverFrame<M, G, L, Y, D, R>) {
     if self.flusher_replaces_in_poll >= MAX_FLUSHER_REPLACES_PER_POLL {
       self.flusher_spawn_deferred = true;
       return;
@@ -2313,7 +2559,7 @@ where
       let mut lists = RoundLists::<G>::new();
       let mut caught = Vec::new();
       loop {
-        let outcome = flusher::round::<G, <B::State as Work>::Output, D>(
+        let outcome = flusher::round::<G, M::Output, D>(
           &flusher,
           generation,
           &late,
@@ -2394,7 +2640,7 @@ where
         if let Some(lane) = lane {
           claim.receive(lane, ordinal);
         }
-        settle_and_mark::<_, _, _, _, _, <B::State as Work>::Output>(
+        settle_and_mark::<_, _, _, _, _, M::Output>(
           claim,
           Outcome::Unanswered(outcome.cast()),
           driver,
@@ -2424,7 +2670,7 @@ where
 
   /// Resolves the launch as staffed after publishing the running snapshot rows, and moves any
   /// stray launch errors to the guard.
-  fn staff(&mut self, now: Moment, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
+  fn staff(&mut self, now: Moment, frame: &mut DriverFrame<M, G, L, Y, D, R>) {
     for slot in &frame.launch_slots {
       if let Some(error) = slot.close_and_take() {
         self.untaken_errors.push(error);
@@ -2444,7 +2690,7 @@ where
 
   /// Resolves the launch as refused for `index`, keeping its typed failure and handing all other
   /// members' untaken launch errors (and any rejected send's error) to the guard.
-  fn unstaff(&mut self, index: MemberIndex, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
+  fn unstaff(&mut self, index: MemberIndex, frame: &mut DriverFrame<M, G, L, Y, D, R>) {
     let at = index.get() as usize;
     let failure = if let Some(limit) = self
       .totals
@@ -2493,10 +2739,10 @@ where
     }
   }
 
-  /// Finishes the team: closes remaining state, releases the flusher handle, drops channel ends
-  /// under catch, tells `Stopped`, answers `shutdown`, disarms the frame guard, and hands all
+  /// Finishes the team: closes remaining state, releases member and flusher handles, drops channel
+  /// ends under catch, tells `Stopped`, answers `shutdown`, disarms the frame guard, and hands all
   /// caller values (clones first, observer last) to `R::spawn_blocking`.
-  fn finish(&mut self, now: Moment, detached: usize, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
+  fn finish(&mut self, now: Moment, detached: usize, frame: &mut DriverFrame<M, G, L, Y, D, R>) {
     let mut caught = Vec::new();
     for place in self.places.iter_mut().flatten() {
       if !place.closed {
@@ -2521,6 +2767,13 @@ where
     }
     if let Some(clone) = self.flusher.cell().close() {
       self.letting.clones.push(clone);
+    }
+    for (_, handle) in frame.member_handles.drain(..).flatten() {
+      if let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort())) {
+        let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+        self.letting.payloads.push(payload);
+        self.tell_event(&Event::CallbackPanicked(panicked));
+      }
     }
     if let Some(handle) = frame.flusher_handle.take() {
       let result = if self.flusher_flushed {
@@ -2596,7 +2849,7 @@ where
   }
 
   /// Runs one action of the supervisor's.
-  fn act(&mut self, now: Moment, action: Action, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
+  fn act(&mut self, now: Moment, action: Action, frame: &mut DriverFrame<M, G, L, Y, D, R>) {
     match action {
       Action::Spawn(member) => self.spawn(member, frame),
       Action::Enlist(member) => self.enlist(member),
@@ -2622,7 +2875,7 @@ where
       Action::PassOn { member, standing } => self.pass_on(member, standing),
       Action::Flush { last } => self.flush(last),
       Action::SpawnFlusher => self.spawn_flusher(frame),
-      Action::Cancel(_) => {}
+      Action::Cancel(member) => self.cancel_member(member, frame),
       Action::Signal(member) => {
         let at = member.index().get() as usize;
         if let Some(place) = self.places.get(at).and_then(Option::as_ref)
