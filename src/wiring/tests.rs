@@ -1697,12 +1697,19 @@ async fn the_guard_lets_every_clone_go_first() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn a_supervisor_dropped_by_its_runtime_aborts_the_team() {
+  // Keep the stepper on its own runtime so dropping `rt` tests supervisor cancellation without
+  // releasing held members before `FrameGuard::drop` raises their stop signals.
+  let stepper_rt = tokio::runtime::Builder::new_multi_thread()
+    .worker_threads(1)
+    .enable_time()
+    .build()
+    .expect("build stepper runtime");
+  let stepper = Stepper::spawn_on(stepper_rt.handle(), 28);
   let rt = tokio::runtime::Builder::new_current_thread()
     .enable_time()
     .start_paused(true)
     .build()
     .expect("build runtime");
-  let stepper = Stepper::spawn_on(rt.handle(), 28);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -1740,6 +1747,11 @@ fn a_supervisor_dropped_by_its_runtime_aborts_the_team() {
     settle().await;
     stepper.hold(member(0, 0));
     stepper.hold(member(1, 0));
+    wait_until(
+      Duration::from_secs(2),
+      || !stepper.core().is_running(member(0, 0)) && !stepper.core().is_running(member(1, 0)),
+      "both held members parked before sending item",
+    );
     let stub = send_item(&producer, Priority::Batch, 1, &log).await;
     (team, producer, stub)
   });
@@ -1755,6 +1767,7 @@ fn a_supervisor_dropped_by_its_runtime_aborts_the_team() {
   // Dropping the stepper releases both idle members; because FrameGuard raised their stop signals,
   // both exit without taking the queued item, and dropping the last receiver settles it `Dropped`.
   drop(stepper);
+  drop(stepper_rt);
   wait_until(
     Duration::from_secs(5),
     || state_drops.load(Ordering::SeqCst) == 2 && stub.outcome().is_some(),
@@ -2345,11 +2358,14 @@ async fn cancelled_launch_keeps_panicking_build_error_out_of_supervisor_unwind()
 
   wait_until_async(
     Duration::from_secs(5),
-    || observer.has_stopped() && dropped.load(Ordering::SeqCst),
-    "cancelled launch error dropped via Guard",
+    || {
+      observer.has_stopped()
+        && dropped.load(Ordering::SeqCst)
+        && observer.callback_panics().contains(&CallbackKind::Drop)
+    },
+    "cancelled launch error dropped via Guard and reported",
   )
   .await;
-  assert!(observer.callback_panics().contains(&CallbackKind::Drop));
 }
 
 #[tokio::test(start_paused = true)]
@@ -2529,4 +2545,283 @@ fn ledger_returned_recoverable_settles_batch_without_reordering() {
     }
   }
   assert_eq!(actions, expected);
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn flusher_sync_drop_does_not_trap_driver_in_one_poll() {
+  use agnostic_lite::{AsyncSpawner, JoinHandle, LocalRuntimeLite, RuntimeLite, Yielder};
+
+  struct DroppedHandle<O>(core::marker::PhantomData<fn() -> O>);
+
+  impl<O> Future for DroppedHandle<O> {
+    type Output = Result<O, io::Error>;
+
+    fn poll(self: core::pin::Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+      Poll::Ready(Err(io::Error::other("dropped")))
+    }
+  }
+
+  impl<O> JoinHandle<O> for DroppedHandle<O> {
+    type JoinError = io::Error;
+
+    fn abort(self) {}
+  }
+
+  #[derive(Clone, Copy)]
+  struct DropSpawner;
+
+  impl Yielder for DropSpawner {
+    async fn yield_now() {
+      tokio::task::yield_now().await;
+    }
+
+    async fn yield_now_local() {
+      tokio::task::yield_now().await;
+    }
+  }
+
+  impl AsyncSpawner for DropSpawner {
+    type JoinHandle<O>
+      = DroppedHandle<O>
+    where
+      O: Send + 'static;
+
+    fn spawn<F>(future: F) -> Self::JoinHandle<F::Output>
+    where
+      F::Output: Send + 'static,
+      F: Future + Send + 'static,
+    {
+      drop(future);
+      DroppedHandle(core::marker::PhantomData)
+    }
+  }
+
+  #[derive(Clone, Copy)]
+  struct DropSpawnRuntime;
+
+  impl LocalRuntimeLite for DropSpawnRuntime {
+    type LocalSpawner = <TokioRuntime as LocalRuntimeLite>::LocalSpawner;
+    type BlockingSpawner = <TokioRuntime as LocalRuntimeLite>::BlockingSpawner;
+    type Instant = <TokioRuntime as LocalRuntimeLite>::Instant;
+    type LocalInterval = <TokioRuntime as LocalRuntimeLite>::LocalInterval;
+    type LocalSleep = <TokioRuntime as LocalRuntimeLite>::LocalSleep;
+    type LocalDelay<F>
+      = <TokioRuntime as LocalRuntimeLite>::LocalDelay<F>
+    where
+      F: Future;
+    type LocalTimeout<F>
+      = <TokioRuntime as LocalRuntimeLite>::LocalTimeout<F>
+    where
+      F: Future;
+
+    fn new() -> Self {
+      Self
+    }
+
+    fn name() -> &'static str {
+      "drop-spawn"
+    }
+
+    fn fqname() -> &'static str {
+      "drop-spawn"
+    }
+
+    fn block_on<F: Future>(f: F) -> F::Output {
+      <TokioRuntime as LocalRuntimeLite>::block_on(f)
+    }
+
+    fn interval_local(interval: Duration) -> Self::LocalInterval {
+      <TokioRuntime as LocalRuntimeLite>::interval_local(interval)
+    }
+
+    fn interval_local_at(start: Self::Instant, period: Duration) -> Self::LocalInterval {
+      <TokioRuntime as LocalRuntimeLite>::interval_local_at(start, period)
+    }
+
+    fn sleep_local(duration: Duration) -> Self::LocalSleep {
+      <TokioRuntime as LocalRuntimeLite>::sleep_local(duration)
+    }
+
+    fn sleep_local_until(instant: Self::Instant) -> Self::LocalSleep {
+      <TokioRuntime as LocalRuntimeLite>::sleep_local_until(instant)
+    }
+
+    fn delay_local<F>(duration: Duration, fut: F) -> Self::LocalDelay<F>
+    where
+      F: Future,
+    {
+      <TokioRuntime as LocalRuntimeLite>::delay_local(duration, fut)
+    }
+
+    fn delay_local_at<F>(deadline: Self::Instant, fut: F) -> Self::LocalDelay<F>
+    where
+      F: Future,
+    {
+      <TokioRuntime as LocalRuntimeLite>::delay_local_at(deadline, fut)
+    }
+
+    fn timeout_local<F>(duration: Duration, future: F) -> Self::LocalTimeout<F>
+    where
+      F: Future,
+    {
+      <TokioRuntime as LocalRuntimeLite>::timeout_local(duration, future)
+    }
+
+    fn timeout_local_at<F>(deadline: Self::Instant, future: F) -> Self::LocalTimeout<F>
+    where
+      F: Future,
+    {
+      <TokioRuntime as LocalRuntimeLite>::timeout_local_at(deadline, future)
+    }
+  }
+
+  impl RuntimeLite for DropSpawnRuntime {
+    type Spawner = DropSpawner;
+    type AfterSpawner = <TokioRuntime as RuntimeLite>::AfterSpawner;
+    type Interval = <TokioRuntime as RuntimeLite>::Interval;
+    type Sleep = <TokioRuntime as RuntimeLite>::Sleep;
+    type Delay<F>
+      = <TokioRuntime as RuntimeLite>::Delay<F>
+    where
+      F: Future + Send;
+    type Timeout<F>
+      = <TokioRuntime as RuntimeLite>::Timeout<F>
+    where
+      F: Future + Send;
+
+    async fn yield_now() {
+      tokio::task::yield_now().await;
+    }
+
+    fn interval(interval: Duration) -> Self::Interval {
+      <TokioRuntime as RuntimeLite>::interval(interval)
+    }
+
+    fn interval_at(start: Self::Instant, period: Duration) -> Self::Interval {
+      <TokioRuntime as RuntimeLite>::interval_at(start, period)
+    }
+
+    fn sleep(duration: Duration) -> Self::Sleep {
+      <TokioRuntime as RuntimeLite>::sleep(duration)
+    }
+
+    fn sleep_until(instant: Self::Instant) -> Self::Sleep {
+      <TokioRuntime as RuntimeLite>::sleep_until(instant)
+    }
+
+    fn delay<F>(duration: Duration, fut: F) -> Self::Delay<F>
+    where
+      F: Future + Send,
+    {
+      <TokioRuntime as RuntimeLite>::delay(duration, fut)
+    }
+
+    fn delay_at<F>(deadline: Self::Instant, fut: F) -> Self::Delay<F>
+    where
+      F: Future + Send,
+    {
+      <TokioRuntime as RuntimeLite>::delay_at(deadline, fut)
+    }
+
+    fn timeout<F>(timeout: Duration, fut: F) -> Self::Timeout<F>
+    where
+      F: Future + Send,
+    {
+      <TokioRuntime as RuntimeLite>::timeout(timeout, fut)
+    }
+
+    fn timeout_at<F>(deadline: Self::Instant, future: F) -> Self::Timeout<F>
+    where
+      F: Future + Send,
+    {
+      <TokioRuntime as RuntimeLite>::timeout_at(deadline, future)
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let policy =
+    crate::policy::TeamPolicy::new(crate::policy::TeamClock::monotonic(), |_| None, |_| None);
+  let (tx, rx) = fairlane::channel_with(resolved.bands().clone(), policy).expect("channel");
+  let (record, _token) = crate::driver::Record::new();
+  let quarantine = Arc::new(crate::quarantine::Quarantine::new(0));
+  let caps = Arc::new(crate::pooled::Caps::new(&resolved));
+  let late = Arc::new(crate::cell::LateMarks::new());
+  let lends = Arc::new(crate::claim::LateLends::new());
+  let flusher = Arc::new(crate::flusher::Flusher::new());
+  let finished = Arc::new(crate::team::Finished::new());
+  let (facts_tx, facts_rx) = futures_channel::mpsc::unbounded();
+  let (launch_tx, _launch_rx) = futures_channel::oneshot::channel();
+  let (shutdown_tx, _shutdown_rx) = futures_channel::oneshot::channel();
+  let (mut supervisor, _) = crate::supervisor::Supervisor::launch(
+    resolved.team(),
+    resolved.width(),
+    crate::supervisor::MemberKind::Thread,
+    fairlane::Moment::from_nanos(0),
+  );
+  let actions = supervisor.handle(
+    fairlane::Moment::from_nanos(0),
+    crate::supervisor::Input::Fact(crate::driver::Fact::Built(member(0, 0))),
+  );
+  assert!(
+    actions
+      .iter()
+      .any(|action| matches!(action, crate::supervisor::Action::SpawnFlusher))
+  );
+
+  let frame = crate::driver::FrameGuard {
+    active: true,
+    inlet: None,
+    record: Arc::clone(&record),
+    late: Arc::clone(&late),
+    lends: Arc::clone(&lends),
+    flusher: Arc::clone(&flusher),
+    finished,
+    stops: vec![None],
+    member_handles: vec![None],
+    flusher_handle: None,
+    shutdown_tx: Some(shutdown_tx),
+    launch_tx: Some(launch_tx),
+    launch_slots: vec![crate::member::LaunchSlot::new()],
+  };
+  let driver = crate::driver::Driver::<
+    DropSpawnRuntime,
+    super::AnswerBuild,
+    Ticket,
+    Edge<(u64, u64)>,
+    Priority,
+    crate::policy::TeamPolicy<crate::pooled::Band<Priority>>,
+  >::new(crate::driver::DriverConfig {
+    launch: tokio::time::Instant::now(),
+    team_options: resolved.team().clone(),
+    supervisor,
+    initial_actions: vec![crate::supervisor::Action::SpawnFlusher],
+    facts_tx,
+    facts_rx,
+    tx,
+    rx,
+    caps,
+    quarantine,
+    record,
+    late,
+    lends,
+    flusher: Arc::clone(&flusher),
+    driver_clone: below.edge(),
+    build: Arc::new(answer_build()),
+    observer: Arc::new(observer),
+    stepper: None,
+  });
+
+  let mut future = Box::pin(crate::driver::Driver::run_framed(
+    crate::driver::FramedDriver { frame, driver },
+  ));
+  let mut cx = Context::from_waker(Waker::noop());
+  assert!(future.as_mut().poll(&mut cx).is_pending());
+  assert_eq!(flusher.cell().standing(), Some(2));
+  assert!(future.as_mut().poll(&mut cx).is_pending());
+  assert_eq!(flusher.cell().standing(), Some(4));
+  drop(future);
 }
