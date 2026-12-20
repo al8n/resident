@@ -173,8 +173,7 @@ fn inside_a_call_a_poll_begins_as_the_bodys() {
     let _ = heartbeat.set(&beat, Activity::Emitting, Some(Stage::Work), true, true);
     Poll::<()>::Pending
   });
-  let mut caught = Vec::new();
-  let mut call = pin!(in_call(&heartbeat, &beat, |_| Ok(()), &mut caught, body));
+  let mut call = pin!(in_call(&heartbeat, &beat, || Ok(()), body));
   let mut cx = Context::from_waker(Waker::noop());
   assert!(call.as_mut().poll(&mut cx).is_pending());
   assert_eq!(beat.reading().activity, Activity::Emitting);
@@ -200,8 +199,7 @@ fn a_call_that_panics_is_answered_with_its_payload() {
   let heartbeat = Heartbeat::new();
   let beat = Beat::new();
   let body = poll_fn(|_| -> Poll<()> { panic!("a body that panics") });
-  let mut caught = Vec::new();
-  let mut call = pin!(in_call(&heartbeat, &beat, |_| Ok(()), &mut caught, body));
+  let mut call = pin!(in_call(&heartbeat, &beat, || Ok(()), body));
   let mut cx = Context::from_waker(Waker::noop());
   match call.as_mut().poll(&mut cx) {
     Poll::Ready(Called::Panicked(payload)) => {
@@ -313,8 +311,7 @@ fn a_call_that_returns_lets_its_future_go_under_a_catch() {
   let mut cx = Context::from_waker(Waker::noop());
   let mut answered = None;
   assert!(!unwinds(|| {
-    let mut caught = Vec::new();
-    let mut call = pin!(in_call(&heartbeat, &beat, |_| Ok(()), &mut caught, body));
+    let mut call = pin!(in_call(&heartbeat, &beat, || Ok(()), body));
     if let Poll::Ready(called) = call.as_mut().poll(&mut cx) {
       answered = called.into_returned();
     }
@@ -331,8 +328,7 @@ fn a_call_whose_wrapper_is_dropped_lets_its_future_go_under_a_catch() {
   let (body, drops) = shattering(None);
   let mut cx = Context::from_waker(Waker::noop());
   assert!(!unwinds(|| {
-    let mut caught = Vec::new();
-    let mut call = pin!(in_call(&heartbeat, &beat, |_| Ok(()), &mut caught, body));
+    let mut call = pin!(in_call(&heartbeat, &beat, || Ok(()), body));
     assert!(call.as_mut().poll(&mut cx).is_pending());
   }));
   assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -388,9 +384,8 @@ fn a_wrapper_dropped_before_its_first_poll_lets_its_future_go_under_a_catch() {
   let heartbeat = Heartbeat::new();
   let beat = Beat::new();
   let (call, call_drops) = shattering(Some(7));
-  let mut caught = Vec::new();
   assert!(!unwinds(|| {
-    drop(in_call(&heartbeat, &beat, |_| Ok(()), &mut caught, call))
+    drop(in_call(&heartbeat, &beat, || Ok(()), call))
   }));
   assert_eq!(call_drops.load(std::sync::atomic::Ordering::SeqCst), 1);
 
@@ -819,15 +814,7 @@ fn a_wrappers_answer_dropped_with_its_payload_unwinds_nothing() {
 
   // A body's call.
   let (heartbeat, beat) = (Heartbeat::new(), Beat::new());
-  let mut caught = Vec::new();
-  let answer = pin!(in_call(
-    &heartbeat,
-    &beat,
-    |_| Ok(()),
-    &mut caught,
-    bursting()
-  ))
-  .poll(cx);
+  let answer = pin!(in_call(&heartbeat, &beat, || Ok(()), bursting())).poll(cx);
   assert!(matches!(answer, Poll::Ready(Called::Panicked(_))));
   assert!(!unwinds(move || drop(answer)), "a call's answer unwinds");
   // A task member's wrapper.
@@ -863,8 +850,7 @@ fn a_calls_answer_dropped_with_its_returned_fault_unwinds_nothing() {
     crate::Fault::Fatal(Bursts(Arc::clone(&drops))),
   ] {
     let body = core::future::ready(Err::<(), _>(fault));
-    let mut caught = Vec::new();
-    let answer = pin!(in_call(&heartbeat, &beat, |_| Ok(()), &mut caught, body)).poll(cx);
+    let answer = pin!(in_call(&heartbeat, &beat, || Ok(()), body)).poll(cx);
     assert!(matches!(answer, Poll::Ready(Called::Returned(_))));
     assert!(!unwinds(move || drop(answer)), "a call's answer unwinds");
   }
@@ -876,17 +862,15 @@ fn in_call_runs_cleanup_after_pending_and_stops_when_fenced() {
   let heartbeat = Heartbeat::new();
   let beat = Beat::new();
   let runs = std::sync::atomic::AtomicUsize::new(0);
-  let mut caught = Vec::new();
   let mut cx = Context::from_waker(Waker::noop());
   {
     let mut call = pin!(in_call(
       &heartbeat,
       &beat,
-      |_| {
+      || {
         runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
       },
-      &mut caught,
       pending::<()>(),
     ));
     assert!(call.as_mut().poll(&mut cx).is_pending());
@@ -896,13 +880,7 @@ fn in_call_runs_cleanup_after_pending_and_stops_when_fenced() {
 
   // A cleanup that meets the fence ends the call and lets its future go.
   let (body, drops) = shattering(None);
-  let mut call = pin!(in_call(
-    &heartbeat,
-    &beat,
-    |_| Err(Fenced),
-    &mut caught,
-    body,
-  ));
+  let mut call = pin!(in_call(&heartbeat, &beat, || Err(Fenced), body));
   assert!(matches!(
     call.as_mut().poll(&mut cx),
     Poll::Ready(Called::Fenced)

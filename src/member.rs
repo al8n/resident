@@ -2755,19 +2755,25 @@ impl<'a, D, Origin> Cleanup<'a, D, Origin> {
     self.beat
   }
 
-  /// Runs [`change_parked_clone`] over the generation's shared references.
-  pub(crate) fn run(&self, caught: &mut Vec<Caught>) -> Result<(), Fenced>
+  /// Runs [`change_parked_clone`] over the generation's shared references, forwarding every caught
+  /// panic to `on_caught` before returning so none are retained across pending polls.
+  pub(crate) fn run(&self, mut on_caught: impl FnMut(Caught)) -> Result<(), Fenced>
   where
     D: Clone,
   {
-    change_parked_clone(
+    let mut caught = Vec::new();
+    let result = change_parked_clone(
       self.way,
       self.heartbeat,
       self.beat,
       self.dropped,
       self.vacated,
-      caught,
-    )
+      &mut caught,
+    );
+    for item in caught {
+      on_caught(item);
+    }
+    result
   }
 }
 

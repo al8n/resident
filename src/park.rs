@@ -28,7 +28,6 @@ use crate::{
   claim::{discard, dispose},
   heartbeat::{Beat, Fenced, Heartbeat, RunWord},
   held::Held,
-  member::Caught,
   sync::{
     AtomicBool, Mutex, Ordering, lock,
     thread::{self, Thread},
@@ -369,11 +368,13 @@ pub(crate) fn begin_call_poll(heartbeat: &Heartbeat, beat: &Beat) -> Result<(), 
 ///
 /// Inside a call a poll begins as the body's: [`begin_call_poll`] writes `Working` with the call
 /// bit and the kept stage and door bit where the last write was a wait's, and `cleanup` runs the
-/// cleanup of any door that the body let go before it answered, both before polling the future and
-/// after a poll that answers `Pending` or `Ready`. A write that meets the fence ends the call: its
-/// future is polled no more, it is let go in its place under a catch, and the wrapper answers
-/// [`Called::Fenced`]. Otherwise the future is polled under a catch, and the wrapper answers how
-/// the call ended. The call bit is the word that tells it a call is alive: no flag is added.
+/// cleanup of any door that ended or was let go while leaving a parked wait behind, both before
+/// polling the future and after a poll that answers `Pending` or `Ready`, forwarding any caught
+/// panics itself so none are retained across pending polls. A write that meets the fence ends the
+/// call: its future is polled no more, it is let go in its place under a catch, and the wrapper
+/// answers [`Called::Fenced`]. Otherwise the future is polled under a catch, and the wrapper
+/// answers how the call ended. The call bit is the word that tells it a call is alive: no flag is
+/// added.
 ///
 /// The wrapper holds the call's future from the moment it is made. The future is let go in its
 /// place, under a catch, on every way the call ends, before the wrapper answers, and where the
@@ -382,8 +383,7 @@ pub(crate) fn begin_call_poll(heartbeat: &Heartbeat, beat: &Beat) -> Result<(), 
 pub(crate) fn in_call<F: Future>(
   heartbeat: &Heartbeat,
   beat: &Beat,
-  mut cleanup: impl FnMut(&mut Vec<Caught>) -> Result<(), Fenced>,
-  caught: &mut Vec<Caught>,
+  mut cleanup: impl FnMut() -> Result<(), Fenced>,
   call: F,
 ) -> impl Future<Output = Called<F::Output>> {
   let call = Held::new(call);
@@ -391,7 +391,7 @@ pub(crate) fn in_call<F: Future>(
     let call = pin!(call.into_inner());
     let mut call = Pinned::new(call);
     poll_fn(|cx| {
-      if begin_call_poll(heartbeat, beat).is_err() || cleanup(caught).is_err() {
+      if begin_call_poll(heartbeat, beat).is_err() || cleanup().is_err() {
         call.let_go();
         return Poll::Ready(Called::Fenced);
       }
@@ -405,13 +405,13 @@ pub(crate) fn in_call<F: Future>(
           // The returned value is held here while the future goes: nothing unwinds beside it.
           let output = Held::new(output);
           call.let_go();
-          if cleanup(caught).is_err() {
+          if cleanup().is_err() {
             return Poll::Ready(Called::Fenced);
           }
           Poll::Ready(Called::Returned(output))
         }
         Ok(Poll::Pending) => {
-          if cleanup(caught).is_err() {
+          if cleanup().is_err() {
             call.let_go();
             return Poll::Ready(Called::Fenced);
           }

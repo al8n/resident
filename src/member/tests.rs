@@ -4833,7 +4833,14 @@ fn stopped_emit_cleans_up_abandoned_readiness_wait_on_pending_body() {
         dropped: &dropped,
       },
     );
-    let mut caught = Vec::new();
+    let cleanup = Cleanup {
+      heartbeat: &heartbeat,
+      beat: &beat,
+      way,
+      dropped: &dropped,
+      vacated: &vacated,
+    };
+    let forwarded = AtomicUsize::new(0);
     let mut polled_body = false;
     let body = core::future::poll_fn(|cx| {
       if !polled_body {
@@ -4848,14 +4855,18 @@ fn stopped_emit_cleans_up_abandoned_readiness_wait_on_pending_body() {
     });
     {
       let mut call = core::pin::pin!(crate::park::in_call(
-        &heartbeat,
-        &beat,
-        |caught| change_parked_clone(way, &heartbeat, &beat, &dropped, &vacated, caught),
-        &mut caught,
+        cleanup.heartbeat(),
+        cleanup.beat(),
+        || {
+          cleanup.run(|_| {
+            forwarded.fetch_add(1, Ordering::SeqCst);
+          })
+        },
         body,
       ));
       let mut cx = Context::from_waker(Waker::noop());
       assert!(core::future::Future::poll(call.as_mut(), &mut cx).is_pending());
+      assert_eq!(forwarded.load(Ordering::SeqCst), 0);
       assert!(!cell.is_parked());
       assert_eq!(below.permits(), 0);
       assert_eq!(below.clones(), 1);
@@ -4867,7 +4878,7 @@ fn stopped_emit_cleans_up_abandoned_readiness_wait_on_pending_body() {
         Poll::Ready(crate::park::Called::Returned(_))
       ));
     }
-    assert!(caught.is_empty());
+    assert_eq!(forwarded.load(Ordering::SeqCst), 0);
     assert_eq!(
       stub.outcome(),
       Some(Err(Unanswered::Stopped(Stopping::Aborting)))
@@ -4921,7 +4932,14 @@ fn stopped_emit_cleans_up_abandoned_readiness_wait_on_pending_body() {
     );
     assert_eq!(below.permits(), 1);
     assert!(cell.is_parked());
-    let mut caught = Vec::new();
+    let cleanup = Cleanup {
+      heartbeat: &heartbeat,
+      beat: &beat,
+      way,
+      dropped: &dropped,
+      vacated: &vacated,
+    };
+    let forwarded = AtomicUsize::new(0);
     let mut polled_body = false;
     let body = core::future::poll_fn(|_| {
       if !polled_body {
@@ -4939,14 +4957,18 @@ fn stopped_emit_cleans_up_abandoned_readiness_wait_on_pending_body() {
     });
     {
       let mut call = core::pin::pin!(crate::park::in_call(
-        &heartbeat,
-        &beat,
-        |caught| change_parked_clone(way, &heartbeat, &beat, &dropped, &vacated, caught),
-        &mut caught,
+        cleanup.heartbeat(),
+        cleanup.beat(),
+        || {
+          cleanup.run(|_| {
+            forwarded.fetch_add(1, Ordering::SeqCst);
+          })
+        },
         body,
       ));
       let mut cx = Context::from_waker(Waker::noop());
       assert!(core::future::Future::poll(call.as_mut(), &mut cx).is_pending());
+      assert_eq!(forwarded.load(Ordering::SeqCst), 0);
       assert!(!cell.is_parked());
       assert_eq!(below.permits(), 0);
       assert_eq!(below.clones(), 1);
@@ -4954,7 +4976,7 @@ fn stopped_emit_cleans_up_abandoned_readiness_wait_on_pending_body() {
       assert_eq!(reading.activity, Activity::Working);
       assert!(!reading.door);
     }
-    assert!(caught.is_empty());
+    assert_eq!(forwarded.load(Ordering::SeqCst), 0);
   }
 
   // Arm 3: if the body starts a live replacement door in the same poll after an abandoned
@@ -5002,7 +5024,14 @@ fn stopped_emit_cleans_up_abandoned_readiness_wait_on_pending_body() {
         .poll_emit(&mut Context::from_waker(&waker1), &mut emit1)
         .is_pending()
     );
-    let mut caught = Vec::new();
+    let cleanup = Cleanup {
+      heartbeat: &heartbeat,
+      beat: &beat,
+      way,
+      dropped: &dropped,
+      vacated: &vacated,
+    };
+    let forwarded = AtomicUsize::new(0);
     let mut emit2 = Emit::new(1, 80);
     let body = core::future::poll_fn(|cx| {
       crate::cell::tests::panic_at_the_next_clone();
@@ -5012,18 +5041,22 @@ fn stopped_emit_cleans_up_abandoned_readiness_wait_on_pending_body() {
       assert!(unwound.is_err());
       // Replacement live door in the same poll replaces item 0's parked clone and parks item 1.
       assert!(doors.poll_emit(cx, &mut emit2).is_pending());
-      Poll::Pending
+      Poll::<()>::Pending
     });
     {
       let mut call = core::pin::pin!(crate::park::in_call(
-        &heartbeat,
-        &beat,
-        |caught| change_parked_clone(way, &heartbeat, &beat, &dropped, &vacated, caught),
-        &mut caught,
+        cleanup.heartbeat(),
+        cleanup.beat(),
+        || {
+          cleanup.run(|_| {
+            forwarded.fetch_add(1, Ordering::SeqCst);
+          })
+        },
         body,
       ));
       let mut cx = Context::from_waker(Waker::noop());
       assert!(core::future::Future::poll(call.as_mut(), &mut cx).is_pending());
+      assert_eq!(forwarded.load(Ordering::SeqCst), 0);
       assert!(cell.is_parked(), "live replacement door wait must survive");
       assert_eq!(below.permits(), 1);
       assert_eq!(below.clones(), 1);
@@ -5032,6 +5065,104 @@ fn stopped_emit_cleans_up_abandoned_readiness_wait_on_pending_body() {
       assert_eq!(reading.activity, Activity::Emitting);
       assert!(reading.door);
     }
-    assert!(caught.is_empty());
+    assert_eq!(forwarded.load(Ordering::SeqCst), 0);
   }
+}
+
+#[test]
+fn repeated_cleanup_clone_panics_forward_without_retaining_payloads() {
+  let log = Log::default();
+  let below = Below::new(1, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = filled(&below);
+  let heartbeat = Heartbeat::new();
+  let beat = Beat::new();
+  assert!(
+    heartbeat
+      .set(&beat, Activity::Working, Some(Stage::Work), true, false)
+      .is_ok()
+  );
+  let mut closed = false;
+  let vacated = AtomicBool::new(false);
+  let dropped = AtomicBool::new(false);
+  let way = Downward {
+    cell: &cell,
+    late: &turn.late,
+    flusher: Waker::noop(),
+    record: &turn.record,
+  };
+  let cleanup = Cleanup {
+    heartbeat: &heartbeat,
+    beat: &beat,
+    way,
+    dropped: &dropped,
+    vacated: &vacated,
+  };
+  let mut doors = MemberDoors::new(
+    &mut turn.ledger,
+    &turn.claims,
+    way,
+    &turn.filed,
+    DoorState {
+      heartbeat: &heartbeat,
+      beat: &beat,
+      stop: &turn.doors.stop,
+      closed: &mut closed,
+      vacated: &vacated,
+      dropped: &dropped,
+    },
+  );
+  let forwarded = AtomicUsize::new(0);
+  let rounds = 8;
+  let mut done = 0usize;
+  let body = core::future::poll_fn(|cx| {
+    if done < rounds {
+      assert!(matches!(
+        doors.poll_emit(cx, &mut Emit::new(0, done as u64)),
+        Poll::Ready(Ok(()))
+      ));
+      let mut canceled = Emit::new(0, 100 + done as u64);
+      assert!(doors.poll_emit(cx, &mut canceled).is_pending());
+      Doors::<u64, u64>::door_dropped(&doors);
+      drop(canceled);
+      below.panic_next_clone();
+      done += 1;
+      return Poll::Pending;
+    }
+    Poll::Ready(())
+  });
+  {
+    let mut call = core::pin::pin!(crate::park::in_call(
+      cleanup.heartbeat(),
+      cleanup.beat(),
+      || {
+        cleanup.run(|caught| {
+          assert_eq!(caught.call, CallbackKind::Clone);
+          forwarded.fetch_add(1, Ordering::SeqCst);
+        })
+      },
+      body,
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    for round in 1..=rounds {
+      assert!(core::future::Future::poll(call.as_mut(), &mut cx).is_pending());
+      assert_eq!(
+        forwarded.load(Ordering::SeqCst),
+        round,
+        "cleanup panic must be forwarded before returning Pending"
+      );
+      assert!(cell.is_vacated());
+      assert_eq!(turn.record.faults(), 1);
+      assert!(turn.claims.holds(0));
+      assert!(cell.fill(below.edge(), &mut Vec::new()).is_ok());
+      below.drain(1);
+    }
+    assert!(matches!(
+      core::future::Future::poll(call.as_mut(), &mut cx),
+      Poll::Ready(crate::park::Called::Returned(_))
+    ));
+  }
+  assert_eq!(below.sent().len(), rounds);
+  assert_eq!(forwarded.load(Ordering::SeqCst), rounds);
+  assert!(doors.caught().is_empty());
 }
