@@ -391,7 +391,6 @@ pub struct Turn<'t, W: Work + ?Sized> {
 impl<'t, W: Work + ?Sized> Turn<'t, W> {
   /// The turn that lends `items` through `doors`, parking on `member` and polling with `waker`.
   /// `last`: its one item ends its stream.
-  #[allow(dead_code, reason = "driven from step 2")]
   pub(crate) fn new(
     items: &'t [W::Item],
     last: bool,

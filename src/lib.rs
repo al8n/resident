@@ -29,7 +29,8 @@ pub use outcome::{Displacement, Outcome, OutcomeKind, Unanswered};
 pub use permit::{Refused, Returned, TryRefused};
 pub use requests::{Calls, RequestError, Service};
 pub use team::{
-  Activity, BuildFailure, LaunchFailure, MemberFailure, MemberState, Phase, Unstaffed,
+  Activity, BuildFailure, LaunchFailure, MemberFailure, MemberState, Parts, Phase, Staffed, Team,
+  Unstaffed,
 };
 pub use work::{
   AlreadySettled, AsyncTail, AsyncTurn, AsyncWork, EmitError, Fault, Fingerprint, Tail, Turn, Work,

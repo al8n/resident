@@ -3,6 +3,7 @@
 use core::{
   any::Any,
   convert::Infallible,
+  fmt,
   future::{Future, poll_fn},
   num::{NonZeroU32, NonZeroUsize},
   panic::AssertUnwindSafe,
@@ -12,23 +13,33 @@ use core::{
 };
 use std::panic::{catch_unwind, resume_unwind};
 
+use agnostic_lite::{JoinHandle as _, RuntimeLite, time::Instant as _};
 use fairlane::{
-  Lane, LaneOptions, Malformed, OwnedPermit, PerLane, Permit, Policy, Quota, SendError, Sender,
-  TryReserveError, TrySendError,
+  Lane, LaneOptions, Malformed, Moment, OwnedPermit, PerLane, Permit, Policy, Quota, Receiver,
+  SendError, Sender, TryReserveError, TrySendError,
 };
+use futures_channel::{mpsc, oneshot};
+use typenum::Unsigned;
 
 use crate::{
-  AboveCeiling, CallbackKind, CallbackPanic, Claim, DEFAULT_BATCH, Effective, Event, Fingerprint,
-  Limit, Loss, Machine, Observer, Refused, ResolveError, Returned, Stopping, TeamLane, TeamOptions,
-  TryRefused, Unanswered,
-  claim::{Guarded, discard, dispose},
-  driver::{Counted, Record},
+  AboveCeiling, Build, BuildFailure, CallbackKind, CallbackPanic, Claim, DEFAULT_BATCH, Downstream,
+  Effective, Event, Fingerprint, LaunchFailure, Limit, Loss, Machine, MemberFailure, Observer,
+  Parts, Refused, ResolveError, Returned, Staffed, Stopping, Team, TeamLane, TeamOptions,
+  TryRefused, Unanswered, Unstaffed, Work,
+  cell::LateMarks,
+  claim::{Guarded, LateLends, discard, dispose},
+  driver::{Counted, Driver, DriverConfig, FrameGuard, Published, Raised, Record},
   event::{tell, tell_keeping},
+  flusher::Flusher,
   held::Held,
   ledger::LostBatch,
+  member::LaunchSlot,
   park::Pinned,
+  policy::{TeamClock, TeamPolicy},
   quarantine::Quarantine,
+  supervisor::{MemberKind, Supervisor},
   sync::{Arc, AtomicU64, AtomicUsize, Ordering},
+  team::{ChannelSnapshot, Finished, LaneReading, UnpackedParts},
 };
 
 /// A pooled team's options: what every team has, the lanes of its queue, and each lane's batch cap
@@ -271,49 +282,41 @@ impl<L: TeamLane> Resolved<L> {
   }
 
   /// The numbers every team has, as they will be used.
-  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
   pub(crate) const fn team(&self) -> &TeamOptions {
     &self.options.team
   }
 
   /// How many members the team has, on this machine.
-  #[allow(dead_code, reason = "used from step 2")]
   pub(crate) const fn width(&self) -> NonZeroUsize {
     self.width
   }
 
   /// `lane`'s batch cap.
-  #[allow(dead_code, reason = "used from step 2")]
   pub(crate) fn batch(&self, lane: L) -> NonZeroUsize {
     self.options.batch(lane)
   }
 
   /// `lane`'s batch ceiling: the one written, or its cap.
-  #[allow(dead_code, reason = "used from step 2")]
   pub(crate) fn batch_ceiling(&self, lane: L) -> NonZeroUsize {
     self.options.batch_ceiling(lane)
   }
 
   /// How many blamed fingerprints the team remembers.
-  #[allow(dead_code, reason = "used from step 2")]
   pub(crate) const fn quarantine(&self) -> usize {
     self.options.team.quarantine()
   }
 
   /// `lane`'s pass limit.
-  #[allow(dead_code, reason = "used from step 2")]
   pub(crate) fn pass_limit(&self, lane: L) -> Option<NonZeroU32> {
     self.options.pass_limit(lane)
   }
 
   /// `lane`'s longest wait.
-  #[allow(dead_code, reason = "used from step 2")]
   pub(crate) fn max_wait(&self, lane: L) -> Option<Duration> {
     self.options.max_wait(lane)
   }
 
   /// The lanes of the team's channel, as `resolve` made it: the two bands, and the caller's lanes.
-  #[allow(dead_code, reason = "used from step 2")]
   pub(crate) const fn bands(&self) -> &fairlane::Options<Band<L>> {
     &self.bands
   }
@@ -1131,6 +1134,276 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Owned<I, G, L, Y> {
 
 #[cfg(feature = "serde")]
 mod serde_impls;
+
+/// Channel halves and live policy produced by the single pooled-team channel constructor.
+type PooledChannel<I, G, L> = (
+  Sender<Banded<I, G, L>, Band<L>, TeamPolicy<Band<L>>>,
+  Receiver<Banded<I, G, L>, Band<L>, TeamPolicy<Band<L>>>,
+  TeamPolicy<Band<L>>,
+);
+
+/// The one constructor of a pooled team's channel, over `options` and `clock`.
+fn make_channel<I, G: Claim, L: TeamLane>(
+  options: &Resolved<L>,
+  clock: TeamClock,
+) -> Result<PooledChannel<I, G, L>, Malformed> {
+  let policy = TeamPolicy::new(
+    clock,
+    |band| match band {
+      Band::Wake | Band::Suspect => None,
+      Band::Work(lane) => options.pass_limit(lane),
+    },
+    |band| match band {
+      Band::Wake | Band::Suspect => None,
+      Band::Work(lane) => options.max_wait(lane),
+    },
+  );
+  let (tx, rx) = fairlane::channel_with(options.bands().clone(), policy.clone())?;
+  Ok((tx, rx, policy))
+}
+
+/// Type-erased snapshot handle over a pooled team's channel sender.
+struct PooledChannelView<I, G: Claim, L: TeamLane> {
+  tx: Held<Sender<Banded<I, G, L>, Band<L>, TeamPolicy<Band<L>>>>,
+}
+
+impl<I: Send + 'static, G: Claim, L: TeamLane> ChannelSnapshot for PooledChannelView<I, G, L> {
+  fn snapshot(&self) -> (usize, Vec<LaneReading>) {
+    let Some(tx) = self.tx.get() else {
+      return (0, Vec::new());
+    };
+    let snap = tx.snapshot();
+    let suspects = snap.queued(Band::Suspect);
+    let mut lanes = Vec::with_capacity(L::N::USIZE);
+    for index in 0..L::N::USIZE {
+      if let Some(lane) = L::from_index(index) {
+        let band = Band::Work(lane);
+        lanes.push(LaneReading {
+          name: lane.as_str(),
+          index,
+          queued: snap.queued(band),
+          reserved: snap.reserved(band),
+          remaining: snap.remaining(band),
+          senders_waiting: snap.senders_waiting(band),
+        });
+      }
+    }
+    (suspects, lanes)
+  }
+}
+
+/// Raises an aborting stop with no grace if a launch future is dropped while still pending.
+struct LaunchGuard {
+  record: Arc<Record>,
+  armed: bool,
+}
+
+impl Drop for LaunchGuard {
+  fn drop(&mut self) {
+    if self.armed {
+      self.record.stop.raise(Raised {
+        stopping: Stopping::Aborting,
+        limit: None,
+      });
+    }
+  }
+}
+
+/// The way items enter a pooled team.
+///
+/// Cloning shares the same queue and keeps the team's input open until the last producer and the
+/// last owned permit have been dropped.
+#[allow(
+  dead_code,
+  reason = "doors added with Producer, Permit, and LiveOptions"
+)]
+pub struct Producer<I, G: Claim, L: TeamLane> {
+  inlet: Arc<Inlet<I, G, L, TeamPolicy<Band<L>>>>,
+  token: Counted,
+  caps: Arc<Caps<L>>,
+  ceilings: PerLane<NonZeroUsize, L>,
+  policy: TeamPolicy<Band<L>>,
+}
+
+impl<I, G: Claim, L: TeamLane> Clone for Producer<I, G, L> {
+  fn clone(&self) -> Self {
+    Self {
+      inlet: Arc::clone(&self.inlet),
+      token: self.token.clone(),
+      caps: Arc::clone(&self.caps),
+      ceilings: self.ceilings.clone(),
+      policy: self.policy.clone(),
+    }
+  }
+}
+
+impl<I, G: Claim, L: TeamLane> fmt::Debug for Producer<I, G, L> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Producer").finish_non_exhaustive()
+  }
+}
+
+/// Launches a pooled team of resident OS threads over one shared multi-lane queue.
+///
+/// Resolves once every member's first state stands, or the launch is refused. Where the build
+/// timeout is [`Limit::Unlimited`], a first build that never returns means this future never
+/// resolves. A launch whose runtime drops the team's supervisor before the launch completes is
+/// refused as well.
+///
+/// Dropping the future while the launch is in flight stops the launch with an immediate abort.
+///
+/// # Errors
+///
+/// [`Unstaffed`], carrying [`LaunchFailure::Queue`] if the team's channel could not be created, or
+/// [`LaunchFailure::Member`] naming the lowest member whose first state did not stand.
+pub async fn threads<R, B, G, D, Obs, L>(
+  runtime: R,
+  options: Resolved<L>,
+  parts: Parts<B, D, Obs>,
+) -> Result<Staffed<Producer<<B::State as Work>::Item, G, L>>, Unstaffed<B::Error>>
+where
+  R: RuntimeLite,
+  B: Build,
+  B::State: Work<Stream = ()>,
+  G: Claim<Answer = <B::State as Work>::Answer, Fault = <B::State as Work>::Fault>,
+  D: Downstream<G::Origin, <B::State as Work>::Output>,
+  Obs: Observer,
+  L: TeamLane,
+  <B::State as Work>::Item: Send + 'static,
+  <B::State as Work>::Fault: fmt::Display,
+  B::Error: fmt::Display + Send + 'static,
+{
+  let _ = runtime;
+  let UnpackedParts {
+    build,
+    downstream,
+    observer,
+    #[cfg(feature = "test-util")]
+    clock,
+    #[cfg(all(feature = "test-util", not(loom)))]
+    stepper,
+  } = parts.into_parts();
+
+  #[cfg(feature = "test-util")]
+  let team_clock = clock.map_or_else(TeamClock::monotonic, TeamClock::manual);
+  #[cfg(not(feature = "test-util"))]
+  let team_clock = TeamClock::monotonic();
+
+  let Ok((tx, rx, policy)) = make_channel::<<B::State as Work>::Item, G, L>(&options, team_clock)
+  else {
+    return Err(Unstaffed::new(LaunchFailure::Queue));
+  };
+
+  let (record, first_token) = Record::new();
+  let quarantine = Arc::new(Quarantine::new(options.quarantine()));
+  let caps = Arc::new(Caps::new(&options));
+  let ceilings = PerLane::from_fn(|lane| options.batch_ceiling(lane));
+  let observer: std::sync::Arc<dyn Observer> = std::sync::Arc::new(observer);
+  let build = std::sync::Arc::new(build);
+  let inlet = Arc::new(Inlet::new(
+    tx.clone(),
+    Arc::clone(&record),
+    Arc::clone(&quarantine),
+    <B::State as Work>::fingerprint,
+    std::sync::Arc::clone(&observer),
+  ));
+  let channel_view: std::sync::Arc<dyn ChannelSnapshot> = std::sync::Arc::new(PooledChannelView {
+    tx: Held::new(tx.clone()),
+  });
+
+  let late = Arc::new(LateMarks::new());
+  let lends = Arc::new(LateLends::new());
+  let flusher = Arc::new(Flusher::new());
+  let finished = Arc::new(Finished::new());
+  let (facts_tx, facts_rx) = mpsc::unbounded();
+  let (launch_tx, launch_rx) = oneshot::channel();
+  let (shutdown_tx, shutdown_rx) = oneshot::channel();
+
+  let width = options.width();
+  let launch_slots: Vec<Arc<LaunchSlot<B::Error>>> =
+    (0..width.get()).map(|_| LaunchSlot::new()).collect();
+  let launch_instant = <R::Instant as agnostic_lite::time::Instant>::now();
+  let (supervisor, initial_actions) = Supervisor::launch(
+    options.team(),
+    width,
+    MemberKind::Thread,
+    Moment::from_nanos(0),
+  );
+  record.publish(Published::initial(
+    width.get(),
+    supervisor.stall_timeout(),
+    supervisor.build_timeout(),
+  ));
+
+  let frame = FrameGuard {
+    active: true,
+    inlet: Some(Arc::clone(&inlet)),
+    record: Arc::clone(&record),
+    late: Arc::clone(&late),
+    lends: Arc::clone(&lends),
+    flusher: Arc::clone(&flusher),
+    finished,
+    stops: (0..width.get()).map(|_| None).collect(),
+    member_handles: (0..width.get()).map(|_| None).collect(),
+    flusher_handle: None,
+    shutdown_tx: Some(shutdown_tx),
+    launch_tx: Some(launch_tx),
+    launch_slots,
+  };
+  let driver = Driver::<R, B, G, D, L, TeamPolicy<Band<L>>>::new(DriverConfig {
+    launch: launch_instant,
+    team_options: options.team().clone(),
+    supervisor,
+    initial_actions,
+    facts_tx,
+    facts_rx,
+    tx,
+    rx,
+    caps: Arc::clone(&caps),
+    quarantine: Arc::clone(&quarantine),
+    record: Arc::clone(&record),
+    late,
+    lends,
+    flusher,
+    driver_clone: downstream,
+    build,
+    observer,
+    #[cfg(all(feature = "test-util", not(loom)))]
+    stepper,
+  });
+
+  R::spawn(driver.run(frame)).detach();
+
+  let mut launch_guard = LaunchGuard {
+    record: Arc::clone(&record),
+    armed: true,
+  };
+  let result = launch_rx.await;
+  launch_guard.armed = false;
+
+  match result {
+    Ok(Ok(())) => {
+      let team = Team::new(record, quarantine, shutdown_rx, channel_view);
+      let producer = Producer {
+        inlet,
+        token: first_token,
+        caps,
+        ceilings,
+        policy,
+      };
+      Ok(Staffed { team, producer })
+    }
+    Ok(Err(unstaffed)) => Err(unstaffed),
+    Err(_) => {
+      let index = record.first_unbuilt_member();
+      let error = std::io::Error::other("the runtime dropped the team's supervisor");
+      Err(Unstaffed::new(LaunchFailure::Member(MemberFailure::new(
+        index,
+        BuildFailure::Thread(error),
+      ))))
+    }
+  }
+}
 
 #[cfg(test)]
 mod tests;

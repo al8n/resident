@@ -3,11 +3,15 @@
 
 use core::{fmt, time::Duration};
 
+use futures_channel::oneshot;
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  Limit, MemberIndex,
-  sync::{AtomicUsize, Ordering},
+  Limit, MemberIndex, ShutdownReport,
+  driver::Record,
+  held::Held,
+  quarantine::Quarantine,
+  sync::{Arc, AtomicUsize, Ordering},
 };
 
 /// A team's launch, refused: its cause keeps the build's error typed.
@@ -23,7 +27,6 @@ impl<E> Unstaffed<E> {
   }
 
   /// The launch, refused for `cause`.
-  #[allow(dead_code, reason = "used from step 2")]
   pub(crate) const fn new(cause: LaunchFailure<E>) -> Self {
     Self { cause }
   }
@@ -79,7 +82,6 @@ impl<E> MemberFailure<E> {
   }
 
   /// The first build of `member`, failed for `cause`.
-  #[allow(dead_code, reason = "used from step 2")]
   pub(crate) const fn new(member: MemberIndex, cause: BuildFailure<E>) -> Self {
     Self { member, cause }
   }
@@ -192,10 +194,8 @@ pub enum Activity {
 
 /// How many streams' `finish` hooks have returned, for the whole team: a member adds to it after
 /// each hook, and the team's driver reads it once, where it makes the stop's report.
-#[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Finished(AtomicUsize);
 
-#[allow(dead_code, reason = "driven from step 2")]
 impl Finished {
   /// No hook has returned yet. It is no `const fn`: loom's atomics have no `const` constructor.
   pub(crate) fn new() -> Self {
@@ -203,6 +203,7 @@ impl Finished {
   }
 
   /// One more hook returned. The count saturates: at its largest, it stays there.
+  #[allow(dead_code, reason = "called by the graceful-stop finish hook")]
   pub(crate) fn add(&self) {
     self.0.update(Ordering::AcqRel, Ordering::Acquire, |count| {
       count.saturating_add(1)
@@ -218,6 +219,149 @@ impl Finished {
 impl Default for Finished {
   fn default() -> Self {
     Self::new()
+  }
+}
+
+/// One lane's readings taken from the team's channel snapshot.
+#[allow(dead_code, reason = "exposed through Snapshot::lanes")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LaneReading {
+  pub(crate) name: &'static str,
+  pub(crate) index: usize,
+  pub(crate) queued: usize,
+  pub(crate) reserved: usize,
+  pub(crate) remaining: usize,
+  pub(crate) senders_waiting: usize,
+}
+
+/// Type-erased read-only snapshot view over the team's channel.
+#[allow(dead_code, reason = "called from Team::snapshot")]
+pub(crate) trait ChannelSnapshot: Send + Sync {
+  /// Returns `(suspects_queued, caller_lane_readings)`.
+  fn snapshot(&self) -> (usize, Vec<LaneReading>);
+}
+
+/// The three parts a team's constructor needs beside its resolved options: how each member's state
+/// is built, where its outputs go, and who observes its events.
+pub struct Parts<B, D, Obs> {
+  build: B,
+  downstream: D,
+  observer: Obs,
+  #[cfg(feature = "test-util")]
+  clock: Option<fairlane::ManualClock>,
+  #[cfg(all(feature = "test-util", not(loom)))]
+  stepper: Option<std::sync::Arc<crate::stepper::Core>>,
+}
+
+impl<B, D, Obs> Parts<B, D, Obs> {
+  /// Bundles `build`, `downstream`, and `observer` for a team constructor.
+  pub const fn new(build: B, downstream: D, observer: Obs) -> Self {
+    Self {
+      build,
+      downstream,
+      observer,
+      #[cfg(feature = "test-util")]
+      clock: None,
+      #[cfg(all(feature = "test-util", not(loom)))]
+      stepper: None,
+    }
+  }
+
+  /// Hands a manual clock to the team's lane policy under `test-util`.
+  #[cfg(feature = "test-util")]
+  #[allow(dead_code, reason = "called by wiring tests under test-util")]
+  #[must_use]
+  pub(crate) fn with_clock(mut self, clock: fairlane::ManualClock) -> Self {
+    self.clock = Some(clock);
+    self
+  }
+
+  /// Hands a stepper core to schedule resident threads deterministically under `test-util`.
+  #[cfg(all(feature = "test-util", not(loom)))]
+  #[allow(dead_code, reason = "called by wiring tests under test-util")]
+  #[must_use]
+  pub(crate) fn with_stepper(mut self, stepper: std::sync::Arc<crate::stepper::Core>) -> Self {
+    self.stepper = Some(stepper);
+    self
+  }
+
+  /// Takes the parts apart for a team constructor.
+  pub(crate) fn into_parts(self) -> UnpackedParts<B, D, Obs> {
+    UnpackedParts {
+      build: self.build,
+      downstream: self.downstream,
+      observer: self.observer,
+      #[cfg(feature = "test-util")]
+      clock: self.clock,
+      #[cfg(all(feature = "test-util", not(loom)))]
+      stepper: self.stepper,
+    }
+  }
+}
+
+/// Crate-private unpacked fields of [`Parts`].
+pub(crate) struct UnpackedParts<B, D, Obs> {
+  pub(crate) build: B,
+  pub(crate) downstream: D,
+  pub(crate) observer: Obs,
+  #[cfg(feature = "test-util")]
+  pub(crate) clock: Option<fairlane::ManualClock>,
+  #[cfg(all(feature = "test-util", not(loom)))]
+  pub(crate) stepper: Option<std::sync::Arc<crate::stepper::Core>>,
+}
+
+impl<B, D, Obs> fmt::Debug for Parts<B, D, Obs> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Parts").finish_non_exhaustive()
+  }
+}
+
+/// A team that stands, and the way into it.
+#[derive(Debug)]
+pub struct Staffed<In> {
+  /// Handle to the running team: snapshots, live options, and shutdown.
+  pub team: Team,
+  /// Producer handle through which items enter the team.
+  pub producer: In,
+}
+
+/// Handle to a running team.
+///
+/// Dropping it detaches the team: the team lives on until its last producer and its last owned
+/// permit are gone. A detached team cannot be aborted; it stops only gracefully, by the end of its
+/// input.
+#[allow(
+  dead_code,
+  reason = "fields read by Team::shutdown, snapshot, and live"
+)]
+pub struct Team {
+  record: Arc<Record>,
+  quarantine: Arc<Quarantine>,
+  shutdown: Held<oneshot::Receiver<ShutdownReport>>,
+  channel: std::sync::Arc<dyn ChannelSnapshot>,
+}
+
+impl Team {
+  /// Builds the public handle over a launched team's shared record, quarantine, shutdown receiver,
+  /// and channel snapshot view.
+  pub(crate) fn new(
+    record: Arc<Record>,
+    quarantine: Arc<Quarantine>,
+    shutdown: oneshot::Receiver<ShutdownReport>,
+    channel: std::sync::Arc<dyn ChannelSnapshot>,
+  ) -> Self {
+    Self {
+      record,
+      quarantine,
+      shutdown: Held::new(shutdown),
+      channel,
+    }
+  }
+}
+
+impl fmt::Debug for Team {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Team").finish_non_exhaustive()
   }
 }
 
