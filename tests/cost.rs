@@ -137,10 +137,9 @@ mod run {
     fn work(
       &mut self,
       _stream: &mut (),
-      items: &[CostItem],
-      turn: &mut Turn<'_, Infallible, u64>,
+      turn: &mut Turn<'_, Self>,
     ) -> Result<(), Fault<&'static str>> {
-      for (at, item) in items.iter().enumerate() {
+      for (at, item) in turn.items().iter().enumerate() {
         if item.poison {
           panic!("blamed fingerprint seed");
         }

@@ -21,7 +21,7 @@ use super::{
   wait_until_async,
 };
 use crate::{
-  Activity, AlreadySettled, BuildFailure, CallbackKind, Claim, Deadline, DeathCause, Displacement,
+  AboveCeiling, Activity, BuildFailure, CallbackKind, Claim, Deadline, DeathCause, Displacement,
   EmitError, Event, Fate, Fault, Generation, Grace, LaunchFailure, Limit, LossKind, Member,
   MemberIndex, MemberState, Outcome, OutcomeKind, Parts, Phase, Priority, Refused, RetirementCause,
   Shutdown, Staffed, Stopping, Team, TeamOptions, Tier, TryRefused, Unanswered, Unbuilt, Width,
@@ -70,11 +70,11 @@ async fn a_thread_is_started_named_and_enlisted() {
     let thread_name = std::thread::current().name().map(str::to_owned);
     lock(&names_build).push((who, thread_name));
     let gate = m0_gate.clone();
-    Ok(FnWork::new(move |items: &[Item], turn| {
+    Ok(FnWork::new(move |turn| {
       if who.index() == MemberIndex::new(0) {
         gate.wait();
       }
-      for (at, item) in items.iter().enumerate() {
+      for (at, item) in turn.items().iter().enumerate() {
         turn.emit(at, (item.id, 0)).expect("emit succeeds");
         turn.answer(at, item.id).expect("answer succeeds");
       }
@@ -124,7 +124,7 @@ async fn a_build_that_says_no_is_reported() {
   let observer = EventLog::new();
 
   let build = FnBuild::new(|who: Member| match who.generation().get() {
-    0 => Ok(FnWork::new(|_items: &[Item], _turn| {
+    0 => Ok(FnWork::<(u64, u64)>::new(|_turn| {
       Err(Fault::Fatal("lose state"))
     })),
     1 => Err(Unbuilt::Later("transient build refusal")),
@@ -181,11 +181,9 @@ async fn a_loss_is_reported_after_its_claims() {
   let observer = EventLog::new();
 
   let build = FnBuild::new(|_| {
-    Ok(FnWork::new(
-      |_items: &[Item], _turn| -> Result<(), Fault<&'static str>> {
-        panic!("body panic for ordering check");
-      },
-    ))
+    Ok(FnWork::<(u64, u64)>::new(|_turn| {
+      panic!("body panic for ordering check");
+    }))
   });
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
@@ -237,8 +235,8 @@ async fn a_timer_is_fired_at_its_moment_or_later() {
 
   let build = FnBuild::new(move |_| {
     let gate = stall_gate.clone();
-    Ok(FnWork::new(move |items: &[Item], _turn| {
-      if items[0].id <= 2 {
+    Ok(FnWork::<(u64, u64)>::new(move |turn| {
+      if turn.items()[0].id <= 2 {
         return Err(Fault::Fatal("trigger backoff"));
       }
       gate.wait();
@@ -320,9 +318,9 @@ async fn a_sweep_settles_what_is_queued() {
   let calls_b = Arc::clone(&calls);
   let build = FnBuild::new(move |_| {
     let calls = Arc::clone(&calls_b);
-    Ok(FnWork::new(move |items: &[Item], turn| {
+    Ok(FnWork::<(u64, u64)>::new(move |turn| {
       calls.fetch_add(1, Ordering::SeqCst);
-      for (at, item) in items.iter().enumerate() {
+      for (at, item) in turn.items().iter().enumerate() {
         let _ = turn.answer(at, item.id);
       }
       Ok(())
@@ -410,7 +408,7 @@ async fn a_thread_is_left_behind_at_the_grace() {
 
   let build = FnBuild::new(move |_| {
     let gate = gate.clone();
-    Ok(FnWork::new(move |_items: &[Item], _turn| {
+    Ok(FnWork::<(u64, u64)>::new(move |_turn| {
       gate.wait();
       Ok(())
     }))
@@ -455,7 +453,7 @@ async fn a_label_with_a_nul_starts_no_thread() {
   let builds_b = Arc::clone(&builds);
   let build = FnBuild::new(move |_| {
     builds_b.fetch_add(1, Ordering::SeqCst);
-    Ok(FnWork::new(|_items: &[Item], _turn| Ok(())))
+    Ok(FnWork::<(u64, u64)>::new(|_turn| Ok(())))
   });
 
   let team = TeamOptions::new(
@@ -502,11 +500,9 @@ async fn the_launch_names_the_lowest_member_whose_build_failed() {
     _ => {
       let dropped = Arc::clone(&dropped_b);
       Ok(
-        FnWork::new(|_items: &[Item], _turn: &mut Turn<'_, (u64, u64), u64>| Ok(())).with_drop(
-          move || {
-            dropped.fetch_add(1, Ordering::SeqCst);
-          },
-        ),
+        FnWork::<(u64, u64)>::new(|_turn| Ok(())).with_drop(move || {
+          dropped.fetch_add(1, Ordering::SeqCst);
+        }),
       )
     }
   });
@@ -558,13 +554,11 @@ async fn a_constructor_that_is_dropped_stops_its_launch() {
     }
     let dropped = Arc::clone(&m0_dropped_b);
     Ok(
-      FnWork::new(|_items: &[Item], _turn: &mut Turn<'_, (u64, u64), u64>| Ok(())).with_drop(
-        move || {
-          if who.index() == MemberIndex::new(0) {
-            dropped.fetch_add(1, Ordering::SeqCst);
-          }
-        },
-      ),
+      FnWork::<(u64, u64)>::new(|_turn| Ok(())).with_drop(move || {
+        if who.index() == MemberIndex::new(0) {
+          dropped.fetch_add(1, Ordering::SeqCst);
+        }
+      }),
     )
   });
 
@@ -616,9 +610,7 @@ fn a_launch_whose_supervisor_is_dropped_is_refused() {
       m1_entered_b.store(true, Ordering::SeqCst);
       m1_gate.wait();
     }
-    Ok(FnWork::new(
-      |_items: &[Item], _turn: &mut Turn<'_, (u64, u64), u64>| Ok(()),
-    ))
+    Ok(FnWork::<(u64, u64)>::new(|_turn| Ok(())))
   });
 
   let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
@@ -681,8 +673,8 @@ async fn p25_a_spin_on_a_closed_downstream_is_stalled() {
     let g3 = g3.clone();
     let g4 = g4.clone();
     let replies = Arc::clone(&replies_b);
-    Ok(FnWork::new(move |items: &[Item], turn| {
-      let id = items[0].id;
+    Ok(FnWork::new(move |turn| {
+      let id = turn.items()[0].id;
       let r0 = match turn.emit(0, (id, 0)) {
         Err(EmitError::Closed(_)) => "closed",
         _ => "other",
@@ -761,7 +753,8 @@ async fn a_woken_waiter_that_never_runs_is_passed_over() {
   let build = FnBuild::new(move |who: Member| {
     let gate = setup_gate.clone();
     let busy = Arc::clone(&busy_b);
-    Ok(FnWork::new(move |items: &[Item], turn| {
+    Ok(FnWork::<(u64, u64)>::new(move |turn| {
+      let items = turn.items();
       if items[0].id >= 100 {
         lock(&busy).push(who);
         gate.wait();
@@ -943,31 +936,33 @@ async fn a_stop_that_ends_a_wait_for_room_hands_the_output_back() {
   let build = FnBuild::new(move |_| {
     let drops = Arc::clone(&drops_b);
     let checked = Arc::clone(&checked_b);
-    Ok(FnWork::new(
-      move |items: &[Item], turn: &mut Turn<'_, TrackedOut, u64>| {
-        let result = turn.emit(0, TrackedOut(Arc::clone(&drops)));
-        let Err(EmitError::Stopping(returned)) = result else {
-          panic!("expected EmitError::Stopping with output handed back");
-        };
-        assert_eq!(
-          drops.load(Ordering::SeqCst),
-          0,
-          "output must not be dropped before being handed back to the body"
-        );
-        drop(returned);
-        assert_eq!(
-          drops.load(Ordering::SeqCst),
-          1,
-          "output must be dropped once, by the body"
-        );
-        assert_eq!(
-          turn.answer(0, items[0].id),
-          Err(AlreadySettled::new(items[0].id))
-        );
-        checked.store(true, Ordering::SeqCst);
-        Ok(())
-      },
-    ))
+    Ok(FnWork::<TrackedOut>::new(move |turn| {
+      let id = turn.items()[0].id;
+      let result = turn.emit(0, TrackedOut(Arc::clone(&drops)));
+      let Err(EmitError::Stopping(returned)) = result else {
+        panic!("expected EmitError::Stopping with output handed back");
+      };
+      assert_eq!(
+        drops.load(Ordering::SeqCst),
+        0,
+        "output must not be dropped before being handed back to the body"
+      );
+      drop(returned);
+      assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "output must be dropped once, by the body"
+      );
+      assert_eq!(
+        turn
+          .answer(0, id)
+          .expect_err("already settled")
+          .into_inner(),
+        id
+      );
+      checked.store(true, Ordering::SeqCst);
+      Ok(())
+    }))
   });
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
@@ -1013,17 +1008,30 @@ async fn a_downstream_that_panics_in_emit_gives_its_item_up() {
     let checked_b = Arc::clone(&body_checked);
     let build = FnBuild::new(move |_| {
       let checked = Arc::clone(&checked_b);
-      Ok(FnWork::new(move |items: &[Item], turn| {
-        let id = items[0].id;
+      Ok(FnWork::new(move |turn| {
+        let id = turn.items()[0].id;
         let first = turn.emit(0, (id, 0));
         if kind == CallbackKind::Send {
-          assert_eq!(first, Ok(()));
+          assert!(first.is_ok(), "expected Ok(()), got {first:?}");
         } else {
-          assert_eq!(first, Err(EmitError::GivenUp((id, 0))));
+          assert!(
+            matches!(first, Err(EmitError::GivenUp((o, 0))) if o == id),
+            "expected GivenUp(({id}, 0)), got {first:?}"
+          );
         }
         assert!(turn.is_given_up(0));
-        assert_eq!(turn.emit(0, (id, 1)), Err(EmitError::GivenUp((id, 1))));
-        assert_eq!(turn.answer(0, id), Err(AlreadySettled::new(id)));
+        let second = turn.emit(0, (id, 1));
+        assert!(
+          matches!(second, Err(EmitError::GivenUp((o, 1))) if o == id),
+          "expected GivenUp(({id}, 1)), got {second:?}"
+        );
+        assert_eq!(
+          turn
+            .answer(0, id)
+            .expect_err("already settled")
+            .into_inner(),
+          id
+        );
         checked.store(true, Ordering::SeqCst);
         Ok(())
       }))
@@ -1079,21 +1087,34 @@ async fn a_downstream_that_panics_in_emit_gives_its_item_up() {
     let build = FnBuild::new(move |_| {
       let below = below_b.clone();
       let checked = Arc::clone(&checked_b);
-      Ok(FnWork::new(move |items: &[Item], turn| {
+      Ok(FnWork::new(move |turn| {
+        let items = turn.items();
         assert_eq!(items.len(), 2);
-        let r0 = turn.emit(0, (items[0].id, 0));
-        assert_eq!(r0, Err(EmitError::Stopping((items[0].id, 0))));
+        let id0 = items[0].id;
+        let id1 = items[1].id;
+        let r0 = turn.emit(0, (id0, 0));
+        assert!(
+          matches!(r0, Err(EmitError::Stopping((o, 0))) if o == id0),
+          "expected Stopping(({id0}, 0)), got {r0:?}"
+        );
         below.panic_next_clone();
-        let r1 = turn.emit(1, (items[1].id, 0));
-        assert_eq!(r1, Err(EmitError::GivenUp((items[1].id, 0))));
+        let r1 = turn.emit(1, (id1, 0));
+        assert!(
+          matches!(r1, Err(EmitError::GivenUp((o, 0))) if o == id1),
+          "expected GivenUp(({id1}, 0)), got {r1:?}"
+        );
         assert!(turn.is_given_up(1));
-        assert_eq!(
-          turn.emit(1, (items[1].id, 1)),
-          Err(EmitError::GivenUp((items[1].id, 1)))
+        let r1_again = turn.emit(1, (id1, 1));
+        assert!(
+          matches!(r1_again, Err(EmitError::GivenUp((o, 1))) if o == id1),
+          "expected GivenUp(({id1}, 1)), got {r1_again:?}"
         );
         assert_eq!(
-          turn.answer(1, items[1].id),
-          Err(AlreadySettled::new(items[1].id))
+          turn
+            .answer(1, id1)
+            .expect_err("already settled")
+            .into_inner(),
+          id1
         );
         checked.store(true, Ordering::SeqCst);
         Ok(())
@@ -1152,9 +1173,9 @@ async fn a_downstream_that_cannot_be_cloned_costs_a_rebuild() {
     let lc_drop = Arc::clone(&lc_b);
     let served = Arc::clone(&served_b);
     Ok(
-      FnWork::new(move |items: &[Item], turn| {
+      FnWork::<(u64, u64)>::new(move |turn| {
         lock(&served).push(who);
-        for (at, item) in items.iter().enumerate() {
+        for (at, item) in turn.items().iter().enumerate() {
           let _ = turn.answer(at, item.id);
         }
         Ok(())
@@ -1293,7 +1314,8 @@ async fn a_graceful_stop_becomes_an_abort_at_its_deadline() {
 
   let build = FnBuild::new(move |_| {
     let gate = gate.clone();
-    Ok(FnWork::new(move |items: &[Item], turn| {
+    Ok(FnWork::<(u64, u64)>::new(move |turn| {
+      let items = turn.items();
       if items[0].id == 1 {
         gate.wait();
       }
@@ -1387,7 +1409,8 @@ async fn a_live_batch_cap_is_read_at_the_next_take() {
   let build = FnBuild::new(move |_| {
     let gate = first_turn_gate.clone();
     let sizes = Arc::clone(&sizes_b);
-    Ok(FnWork::new(move |items: &[Item], turn| {
+    Ok(FnWork::<(u64, u64)>::new(move |turn| {
+      let items = turn.items();
       let turn_num = {
         let mut sizes = lock(&sizes);
         sizes.push(items.len());
@@ -1460,9 +1483,7 @@ async fn a_cap_above_its_ceiling_is_refused() {
   let above = live
     .set_batch(Priority::Batch, nz(5))
     .expect_err("cap 5 above ceiling 4 must be refused");
-  assert_eq!(above.lane(), 1);
-  assert_eq!(above.requested(), nz(5));
-  assert_eq!(above.ceiling(), nz(4));
+  assert_eq!(above, AboveCeiling::new(1, nz(5), nz(4)).unwrap());
 
   // Verify remaining live doors do not hold input open once producer drops.
   live.set_pass_limit(Priority::Batch, NonZeroU32::new(4));
@@ -1681,9 +1702,9 @@ fn a_supervisor_dropped_by_its_runtime_aborts_the_team() {
     let calls = Arc::clone(&calls_b);
     let drops = Arc::clone(&drops_b);
     Ok(
-      FnWork::new(move |items: &[Item], turn| {
+      FnWork::<(u64, u64)>::new(move |turn| {
         calls.fetch_add(1, Ordering::SeqCst);
-        for (at, item) in items.iter().enumerate() {
+        for (at, item) in turn.items().iter().enumerate() {
           let _ = turn.answer(at, item.id);
         }
         Ok(())
@@ -1748,7 +1769,8 @@ async fn a_flush_after_a_mark_that_hangs_blames_nobody() {
   let mut flush_guard = OpenOnDrop::new(flush_gate.clone());
 
   let build = FnBuild::new(|_| {
-    Ok(FnWork::new(|items: &[Item], turn| {
+    Ok(FnWork::<(u64, u64)>::new(|turn| {
+      let items = turn.items();
       assert_eq!(items.len(), 2);
       // Answering item 0 tells its `settled` mark and runs one poll of `poll_flush`, which hangs on
       // `flush_gate` while item 1 (the sole remaining item in hand) is untouched.
@@ -1808,11 +1830,17 @@ async fn is_given_up_reads_what_the_team_settled() {
   let obs_b = Arc::clone(&observed);
   let build = FnBuild::new(move |_| {
     let obs = Arc::clone(&obs_b);
-    Ok(FnWork::new(move |items: &[Item], turn| {
+    Ok(FnWork::new(move |turn| {
+      let items = turn.items();
       assert_eq!(items.len(), 3);
-      assert_eq!(turn.answer(0, items[0].id), Ok(()));
-      let second = turn.emit(1, (items[1].id, 0));
-      assert_eq!(second, Err(EmitError::Stopping((items[1].id, 0))));
+      let id0 = items[0].id;
+      let id1 = items[1].id;
+      assert!(turn.answer(0, id0).is_ok());
+      let second = turn.emit(1, (id1, 0));
+      assert!(
+        matches!(second, Err(EmitError::Stopping((o, 0))) if o == id1),
+        "expected Stopping(({id1}, 0)), got {second:?}"
+      );
       let given_up = [
         turn.is_given_up(0),
         turn.is_given_up(1),
@@ -1864,8 +1892,8 @@ async fn a_dead_downstream_is_named() {
   let observer = EventLog::new();
 
   let build = FnBuild::new(|_| {
-    Ok(FnWork::new(|items: &[Item], turn| {
-      for (at, item) in items.iter().enumerate() {
+    Ok(FnWork::new(|turn| {
+      for (at, item) in turn.items().iter().enumerate() {
         let _ = turn.emit(at, (item.id, 0));
         let _ = turn.answer(at, item.id);
       }
@@ -1935,8 +1963,8 @@ async fn the_node_below_sees_the_end_after_every_act() {
   let entered_send = Arc::new(AtomicBool::new(false));
 
   let build = FnBuild::new(|_| {
-    Ok(FnWork::new(|items: &[Item], turn| {
-      for (at, item) in items.iter().enumerate() {
+    Ok(FnWork::new(|turn| {
+      for (at, item) in turn.items().iter().enumerate() {
         let _ = turn.emit(at, (item.id, 0));
         let _ = turn.answer(at, item.id);
       }
@@ -2021,8 +2049,8 @@ async fn a_member_whose_downstream_panicked_serves_on_through_a_fresh_clone() {
   let builds_b = Arc::clone(&builds);
   let build = FnBuild::new(move |_| {
     builds_b.fetch_add(1, Ordering::SeqCst);
-    Ok(FnWork::new(|items: &[Item], turn| {
-      for (at, item) in items.iter().enumerate() {
+    Ok(FnWork::new(|turn| {
+      for (at, item) in turn.items().iter().enumerate() {
         let _ = turn.emit(at, (item.id, 0));
         let _ = turn.answer(at, item.id);
       }

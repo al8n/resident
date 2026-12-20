@@ -361,17 +361,21 @@ impl Observer for ChannelObserver {
 }
 
 /// Closure-backed [`Work`] body for stress scenarios.
-struct StressWork<F>
-where
-  F: FnMut(&[u64], &mut Turn<'_, u64, u64>) -> Result<(), Fault<&'static str>> + Send + 'static,
-{
-  work: F,
+struct StressWork {
+  work: Box<dyn FnMut(&mut Turn<'_, Self>) -> Result<(), Fault<&'static str>> + Send>,
 }
 
-impl<F> Work for StressWork<F>
-where
-  F: FnMut(&[u64], &mut Turn<'_, u64, u64>) -> Result<(), Fault<&'static str>> + Send + 'static,
-{
+impl StressWork {
+  fn new(
+    work: impl FnMut(&mut Turn<'_, Self>) -> Result<(), Fault<&'static str>> + Send + 'static,
+  ) -> Self {
+    Self {
+      work: Box::new(work),
+    }
+  }
+}
+
+impl Work for StressWork {
   type Item = u64;
   type Output = u64;
   type Answer = u64;
@@ -381,10 +385,9 @@ where
   fn work(
     &mut self,
     _stream: &mut (),
-    items: &[u64],
-    turn: &mut Turn<'_, u64, u64>,
+    turn: &mut Turn<'_, Self>,
   ) -> Result<(), Fault<&'static str>> {
-    (self.work)(items, turn)
+    (self.work)(turn)
   }
 }
 
@@ -508,18 +511,16 @@ pub async fn producers_waker_that_blocks_inside_a_take<R: RuntimeLite>(runtime: 
   let build = StressBuild::new(move |_| {
     let gate = setup_gate.clone();
     let busy_tx = Arc::clone(&busy_tx);
-    Ok(StressWork {
-      work: move |items: &[u64], turn: &mut Turn<'_, u64, u64>| {
-        for (at, &id) in items.iter().enumerate() {
-          if id >= 100 {
-            let _ = lock(&busy_tx).send(());
-            gate.wait();
-          }
-          let _ = turn.answer(at, id);
+    Ok(StressWork::new(move |turn| {
+      for (at, &id) in turn.items().iter().enumerate() {
+        if id >= 100 {
+          let _ = lock(&busy_tx).send(());
+          gate.wait();
         }
-        Ok(())
-      },
-    })
+        let _ = turn.answer(at, id);
+      }
+      Ok(())
+    }))
   });
 
   let team = TeamOptions::new(
@@ -645,19 +646,17 @@ pub async fn member_frozen_in_a_door_leaves_no_clone<R: RuntimeLite>(runtime: R)
 
   let build = StressBuild::new(move |_| {
     let gate = hang_gate.clone();
-    Ok(StressWork {
-      work: move |items: &[u64], turn: &mut Turn<'_, u64, u64>| {
-        for (at, &id) in items.iter().enumerate() {
-          if id == 1 {
-            let _ = turn.emit(at, id);
-            gate.wait();
-          } else {
-            let _ = turn.answer(at, id);
-          }
+    Ok(StressWork::new(move |turn| {
+      for (at, &id) in turn.items().iter().enumerate() {
+        if id == 1 {
+          let _ = turn.emit(at, id);
+          gate.wait();
+        } else {
+          let _ = turn.answer(at, id);
         }
-        Ok(())
-      },
-    })
+      }
+      Ok(())
+    }))
   });
 
   let team = TeamOptions::new(
@@ -739,24 +738,22 @@ pub async fn hung_threads_way_to_the_node_below<R: RuntimeLite>(runtime: R) {
     let m0_held_once = Arc::clone(&m0_held_once);
     let hang_gate = hang_gate.clone();
     let hung_tx = Arc::clone(&hung_tx);
-    Ok(StressWork {
-      work: move |items: &[u64], turn: &mut Turn<'_, u64, u64>| {
-        if who.index() == MemberIndex::new(1) {
-          if let Some(tx) = lock(&hung_tx).take() {
-            let _ = tx.send(());
-          }
-          hang_gate.wait();
-          return Ok(());
+    Ok(StressWork::new(move |turn| {
+      if who.index() == MemberIndex::new(1) {
+        if let Some(tx) = lock(&hung_tx).take() {
+          let _ = tx.send(());
         }
-        if m0_held_once.fetch_add(1, Ordering::SeqCst) == 0 {
-          m0_pause.wait();
-        }
-        for (at, &id) in items.iter().enumerate() {
-          let _ = turn.answer(at, id);
-        }
-        Ok(())
-      },
-    })
+        hang_gate.wait();
+        return Ok(());
+      }
+      if m0_held_once.fetch_add(1, Ordering::SeqCst) == 0 {
+        m0_pause.wait();
+      }
+      for (at, &id) in turn.items().iter().enumerate() {
+        let _ = turn.answer(at, id);
+      }
+      Ok(())
+    }))
   });
 
   let team = TeamOptions::new(

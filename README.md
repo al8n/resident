@@ -48,10 +48,9 @@ impl Work for Double {
   fn work(
     &mut self,
     _: &mut (),
-    items: &[u64],
-    turn: &mut Turn<'_, Infallible, u64>,
+    turn: &mut Turn<'_, Self>,
   ) -> Result<(), Fault<&'static str>> {
-    for (at, &item) in items.iter().enumerate() {
+    for (at, &item) in turn.items().iter().enumerate() {
       let _ = turn.answer(at, item * 2);
     }
     Ok(())

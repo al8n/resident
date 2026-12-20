@@ -284,24 +284,18 @@ impl Observer for EventLog {
 }
 
 /// Closure-backed [`Work`] state with an optional drop hook.
-pub(super) struct FnWork<O, F>
-where
-  F: FnMut(&[Item], &mut Turn<'_, O, u64>) -> Result<(), Fault<&'static str>> + Send + 'static,
-{
-  work: F,
+pub(super) struct FnWork<O: Send + 'static = (u64, u64)> {
+  work: Box<dyn FnMut(&mut Turn<'_, Self>) -> Result<(), Fault<&'static str>> + Send>,
   on_drop: Option<Box<dyn FnOnce() + Send>>,
-  _output: core::marker::PhantomData<fn(O)>,
 }
 
-impl<O, F> FnWork<O, F>
-where
-  F: FnMut(&[Item], &mut Turn<'_, O, u64>) -> Result<(), Fault<&'static str>> + Send + 'static,
-{
-  pub(super) fn new(work: F) -> Self {
+impl<O: Send + 'static> FnWork<O> {
+  pub(super) fn new(
+    work: impl FnMut(&mut Turn<'_, Self>) -> Result<(), Fault<&'static str>> + Send + 'static,
+  ) -> Self {
     Self {
-      work,
+      work: Box::new(work),
       on_drop: None,
-      _output: core::marker::PhantomData,
     }
   }
 
@@ -311,10 +305,7 @@ where
   }
 }
 
-impl<O, F> Drop for FnWork<O, F>
-where
-  F: FnMut(&[Item], &mut Turn<'_, O, u64>) -> Result<(), Fault<&'static str>> + Send + 'static,
-{
+impl<O: Send + 'static> Drop for FnWork<O> {
   fn drop(&mut self) {
     if let Some(on_drop) = self.on_drop.take() {
       on_drop();
@@ -322,11 +313,7 @@ where
   }
 }
 
-impl<O, F> Work for FnWork<O, F>
-where
-  O: Send + 'static,
-  F: FnMut(&[Item], &mut Turn<'_, O, u64>) -> Result<(), Fault<&'static str>> + Send + 'static,
-{
+impl<O: Send + 'static> Work for FnWork<O> {
   type Item = Item;
   type Output = O;
   type Answer = u64;
@@ -336,10 +323,9 @@ where
   fn work(
     &mut self,
     _stream: &mut (),
-    items: &[Self::Item],
-    turn: &mut Turn<'_, Self::Output, Self::Answer>,
+    turn: &mut Turn<'_, Self>,
   ) -> Result<(), Fault<Self::Fault>> {
-    (self.work)(items, turn)
+    (self.work)(turn)
   }
 
   fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
@@ -389,10 +375,9 @@ impl Work for AnswerWork {
   fn work(
     &mut self,
     _stream: &mut (),
-    items: &[Self::Item],
-    turn: &mut Turn<'_, Self::Output, Self::Answer>,
+    turn: &mut Turn<'_, Self>,
   ) -> Result<(), Fault<Self::Fault>> {
-    for (at, item) in items.iter().enumerate() {
+    for (at, item) in turn.items().iter().enumerate() {
       let _ = turn.answer(at, item.id);
     }
     Ok(())
