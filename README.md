@@ -118,6 +118,110 @@ async fn run<R: RuntimeLite>(runtime: R) {
 }
 ```
 
+### Tasks
+
+For async bodies that await I/O or downstream backpressure, build a pooled team of runtime tasks
+with `pooled::tasks`, `AsyncBuild`, `AsyncWork`, and `AsyncTurn`. A body that computes without
+awaiting holds its runtime worker — and on a single-threaded runtime holds the supervisor too —
+so CPU-bound work belongs on `pooled::threads`.
+
+```rust
+use core::{convert::Infallible, future::Future, num::NonZeroUsize, time::Duration};
+use std::sync::{Arc, Mutex};
+
+use resident::{
+  AsyncBuild, AsyncTurn, AsyncWork, Claim, Deadline, Fault, Limit, Machine, Member, Outcome,
+  Parts, Priority, Shutdown, Staffed, TeamOptions, Unbuilt, Width,
+  fairlane::{self, LaneOptions},
+  pooled,
+  runtime::RuntimeLite,
+};
+
+struct AsyncDouble;
+
+impl AsyncWork for AsyncDouble {
+  type Item = u64;
+  type Output = Infallible;
+  type Answer = u64;
+  type Fault = &'static str;
+  type Stream = ();
+
+  fn work(
+    &mut self,
+    _: &mut (),
+    turn: &mut AsyncTurn<'_, Self>,
+  ) -> impl Future<Output = Result<(), Fault<&'static str>>> + Send {
+    for (at, &item) in turn.items().iter().enumerate() {
+      let _ = turn.answer(at, item * 2);
+    }
+    core::future::ready(Ok(()))
+  }
+}
+
+struct AsyncDoubleBuild;
+
+impl AsyncBuild for AsyncDoubleBuild {
+  type State = AsyncDouble;
+  type Error = &'static str;
+
+  fn build(
+    &self,
+    _: Member,
+  ) -> impl Future<Output = Result<AsyncDouble, Unbuilt<&'static str>>> + Send {
+    core::future::ready(Ok(AsyncDouble))
+  }
+}
+
+struct Reply(Arc<Mutex<Option<Outcome<u64, &'static str>>>>);
+
+impl Claim for Reply {
+  type Answer = u64;
+  type Fault = &'static str;
+  type Origin = ();
+
+  fn origin(&self) {}
+
+  fn is_withdrawn(&self) -> bool {
+    false
+  }
+
+  fn settle(self, outcome: Outcome<u64, &'static str>) {
+    *self.0.lock().unwrap() = Some(outcome);
+  }
+}
+
+async fn run_tasks<R: RuntimeLite>(runtime: R) {
+  let team = TeamOptions::new(
+    "async-double",
+    Width::Fixed(NonZeroUsize::new(2).unwrap()),
+    Limit::After(Duration::from_secs(30)),
+    Limit::After(Duration::from_secs(30)),
+  );
+  let lanes = fairlane::Options::<Priority>::from_fn(|_| {
+    LaneOptions::new(NonZeroUsize::new(16).unwrap())
+  });
+  let resolved = pooled::Options::new(team, lanes)
+    .resolve(&Machine::probe())
+    .unwrap();
+
+  let Staffed { team, producer } =
+    pooled::tasks(runtime, resolved, Parts::new(AsyncDoubleBuild, (), ()))
+      .await
+      .unwrap();
+
+  let answer = Arc::new(Mutex::new(None));
+  let permit = producer.reserve(Priority::Interactive).await.unwrap();
+  permit.send(21, Reply(Arc::clone(&answer))).unwrap();
+
+  drop(producer);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+  assert!(matches!(&*answer.lock().unwrap(), Some(Outcome::Answered(42))));
+}
+```
+
 ## Features
 
 | Feature | Default | What it adds |

@@ -24,8 +24,13 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   up at that door, so a later answer for it is refused.
 - `pooled::threads`, `Parts`, `Staffed`, `pooled::Producer`, `Permit`, and `OwnedPermit`: build a
   pooled team of resident OS threads over `fairlane` lanes and send items into it.
+- `pooled::tasks`: build a pooled team of async runtime tasks over `AsyncBuild`, `AsyncWork`, and
+  `AsyncTurn`.
 - `Turn::emit`, `Turn::is_stopping`, and `Turn::is_given_up`: emit outputs during a turn and check
   whether the team is stopping or gave an item up.
+- `AsyncTurn::emit`, `AsyncTurn::is_stopping`, `AsyncTurn::is_given_up`, and `AsyncTurn::answer`:
+  awaited turn doors that are safe to drop while pending, cleaning up any parked downstream wait
+  before the body's next poll.
 - `Team`, `Snapshot`, `MemberSnapshot`, `LaneSnapshot`, `Shutdown`, `Deadline`, `Grace`,
   `LiveOptions`, and `pooled::LiveOptions`: inspect snapshots, tune live options, and stop a
   running team gracefully or by abort.
