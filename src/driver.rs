@@ -1287,8 +1287,9 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> Drop
       return;
     }
     let mut payloads = Vec::new();
-    if let Some(inlet) = self.inlet.as_ref() {
+    if let Some(inlet) = self.inlet.take() {
       inlet.close(&mut payloads);
+      discard(inlet);
     }
     payloads.drain(..).for_each(dispose);
 
@@ -1308,21 +1309,31 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> Drop
       discard(clone);
     }
     for handle in self.member_handles.drain(..).flatten() {
-      handle.abort();
+      if let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort())) {
+        dispose(payload);
+      }
     }
-    if let Some(handle) = self.flusher_handle.take() {
-      handle.abort();
+    if let Some(handle) = self.flusher_handle.take()
+      && let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort()))
+    {
+      dispose(payload);
     }
     for slot in &self.launch_slots {
       if let Some(error) = slot.close_and_take() {
         discard(error);
       }
     }
-    drop(self.launch_tx.take());
+    if let Some(tx) = self.launch_tx.take() {
+      discard(tx);
+    }
     let detached = self.record.mark_stopped_and_detached();
     if let Some(tx) = self.shutdown_tx.take() {
       let report = ShutdownReport::new(self.finished.read(), detached);
-      let _ = tx.send(report);
+      if let Err(payload) = catch_unwind(AssertUnwindSafe(move || {
+        let _ = tx.send(report);
+      })) {
+        dispose(payload);
+      }
     }
   }
 }
@@ -1383,8 +1394,25 @@ type DriverPlaces<B, G, L, Y, D> =
   Vec<Option<DriverPlace<<<B as Build>::State as Work>::Item, G, L, Y, D>>>;
 
 /// Type alias simplifying the driver's frame guard parameter.
-type DriverFrame<B, G, L, Y, D, R> =
+pub(crate) type DriverFrame<B, G, L, Y, D, R> =
   FrameGuard<<<B as Build>::State as Work>::Item, G, L, Y, D, <B as Build>::Error, R>;
+
+/// Bundles the supervisor's frame guard ahead of its driver state so struct field drop order
+/// always runs [`FrameGuard::drop`] before [`Driver::drop`], whether the task future is dropped
+/// unpolled, cancelled mid-run, or completed normally.
+pub(crate) struct FramedDriver<
+  R: RuntimeLite,
+  B: Build,
+  G: Claim,
+  D,
+  L: TeamLane,
+  Y: Policy<Band<L>>,
+> where
+  B::State: Work,
+{
+  pub(crate) frame: DriverFrame<B, G, L, Y, D, R>,
+  pub(crate) driver: Driver<R, B, G, D, L, Y>,
+}
 
 /// The pooled team's supervisor driver task, running on `R`.
 pub(crate) struct Driver<R: RuntimeLite, B: Build, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>>
@@ -1397,7 +1425,7 @@ where
   initial_actions: Vec<Action>,
   timers: Timers,
   facts_tx: Held<UnboundedSender<Fact>>,
-  facts_rx: UnboundedReceiver<Fact>,
+  facts_rx: Held<UnboundedReceiver<Fact>>,
   tx: Option<PoolSender<<B::State as Work>::Item, G, L, Y>>,
   rx: Option<PoolReceiver<<B::State as Work>::Item, G, L, Y>>,
   caps: Arc<Caps<L>>,
@@ -1426,6 +1454,61 @@ where
   stepper: Option<std::sync::Arc<crate::stepper::Core>>,
 }
 
+impl<R: RuntimeLite, B: Build, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>> Drop
+  for Driver<R, B, G, D, L, Y>
+where
+  B::State: Work,
+{
+  /// Never unwinds: if the supervisor's future is dropped unpolled or cancelled mid-run, every
+  /// caller-owned value is let go in `Guard`'s order (downstream clones first, observer last),
+  /// each under a catch of its own.
+  fn drop(&mut self) {
+    let mut caught = Vec::new();
+    for place in self.places.drain(..).flatten() {
+      if !place.closed {
+        let closing = place.reach.downstream().close(&mut caught);
+        if let Some(clone) = closing.rested {
+          discard(clone);
+        }
+        place.reach.receiver().close(&mut caught);
+      }
+    }
+    for item in caught {
+      dispose(item.into_payload());
+    }
+    if let Some(clone) = self.driver_clone.take() {
+      discard(clone);
+    }
+    self.letting.clones.drain(..).for_each(discard);
+    self.letting.receivers.drain(..).for_each(discard);
+    if let Some(rx) = self.rx.take() {
+      discard(rx);
+    }
+    if let Some(tx) = self.tx.take() {
+      discard(tx);
+    }
+    self.letting.claims.drain(..).for_each(drop);
+    self.letting.lends.drain(..).for_each(drop);
+    self.letting.origins.drain(..).for_each(discard);
+    self.sweep_batch.drain(..).for_each(discard);
+    self.swept_items.drain(..).for_each(discard);
+    self.untaken_errors.drain(..).for_each(discard);
+    self.letting.payloads.drain(..).for_each(dispose);
+    if let Some(build) = self.build.take() {
+      discard(build);
+    }
+    if let Some(facts) = self.facts_tx.take() {
+      discard(facts);
+    }
+    if let Some(facts) = self.facts_rx.take() {
+      discard(facts);
+    }
+    if let Some(observer) = self.observer.take() {
+      discard(observer);
+    }
+  }
+}
+
 impl<R, B, G, D, L, Y> Driver<R, B, G, D, L, Y>
 where
   R: RuntimeLite,
@@ -1451,7 +1534,7 @@ where
       initial_actions: config.initial_actions,
       timers: Timers::new(),
       facts_tx: Held::new(config.facts_tx),
-      facts_rx: config.facts_rx,
+      facts_rx: Held::new(config.facts_rx),
       tx: Some(config.tx),
       rx: Some(config.rx),
       caps: config.caps,
@@ -1566,11 +1649,17 @@ where
     });
   }
 
+  /// Runs the supervisor driver task to completion, with `frame` held ahead of `driver` in the
+  /// future's state.
+  pub(crate) async fn run_framed(mut framed: FramedDriver<R, B, G, D, L, Y>) {
+    framed.driver.run(&mut framed.frame).await;
+  }
+
   /// Runs the supervisor driver task to completion.
-  pub(crate) async fn run(mut self, mut frame: DriverFrame<B, G, L, Y, D, R>) {
+  async fn run(&mut self, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
     let initial = mem::take(&mut self.initial_actions);
-    self.run_actions(Moment::from_nanos(0), initial, &mut frame);
-    self.drain_owed_and_immediate(Moment::from_nanos(0), &mut frame);
+    self.run_actions(Moment::from_nanos(0), initial, frame);
+    self.drain_owed_and_immediate(Moment::from_nanos(0), frame);
     if !self.finished {
       self.publish(Moment::from_nanos(0));
       self.hand_over();
@@ -1581,14 +1670,17 @@ where
 
     while !self.finished {
       let deadline = self.timers.deadline(self.launch);
+      let Some(facts_rx) = self.facts_rx.get_mut() else {
+        break;
+      };
       let raced = if let Some(instant) = deadline {
         if sleep_at != Some(instant) {
           sleep.as_mut().reset(instant);
           sleep_at = Some(instant);
         }
-        park::race(self.facts_rx.recv(), sleep.as_mut()).await
+        park::race(facts_rx.recv(), sleep.as_mut()).await
       } else {
-        park::race(self.facts_rx.recv(), pending::<R::Instant>()).await
+        park::race(facts_rx.recv(), pending::<R::Instant>()).await
       };
 
       for left in raced.left {
@@ -1603,20 +1695,20 @@ where
       match raced.raced {
         Ok(Raced::First(Ok(fact))) => {
           self.note_fact(&fact);
-          self.feed(now, Input::Fact(fact), &mut frame);
-          self.drain_facts(now, &mut frame);
-          self.fire_due(now, &mut frame);
+          self.feed(now, Input::Fact(fact), frame);
+          self.drain_facts(now, frame);
+          self.fire_due(now, frame);
         }
         Ok(Raced::First(Err(_))) => {
-          self.fire_due(now, &mut frame);
+          self.fire_due(now, frame);
           if self.timers.deadline(self.launch).is_none() {
             break;
           }
         }
         Ok(Raced::Second(_)) => {
           sleep_at = None;
-          self.drain_facts(now, &mut frame);
-          self.fire_due(now, &mut frame);
+          self.drain_facts(now, frame);
+          self.fire_due(now, frame);
         }
         Err(payload) => {
           sleep_at = None;
@@ -1625,8 +1717,8 @@ where
             self.letting.payloads.push(payload);
             self.tell_event(&Event::CallbackPanicked(panicked));
           }
-          self.drain_facts(now, &mut frame);
-          self.fire_due(now, &mut frame);
+          self.drain_facts(now, frame);
+          self.fire_due(now, frame);
         }
       }
 
@@ -1663,7 +1755,10 @@ where
   /// Drains all facts currently queued in `facts_rx`, oldest first, before any timer.
   fn drain_facts(&mut self, now: Moment, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
     while !self.finished {
-      match self.facts_rx.try_recv() {
+      let Some(facts_rx) = self.facts_rx.get_mut() else {
+        break;
+      };
+      match facts_rx.try_recv() {
         Ok(fact) => {
           self.note_fact(&fact);
           self.feed(now, Input::Fact(fact), frame);
@@ -2120,8 +2215,12 @@ where
     let Some(generation) = generation else {
       return;
     };
-    if let Some(previous) = frame.flusher_handle.take() {
-      previous.abort();
+    if let Some(previous) = frame.flusher_handle.take()
+      && let Err(payload) = catch_unwind(AssertUnwindSafe(move || previous.abort()))
+    {
+      let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+      self.letting.payloads.push(payload);
+      self.tell_event(&Event::CallbackPanicked(panicked));
     }
     self.flusher_generation = Some(generation);
     self.flusher_ended = false;
@@ -2137,12 +2236,12 @@ where
     let late = Arc::clone(&self.late);
     let lends = Arc::clone(&self.lends);
     let record = Arc::clone(&self.record);
-    let observer = std::sync::Arc::clone(observer);
-    let task_observer = std::sync::Arc::clone(&observer);
+    let inner_observer = Held::new(std::sync::Arc::clone(observer));
+    let outer_observer = Held::new(std::sync::Arc::clone(observer));
 
     let inner = async move {
       let mut guard = guard;
-      let observer = Held::new(task_observer);
+      let observer = inner_observer;
       let mut lists = RoundLists::<G>::new();
       let mut caught = Vec::new();
       loop {
@@ -2188,7 +2287,7 @@ where
 
     let attended = flusher::attended(words, generation, inner);
     let handle = R::spawn(async move {
-      let observer = Held::new(observer);
+      let observer = outer_observer;
       if let Err(payload) = attended.await
         && let Some(payload) = payload.into_inner()
       {
@@ -2255,20 +2354,28 @@ where
     self.tell_caught(caught);
   }
 
-  /// Resolves the launch as staffed and moves any stray launch errors to the guard.
-  fn staff(&mut self, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
+  /// Resolves the launch as staffed after publishing the running snapshot rows, and moves any
+  /// stray launch errors to the guard.
+  fn staff(&mut self, now: Moment, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
     for slot in &frame.launch_slots {
       if let Some(error) = slot.close_and_take() {
         self.untaken_errors.push(error);
       }
     }
-    if let Some(tx) = frame.launch_tx.take() {
-      let _ = tx.send(Ok(()));
+    self.publish(now);
+    if let Some(tx) = frame.launch_tx.take()
+      && let Err(payload) = catch_unwind(AssertUnwindSafe(move || {
+        let _ = tx.send(Ok(()));
+      }))
+    {
+      let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+      self.letting.payloads.push(payload);
+      self.tell_event(&Event::CallbackPanicked(panicked));
     }
   }
 
   /// Resolves the launch as refused for `index`, keeping its typed failure and handing all other
-  /// members' untaken launch errors to the guard.
+  /// members' untaken launch errors (and any rejected send's error) to the guard.
   fn unstaff(&mut self, index: MemberIndex, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
     let at = index.get() as usize;
     let failure = if let Some(limit) = self
@@ -2300,7 +2407,21 @@ where
     }
     if let Some(tx) = frame.launch_tx.take() {
       let unstaffed = Unstaffed::new(LaunchFailure::Member(MemberFailure::new(index, failure)));
-      let _ = tx.send(Err(unstaffed));
+      match catch_unwind(AssertUnwindSafe(move || tx.send(Err(unstaffed)))) {
+        Ok(Ok(())) | Ok(Err(Ok(()))) => {}
+        Ok(Err(Err(returned))) => {
+          if let LaunchFailure::Member(member_failure) = returned.into_cause() {
+            self.untaken_errors.push(member_failure.into_cause());
+          }
+        }
+        Err(payload) => {
+          let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+          self.letting.payloads.push(payload);
+          self.tell_event(&Event::CallbackPanicked(panicked));
+        }
+      }
+    } else {
+      self.untaken_errors.push(failure);
     }
   }
 
@@ -2334,10 +2455,15 @@ where
       self.letting.clones.push(clone);
     }
     if let Some(handle) = frame.flusher_handle.take() {
-      if self.flusher_flushed {
-        handle.detach();
+      let result = if self.flusher_flushed {
+        catch_unwind(AssertUnwindSafe(move || handle.detach()))
       } else {
-        handle.abort();
+        catch_unwind(AssertUnwindSafe(move || handle.abort()))
+      };
+      if let Err(payload) = result {
+        let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+        self.letting.payloads.push(payload);
+        self.tell_event(&Event::CallbackPanicked(panicked));
       }
     }
     for slot in &frame.launch_slots {
@@ -2345,7 +2471,13 @@ where
         self.untaken_errors.push(error);
       }
     }
-    drop(frame.launch_tx.take());
+    if let Some(tx) = frame.launch_tx.take()
+      && let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(tx)))
+    {
+      let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+      self.letting.payloads.push(payload);
+      self.tell_event(&Event::CallbackPanicked(panicked));
+    }
     self.pending_enlist.clear();
     self.owed_fences.clear();
     self.immediate_inputs.clear();
@@ -2360,12 +2492,21 @@ where
     if let Some(facts) = self.facts_tx.take() {
       discard(facts);
     }
+    if let Some(facts) = self.facts_rx.take() {
+      discard(facts);
+    }
 
     let report = ShutdownReport::new(frame.finished.read(), detached);
     self.tell_event(&Event::Stopped(report.clone()));
     self.publish(now);
-    if let Some(tx) = frame.shutdown_tx.take() {
-      let _ = tx.send(report);
+    if let Some(tx) = frame.shutdown_tx.take()
+      && let Err(payload) = catch_unwind(AssertUnwindSafe(move || {
+        let _ = tx.send(report);
+      }))
+    {
+      let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+      self.letting.payloads.push(payload);
+      self.tell_event(&Event::CallbackPanicked(panicked));
     }
     frame.active = false;
     self.finished = true;
@@ -2444,7 +2585,7 @@ where
         }
         self.tell_event(&event);
       }
-      Action::Staff => self.staff(frame),
+      Action::Staff => self.staff(now, frame),
       Action::Unstaff(index) => self.unstaff(index, frame),
       Action::Finish { detached } => self.finish(now, detached, frame),
     }

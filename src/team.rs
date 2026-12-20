@@ -31,6 +31,11 @@ impl<E> Unstaffed<E> {
   pub(crate) const fn new(cause: LaunchFailure<E>) -> Self {
     Self { cause }
   }
+
+  /// Unwraps the refusal cause.
+  pub(crate) fn into_cause(self) -> LaunchFailure<E> {
+    self.cause
+  }
 }
 
 impl<E: fmt::Display> fmt::Display for Unstaffed<E> {
@@ -85,6 +90,11 @@ impl<E> MemberFailure<E> {
   /// The first build of `member`, failed for `cause`.
   pub(crate) const fn new(member: MemberIndex, cause: BuildFailure<E>) -> Self {
     Self { member, cause }
+  }
+
+  /// Unwraps the typed build failure.
+  pub(crate) fn into_cause(self) -> BuildFailure<E> {
+    self.cause
   }
 }
 

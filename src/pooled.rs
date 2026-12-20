@@ -28,7 +28,7 @@ use crate::{
   TryRefused, Unanswered, Unstaffed, Work,
   cell::LateMarks,
   claim::{Guarded, LateLends, discard, dispose},
-  driver::{Counted, Driver, DriverConfig, FrameGuard, Published, Raised, Record},
+  driver::{Counted, Driver, DriverConfig, FrameGuard, FramedDriver, Published, Raised, Record},
   event::{tell, tell_keeping},
   flusher::Flusher,
   held::Held,
@@ -1559,7 +1559,7 @@ where
     stepper,
   });
 
-  R::spawn(driver.run(frame)).detach();
+  R::spawn(Driver::run_framed(FramedDriver { frame, driver })).detach();
 
   let mut launch_guard = LaunchGuard {
     record: Arc::clone(&record),

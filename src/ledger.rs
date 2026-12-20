@@ -231,6 +231,10 @@ impl Ledger {
       "a turn works one item, or a fresh batch of them"
     );
     let mut lent = Vec::with_capacity(entries.len());
+    let refused = entries.iter().filter(|against| against.is_some()).count();
+    let per_refused = if kind.in_a_stream() { 2 } else { 1 };
+    let extra = if refused < entries.len() { 1 } else { 0 };
+    actions.reserve(refused.saturating_mul(per_refused).saturating_add(extra));
     for (at, against) in entries.into_iter().enumerate() {
       match against {
         None => lent.push(Lent::default()),
@@ -286,12 +290,13 @@ impl Ledger {
       } else {
         OutcomeKind::Faulted
       };
-      actions.extend(
-        turn
-          .left()
-          .into_iter()
-          .map(|(at, _)| Action::Settle(at, read)),
-      );
+      let left = turn.lent.iter().filter(|lent| lent.is_left()).count();
+      actions.reserve(left);
+      for (at, lent) in turn.lent.iter().enumerate() {
+        if lent.is_left() {
+          actions.push(Action::Settle(at, read));
+        }
+      }
     }
     if ok && let Some(fact) = self.recovered(turn.kind) {
       actions.push(Action::Report(fact));
@@ -365,13 +370,13 @@ impl InFlight {
   /// The entries the body did not answer, and the team did not give up, at their positions, in
   /// order.
   fn left(&self) -> Vec<(usize, Lent)> {
-    self
-      .lent
-      .iter()
-      .copied()
-      .enumerate()
-      .filter(|(_, lent)| lent.is_left())
-      .collect()
+    let mut left = Vec::with_capacity(self.lent.len());
+    for (at, &lent) in self.lent.iter().enumerate() {
+      if lent.is_left() {
+        left.push((at, lent));
+      }
+    }
+    left
   }
 
   /// After a loss, each entry left is asked again where it can be, and reads `Displaced` where it

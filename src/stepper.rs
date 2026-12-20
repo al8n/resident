@@ -662,18 +662,34 @@ impl Stepper {
       let _guard = handle.enter();
       tokio::time::Instant::now()
     };
+    struct ReleaseOnDrop(Arc<Core>);
+
+    impl Drop for ReleaseOnDrop {
+      fn drop(&mut self) {
+        self.0.release();
+      }
+    }
+
+    const STEPS_PER_POLL: usize = 64;
+    let release_guard = ReleaseOnDrop(Arc::clone(&core));
     let task_core = Arc::clone(&core);
     let task_clock = clock.clone();
     let mut prng = Seeded::new(seed);
     let task = handle.spawn(poll_fn(move |cx| {
+      let _ = &release_guard;
       let sync_clock = || {
         let elapsed = tokio::time::Instant::now().saturating_duration_since(launch);
         let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
         task_clock.set(fairlane::Moment::from_nanos(nanos));
       };
       sync_clock();
-      while task_core.step(cx.waker(), |eligible| prng.pick(eligible)) {
+      let mut steps = 0usize;
+      while steps < STEPS_PER_POLL && task_core.step(cx.waker(), |eligible| prng.pick(eligible)) {
         sync_clock();
+        steps += 1;
+      }
+      if steps == STEPS_PER_POLL {
+        cx.waker().wake_by_ref();
       }
       Poll::Pending
     }));
