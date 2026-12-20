@@ -5528,7 +5528,6 @@ async fn task_a_member_whose_downstream_panicked_serves_on_through_a_fresh_clone
 async fn task_a_member_spawn_panic_does_not_unwind_the_supervisor() {
   use agnostic_lite::{AsyncSpawner, LocalRuntimeLite, RuntimeLite, Yielder};
 
-  static LOCK: Mutex<()> = Mutex::new(());
   static SPAWN_COUNT: AtomicUsize = AtomicUsize::new(0);
   static PANIC_AT: AtomicUsize = AtomicUsize::new(usize::MAX);
 
@@ -5684,7 +5683,6 @@ async fn task_a_member_spawn_panic_does_not_unwind_the_supervisor() {
 
   // Part 1: panicking while spawning member 1 during launch refuses the launch for member 1
   // cleanly instead of unwinding the supervisor.
-  let _guard = lock(&LOCK);
   SPAWN_COUNT.store(0, Ordering::SeqCst);
   // Spawn 0 is the supervisor task; spawn 1 is member 0; spawn 2 is member 1.
   PANIC_AT.store(2, Ordering::SeqCst);
@@ -5716,8 +5714,8 @@ async fn task_a_member_spawn_panic_does_not_unwind_the_supervisor() {
   settle().await;
   assert!(observer.has_stopped());
 
-  // Part 2: panicking while spawning a rebuild reports LossKind::Unspawned for that member while
-  // the sibling member keeps serving.
+  // Part 2: panicking while spawning a rebuild reports LossKind::Crashed for that task member
+  // while the sibling member keeps serving.
   struct FatalOnceWork {
     member: Member,
     tripped: Arc<AtomicBool>,
@@ -5796,8 +5794,8 @@ async fn task_a_member_spawn_panic_does_not_unwind_the_supervisor() {
     observer2
       .losses()
       .iter()
-      .any(|report| report.loss().kind() == LossKind::Unspawned),
-    "rebuild spawn panic must be reported as LossKind::Unspawned: {:?}",
+      .any(|report| report.loss().kind() == LossKind::Crashed),
+    "rebuild spawn panic must be reported as LossKind::Crashed: {:?}",
     observer2.losses()
   );
 
@@ -6371,4 +6369,238 @@ fn task_an_inline_abort_runs_caller_destructors_off_the_supervisor() {
     assert!(observer.has_stopped());
   });
   rt.shutdown_timeout(Duration::from_secs(5));
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_supervisor_submission_or_detach_panic_refuses_launch() {
+  use core::pin::Pin;
+
+  use agnostic_lite::{AsyncSpawner, JoinHandle, LocalRuntimeLite, RuntimeLite, Yielder};
+
+  static MODE: AtomicUsize = AtomicUsize::new(0);
+  // 0 = normal, 1 = panic on spawn 0, 2 = panic on detach of spawn 0
+  static SPAWN_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+  struct FlakyHandle<O> {
+    inner: tokio::task::JoinHandle<O>,
+    panic_on_detach: bool,
+  }
+
+  impl<O> Future for FlakyHandle<O> {
+    type Output = Result<O, tokio::task::JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+      Pin::new(&mut self.inner).poll(cx)
+    }
+  }
+
+  impl<O: Send + 'static> JoinHandle<O> for FlakyHandle<O> {
+    type JoinError = tokio::task::JoinError;
+
+    fn abort(self) {
+      self.inner.abort();
+    }
+
+    fn detach(self) {
+      if self.panic_on_detach {
+        panic!("detach rejected by runtime");
+      }
+      drop(self.inner);
+    }
+  }
+
+  #[derive(Debug, Clone, Copy, Default)]
+  struct FlakySupervisorSpawner;
+
+  impl Yielder for FlakySupervisorSpawner {
+    async fn yield_now() {
+      tokio::task::yield_now().await;
+    }
+
+    async fn yield_now_local() {
+      tokio::task::yield_now().await;
+    }
+  }
+
+  impl AsyncSpawner for FlakySupervisorSpawner {
+    type JoinHandle<O>
+      = FlakyHandle<O>
+    where
+      O: Send + 'static;
+
+    fn spawn<F>(future: F) -> Self::JoinHandle<F::Output>
+    where
+      F::Output: Send + 'static,
+      F: Future + Send + 'static,
+    {
+      let seq = SPAWN_SEQ.fetch_add(1, Ordering::SeqCst);
+      let mode = MODE.load(Ordering::SeqCst);
+      if seq == 0 && mode == 1 {
+        panic!("supervisor spawn rejected");
+      }
+      FlakyHandle {
+        inner: tokio::task::spawn(future),
+        panic_on_detach: seq == 0 && mode == 2,
+      }
+    }
+  }
+
+  #[derive(Debug, Clone, Copy, Default)]
+  struct FlakySupervisorRuntime;
+
+  impl LocalRuntimeLite for FlakySupervisorRuntime {
+    type LocalSpawner = <TokioRuntime as LocalRuntimeLite>::LocalSpawner;
+    type BlockingSpawner = <TokioRuntime as LocalRuntimeLite>::BlockingSpawner;
+    type Instant = <TokioRuntime as LocalRuntimeLite>::Instant;
+    type LocalInterval = <TokioRuntime as LocalRuntimeLite>::LocalInterval;
+    type LocalSleep = <TokioRuntime as LocalRuntimeLite>::LocalSleep;
+    type LocalDelay<F>
+      = <TokioRuntime as LocalRuntimeLite>::LocalDelay<F>
+    where
+      F: Future;
+    type LocalTimeout<F>
+      = <TokioRuntime as LocalRuntimeLite>::LocalTimeout<F>
+    where
+      F: Future;
+
+    fn new() -> Self {
+      Self
+    }
+
+    fn name() -> &'static str {
+      "flaky-supervisor"
+    }
+
+    fn fqname() -> &'static str {
+      "flaky-supervisor"
+    }
+
+    fn block_on<F: Future>(f: F) -> F::Output {
+      <TokioRuntime as LocalRuntimeLite>::block_on(f)
+    }
+
+    fn interval_local(interval: Duration) -> Self::LocalInterval {
+      <TokioRuntime as LocalRuntimeLite>::interval_local(interval)
+    }
+
+    fn interval_local_at(start: Self::Instant, period: Duration) -> Self::LocalInterval {
+      <TokioRuntime as LocalRuntimeLite>::interval_local_at(start, period)
+    }
+
+    fn sleep_local(duration: Duration) -> Self::LocalSleep {
+      <TokioRuntime as LocalRuntimeLite>::sleep_local(duration)
+    }
+
+    fn sleep_local_until(instant: Self::Instant) -> Self::LocalSleep {
+      <TokioRuntime as LocalRuntimeLite>::sleep_local_until(instant)
+    }
+
+    fn delay_local<F: Future>(duration: Duration, fut: F) -> Self::LocalDelay<F> {
+      <TokioRuntime as LocalRuntimeLite>::delay_local(duration, fut)
+    }
+
+    fn delay_local_at<F: Future>(deadline: Self::Instant, fut: F) -> Self::LocalDelay<F> {
+      <TokioRuntime as LocalRuntimeLite>::delay_local_at(deadline, fut)
+    }
+
+    fn timeout_local<F: Future>(duration: Duration, future: F) -> Self::LocalTimeout<F> {
+      <TokioRuntime as LocalRuntimeLite>::timeout_local(duration, future)
+    }
+
+    fn timeout_local_at<F: Future>(deadline: Self::Instant, future: F) -> Self::LocalTimeout<F> {
+      <TokioRuntime as LocalRuntimeLite>::timeout_local_at(deadline, future)
+    }
+  }
+
+  impl RuntimeLite for FlakySupervisorRuntime {
+    type Spawner = FlakySupervisorSpawner;
+    type AfterSpawner = <TokioRuntime as RuntimeLite>::AfterSpawner;
+    type Interval = <TokioRuntime as RuntimeLite>::Interval;
+    type Sleep = <TokioRuntime as RuntimeLite>::Sleep;
+    type Delay<F>
+      = <TokioRuntime as RuntimeLite>::Delay<F>
+    where
+      F: Future + Send;
+    type Timeout<F>
+      = <TokioRuntime as RuntimeLite>::Timeout<F>
+    where
+      F: Future + Send;
+
+    async fn yield_now() {
+      tokio::task::yield_now().await;
+    }
+
+    fn interval(interval: Duration) -> Self::Interval {
+      <TokioRuntime as RuntimeLite>::interval(interval)
+    }
+
+    fn interval_at(start: Self::Instant, period: Duration) -> Self::Interval {
+      <TokioRuntime as RuntimeLite>::interval_at(start, period)
+    }
+
+    fn sleep(duration: Duration) -> Self::Sleep {
+      <TokioRuntime as RuntimeLite>::sleep(duration)
+    }
+
+    fn sleep_until(instant: Self::Instant) -> Self::Sleep {
+      <TokioRuntime as RuntimeLite>::sleep_until(instant)
+    }
+
+    fn delay<F: Future + Send>(duration: Duration, fut: F) -> Self::Delay<F> {
+      <TokioRuntime as RuntimeLite>::delay(duration, fut)
+    }
+
+    fn delay_at<F: Future + Send>(deadline: Self::Instant, fut: F) -> Self::Delay<F> {
+      <TokioRuntime as RuntimeLite>::delay_at(deadline, fut)
+    }
+
+    fn timeout<F: Future + Send>(duration: Duration, fut: F) -> Self::Timeout<F> {
+      <TokioRuntime as RuntimeLite>::timeout(duration, fut)
+    }
+
+    fn timeout_at<F: Future + Send>(deadline: Self::Instant, future: F) -> Self::Timeout<F> {
+      <TokioRuntime as RuntimeLite>::timeout_at(deadline, future)
+    }
+  }
+
+  // Case 1: supervisor submission panics -> returns typed LaunchFailure::Member(BuildFailure::Thread).
+  MODE.store(1, Ordering::SeqCst);
+  SPAWN_SEQ.store(0, Ordering::SeqCst);
+  let log1 = Log::default();
+  let below1 = Below::<(u64, u64)>::new(8, &log1);
+  let observer1 = EventLog::new();
+  let resolved1 = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts1 = Parts::new(async_answer_build(), below1.edge(), observer1);
+  let err1 = pooled::tasks::<_, _, Ticket, _, _, _>(FlakySupervisorRuntime, resolved1, parts1)
+    .await
+    .expect_err("panicking supervisor spawn must refuse launch");
+  assert!(matches!(
+    err1.cause(),
+    LaunchFailure::Member(f) if f.member() == MemberIndex::new(0) && matches!(f.cause(), BuildFailure::Thread(_))
+  ));
+
+  // Case 2: supervisor detach panics after spawn -> returns typed failure and LaunchGuard aborts
+  // the running supervisor cleanly.
+  MODE.store(2, Ordering::SeqCst);
+  SPAWN_SEQ.store(0, Ordering::SeqCst);
+  let log2 = Log::default();
+  let below2 = Below::<(u64, u64)>::new(8, &log2);
+  let observer2 = EventLog::new();
+  let resolved2 = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts2 = Parts::new(async_answer_build(), below2.edge(), observer2.clone());
+  let err2 = pooled::tasks::<_, _, Ticket, _, _, _>(FlakySupervisorRuntime, resolved2, parts2)
+    .await
+    .expect_err("panicking supervisor detach must refuse launch");
+  assert!(matches!(
+    err2.cause(),
+    LaunchFailure::Member(f) if f.member() == MemberIndex::new(0) && matches!(f.cause(), BuildFailure::Thread(_))
+  ));
+  advance_secs(2).await;
+  assert!(
+    observer2.has_stopped(),
+    "LaunchGuard must abort the running supervisor when detach panics"
+  );
+
+  MODE.store(0, Ordering::SeqCst);
 }

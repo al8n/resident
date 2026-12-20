@@ -5611,3 +5611,335 @@ fn p33_a_door_that_is_let_go_leaves_nothing_behind() {
   assert!(tx.close());
   assert!(task.as_mut().poll(&mut cx).is_ready());
 }
+
+#[test]
+fn a_fenced_generation_neither_starts_nor_repolls_its_build() {
+  struct NoopWork;
+  impl AsyncWork for NoopWork {
+    type Item = Item;
+    type Output = u64;
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    async fn work(
+      &mut self,
+      _stream: &mut (),
+      _turn: &mut AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      Ok(())
+    }
+  }
+
+  struct PendingBuildFuture {
+    polls: Arc<AtomicUsize>,
+    dropped: Arc<AtomicBool>,
+  }
+
+  impl Future for PendingBuildFuture {
+    type Output = Result<NoopWork, Unbuilt<&'static str>>;
+
+    fn poll(self: core::pin::Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+      self.polls.fetch_add(1, Ordering::SeqCst);
+      Poll::Pending
+    }
+  }
+
+  impl Drop for PendingBuildFuture {
+    fn drop(&mut self) {
+      self.dropped.store(true, Ordering::SeqCst);
+    }
+  }
+
+  struct CountingPendingBuild {
+    calls: Arc<AtomicUsize>,
+    polls: Arc<AtomicUsize>,
+    dropped: Arc<AtomicBool>,
+  }
+
+  impl AsyncBuild for CountingPendingBuild {
+    type State = NoopWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _member: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      self.calls.fetch_add(1, Ordering::SeqCst);
+      PendingBuildFuture {
+        polls: Arc::clone(&self.polls),
+        dropped: Arc::clone(&self.dropped),
+      }
+    }
+  }
+
+  // Case 1: fenced before the task's first poll -> build factory is never called.
+  {
+    let log = Log::default();
+    let below = Below::new(0, &log);
+    let resolved = fixtures::resolved(1, 1);
+    let member = Member::new(MemberIndex::new(0), Generation::new(0));
+    let (tx, rx): (Tx, Rx) =
+      fairlane::channel(resolved.bands().clone()).expect("resolved channel builds");
+    let (record, _token) = Record::new();
+    let member_waker = MemberWaker::task();
+    let waker = Waker::from(Arc::clone(&member_waker));
+    let words = Arc::new(Words::new(waker));
+    let receiver = Arc::new(ReceiverCell::new());
+    assert!(receiver.fill(rx).is_ok());
+    let downstream = Arc::new(DownstreamCell::new());
+    assert!(downstream.fill(below.edge(), &mut Vec::new()).is_ok());
+    let (facts_tx, mut facts_rx) = futures_channel::mpsc::unbounded();
+    let exit_guard = ExitGuard::new(
+      facts_tx.clone(),
+      member,
+      MemberKind::Task,
+      Arc::clone(&words),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let shares = Shares {
+      claims: Arc::new(Claims::new()),
+      downstream,
+      quarantine: Arc::new(Quarantine::new(8)),
+      suspects: Box::new(tx),
+      flusher: Waker::noop().clone(),
+      late: Arc::new(LateMarks::new()),
+      lends: Arc::new(LateLends::new()),
+      record,
+      fingerprint,
+    };
+    let args = TaskArgs {
+      member,
+      label: Utf8Bytes::from_static(LABEL),
+      words: Arc::clone(&words),
+      member_waker,
+      receiver,
+      caps: Arc::new(Caps::new(&resolved)),
+      shares,
+      facts: facts_tx,
+      exit_guard,
+      observer: Arc::new(()),
+      build: Arc::new(CountingPendingBuild {
+        calls: Arc::clone(&calls),
+        polls: Arc::clone(&polls),
+        dropped: Arc::clone(&dropped),
+      }),
+      launch_error: None,
+    };
+    let mut task = Box::pin(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _, _, _>(args));
+    let (_, rt_waker) = Counter::waker();
+    let mut cx = Context::from_waker(&rt_waker);
+
+    assert!(words.heartbeat().fence(crate::heartbeat::Reading::BUILD));
+    assert!(task.as_mut().poll(&mut cx).is_ready());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+    assert_eq!(facts_rx.try_recv().ok(), Some(Fact::Crashed(member)));
+  }
+
+  // Case 2: fenced while build future is Pending -> build future is dropped without repolling.
+  {
+    let log = Log::default();
+    let below = Below::new(0, &log);
+    let resolved = fixtures::resolved(1, 1);
+    let member = Member::new(MemberIndex::new(0), Generation::new(0));
+    let (tx, rx): (Tx, Rx) =
+      fairlane::channel(resolved.bands().clone()).expect("resolved channel builds");
+    let (record, _token) = Record::new();
+    let member_waker = MemberWaker::task();
+    let waker = Waker::from(Arc::clone(&member_waker));
+    let words = Arc::new(Words::new(waker));
+    let receiver = Arc::new(ReceiverCell::new());
+    assert!(receiver.fill(rx).is_ok());
+    let downstream = Arc::new(DownstreamCell::new());
+    assert!(downstream.fill(below.edge(), &mut Vec::new()).is_ok());
+    let (facts_tx, mut facts_rx) = futures_channel::mpsc::unbounded();
+    let exit_guard = ExitGuard::new(
+      facts_tx.clone(),
+      member,
+      MemberKind::Task,
+      Arc::clone(&words),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let shares = Shares {
+      claims: Arc::new(Claims::new()),
+      downstream,
+      quarantine: Arc::new(Quarantine::new(8)),
+      suspects: Box::new(tx),
+      flusher: Waker::noop().clone(),
+      late: Arc::new(LateMarks::new()),
+      lends: Arc::new(LateLends::new()),
+      record,
+      fingerprint,
+    };
+    let args = TaskArgs {
+      member,
+      label: Utf8Bytes::from_static(LABEL),
+      words: Arc::clone(&words),
+      member_waker,
+      receiver,
+      caps: Arc::new(Caps::new(&resolved)),
+      shares,
+      facts: facts_tx,
+      exit_guard,
+      observer: Arc::new(()),
+      build: Arc::new(CountingPendingBuild {
+        calls: Arc::clone(&calls),
+        polls: Arc::clone(&polls),
+        dropped: Arc::clone(&dropped),
+      }),
+      launch_error: None,
+    };
+    let mut task = Box::pin(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _, _, _>(args));
+    let (_, rt_waker) = Counter::waker();
+    let mut cx = Context::from_waker(&rt_waker);
+
+    assert!(task.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+    assert!(!dropped.load(Ordering::SeqCst));
+
+    assert!(words.heartbeat().fence(crate::heartbeat::Reading::BUILD));
+    assert!(task.as_mut().poll(&mut cx).is_ready());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+    assert!(dropped.load(Ordering::SeqCst));
+    assert_eq!(facts_rx.try_recv().ok(), Some(Fact::Crashed(member)));
+  }
+}
+
+#[test]
+fn a_caught_door_unwind_flushes_and_releases_panics_before_pending() {
+  struct KindRecorder(Arc<Mutex<Vec<CallbackKind>>>);
+  impl Observer for KindRecorder {
+    fn observe(&self, event: &Event) {
+      if let Event::CallbackPanicked(panicked) = event {
+        lock(&self.0).push(panicked.kind());
+      }
+    }
+  }
+
+  struct CatchDoorUnwindWork;
+  impl AsyncWork for CatchDoorUnwindWork {
+    type Item = Item;
+    type Output = u64;
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    async fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      {
+        let mut emit = core::pin::pin!(turn.emit(0, 70));
+        let (_, first) = Counter::waker();
+        assert!(
+          emit
+            .as_mut()
+            .poll(&mut Context::from_waker(&first))
+            .is_pending()
+        );
+        let (_, second) = Counter::waker();
+        crate::cell::tests::panic_at_the_next_clone();
+        let caught = std::panic::catch_unwind(AssertUnwindSafe(|| {
+          let _ = emit.as_mut().poll(&mut Context::from_waker(&second));
+        }));
+        assert!(caught.is_err(), "waker clone panic must reach the body");
+      }
+      // Stay Pending indefinitely after catching the unwind so `Lending::drop` has not run.
+      core::future::pending::<()>().await;
+      Ok(())
+    }
+  }
+
+  struct CatchDoorUnwindBuild;
+  impl AsyncBuild for CatchDoorUnwindBuild {
+    type State = CatchDoorUnwindWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _member: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      core::future::ready(Ok(CatchDoorUnwindWork))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::new(0, &log);
+  let resolved = fixtures::resolved(1, 1);
+  let member = Member::new(MemberIndex::new(0), Generation::new(0));
+  let kinds = Arc::new(Mutex::new(Vec::<CallbackKind>::new()));
+
+  let (tx, rx): (Tx, Rx) =
+    fairlane::channel(resolved.bands().clone()).expect("resolved channel builds");
+  let (record, _token) = Record::new();
+  let member_waker = MemberWaker::task();
+  let waker = Waker::from(Arc::clone(&member_waker));
+  let words = Arc::new(Words::new(waker));
+  let receiver = Arc::new(ReceiverCell::new());
+  assert!(receiver.fill(rx).is_ok());
+  let downstream = Arc::new(DownstreamCell::new());
+  assert!(downstream.fill(below.edge(), &mut Vec::new()).is_ok());
+  let (facts_tx, mut facts_rx) = futures_channel::mpsc::unbounded();
+  let exit_guard = ExitGuard::new(
+    facts_tx.clone(),
+    member,
+    MemberKind::Task,
+    Arc::clone(&words),
+  );
+  let shares = Shares {
+    claims: Arc::new(Claims::new()),
+    downstream,
+    quarantine: Arc::new(Quarantine::new(8)),
+    suspects: Box::new(tx.clone()),
+    flusher: Waker::noop().clone(),
+    late: Arc::new(LateMarks::new()),
+    lends: Arc::new(LateLends::new()),
+    record,
+    fingerprint,
+  };
+  let args = TaskArgs {
+    member,
+    label: Utf8Bytes::from_static(LABEL),
+    words,
+    member_waker,
+    receiver,
+    caps: Arc::new(Caps::new(&resolved)),
+    shares,
+    facts: facts_tx,
+    exit_guard,
+    observer: Arc::new(KindRecorder(Arc::clone(&kinds))),
+    build: Arc::new(CatchDoorUnwindBuild),
+    launch_error: None,
+  };
+  let mut task = Box::pin(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _, _, _>(args));
+  let stub1 = enqueue_hand_item(&tx, 1, &log);
+  stub1.panic_in_settle();
+
+  let (_, rt_waker) = Counter::waker();
+  let mut cx = Context::from_waker(&rt_waker);
+
+  // Poll 1: builds and yields.
+  assert!(task.as_mut().poll(&mut cx).is_pending());
+  assert_eq!(facts_rx.try_recv().ok(), Some(Fact::Built(member)));
+
+  // Poll 2: door unwinds on waker clone after `give_up` catches `Settle`; body catches it and
+  // stays Pending. The `Settle` panic must already be forwarded to the observer.
+  assert!(task.as_mut().poll(&mut cx).is_pending());
+  assert!(
+    lock(&kinds).contains(&CallbackKind::Settle),
+    "caught door panic must be flushed on unwind before the call parks: {:?}",
+    *lock(&kinds)
+  );
+  assert_eq!(
+    stub1.outcome(),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
+}

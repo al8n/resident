@@ -1,13 +1,24 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index 9788c9f..de7ab7e 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -1611,7 +1611,7 @@ where
-     mode: PhantomData,
-   });
+@@ -1620,19 +1620,7 @@ where
+   // The closure submits the supervisor task alone; if it panics, `FrameGuard` drops and cancels
+   // `launch_tx`. If `detach()` panics after submission, `launch_guard` stays armed and raises an
+   // aborting stop so the running supervisor shuts down cleanly.
+-  match catch_unwind(AssertUnwindSafe(move || R::spawn(supervisor_future))) {
+-    Ok(handle) => {
+-      if let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.detach())) {
+-        dispose(payload);
+-        return Err(supervisor_dropped_error(&record));
+-      }
+-    }
+-    Err(payload) => {
+-      dispose(payload);
+-      launch_guard.armed = false;
+-      return Err(supervisor_dropped_error(&record));
+-    }
+-  }
++  R::spawn_detach(supervisor_future);
  
--  R::spawn(Driver::run_framed(FramedDriver { frame, driver })).detach();
-+  R::spawn_detach(Driver::run_framed(FramedDriver { frame, driver }));
- 
-   let mut launch_guard = LaunchGuard {
-     record: Arc::clone(&record),
+   let result = launch_rx.await;
+   launch_guard.armed = false;

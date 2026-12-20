@@ -3346,6 +3346,16 @@ where
     }
   }
 
+  /// The generation's heartbeat, read before starting or repolling a build.
+  pub(crate) fn heartbeat(&self) -> &Heartbeat {
+    self.words.heartbeat()
+  }
+
+  /// Moves directly to letting go when a build observed the fence before completing.
+  pub(crate) fn build_fenced(&mut self) {
+    self.phase = Phase::LetGo;
+  }
+
   /// Reports how the runner's build ended after [`Ask::Build`].
   pub(crate) fn built(&mut self, built: BuildEnd) {
     if matches!(built, BuildEnd::Built) {
@@ -3722,6 +3732,20 @@ impl<'a, 't, G: Claim, D> ObservedDoors<'a, 't, G, D> {
       }
     }
   }
+
+  fn flush_caught_shared(&self) {
+    let caught = {
+      let mut slot = self.doors.caught.borrow_mut();
+      if slot.is_empty() {
+        Vec::new()
+      } else {
+        mem::take(&mut *slot)
+      }
+    };
+    for item in caught {
+      tell_caught(self.observer, item);
+    }
+  }
 }
 
 impl<G: Claim, D: Downstream<G::Origin, O>, O> Doors<O, G::Answer> for ObservedDoors<'_, '_, G, D> {
@@ -3734,19 +3758,13 @@ impl<G: Claim, D: Downstream<G::Origin, O>, O> Doors<O, G::Answer> for ObservedD
   }
 
   fn is_withdrawn(&self, at: usize) -> bool {
-    let answer = <MemberDoors<'_, G, D> as Doors<O, G::Answer>>::is_withdrawn(self.doors, at);
-    let caught = {
-      let mut slot = self.doors.caught.borrow_mut();
-      if slot.is_empty() {
-        Vec::new()
-      } else {
-        mem::take(&mut *slot)
-      }
-    };
-    for item in caught {
-      tell_caught(self.observer, item);
+    let result =
+      catch_once(|| <MemberDoors<'_, G, D> as Doors<O, G::Answer>>::is_withdrawn(self.doors, at));
+    self.flush_caught_shared();
+    match result {
+      Ok(answer) => answer,
+      Err(panic) => resume_unwind(panic),
     }
-    answer
   }
 
   fn is_stopping(&self) -> bool {
@@ -3758,9 +3776,13 @@ impl<G: Claim, D: Downstream<G::Origin, O>, O> Doors<O, G::Answer> for ObservedD
   }
 
   fn answer(&mut self, at: usize, answer: G::Answer) -> Result<(), AlreadySettled<G::Answer>> {
-    let reply = <MemberDoors<'_, G, D> as Doors<O, G::Answer>>::answer(self.doors, at, answer);
+    let result =
+      catch_once(|| <MemberDoors<'_, G, D> as Doors<O, G::Answer>>::answer(self.doors, at, answer));
     self.flush_caught();
-    reply
+    match result {
+      Ok(reply) => reply,
+      Err(panic) => resume_unwind(panic),
+    }
   }
 
   fn emit_step(
@@ -3768,9 +3790,14 @@ impl<G: Claim, D: Downstream<G::Origin, O>, O> Doors<O, G::Answer> for ObservedD
     cx: &mut Context<'_>,
     emit: &mut Emit<O>,
   ) -> Stepped<Result<(), EmitError<O>>> {
-    let step = <MemberDoors<'_, G, D> as Doors<O, G::Answer>>::emit_step(self.doors, cx, emit);
+    let result = catch_once(|| {
+      <MemberDoors<'_, G, D> as Doors<O, G::Answer>>::emit_step(self.doors, cx, emit)
+    });
     self.flush_caught();
-    step
+    match result {
+      Ok(step) => step,
+      Err(panic) => resume_unwind(panic),
+    }
   }
 }
 
@@ -3940,6 +3967,10 @@ where
         Ask::Go | Ask::Yield => {}
         Ask::Park => park(&member_waker),
         Ask::Build => {
+          if machine.heartbeat().is_fenced() {
+            machine.build_fenced();
+            continue;
+          }
           let built = match build.get() {
             Some(factory) => {
               // The closure calls the caller's build factory alone; no crate state is mutated.
@@ -4080,21 +4111,51 @@ where
   }
 }
 
+/// Outcome of running [`AsyncBuild::build`] inside [`run_build`].
+enum BuildPolled<S, E> {
+  Ready(Held<Result<S, Unbuilt<E>>>),
+  Panicked(Held<Box<dyn Any + Send>>),
+  Fenced,
+}
+
+/// Drops a pinned build future under its catch and tells `observer` any destructor panic.
+fn release_build_future<F>(
+  future: &mut Pinned<'_, F>,
+  observer: &Held<std::sync::Arc<dyn Observer>>,
+) {
+  let mut payloads = Vec::new();
+  future.let_go_into(&mut payloads);
+  for dropped in payloads {
+    if let Some(dropped) = dropped.into_inner() {
+      tell_caught(observer, Caught::new(CallbackKind::Drop, dropped));
+    }
+  }
+}
+
 /// Calls and awaits `factory.build(member)` under catches for construction, polling, and future
-/// teardown.
+/// teardown, checking `heartbeat` before construction and before each poll so a fenced generation
+/// never starts or repolls its build.
 async fn run_build<B: AsyncBuild>(
   factory: &B,
   member: Member,
+  heartbeat: &Heartbeat,
   observer: &Held<std::sync::Arc<dyn Observer>>,
-) -> Result<Held<Result<B::State, Unbuilt<B::Error>>>, Held<Box<dyn Any + Send>>> {
+) -> BuildPolled<B::State, B::Error> {
+  if heartbeat.is_fenced() {
+    return BuildPolled::Fenced;
+  }
   // The closure calls the caller's build factory alone; no crate state is mutated.
   let future = match catch_unwind(AssertUnwindSafe(|| factory.build(member))) {
     Ok(future) => Held::new(future),
-    Err(payload) => return Err(Held::new(payload)),
+    Err(payload) => return BuildPolled::Panicked(Held::new(payload)),
   };
   let future = pin!(future.into_inner());
   let mut future = Pinned::new(future);
   poll_fn(|cx| {
+    if heartbeat.is_fenced() {
+      release_build_future(&mut future, observer);
+      return Poll::Ready(BuildPolled::Fenced);
+    }
     // The closure polls the pinned build future alone: one that unwinds is let go below.
     let polled = catch_unwind(AssertUnwindSafe(|| match future.future() {
       Some(fut) => fut.poll(cx),
@@ -4104,26 +4165,14 @@ async fn run_build<B: AsyncBuild>(
       Ok(Poll::Ready(result)) => {
         // Hold the returned value outside the future's drop so a drop panic never runs beside it.
         let result = Held::new(result);
-        let mut payloads = Vec::new();
-        future.let_go_into(&mut payloads);
-        for dropped in payloads {
-          if let Some(dropped) = dropped.into_inner() {
-            tell_caught(observer, Caught::new(CallbackKind::Drop, dropped));
-          }
-        }
-        Poll::Ready(Ok(result))
+        release_build_future(&mut future, observer);
+        Poll::Ready(BuildPolled::Ready(result))
       }
       Ok(Poll::Pending) => Poll::Pending,
       Err(payload) => {
         let payload = Held::new(payload);
-        let mut payloads = Vec::new();
-        future.let_go_into(&mut payloads);
-        for dropped in payloads {
-          if let Some(dropped) = dropped.into_inner() {
-            tell_caught(observer, Caught::new(CallbackKind::Drop, dropped));
-          }
-        }
-        Poll::Ready(Err(payload))
+        release_build_future(&mut future, observer);
+        Poll::Ready(BuildPolled::Panicked(payload))
       }
     }
   })
@@ -4159,26 +4208,39 @@ where
       Ask::Yield => R::yield_now().await,
       Ask::Build => {
         let built = match state.build.get().map(std::sync::Arc::as_ref) {
-          Some(factory) => match run_build(factory, state.member, &state.observer).await {
-            Ok(result) => match result.into_inner() {
-              Some(result) => finish_build_outcome(
-                Ok(result),
-                &mut state.body,
-                &mut state.launch_error,
-                &state.observer,
-              ),
-              None => BuildEnd::Panicked(Utf8Bytes::from_static("build result missing")),
-            },
-            Err(payload) => match payload.into_inner() {
-              Some(payload) => finish_build_outcome(
-                Err(payload),
-                &mut state.body,
-                &mut state.launch_error,
-                &state.observer,
-              ),
-              None => BuildEnd::Panicked(Utf8Bytes::from_static("build panicked")),
-            },
-          },
+          Some(factory) => {
+            match run_build(
+              factory,
+              state.member,
+              state.machine.heartbeat(),
+              &state.observer,
+            )
+            .await
+            {
+              BuildPolled::Fenced => {
+                state.machine.build_fenced();
+                continue;
+              }
+              BuildPolled::Ready(result) => match result.into_inner() {
+                Some(result) => finish_build_outcome(
+                  Ok(result),
+                  &mut state.body,
+                  &mut state.launch_error,
+                  &state.observer,
+                ),
+                None => BuildEnd::Panicked(Utf8Bytes::from_static("build result missing")),
+              },
+              BuildPolled::Panicked(payload) => match payload.into_inner() {
+                Some(payload) => finish_build_outcome(
+                  Err(payload),
+                  &mut state.body,
+                  &mut state.launch_error,
+                  &state.observer,
+                ),
+                None => BuildEnd::Panicked(Utf8Bytes::from_static("build panicked")),
+              },
+            }
+          }
           None => BuildEnd::Panicked(Utf8Bytes::from_static("build factory missing")),
         };
         state.machine.built(built);

@@ -2482,8 +2482,9 @@ where
     }
   }
 
-  /// Stores a thread-spawn `io::Error` into the launch slot (for generation 0) and queues
-  /// `Input::Unspawned` for immediate processing.
+  /// Stores a spawn `io::Error` into the launch slot (for generation 0) and queues the immediate
+  /// failure input for the supervisor (`Input::Unspawned` for threads; `Input::Fact(Fact::Crashed)`
+  /// for tasks, whose supervisor state machine treats `Unspawned` as thread-only).
   fn record_spawn_failure(
     &mut self,
     member: Member,
@@ -2498,9 +2499,11 @@ where
     {
       self.untaken_errors.push(returned);
     }
-    self
-      .immediate_inputs
-      .push_back(Input::Unspawned { member, reason });
+    let input = match M::kind() {
+      MemberKind::Thread => Input::Unspawned { member, reason },
+      MemberKind::Task => Input::Fact(Fact::Crashed(member)),
+    };
+    self.immediate_inputs.push_back(input);
   }
 
   /// Defers enlistment while the flusher's cell holds no clone yet; otherwise enlists `member`.

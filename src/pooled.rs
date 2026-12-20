@@ -1611,12 +1611,29 @@ where
     mode: PhantomData,
   });
 
-  R::spawn(Driver::run_framed(FramedDriver { frame, driver })).detach();
-
   let mut launch_guard = LaunchGuard {
     record: Arc::clone(&record),
     armed: true,
   };
+
+  let supervisor_future = Driver::run_framed(FramedDriver { frame, driver });
+  // The closure submits the supervisor task alone; if it panics, `FrameGuard` drops and cancels
+  // `launch_tx`. If `detach()` panics after submission, `launch_guard` stays armed and raises an
+  // aborting stop so the running supervisor shuts down cleanly.
+  match catch_unwind(AssertUnwindSafe(move || R::spawn(supervisor_future))) {
+    Ok(handle) => {
+      if let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.detach())) {
+        dispose(payload);
+        return Err(supervisor_dropped_error(&record));
+      }
+    }
+    Err(payload) => {
+      dispose(payload);
+      launch_guard.armed = false;
+      return Err(supervisor_dropped_error(&record));
+    }
+  }
+
   let result = launch_rx.await;
   launch_guard.armed = false;
 
@@ -1633,15 +1650,19 @@ where
       Ok(Staffed { team, producer })
     }
     Ok(Err(unstaffed)) => Err(unstaffed),
-    Err(_) => {
-      let index = record.first_unbuilt_member();
-      let error = std::io::Error::other("the runtime dropped the team's supervisor");
-      Err(Unstaffed::new(LaunchFailure::Member(MemberFailure::new(
-        index,
-        BuildFailure::Thread(error),
-      ))))
-    }
+    Err(_) => Err(supervisor_dropped_error(&record)),
   }
+}
+
+/// Builds the typed launch failure reported when the supervisor task cannot be started or is
+/// dropped by its runtime before answering the launch.
+fn supervisor_dropped_error<E>(record: &Record) -> Unstaffed<E> {
+  let index = record.first_unbuilt_member();
+  let error = std::io::Error::other("the runtime dropped the team's supervisor");
+  Unstaffed::new(LaunchFailure::Member(MemberFailure::new(
+    index,
+    BuildFailure::Thread(error),
+  )))
 }
 
 #[cfg(test)]

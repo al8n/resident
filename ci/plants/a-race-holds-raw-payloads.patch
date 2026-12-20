@@ -35,31 +35,18 @@ index aacff44..e1f4e9b 100644
            self.fire_due(now, frame);
          }
 diff --git a/src/member.rs b/src/member.rs
-index 8cfc7d5..8d64bae 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -4021,9 +4021,7 @@ async fn run_build<B: AsyncBuild>(
-         let mut payloads = Vec::new();
-         future.let_go_into(&mut payloads);
-         for dropped in payloads {
--          if let Some(dropped) = dropped.into_inner() {
--            tell_caught(observer, Caught::new(CallbackKind::Drop, dropped));
--          }
-+          tell_caught(observer, Caught::new(CallbackKind::Drop, dropped));
-         }
-         Poll::Ready(Ok(result))
-       }
-@@ -4033,9 +4031,7 @@ async fn run_build<B: AsyncBuild>(
-         let mut payloads = Vec::new();
-         future.let_go_into(&mut payloads);
-         for dropped in payloads {
--          if let Some(dropped) = dropped.into_inner() {
--            tell_caught(observer, Caught::new(CallbackKind::Drop, dropped));
--          }
-+          tell_caught(observer, Caught::new(CallbackKind::Drop, dropped));
-         }
-         Poll::Ready(Err(payload))
-       }
+@@ -4126,8 +4126,6 @@ fn release_build_future<F>(
+   let mut payloads = Vec::new();
+   future.let_go_into(&mut payloads);
+   for dropped in payloads {
+-    if let Some(dropped) = dropped.into_inner() {
+-      tell_caught(observer, Caught::new(CallbackKind::Drop, dropped));
+-    }
++    tell_caught(observer, Caught::new(CallbackKind::Drop, dropped));
+   }
+ }
 diff --git a/src/park.rs b/src/park.rs
 index 62f5567..16460b8 100644
 --- a/src/park.rs
