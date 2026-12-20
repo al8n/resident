@@ -1409,6 +1409,7 @@ pub(crate) struct FramedDriver<
   Y: Policy<Band<L>>,
 > where
   B::State: Work,
+  <B::State as Work>::Item: Send + 'static,
 {
   pub(crate) frame: DriverFrame<B, G, L, Y, D, R>,
   pub(crate) driver: Driver<R, B, G, D, L, Y>,
@@ -1418,6 +1419,7 @@ pub(crate) struct FramedDriver<
 pub(crate) struct Driver<R: RuntimeLite, B: Build, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>>
 where
   B::State: Work,
+  <B::State as Work>::Item: Send + 'static,
 {
   launch: R::Instant,
   team_options: TeamOptions,
@@ -1458,6 +1460,7 @@ impl<R: RuntimeLite, B: Build, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>> Dro
   for Driver<R, B, G, D, L, Y>
 where
   B::State: Work,
+  <B::State as Work>::Item: Send + 'static,
 {
   /// Never unwinds: if the supervisor's future is dropped unpolled or cancelled mid-run, every
   /// caller-owned value is let go in `Guard`'s order (downstream clones first, observer last),
