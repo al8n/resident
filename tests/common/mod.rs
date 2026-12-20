@@ -452,6 +452,10 @@ impl Wake for BlockingWaker {
 
 /// Runs `scenario` on a fresh multi-thread tokio runtime and waits up to [`LIMIT`] on a std
 /// channel for completion, panicking by `name` if the limit expires.
+#[allow(
+  dead_code,
+  reason = "used by the stress lane; strict wraps its own bounded runtime"
+)]
 pub fn run_bounded<F, Fut>(name: &'static str, scenario: F)
 where
   F: FnOnce() -> Fut + Send + 'static,

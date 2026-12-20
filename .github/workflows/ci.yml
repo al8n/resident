@@ -191,6 +191,30 @@ jobs:
       - name: cargo test --release --all-features --test stress
         run: cargo test --release --all-features --test stress -- --include-ignored --test-threads=1
 
+  strict:
+    name: strict
+    strategy:
+      matrix:
+        os:
+          - ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-strict-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-strict-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: cargo test --release --all-features --test strict
+        run: cargo test --release --all-features --test strict -- --include-ignored --test-threads=1
+
   # Every other job runs `rustup update stable`, so without this one the declared MSRV is never
   # exercised and drifts upward unnoticed. The toolchain is READ from Cargo.toml: to move the
   # floor, edit `rust-version` and nothing else. Edition 2024 cannot go below 1.85.
