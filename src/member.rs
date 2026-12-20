@@ -813,15 +813,18 @@ pub(crate) struct DoorState<'t> {
   pub(crate) dropped: &'t AtomicBool,
 }
 
-/// Cleans up after a door that its body let go before it answered, between two polls of a body's
-/// future: over shared references alone, since the body's future still holds the turn's doors.
+/// Cleans up after a door that ended or was let go while leaving a parked wait behind, between
+/// two polls of a body's future: over shared references alone, since the body's future still holds
+/// the turn's doors.
 ///
-/// Where `dropped` is clear, or the cell holds no parked wait, this does nothing and writes no
-/// heartbeat. Otherwise it writes `Emitting` with the door bit clear, replaces the parked clone
-/// with a fresh one under a catch (`Clone`), puts the fresh clone back before dropping the spent
-/// waker and the old clone under catches of their own, and writes `Working` with the door bit
-/// clear. Where the fresh clone panics, the old clone is let go and the cell is vacated, moving
-/// the team's count without giving up any item. A heartbeat write that meets the fence returns
+/// Where `dropped` is clear, this does nothing and writes no heartbeat. Where `dropped` is set and
+/// the cell holds a parked readiness wait, it writes `Emitting` with the door bit clear, replaces
+/// the parked clone with a fresh one under a catch (`Clone`), puts the fresh clone back before
+/// dropping the spent waker and the old clone under catches of their own, clears any cell waiter,
+/// and writes `Working` with the door bit clear. Where the fresh clone panics, the old clone is
+/// let go and the cell is vacated, moving the team's count without giving up any item. Where the
+/// cell holds no parked readiness wait, it restores `Working` with the door bit clear if needed
+/// and clears any parked flush or refill waiter. A heartbeat write that meets the fence returns
 /// [`Fenced`] at once.
 #[allow(
   dead_code,
@@ -1278,6 +1281,9 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
       // a body that catches the panic and answers the item finds it settled. Then the output is
       // let go under a catch, so that no drop of the caller's runs inside the unwind, and the
       // panic goes on, as it was.
+      if out.parked.is_some() {
+        self.dropped.store(true, Ordering::Relaxed);
+      }
       out.put(caught);
       let stage = self.ledger.stage();
       if self
@@ -1331,6 +1337,9 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
         }
         emit.output = Some(output);
         if self.stop.is_raised() {
+          // This door is stopping rather than parking a live wait: mark its readiness wait for
+          // between-poll cleanup so an async body that parks elsewhere does not hold the permit.
+          self.dropped.store(true, Ordering::Relaxed);
           emit.step = EmitStep::StopWrite;
           return Stepped::Go;
         }

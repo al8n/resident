@@ -4790,3 +4790,248 @@ fn dropped_flush_and_refill_waits_clean_up_waiter_and_heartbeat() {
     assert!(reading.door);
   }
 }
+
+#[test]
+fn stopped_emit_cleans_up_abandoned_readiness_wait_on_pending_body() {
+  // Arm 1: `poll_ready` retains a permit, stop causes `Stopping`, and the async body returns
+  // `Pending` under `park::in_call`: between-poll cleanup releases the permit and clears the
+  // parked wait without another emit or external cell closure.
+  {
+    let log = Log::default();
+    let below = Below::new(0, &log);
+    let mut turn = by_hand(&[7], &log);
+    let stub = Arc::clone(&turn.stubs[0]);
+    let cell = filled(&below);
+    turn.doors.stop.raise(&mut Vec::new());
+    let heartbeat = Heartbeat::new();
+    let beat = Beat::new();
+    assert!(
+      heartbeat
+        .set(&beat, Activity::Working, Some(Stage::Work), true, false)
+        .is_ok()
+    );
+    let mut closed = false;
+    let vacated = AtomicBool::new(false);
+    let dropped = AtomicBool::new(false);
+    let way = Downward {
+      cell: &cell,
+      late: &turn.late,
+      flusher: Waker::noop(),
+      record: &turn.record,
+    };
+    let mut doors = MemberDoors::new(
+      &mut turn.ledger,
+      &turn.claims,
+      way,
+      &turn.filed,
+      DoorState {
+        heartbeat: &heartbeat,
+        beat: &beat,
+        stop: &turn.doors.stop,
+        closed: &mut closed,
+        vacated: &vacated,
+        dropped: &dropped,
+      },
+    );
+    let mut caught = Vec::new();
+    let mut polled_body = false;
+    let body = core::future::poll_fn(|cx| {
+      if !polled_body {
+        polled_body = true;
+        let reply = doors.poll_emit(cx, &mut Emit::new(0, 70));
+        assert!(matches!(reply, Poll::Ready(Err(EmitError::Stopping(70)))));
+        assert_eq!(below.permits(), 1);
+        assert!(cell.is_parked());
+        return Poll::Pending;
+      }
+      Poll::Ready(())
+    });
+    {
+      let mut call = core::pin::pin!(crate::park::in_call(
+        &heartbeat,
+        &beat,
+        |caught| change_parked_clone(way, &heartbeat, &beat, &dropped, &vacated, caught),
+        &mut caught,
+        body,
+      ));
+      let mut cx = Context::from_waker(Waker::noop());
+      assert!(core::future::Future::poll(call.as_mut(), &mut cx).is_pending());
+      assert!(!cell.is_parked());
+      assert_eq!(below.permits(), 0);
+      assert_eq!(below.clones(), 1);
+      let reading = heartbeat.read();
+      assert_eq!(reading.activity, Activity::Working);
+      assert!(!reading.door);
+      assert!(matches!(
+        core::future::Future::poll(call.as_mut(), &mut cx),
+        Poll::Ready(crate::park::Called::Returned(_))
+      ));
+    }
+    assert!(caught.is_empty());
+    assert_eq!(
+      stub.outcome(),
+      Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+    );
+  }
+
+  // Arm 2: a waker-clone unwind on an already-parked emit caught by an async body marks the
+  // abandoned readiness reservation for cleanup when the body returns `Pending`.
+  {
+    let log = Log::default();
+    let below = Below::new(0, &log);
+    let mut turn = by_hand(&[7], &log);
+    let cell = filled(&below);
+    let heartbeat = Heartbeat::new();
+    let beat = Beat::new();
+    assert!(
+      heartbeat
+        .set(&beat, Activity::Working, Some(Stage::Work), true, false)
+        .is_ok()
+    );
+    let mut closed = false;
+    let vacated = AtomicBool::new(false);
+    let dropped = AtomicBool::new(false);
+    let way = Downward {
+      cell: &cell,
+      late: &turn.late,
+      flusher: Waker::noop(),
+      record: &turn.record,
+    };
+    let mut doors = MemberDoors::new(
+      &mut turn.ledger,
+      &turn.claims,
+      way,
+      &turn.filed,
+      DoorState {
+        heartbeat: &heartbeat,
+        beat: &beat,
+        stop: &turn.doors.stop,
+        closed: &mut closed,
+        vacated: &vacated,
+        dropped: &dropped,
+      },
+    );
+    let (_, waker1) = Counter::waker();
+    let (_, waker2) = Counter::waker();
+    let mut emit = Emit::new(0, 70);
+    assert!(
+      doors
+        .poll_emit(&mut Context::from_waker(&waker1), &mut emit)
+        .is_pending()
+    );
+    assert_eq!(below.permits(), 1);
+    assert!(cell.is_parked());
+    let mut caught = Vec::new();
+    let mut polled_body = false;
+    let body = core::future::poll_fn(|_| {
+      if !polled_body {
+        polled_body = true;
+        crate::cell::tests::panic_at_the_next_clone();
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+          let _ = doors.poll_emit(&mut Context::from_waker(&waker2), &mut emit);
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(below.permits(), 1);
+        assert!(cell.is_parked());
+        return Poll::Pending;
+      }
+      Poll::Ready(())
+    });
+    {
+      let mut call = core::pin::pin!(crate::park::in_call(
+        &heartbeat,
+        &beat,
+        |caught| change_parked_clone(way, &heartbeat, &beat, &dropped, &vacated, caught),
+        &mut caught,
+        body,
+      ));
+      let mut cx = Context::from_waker(Waker::noop());
+      assert!(core::future::Future::poll(call.as_mut(), &mut cx).is_pending());
+      assert!(!cell.is_parked());
+      assert_eq!(below.permits(), 0);
+      assert_eq!(below.clones(), 1);
+      let reading = heartbeat.read();
+      assert_eq!(reading.activity, Activity::Working);
+      assert!(!reading.door);
+    }
+    assert!(caught.is_empty());
+  }
+
+  // Arm 3: if the body starts a live replacement door in the same poll after an abandoned
+  // readiness wait, the replacement door suppresses cleanup so its own parked wait survives.
+  {
+    let log = Log::default();
+    let below = Below::new(0, &log);
+    let mut turn = by_hand(&[7, 8], &log);
+    let cell = filled(&below);
+    let heartbeat = Heartbeat::new();
+    let beat = Beat::new();
+    assert!(
+      heartbeat
+        .set(&beat, Activity::Working, Some(Stage::Work), true, false)
+        .is_ok()
+    );
+    let mut closed = false;
+    let vacated = AtomicBool::new(false);
+    let dropped = AtomicBool::new(false);
+    let way = Downward {
+      cell: &cell,
+      late: &turn.late,
+      flusher: Waker::noop(),
+      record: &turn.record,
+    };
+    let mut doors = MemberDoors::new(
+      &mut turn.ledger,
+      &turn.claims,
+      way,
+      &turn.filed,
+      DoorState {
+        heartbeat: &heartbeat,
+        beat: &beat,
+        stop: &turn.doors.stop,
+        closed: &mut closed,
+        vacated: &vacated,
+        dropped: &dropped,
+      },
+    );
+    let (_, waker1) = Counter::waker();
+    let (_, waker2) = Counter::waker();
+    let mut emit1 = Emit::new(0, 70);
+    assert!(
+      doors
+        .poll_emit(&mut Context::from_waker(&waker1), &mut emit1)
+        .is_pending()
+    );
+    let mut caught = Vec::new();
+    let mut emit2 = Emit::new(1, 80);
+    let body = core::future::poll_fn(|cx| {
+      crate::cell::tests::panic_at_the_next_clone();
+      let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _ = doors.poll_emit(&mut Context::from_waker(&waker2), &mut emit1);
+      }));
+      assert!(unwound.is_err());
+      // Replacement live door in the same poll replaces item 0's parked clone and parks item 1.
+      assert!(doors.poll_emit(cx, &mut emit2).is_pending());
+      Poll::Pending
+    });
+    {
+      let mut call = core::pin::pin!(crate::park::in_call(
+        &heartbeat,
+        &beat,
+        |caught| change_parked_clone(way, &heartbeat, &beat, &dropped, &vacated, caught),
+        &mut caught,
+        body,
+      ));
+      let mut cx = Context::from_waker(Waker::noop());
+      assert!(core::future::Future::poll(call.as_mut(), &mut cx).is_pending());
+      assert!(cell.is_parked(), "live replacement door wait must survive");
+      assert_eq!(below.permits(), 1);
+      assert_eq!(below.clones(), 1);
+      assert_eq!(below.readies(), [(1, filing(7, 0)), (2, filing(8, 1))]);
+      let reading = heartbeat.read();
+      assert_eq!(reading.activity, Activity::Emitting);
+      assert!(reading.door);
+    }
+    assert!(caught.is_empty());
+  }
+}
