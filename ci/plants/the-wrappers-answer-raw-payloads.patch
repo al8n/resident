@@ -1,3 +1,18 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index c2fcd99..f1492fb 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -2356,9 +2356,7 @@ where
+     let attended = flusher::attended(words, generation, inner);
+     let handle = R::spawn(async move {
+       let observer = outer_observer;
+-      if let Err(payload) = attended.await
+-        && let Some(payload) = payload.into_inner()
+-      {
++      if let Err(payload) = attended.await {
+         let mut payloads = Vec::new();
+         let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+         payloads.push(payload);
 diff --git a/src/flusher.rs b/src/flusher.rs
 index c5157df..0ef899c 100644
 --- a/src/flusher.rs
@@ -30,10 +45,10 @@ index c5157df..0ef899c 100644
        }
      })
 diff --git a/src/park.rs b/src/park.rs
-index e43fb90..4096149 100644
+index 62f5567..693e594 100644
 --- a/src/park.rs
 +++ b/src/park.rs
-@@ -293,7 +293,7 @@ impl<F> Drop for Pinned<'_, F> {
+@@ -292,7 +292,7 @@ impl<F> Drop for Pinned<'_, F> {
  pub(crate) fn attended<F: Future>(
    member: std::sync::Arc<MemberWaker>,
    inner: F,
@@ -42,7 +57,7 @@ index e43fb90..4096149 100644
    let inner = Held::new(inner);
    async move {
      let inner = pin!(inner.into_inner());
-@@ -304,7 +304,7 @@ pub(crate) fn attended<F: Future>(
+@@ -303,7 +303,7 @@ pub(crate) fn attended<F: Future>(
          // A runtime's waker that cannot be kept would leave the task with no wake: the clone's panic
          // ends it, as a panic of a poll does.
          inner.let_go();
@@ -51,7 +66,7 @@ index e43fb90..4096149 100644
        }
        member.run.enter();
        // The closure polls the pinned future alone: one that unwinds is let go below, whole or not.
-@@ -322,7 +322,7 @@ pub(crate) fn attended<F: Future>(
+@@ -321,7 +321,7 @@ pub(crate) fn attended<F: Future>(
          Ok(Poll::Pending) => Poll::Pending,
          Err(payload) => {
            inner.let_go();
@@ -60,7 +75,7 @@ index e43fb90..4096149 100644
          }
        }
      })
-@@ -336,7 +336,7 @@ pub(crate) enum Called<T> {
+@@ -335,7 +335,7 @@ pub(crate) enum Called<T> {
    /// It returned this.
    Returned(Held<T>),
    /// A poll of it panicked, with this.

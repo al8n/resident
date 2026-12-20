@@ -1713,17 +1713,36 @@ fn a_supervisor_dropped_by_its_runtime_aborts_the_team() {
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
-  let body_calls = Arc::new(AtomicUsize::new(0));
+  let in_body_gate = stepper.gate();
+  let mut in_body_guard = OpenOnDrop::new(in_body_gate.clone());
+  let entered_item1 = Arc::new(AtomicBool::new(false));
+  let saw_stopping = Arc::new(AtomicBool::new(false));
+  let in_body_member = Arc::new(Mutex::new(None::<Member>));
+  let item2_called = Arc::new(AtomicBool::new(false));
   let state_drops = Arc::new(AtomicUsize::new(0));
 
-  let calls_b = Arc::clone(&body_calls);
+  let entered_b = Arc::clone(&entered_item1);
+  let stopping_b = Arc::clone(&saw_stopping);
+  let member_b = Arc::clone(&in_body_member);
+  let item2_b = Arc::clone(&item2_called);
   let drops_b = Arc::clone(&state_drops);
-  let build = FnBuild::new(move |_| {
-    let calls = Arc::clone(&calls_b);
+  let build = FnBuild::new(move |who: Member| {
+    let gate = in_body_gate.clone();
+    let entered = Arc::clone(&entered_b);
+    let stopping = Arc::clone(&stopping_b);
+    let in_body = Arc::clone(&member_b);
+    let item2 = Arc::clone(&item2_b);
     let drops = Arc::clone(&drops_b);
     Ok(
       FnWork::<(u64, u64)>::new(move |turn| {
-        calls.fetch_add(1, Ordering::SeqCst);
+        if turn.items()[0].id == 1 {
+          *lock(&in_body) = Some(who);
+          entered.store(true, Ordering::SeqCst);
+          gate.wait();
+          stopping.store(turn.is_stopping(), Ordering::SeqCst);
+        } else {
+          item2.store(true, Ordering::SeqCst);
+        }
         for (at, item) in turn.items().iter().enumerate() {
           let _ = turn.answer(at, item.id);
         }
@@ -1740,20 +1759,33 @@ fn a_supervisor_dropped_by_its_runtime_aborts_the_team() {
     .with_clock(stepper.clock())
     .with_stepper(stepper.core());
 
-  let (team, producer, stub) = rt.block_on(async {
+  let (team, producer, stub2) = rt.block_on(async {
     let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
       .await
       .expect("launch succeeds");
     settle().await;
-    stepper.hold(member(0, 0));
-    stepper.hold(member(1, 0));
-    wait_until(
-      Duration::from_secs(2),
-      || !stepper.core().is_running(member(0, 0)) && !stepper.core().is_running(member(1, 0)),
-      "both held members parked before sending item",
-    );
-    let stub = send_item(&producer, Priority::Batch, 1, &log).await;
-    (team, producer, stub)
+    let _stub1 = send_item(&producer, Priority::Batch, 1, &log).await;
+    wait_until_async(
+      Duration::from_secs(5),
+      || entered_item1.load(Ordering::SeqCst),
+      "one member entered work body for item 1",
+    )
+    .await;
+    let busy = lock(&in_body_member).expect("member entered body");
+    let idle = if busy == member(0, 0) {
+      member(1, 0)
+    } else {
+      member(0, 0)
+    };
+    stepper.hold(idle);
+    wait_until_async(
+      Duration::from_secs(5),
+      || !stepper.core().is_running(idle),
+      "idle member parked before queuing item 2",
+    )
+    .await;
+    let stub2 = send_item(&producer, Priority::Batch, 2, &log).await;
+    (team, producer, stub2)
   });
 
   // Drop the runtime hosting the supervisor task.
@@ -1764,18 +1796,24 @@ fn a_supervisor_dropped_by_its_runtime_aborts_the_team() {
     Err(TryRefused::Refused(Refused::Stopped(Stopping::Aborting)))
   ));
 
-  // Dropping the stepper releases both idle members; because FrameGuard raised their stop signals,
-  // both exit without taking the queued item, and dropping the last receiver settles it `Dropped`.
+  // Releasing the body gate and stepper lets the in-body member observe the stop raised by
+  // FrameGuard and lets both members exit without taking item 2; dropping the last receiver
+  // settles item 2 `Dropped`.
+  in_body_guard.open();
   drop(stepper);
   drop(stepper_rt);
   wait_until(
     Duration::from_secs(5),
-    || state_drops.load(Ordering::SeqCst) == 2 && stub.outcome().is_some(),
+    || state_drops.load(Ordering::SeqCst) == 2 && stub2.outcome().is_some(),
     "both members exited and queued item settled",
   );
 
-  assert_eq!(body_calls.load(Ordering::SeqCst), 0);
-  assert_eq!(stub.outcome(), Some(Err(Unanswered::Dropped)));
+  assert!(
+    saw_stopping.load(Ordering::SeqCst),
+    "FrameGuard must raise every member's stop signal on runtime drop"
+  );
+  assert!(!item2_called.load(Ordering::SeqCst));
+  assert_eq!(stub2.outcome(), Some(Err(Unanswered::Dropped)));
 
   // `Team::shutdown` resolves immediately without hanging.
   let mut stop = Box::pin(team.shutdown(Shutdown::Abort(Grace::after(Duration::ZERO))));
