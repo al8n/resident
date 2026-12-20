@@ -7,9 +7,10 @@
 //! that waits on something other than the crate's park waits on a [`Gate`]; and [`Core::release`]
 //! unblocks every wait so a dropped runtime leaves no resident thread behind.
 
-use core::task::Waker;
+use core::{marker::PhantomData, mem, task::Waker};
 use std::{
-  collections::{BTreeMap, BTreeSet},
+  collections::BTreeMap,
+  rc::Rc,
   sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
   thread::{self, ThreadId},
 };
@@ -67,10 +68,28 @@ struct Entry {
   woken: bool,
   /// Whether the resident has claimed its first run turn through [`Core::parked`].
   started: bool,
-  /// Threads that have run this resident through [`Core::parked`] (its home thread plus any
-  /// scoped helper that polled a migrated turn), so [`Gate::wait`] recognizes the active resident
-  /// even after a helper returns to its home thread.
-  threads: Vec<ThreadId>,
+  /// The resident's home thread, recorded at its first [`Core::parked`] turn.
+  home: Option<ThreadId>,
+  /// Stack of active delegated helper threads registered through [`Core::delegate`].
+  delegated: Vec<(u64, ThreadId)>,
+}
+
+impl Entry {
+  /// The thread currently holding execution ownership for this resident.
+  fn active_owner(&self) -> Option<ThreadId> {
+    self
+      .delegated
+      .last()
+      .map(|&(_, thread)| thread)
+      .or(self.home)
+  }
+}
+
+/// Live state for one [`Gate`] under [`Core`]'s lock, removed when its last handle drops.
+#[derive(Debug, Clone, Copy)]
+struct GateEntry {
+  handles: usize,
+  open: bool,
 }
 
 /// Everything the [`Core`]'s single lock guards.
@@ -83,7 +102,15 @@ struct State {
   /// Set by [`Core::release`]: every wait returns, gates are open, and future parks wait on wakes.
   released: bool,
   next_gate: u64,
-  open_gates: BTreeSet<u64>,
+  gates: BTreeMap<u64, GateEntry>,
+  next_delegation: u64,
+}
+
+impl State {
+  /// Whether gate `id` is open (or already retired).
+  fn is_gate_open(&self, id: u64) -> bool {
+    self.gates.get(&id).is_none_or(|entry| entry.open)
+  }
 }
 
 /// The `Stepper`'s scheduling core.
@@ -105,7 +132,8 @@ impl Core {
         task_waker: None,
         released: false,
         next_gate: 0,
-        open_gates: BTreeSet::new(),
+        gates: BTreeMap::new(),
+        next_delegation: 0,
       }),
       condvar: Condvar::new(),
     })
@@ -125,7 +153,8 @@ impl Core {
           held: false,
           woken: released,
           started: false,
-          threads: Vec::new(),
+          home: None,
+          delegated: Vec::new(),
         },
       );
       if released {
@@ -267,9 +296,34 @@ impl Core {
     let mut state = lock(&self.state);
     let id = state.next_gate;
     state.next_gate = state.next_gate.saturating_add(1);
+    state.gates.insert(
+      id,
+      GateEntry {
+        handles: 1,
+        open: false,
+      },
+    );
     Gate {
       core: Arc::clone(self),
       id,
+    }
+  }
+
+  /// Registers the calling thread as the active delegated owner of `resident` until the returned
+  /// [`Delegation`] guard is dropped on this thread.
+  pub(crate) fn delegate(self: &Arc<Self>, resident: Member) -> Delegation {
+    let me = thread::current().id();
+    let mut state = lock(&self.state);
+    let token = state.next_delegation;
+    state.next_delegation = state.next_delegation.saturating_add(1);
+    if let Some(entry) = state.rows.get_mut(&key(resident)) {
+      entry.delegated.push((token, me));
+    }
+    Delegation {
+      core: Arc::clone(self),
+      resident,
+      token,
+      _not_send: PhantomData,
     }
   }
 
@@ -286,6 +340,12 @@ impl Core {
   #[cfg(test)]
   pub(crate) fn row_count(&self) -> usize {
     lock(&self.state).rows.len()
+  }
+
+  /// How many live gate entries are currently stored in the core.
+  #[cfg(test)]
+  pub(crate) fn gate_count(&self) -> usize {
+    lock(&self.state).gates.len()
   }
 }
 
@@ -370,8 +430,8 @@ impl Stepping for Core {
       && matches!(entry.state, Row::Running)
     {
       entry.started = true;
-      if !entry.threads.contains(&me) {
-        entry.threads.push(me);
+      if entry.home.is_none() {
+        entry.home = Some(me);
       }
       state.running = Some(resident);
     }
@@ -387,24 +447,68 @@ impl Stepping for Core {
   }
 }
 
+/// RAII guard registering the current thread as the active delegated owner of one resident.
+///
+/// Not `Send` or `Sync`, so ownership is acquired and revoked on the same delegated thread.
+pub(crate) struct Delegation {
+  core: Arc<Core>,
+  resident: Member,
+  token: u64,
+  _not_send: PhantomData<Rc<()>>,
+}
+
+impl Drop for Delegation {
+  fn drop(&mut self) {
+    let mut state = lock(&self.core.state);
+    if let Some(entry) = state.rows.get_mut(&key(self.resident)) {
+      entry.delegated.retain(|&(token, _)| token != self.token);
+    }
+  }
+}
+
 /// A gate on which a resident (or a non-resident thread) can wait without holding the stepper's
 /// single run token.
-#[derive(Clone)]
 pub(crate) struct Gate {
   core: Arc<Core>,
   id: u64,
 }
 
+impl Clone for Gate {
+  fn clone(&self) -> Self {
+    let mut state = lock(&self.core.state);
+    if let Some(entry) = state.gates.get_mut(&self.id) {
+      entry.handles = entry.handles.saturating_add(1);
+    }
+    Self {
+      core: Arc::clone(&self.core),
+      id: self.id,
+    }
+  }
+}
+
+impl Drop for Gate {
+  fn drop(&mut self) {
+    let mut state = lock(&self.core.state);
+    if let Some(entry) = state.gates.get_mut(&self.id) {
+      entry.handles = entry.handles.saturating_sub(1);
+      if entry.handles == 0 {
+        state.gates.remove(&self.id);
+      }
+    }
+  }
+}
+
 impl Gate {
   /// Blocks until this gate is opened (or the core is released).
   ///
-  /// When called on the currently running resident's thread, the resident's row moves to the gate
-  /// state, releasing the stepper's run token, and waits until the gate opens and the resident is
-  /// chosen again. On any other thread this is a plain wait until the gate opens or the core is
-  /// released.
+  /// When called on the thread currently owning the running resident (its home thread, or the
+  /// active delegated thread registered through [`Core::delegate`]), the resident's row moves to
+  /// the gate state, releasing the stepper's run token, and waits until the gate opens and the
+  /// resident is chosen again. On any other thread this is a plain wait until the gate opens or
+  /// the core is released.
   pub(crate) fn wait(&self) {
     let mut state = lock(&self.core.state);
-    if state.released || state.open_gates.contains(&self.id) {
+    if state.released || state.is_gate_open(self.id) {
       return;
     }
     let me = thread::current().id();
@@ -412,7 +516,7 @@ impl Gate {
       state
         .rows
         .get(&key(resident))
-        .is_some_and(|entry| entry.threads.contains(&me))
+        .is_some_and(|entry| entry.active_owner() == Some(me))
     });
     if let Some(resident) = active_resident {
       if let Some(entry) = state.rows.get_mut(&key(resident)) {
@@ -422,7 +526,7 @@ impl Gate {
       self.core.condvar.notify_all();
       while !state.released
         && state.rows.get(&key(resident)).is_some_and(|entry| {
-          !(state.open_gates.contains(&self.id) && matches!(entry.state, Row::Running))
+          !(state.is_gate_open(self.id) && matches!(entry.state, Row::Running))
         })
       {
         state = wait(&self.core.condvar, state);
@@ -432,13 +536,10 @@ impl Gate {
         && matches!(entry.state, Row::Running)
       {
         entry.started = true;
-        if !entry.threads.contains(&me) {
-          entry.threads.push(me);
-        }
         state.running = Some(resident);
       }
     } else {
-      while !state.released && !state.open_gates.contains(&self.id) {
+      while !state.released && !state.is_gate_open(self.id) {
         state = wait(&self.core.condvar, state);
       }
     }
@@ -449,7 +550,10 @@ impl Gate {
   pub(crate) fn open(&self) {
     let wake = {
       let mut state = lock(&self.core.state);
-      if !state.open_gates.insert(self.id) {
+      let Some(entry) = state.gates.get_mut(&self.id) else {
+        return;
+      };
+      if mem::replace(&mut entry.open, true) {
         return;
       }
       let mut any_runnable = false;

@@ -574,3 +574,132 @@ fn ended_residents_do_not_accumulate_rows() {
     ready[0]
   }));
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn delegated_helper_gate_before_first_park_and_unrelated_wait_after_handback() {
+  let core = Core::new();
+  let gate_first = core.gate();
+  let gate_home = core.gate();
+  let gate_unrelated = core.gate();
+  let r0 = resident(0);
+  let r1 = resident(1);
+  let r2 = resident(2);
+  core.enroll(r0);
+  core.enroll(r1);
+  core.enroll(r2);
+
+  // Persistent helper thread B: runs a delegated turn, hands back, and stays alive to perform an
+  // unrelated gate wait while home thread A is still executing `r0`.
+  let (start_b_tx, start_b_rx) = mpsc::channel();
+  let (handback_tx, handback_rx) = mpsc::channel();
+  let (b_waiting_tx, b_waiting_rx) = mpsc::channel();
+  let (b_done_tx, b_done_rx) = mpsc::channel();
+  let core_b = Arc::clone(&core);
+  let gate_first_b = gate_first.clone();
+  let gate_unrelated_b = gate_unrelated.clone();
+  let hb = thread::spawn(move || {
+    start_b_rx.recv().expect("start helper");
+    {
+      let _lease = core_b.delegate(r0);
+      // First-use gate wait BEFORE B has ever called `parked(r0)`.
+      gate_first_b.wait();
+      // Then park and resume via `parked(r0)` before dropping `_lease`.
+      core_b.parked(r0);
+    }
+    // Handback complete: notify A and immediately perform an unrelated gate wait on still-live B.
+    let _ = handback_tx.send(());
+    let _ = b_waiting_tx.send(());
+    gate_unrelated_b.wait();
+    let _ = b_done_tx.send(());
+  });
+
+  let (done0_tx, done0_rx) = mpsc::channel();
+  let core0 = Arc::clone(&core);
+  let gate_home0 = gate_home.clone();
+  let h0 = thread::spawn(move || {
+    core0.parked(r0);
+    let _ = start_b_tx.send(());
+    handback_rx.recv().expect("helper handed back");
+    b_waiting_rx.recv().expect("helper entered unrelated wait");
+    // Give B a chance to enter `gate_unrelated.wait()`; `r0` must remain `Running` until A itself
+    // calls `gate_home.wait()`.
+    thread::yield_now();
+    assert!(
+      core0.is_running(r0),
+      "former helper's unrelated gate wait must not release running resident"
+    );
+    gate_home0.wait();
+    let _ = done0_tx.send(());
+    core0.ended(r0);
+  });
+
+  let core1 = Arc::clone(&core);
+  let gate_first1 = gate_first.clone();
+  let h1 = thread::spawn(move || {
+    core1.parked(r1);
+    gate_first1.open();
+    core1.ended(r1);
+  });
+
+  let core2 = Arc::clone(&core);
+  let gate_home2 = gate_home.clone();
+  let h2 = thread::spawn(move || {
+    core2.parked(r2);
+    gate_home2.open();
+    core2.ended(r2);
+  });
+
+  // Step 1: A hands off to B; B takes delegation and waits at `gate_first` before its first park.
+  assert!(step_timed(&core, Waker::noop().clone(), move |_| r0));
+  // Step 2: `r1` opens `gate_first` and ends.
+  assert!(step_timed(&core, Waker::noop().clone(), move |_| r1));
+  // Step 3: B resumes from `gate_first` and parks via `parked(r0)`.
+  assert!(step_timed(&core, Waker::noop().clone(), move |_| r0));
+  // Step 4: wake `r0`; B resumes, drops delegation, waits on `gate_unrelated`; A runs and waits on
+  // `gate_home`.
+  core.runnable(r0);
+  assert!(step_timed(&core, Waker::noop().clone(), move |_| r0));
+  // Step 5: `r2` opens `gate_home` and ends.
+  assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
+    assert_eq!(ready, [r2]);
+    ready[0]
+  }));
+  // Step 6: A resumes from `gate_home` and ends `r0`.
+  assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
+    assert_eq!(ready, [r0]);
+    ready[0]
+  }));
+  assert_eq!(done0_rx.recv_timeout(LIMIT), Ok(()));
+
+  // Unblock still-live former helper B.
+  gate_unrelated.open();
+  assert_eq!(b_done_rx.recv_timeout(LIMIT), Ok(()));
+  h0.join().expect("r0 joined");
+  h1.join().expect("r1 joined");
+  h2.join().expect("r2 joined");
+  hb.join().expect("helper joined");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn dropped_gates_do_not_accumulate_registry_entries() {
+  let core = Core::new();
+  {
+    let g1 = core.gate();
+    let g2 = g1.clone();
+    assert_eq!(core.gate_count(), 1);
+    g1.open();
+    drop(g1);
+    // Surviving clone keeps open state in the registry until dropped.
+    assert_eq!(core.gate_count(), 1);
+    g2.wait();
+  }
+  assert_eq!(core.gate_count(), 0);
+
+  for _ in 0..128 {
+    let g = core.gate();
+    g.open();
+  }
+  assert_eq!(core.gate_count(), 0);
+}
