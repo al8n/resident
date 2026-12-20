@@ -334,13 +334,28 @@ impl<O: Send + 'static> Work for FnWork<O> {
 }
 
 /// Closure-backed [`Build`] factory.
-pub(super) struct FnBuild<F, S, E> {
+pub(super) struct FnBuild<F, S, E = &'static str> {
   build: F,
   _state: core::marker::PhantomData<fn() -> Result<S, Unbuilt<E>>>,
 }
 
-impl<F, S, E> FnBuild<F, S, E> {
+impl<F, S> FnBuild<F, S, &'static str>
+where
+  F: Fn(Member) -> Result<S, Unbuilt<&'static str>> + Send + Sync + 'static,
+{
   pub(super) fn new(build: F) -> Self {
+    Self {
+      build,
+      _state: core::marker::PhantomData,
+    }
+  }
+}
+
+impl<F, S, E> FnBuild<F, S, E>
+where
+  F: Fn(Member) -> Result<S, Unbuilt<E>> + Send + Sync + 'static,
+{
+  pub(super) fn with_error(build: F) -> Self {
     Self {
       build,
       _state: core::marker::PhantomData,

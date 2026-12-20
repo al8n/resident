@@ -43,7 +43,7 @@ fn public_futures_are_send() {
     producer: pooled::Producer<Item, Ticket, Priority>,
     team: Team,
   ) {
-    let launch = pooled::threads(TokioRuntime, options, parts);
+    let launch = pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, options, parts);
     assert_send(&launch);
     let reserve = producer.reserve(Priority::Batch);
     assert_send(&reserve);
@@ -378,9 +378,10 @@ async fn a_stop_signal_ends_a_wait() {
   let parts = Parts::new(answer_build(), below.edge(), observer.clone())
     .with_clock(stepper.clock())
     .with_stepper(stepper.core());
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
-    .await
-    .expect("launch succeeds");
+  let Staffed { team, producer } =
+    pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
+      .await
+      .expect("launch succeeds");
   settle().await;
 
   // Keep producer alive so the abort stop signal alone ends the idle receive wait.
@@ -467,7 +468,9 @@ async fn a_label_with_a_nul_starts_no_thread() {
     .with_clock(stepper.clock())
     .with_stepper(stepper.core());
 
-  let Err(unstaffed) = pooled::threads(TokioRuntime, resolved, parts).await else {
+  let Err(unstaffed) =
+    pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts).await
+  else {
     panic!("label containing NUL must refuse launch");
   };
   let LaunchFailure::Member(failure) = unstaffed.cause() else {
@@ -494,7 +497,7 @@ async fn the_launch_names_the_lowest_member_whose_build_failed() {
   let dropped_built = Arc::new(AtomicUsize::new(0));
 
   let dropped_b = Arc::clone(&dropped_built);
-  let build = FnBuild::new(move |who: Member| match who.index().get() {
+  let build = FnBuild::with_error(move |who: Member| match who.index().get() {
     1 => Err(Unbuilt::Never(101u32)),
     3 => Err(Unbuilt::Never(303u32)),
     _ => {
@@ -512,7 +515,9 @@ async fn the_launch_names_the_lowest_member_whose_build_failed() {
     .with_clock(stepper.clock())
     .with_stepper(stepper.core());
 
-  let Err(unstaffed) = pooled::threads(TokioRuntime, resolved, parts).await else {
+  let Err(unstaffed) =
+    pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts).await
+  else {
     panic!("launch with failing members 1 and 3 must fail");
   };
   let LaunchFailure::Member(failure) = unstaffed.cause() else {
@@ -568,7 +573,11 @@ async fn a_constructor_that_is_dropped_stops_its_launch() {
     .with_stepper(stepper.core());
 
   {
-    let mut launch = Box::pin(pooled::threads(TokioRuntime, resolved, parts));
+    let mut launch = Box::pin(pooled::threads::<_, _, Ticket, _, _, _>(
+      TokioRuntime,
+      resolved,
+      parts,
+    ));
     let first = poll_fn(|cx| Poll::Ready(launch.as_mut().poll(cx))).await;
     assert!(first.is_pending());
     settle().await;
@@ -619,7 +628,11 @@ fn a_launch_whose_supervisor_is_dropped_is_refused() {
     .with_stepper(stepper.core());
 
   let mut launch = rt.block_on(async {
-    let mut launch = Box::pin(pooled::threads(TokioRuntime, resolved, parts));
+    let mut launch = Box::pin(pooled::threads::<_, _, Ticket, _, _, _>(
+      TokioRuntime,
+      resolved,
+      parts,
+    ));
     let first = poll_fn(|cx| Poll::Ready(launch.as_mut().poll(cx))).await;
     assert!(first.is_pending());
     settle().await;
@@ -891,9 +904,10 @@ async fn a_flusher_whose_last_flush_panics_still_ends_the_stop() {
   let parts = Parts::new(answer_build(), below.edge(), observer.clone())
     .with_clock(stepper.clock())
     .with_stepper(stepper.core());
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
-    .await
-    .expect("launch succeeds");
+  let Staffed { team, producer } =
+    pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
+      .await
+      .expect("launch succeeds");
   settle().await;
   drop(producer);
 
@@ -1474,9 +1488,10 @@ async fn a_cap_above_its_ceiling_is_refused() {
   let parts = Parts::new(answer_build(), below.edge(), observer)
     .with_clock(stepper.clock())
     .with_stepper(stepper.core());
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
-    .await
-    .expect("launch succeeds");
+  let Staffed { team, producer } =
+    pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
+      .await
+      .expect("launch succeeds");
 
   let live = producer.live();
   assert!(live.set_batch(Priority::Batch, nz(4)).is_ok());
@@ -1588,6 +1603,7 @@ async fn a_snapshot_reads_the_members_as_last_sampled() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn the_guard_lets_every_clone_go_first() {
+  #[derive(Clone)]
   struct CountedOrigin(Arc<AtomicUsize>);
   impl Drop for CountedOrigin {
     fn drop(&mut self) {

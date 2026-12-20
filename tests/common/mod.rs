@@ -19,8 +19,8 @@ use std::{
 use agnostic_lite::RuntimeLite;
 use resident::{
   Build, Claim, Deadline, Downstream, DownstreamClosed, Event, Fate, Fault, Limit, Machine, Member,
-  MemberIndex, Observer, Outcome, Parent, Parts, Priority, Shutdown, Staffed, TeamOptions, Turn,
-  Unanswered, Unbuilt, Width, Work,
+  Observer, Outcome, Parent, Parts, Priority, Shutdown, Staffed, TeamOptions, Turn, Unanswered,
+  Unbuilt, Width, Work,
   fairlane::{self, LaneOptions},
   pooled,
 };
@@ -392,26 +392,24 @@ impl Work for StressWork {
 }
 
 /// Closure-backed [`Build`] factory for stress scenarios.
-struct StressBuild<F, W> {
+struct StressBuild<F> {
   build: F,
-  _work: core::marker::PhantomData<fn() -> W>,
 }
 
-impl<F, W> StressBuild<F, W> {
+impl<F> StressBuild<F>
+where
+  F: Fn(Member) -> Result<StressWork, Unbuilt<&'static str>> + Send + Sync + 'static,
+{
   fn new(build: F) -> Self {
-    Self {
-      build,
-      _work: core::marker::PhantomData,
-    }
+    Self { build }
   }
 }
 
-impl<F, W> Build for StressBuild<F, W>
+impl<F> Build for StressBuild<F>
 where
-  F: Fn(Member) -> Result<W, Unbuilt<&'static str>> + Send + Sync + 'static,
-  W: Work + Send + 'static,
+  F: Fn(Member) -> Result<StressWork, Unbuilt<&'static str>> + Send + Sync + 'static,
 {
-  type State = W;
+  type State = StressWork;
   type Error = &'static str;
 
   fn build(&self, member: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
@@ -454,7 +452,7 @@ impl Wake for BlockingWaker {
 pub fn run_bounded<F, Fut>(name: &'static str, scenario: F)
 where
   F: FnOnce() -> Fut + Send + 'static,
-  Fut: Future<Output = ()> + Send + 'static,
+  Fut: Future<Output = ()>,
 {
   let (done_tx, done_rx) = mpsc::channel::<Result<(), String>>();
   let handle = std::thread::Builder::new()
@@ -739,7 +737,7 @@ pub async fn hung_threads_way_to_the_node_below<R: RuntimeLite>(runtime: R) {
     let hang_gate = hang_gate.clone();
     let hung_tx = Arc::clone(&hung_tx);
     Ok(StressWork::new(move |turn| {
-      if who.index() == MemberIndex::new(1) {
+      if who.index().get() == 1 {
         if let Some(tx) = lock(&hung_tx).take() {
           let _ = tx.send(());
         }
@@ -803,8 +801,7 @@ pub async fn hung_threads_way_to_the_node_below<R: RuntimeLite>(runtime: R) {
     let event = events_rx
       .recv_timeout(remaining)
       .expect("observer closed before OutOfService");
-    if matches!(event, Event::OutOfService(stall) if stall.member().index() == MemberIndex::new(1))
-    {
+    if matches!(event, Event::OutOfService(stall) if stall.member().index().get() == 1) {
       break;
     }
   }
