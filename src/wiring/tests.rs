@@ -5836,7 +5836,7 @@ async fn task_a_pending_async_call_bounds_panic_payload_retention() {
       &mut self,
       _cx: &mut Context<'_>,
       _parent: Parent<'_, u64>,
-    ) -> Poll<Result<(), DownstreamClosed>> {
+    ) -> Poll<Result<(), fairlane::Closed>> {
       Poll::Ready(Ok(()))
     }
 
@@ -5844,7 +5844,7 @@ async fn task_a_pending_async_call_bounds_panic_payload_retention() {
       &mut self,
       _parent: Parent<'_, u64>,
       output: (u64, u64),
-    ) -> Result<(), (DownstreamClosed, (u64, u64))> {
+    ) -> Result<(), DownstreamClosed<(u64, u64)>> {
       let _ = output;
       Ok(())
     }
