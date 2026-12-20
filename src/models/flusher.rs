@@ -171,14 +171,16 @@ fn r24_the_last_flush_follows_a_late_mark() {
     let raised = flusher.words().is_raised();
     let run = flusher.words().standing_run();
     let has_flushed = flushed.load(Ordering::SeqCst);
-    assert!(
-      raised || run.in_poll || has_flushed,
-      "the last flush is asked, and the flusher is neither raised nor inside a round"
-    );
+    let ok = raised || run.in_poll || has_flushed;
     done.store(true, Ordering::SeqCst);
     flusher.flush(false, &mut Vec::new());
+    let joined = task.join().unwrap().ok();
+    assert!(
+      ok,
+      "the last flush is asked, and the flusher is neither raised nor inside a round"
+    );
     // `Flushed` once, after a round that told that mark.
-    assert_eq!(task.join().unwrap().ok(), Some(Some(1)));
+    assert_eq!(joined, Some(Some(1)));
   });
 }
 

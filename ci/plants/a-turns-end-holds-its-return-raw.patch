@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index 3774a1c..be02ad5 100644
+index 1f4fad4..14ba471 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1188,7 +1188,7 @@ pub(crate) enum Lent {
+@@ -1807,7 +1807,7 @@ pub(crate) enum Lent {
  #[allow(dead_code, reason = "driven from step 2")]
  pub(crate) enum Ended<F> {
    /// It returned, with the body's own words.
@@ -11,7 +11,7 @@ index 3774a1c..be02ad5 100644
    /// It panicked, with this payload.
    Panicked(Held<Box<dyn Any + Send>>),
  }
-@@ -1197,7 +1197,7 @@ pub(crate) enum Ended<F> {
+@@ -1816,7 +1816,7 @@ pub(crate) enum Ended<F> {
  impl<F> Ended<F> {
    /// The end of a call that returned `returned`.
    pub(crate) const fn returned(returned: Result<(), Fault<F>>) -> Self {
@@ -20,7 +20,7 @@ index 3774a1c..be02ad5 100644
    }
  
    /// The end of a call that panicked with `payload`.
-@@ -1521,7 +1521,7 @@ where
+@@ -2145,7 +2145,7 @@ where
          .map(|(item, filed)| Some(Place { item, filed })),
      );
      let ended = match ended {
@@ -29,3 +29,12 @@ index 3774a1c..be02ad5 100644
        Ended::Panicked(payload) => Err(payload),
      };
      let input = match ended {
+@@ -3383,7 +3383,7 @@ where
+       CallEnd::Ended(ended) => {
+         self.lost = match &ended {
+           Ended::Panicked(_) => true,
+-          Ended::Returned(returned) => matches!(returned.get(), Some(Err(Fault::Fatal(_)))),
++          Ended::Returned(returned) => matches!(returned, Err(Fault::Fatal(_))),
+         };
+         self.ended = Some(ended);
+         self.phase = Phase::CallEnd;

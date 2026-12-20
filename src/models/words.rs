@@ -295,13 +295,10 @@ impl Words {
     self.done.load(Ordering::SeqCst)
   }
 
-  /// The sentence of the law: a sleeper that has not seen its news is woken, or inside a poll.
-  fn assert_seen_or_woken(&self, member: &MemberWaker) {
+  /// Whether a sleeper that has not seen its news is woken, or inside a poll.
+  fn seen_or_woken(&self, member: &MemberWaker) -> bool {
     let run = member.run().read();
-    assert!(
-      self.seen.load(Ordering::SeqCst) || run.woken || run.in_poll,
-      "the news is out, and the member is neither woken nor inside a poll"
-    );
+    self.seen.load(Ordering::SeqCst) || run.woken || run.in_poll
   }
 }
 
@@ -339,10 +336,14 @@ fn r25_a_parked_thread_sees_the_news() {
     };
 
     waker.join().unwrap();
-    words.assert_seen_or_woken(&member);
+    let ok = words.seen_or_woken(&member);
     words.done.store(true, Ordering::SeqCst);
     wake(&member);
     sleeper.join().unwrap();
+    assert!(
+      ok,
+      "the news is out, and the member is neither woken nor inside a poll"
+    );
   });
 }
 
@@ -380,10 +381,14 @@ fn r25_a_task_sees_the_news() {
     };
 
     waker.join().unwrap();
-    words.assert_seen_or_woken(&member);
+    let ok = words.seen_or_woken(&member);
     words.done.store(true, Ordering::SeqCst);
     wake(&member);
     sleeper.join().unwrap();
+    assert!(
+      ok,
+      "the news is out, and the member is neither woken nor inside a poll"
+    );
   });
 }
 
@@ -458,13 +463,14 @@ fn r5(wait: fn(&DownstreamCell<u8, ()>, &Waker)) {
     driver.join().unwrap();
     // The stop's news is the flag itself: a member that read it set has left its wait.
     let run = member.run().read();
-    assert!(
-      words.seen.load(Ordering::SeqCst) || run.woken || run.in_poll,
-      "the stop is raised, and the member is neither woken nor inside a poll"
-    );
+    let ok = words.seen.load(Ordering::SeqCst) || run.woken || run.in_poll;
     words.done.store(true, Ordering::SeqCst);
     wake(&member);
     sleeper.join().unwrap();
+    assert!(
+      ok,
+      "the stop is raised, and the member is neither woken nor inside a poll"
+    );
   });
 }
 

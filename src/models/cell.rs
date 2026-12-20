@@ -436,14 +436,15 @@ fn r26_a_starved_waiter_is_passed_on() {
     let run = b.run().read();
     let late_polls = polling.load(Ordering::SeqCst);
     let took = taken.load(Ordering::SeqCst);
-    assert!(
-      took > 0 || late_polls || run.woken || run.in_poll,
-      "the item is queued, and no member is woken or inside a poll"
-    );
+    let ok = took > 0 || late_polls || run.woken || run.in_poll;
     late.join().unwrap();
     done.store(true, Ordering::SeqCst);
     Waker::from(std::sync::Arc::clone(&b)).wake();
     behind.join().unwrap();
+    assert!(
+      ok,
+      "the item is queued, and no member is woken or inside a poll"
+    );
     assert_eq!(taken.load(Ordering::SeqCst), 1, "the item is taken once");
   });
 }
@@ -579,14 +580,12 @@ fn r26_a_starved_reserve_is_passed_on() {
     let run = b.run().read();
     let late_polls = polling.load(Ordering::SeqCst);
     let held = granted.load(Ordering::SeqCst);
-    assert!(
-      held > 0 || late_polls || run.woken || run.in_poll,
-      "the unit is granted to a reserve that nobody polls"
-    );
+    let ok = held > 0 || late_polls || run.woken || run.in_poll;
     late.join().unwrap();
     done.store(true, Ordering::SeqCst);
     Waker::from(std::sync::Arc::clone(&b)).wake();
     behind.join().unwrap();
+    assert!(ok, "the unit is granted to a reserve that nobody polls");
     assert_eq!(
       granted.load(Ordering::SeqCst),
       1,
@@ -625,12 +624,13 @@ fn r26_a_pass_wakes_the_member_it_passed_over() {
     driver.join().unwrap();
     producer.join().unwrap();
     let run = a.run().read();
-    assert!(
-      taken.load(Ordering::SeqCst) > 0 || run.woken || run.in_poll,
-      "the item is queued, and no member is woken or inside a poll"
-    );
+    let ok = taken.load(Ordering::SeqCst) > 0 || run.woken || run.in_poll;
     done.store(true, Ordering::SeqCst);
     Waker::from(std::sync::Arc::clone(&a)).wake();
     member.join().unwrap();
+    assert!(
+      ok,
+      "the item is queued, and no member is woken or inside a poll"
+    );
   });
 }

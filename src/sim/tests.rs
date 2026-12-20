@@ -2089,6 +2089,22 @@ fn a_downstream_panic_gives_its_item_up() {
       Generation::new(0),
       "{kind_call:?}"
     );
+    assert!(
+      sim
+        .downstream(sim.current(MemberIndex::new(0)))
+        .is_vacated(),
+      "{kind_call:?}: panicked clone must vacate the cell"
+    );
+    assert_eq!(
+      sim.below().clones_dropped(),
+      dropped_before + 1,
+      "{kind_call:?}: panicked clone must be dropped before refill"
+    );
+    assert_eq!(
+      sim.below().clones_made(),
+      made_before,
+      "{kind_call:?}: no fresh clone exists before the next sample"
+    );
 
     // Next item `y` waits for refill and reaches the node below within two sample periods.
     sim.send(Priority::Batch, y);
@@ -2150,6 +2166,22 @@ fn a_downstream_panic_gives_its_item_up() {
         Mark::Begun,
         Mark::Settled(Fate::GivenUp(OutcomeKind::Displaced))
       ]
+    );
+    assert!(
+      sim
+        .downstream(sim.current(MemberIndex::new(0)))
+        .is_vacated(),
+      "clone panic must vacate the cell"
+    );
+    assert_eq!(
+      sim.below().clones_dropped(),
+      dropped_before + 1,
+      "panicked clone must be dropped before refill"
+    );
+    assert_eq!(
+      sim.below().clones_made(),
+      made_before,
+      "no fresh clone exists before the next sample"
     );
 
     // Widen room below and send `y`: sample refills the vacated cell and `y` goes below within two
