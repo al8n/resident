@@ -5195,7 +5195,7 @@ where
   let waker = Waker::from(Arc::clone(&member_waker));
   let words = Arc::new(Words::new(waker));
   let receiver = Arc::new(ReceiverCell::new());
-  assert!(receiver.fill(rx, &mut Vec::new()).is_ok());
+  assert!(receiver.fill(rx).is_ok());
   let downstream = Arc::new(DownstreamCell::new());
   assert!(downstream.fill(below.edge(), &mut Vec::new()).is_ok());
   let (facts_tx, facts_rx) = futures_channel::mpsc::unbounded();
@@ -5544,7 +5544,7 @@ fn p33_a_door_that_is_let_go_leaves_nothing_behind() {
   let words = Arc::new(Words::new(waker));
   *lock(&shared_words) = Some(Arc::clone(&words));
   let receiver = Arc::new(ReceiverCell::new());
-  assert!(receiver.fill(rx, &mut Vec::new()).is_ok());
+  assert!(receiver.fill(rx).is_ok());
   let downstream = Arc::new(DownstreamCell::new());
   assert!(downstream.fill(below.edge(), &mut Vec::new()).is_ok());
   let (facts_tx, mut facts_rx) = futures_channel::mpsc::unbounded();

@@ -1510,7 +1510,7 @@ async fn launch<R, M, G, D, Obs, L>(
 ) -> Result<Staffed<Producer<M::Item, G, L>>, Unstaffed<M::Error>>
 where
   R: RuntimeLite,
-  M: DriverMode,
+  M: DriverMode + 'static,
   G: Claim<Answer = M::Answer, Fault = M::Fault>,
   D: Downstream<G::Origin, M::Output>,
   Obs: Observer,

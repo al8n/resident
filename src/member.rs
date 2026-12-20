@@ -4107,8 +4107,10 @@ where
           let (items, doors) = lending.split();
           let mut unit = ();
           let mut turn = AsyncTurn::<B::State>::new(items, false, doors);
+          let unit_ref = &mut unit;
+          let turn_ref = &mut turn;
           // The closure constructs the body's call future alone; no crate state is mutated.
-          match catch_unwind(AssertUnwindSafe(|| body.work(&mut unit, &mut turn))) {
+          match catch_unwind(AssertUnwindSafe(move || body.work(unit_ref, turn_ref))) {
             Ok(future) => {
               let observer = &state.observer;
               let called = in_call(
