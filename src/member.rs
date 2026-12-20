@@ -3943,6 +3943,16 @@ where
   pub(crate) launch_error: Option<Arc<LaunchSlot<B::Error>>>,
 }
 
+/// Loop state machine parameterized over an [`AsyncBuild`] factory's item and output types.
+type TaskLoop<B, G, D, L, Y> = Loop<
+  <<B as AsyncBuild>::State as AsyncWork>::Item,
+  G,
+  D,
+  <<B as AsyncBuild>::State as AsyncWork>::Output,
+  L,
+  Y,
+>;
+
 /// Owned state held inside a task member's attended loop.
 ///
 /// Its `Drop` guarantees ordered cleanup on every exit path (normal completion, external abort,
@@ -3962,7 +3972,7 @@ where
   Y: Policy<Band<L>>,
 {
   member: Member,
-  machine: Loop<<B::State as AsyncWork>::Item, G, D, <B::State as AsyncWork>::Output, L, Y>,
+  machine: TaskLoop<B, G, D, L, Y>,
   outbox: Outbox,
   body: Held<B::State>,
   launch_error: Option<Arc<LaunchSlot<B::Error>>>,

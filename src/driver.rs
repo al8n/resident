@@ -1209,6 +1209,9 @@ type PoolSender<I, G, L, Y> = Sender<Banded<I, G, L>, Band<L>, Y>;
 type PoolReceiver<I, G, L, Y> = Receiver<Banded<I, G, L>, Band<L>, Y>;
 /// The runtime's handle for a spawned async task.
 type TaskHandle<R> = <<R as RuntimeLite>::Spawner as AsyncSpawner>::JoinHandle<()>;
+/// Result of starting one generation in a [`DriverMode`].
+type Spawned<I, G, L, Y, D, R> =
+  Result<(PoolReach<I, G, L, Y, D>, Option<TaskHandle<R>>), std::io::Error>;
 
 /// The supervisor driver's list of armed timers (at most `2w + 3` entries).
 #[derive(Debug, Default)]
@@ -1396,7 +1399,7 @@ pub(crate) trait DriverMode {
     #[cfg(all(feature = "test-util", not(loom)))] stepper: Option<
       &std::sync::Arc<crate::stepper::Core>,
     >,
-  ) -> Result<(PoolReach<Self::Item, G, L, Y, D>, Option<TaskHandle<R>>), std::io::Error>
+  ) -> Spawned<Self::Item, G, L, Y, D, R>
   where
     R: RuntimeLite,
     G: Claim<Answer = Self::Answer, Fault = Self::Fault>,
@@ -1448,7 +1451,7 @@ where
     #[cfg(all(feature = "test-util", not(loom)))] stepper: Option<
       &std::sync::Arc<crate::stepper::Core>,
     >,
-  ) -> Result<(PoolReach<Self::Item, G, L, Y, D>, Option<TaskHandle<R>>), std::io::Error>
+  ) -> Spawned<Self::Item, G, L, Y, D, R>
   where
     R: RuntimeLite,
     G: Claim<Answer = Self::Answer, Fault = Self::Fault>,
@@ -1567,7 +1570,7 @@ where
     #[cfg(all(feature = "test-util", not(loom)))] stepper: Option<
       &std::sync::Arc<crate::stepper::Core>,
     >,
-  ) -> Result<(PoolReach<Self::Item, G, L, Y, D>, Option<TaskHandle<R>>), std::io::Error>
+  ) -> Spawned<Self::Item, G, L, Y, D, R>
   where
     R: RuntimeLite,
     G: Claim<Answer = Self::Answer, Fault = Self::Fault>,

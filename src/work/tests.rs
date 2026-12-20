@@ -621,7 +621,7 @@ fn emit_parks_until_done_and_reads_stopping() {
   let unwinding = Arc::new(std::sync::atomic::AtomicBool::new(true));
   let unwound = catch_unwind(AssertUnwindSafe(|| {
     let output = Breaks(Arc::clone(&unwinding));
-    let _ = turn.emit(1, output);
+    drop(turn.emit(1, output));
   }));
   let Err(payload) = unwound else {
     panic!("a position past the turn's end panics");
@@ -870,7 +870,7 @@ fn async_turn_out_of_bounds_discards_before_panicking() {
   let unwinding = Arc::new(std::sync::atomic::AtomicBool::new(true));
   let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
     let output = Breaks(Arc::clone(&unwinding));
-    let _ = turn.emit(1, output);
+    drop(turn.emit(1, output));
   })) else {
     panic!("a position past the turn's end panics");
   };

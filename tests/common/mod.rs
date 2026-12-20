@@ -1332,8 +1332,10 @@ pub async fn stop_from_a_caller_that_then_hangs<R: RuntimeLite>(runtime: R) {
   let mut caller_guard = OpenOnDrop::new(caller_gate.clone());
   let caller = tokio::spawn(async move {
     let mut stop = Box::pin(team.shutdown(Shutdown::Abort(Grace::after(Duration::ZERO))));
-    let mut cx = Context::from_waker(Waker::noop());
-    let _ = stop.as_mut().poll(&mut cx);
+    {
+      let mut cx = Context::from_waker(Waker::noop());
+      let _ = stop.as_mut().poll(&mut cx);
+    }
     caller_gate.wait();
     stop.await
   });
