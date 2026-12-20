@@ -6,6 +6,7 @@ mod cell;
 mod claims;
 mod flusher;
 mod lost_batch;
+mod requests;
 mod team;
 mod words;
 
