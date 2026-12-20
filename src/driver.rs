@@ -1415,6 +1415,44 @@ pub(crate) struct FramedDriver<
   pub(crate) driver: Driver<R, B, G, D, L, Y>,
 }
 
+/// Maximum consecutive flusher spawns performed inside one driver poll before deferring further
+/// replacement attempts to a later wake or sample tick.
+const MAX_FLUSHER_REPLACES_PER_POLL: usize = 2;
+
+/// Polls `future`, returning its output alongside whether it returned `Poll::Pending` at least
+/// once.
+async fn track_yield<F: core::future::Future>(future: F) -> (F::Output, bool) {
+  let mut future = pin!(future);
+  let mut yielded = false;
+  let output = core::future::poll_fn(|cx| match future.as_mut().poll(cx) {
+    core::task::Poll::Ready(out) => core::task::Poll::Ready(out),
+    core::task::Poll::Pending => {
+      yielded = true;
+      core::task::Poll::Pending
+    }
+  })
+  .await;
+  (output, yielded)
+}
+
+/// Yields once to the runtime so cancellation and other tasks can run between retries.
+async fn yield_once() {
+  let mut yielded = false;
+  core::future::poll_fn(|cx| {
+    if yielded {
+      core::task::Poll::Ready(())
+    } else {
+      yielded = true;
+      // The closure wakes the runtime's own waker; a panic leaves no crate state half written.
+      if let Err(payload) = catch_unwind(AssertUnwindSafe(|| cx.waker().wake_by_ref())) {
+        dispose(payload);
+      }
+      core::task::Poll::Pending
+    }
+  })
+  .await;
+}
+
 /// The pooled team's supervisor driver task, running on `R`.
 pub(crate) struct Driver<R: RuntimeLite, B: Build, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>>
 where
@@ -1439,6 +1477,8 @@ where
   flusher_generation: Option<u64>,
   flusher_ended: bool,
   flusher_flushed: bool,
+  flusher_replaces_in_poll: usize,
+  flusher_spawn_deferred: bool,
   driver_clone: Option<D>,
   build: Option<std::sync::Arc<B>>,
   observer: Option<std::sync::Arc<dyn Observer>>,
@@ -1549,6 +1589,8 @@ where
       flusher_generation: None,
       flusher_ended: true,
       flusher_flushed: false,
+      flusher_replaces_in_poll: 0,
+      flusher_spawn_deferred: false,
       driver_clone: Some(config.driver_clone),
       build: Some(config.build),
       observer: Some(config.observer),
@@ -1672,19 +1714,31 @@ where
     let mut sleep_at: Option<R::Instant> = None;
 
     while !self.finished {
+      if self.flusher_spawn_deferred && self.timers.deadline(self.launch).is_none() {
+        yield_once().await;
+        self.flusher_replaces_in_poll = 0;
+        self.flusher_spawn_deferred = false;
+        self.spawn_flusher(frame);
+        if !self.finished {
+          self.hand_over();
+        }
+      }
       let deadline = self.timers.deadline(self.launch);
       let Some(facts_rx) = self.facts_rx.get_mut() else {
         break;
       };
-      let raced = if let Some(instant) = deadline {
+      let (raced, yielded) = if let Some(instant) = deadline {
         if sleep_at != Some(instant) {
           sleep.as_mut().reset(instant);
           sleep_at = Some(instant);
         }
-        park::race(facts_rx.recv(), sleep.as_mut()).await
+        track_yield(park::race(facts_rx.recv(), sleep.as_mut())).await
       } else {
-        park::race(facts_rx.recv(), pending::<R::Instant>()).await
+        track_yield(park::race(facts_rx.recv(), pending::<R::Instant>())).await
       };
+      if yielded {
+        self.flusher_replaces_in_poll = 0;
+      }
 
       for left in raced.left {
         if let Some(payload) = left.into_inner() {
@@ -1813,6 +1867,11 @@ where
       if self.finished {
         return;
       }
+    }
+    if self.flusher_spawn_deferred {
+      self.flusher_replaces_in_poll = 0;
+      self.flusher_spawn_deferred = false;
+      self.spawn_flusher(frame);
     }
     let input = self.take_sample();
     self.feed(now, input, frame);
@@ -2206,6 +2265,12 @@ where
   /// Advances the flusher generation, fills its first clone if needed, aborts any prior flusher
   /// handle, and spawns the new flusher task on `R`.
   fn spawn_flusher(&mut self, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
+    if self.flusher_replaces_in_poll >= MAX_FLUSHER_REPLACES_PER_POLL {
+      self.flusher_spawn_deferred = true;
+      return;
+    }
+    self.flusher_replaces_in_poll += 1;
+    self.flusher_spawn_deferred = false;
     let mut caught = Vec::new();
     let generation = self.flusher.advance(&mut caught);
     let filled = self.driver_clone.as_ref().is_some_and(|driver| {
@@ -2511,6 +2576,7 @@ where
       self.letting.payloads.push(payload);
       self.tell_event(&Event::CallbackPanicked(panicked));
     }
+    self.flusher_spawn_deferred = false;
     frame.active = false;
     self.finished = true;
 
