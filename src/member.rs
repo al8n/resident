@@ -4123,7 +4123,14 @@ where
           // The closure constructs the body's call future alone; no crate state is mutated.
           match catch_unwind(AssertUnwindSafe(|| body.work(&mut unit, &mut turn))) {
             Ok(future) => {
-              let called = in_call(cleanup.heartbeat(), cleanup.beat(), || Ok(()), future).await;
+              let observer = &state.observer;
+              let called = in_call(
+                cleanup.heartbeat(),
+                cleanup.beat(),
+                || cleanup.run(|caught| tell_caught(observer, caught)),
+                future,
+              )
+              .await;
               match called {
                 Called::Returned(returned) => CallEnd::Ended(Ended::Returned(returned)),
                 Called::Panicked(payload) => CallEnd::Ended(Ended::Panicked(payload)),

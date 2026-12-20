@@ -372,6 +372,23 @@ pub(crate) trait Doors<O, A> {
   }
 }
 
+/// Keeps an [`Emit`] alongside its turn's [`Doors`], noting [`Doors::door_dropped`] if the door is
+/// dropped after being polled and before returning `Poll::Ready`.
+struct EmitDrop<'d, O, A> {
+  doors: &'d mut (dyn Doors<O, A> + Send),
+  emit: Emit<O>,
+  active: bool,
+}
+
+impl<O, A> Drop for EmitDrop<'_, O, A> {
+  fn drop(&mut self) {
+    if self.active {
+      self.doors.door_dropped();
+    }
+    // `self.emit` drops right after this, letting any unsent output go under a catch.
+  }
+}
+
 /// Shared turn state and synchronous doors for [`Turn`] and [`AsyncTurn`].
 struct TurnDoors<'t, I, O, A> {
   items: &'t [I],
@@ -695,8 +712,24 @@ impl<'t, W: AsyncWork + ?Sized> AsyncTurn<'t, W> {
       self.inner.not_lent(at);
     }
     let doors = &mut *self.inner.doors;
-    let mut emit = Emit::new(at, output);
-    async move { poll_fn(|cx| doors.poll_emit(cx, &mut emit)).await }
+    let mut state = EmitDrop {
+      doors,
+      emit: Emit::new(at, output),
+      active: false,
+    };
+    async move {
+      poll_fn(|cx| {
+        state.active = true;
+        match state.doors.poll_emit(cx, &mut state.emit) {
+          Poll::Pending => Poll::Pending,
+          Poll::Ready(answer) => {
+            state.active = false;
+            Poll::Ready(answer)
+          }
+        }
+      })
+      .await
+    }
   }
 
   /// Settles the item at `at` with the body's own word, at once: its caller has its reply while

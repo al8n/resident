@@ -937,3 +937,116 @@ fn async_turn_unpolled_emit_discards_output_safely() {
   assert!(!unwinding.load(std::sync::atomic::Ordering::SeqCst));
   assert_eq!(doors.steps, 0);
 }
+
+struct DropCountingDoors {
+  parks_left: usize,
+  waker: Waker,
+  door_drops: std::sync::atomic::AtomicUsize,
+}
+
+impl Doors<Breaks, u32> for DropCountingDoors {
+  fn is_answered(&self, _: usize) -> bool {
+    false
+  }
+
+  fn is_given_up(&self, _: usize) -> bool {
+    false
+  }
+
+  fn is_withdrawn(&self, _: usize) -> bool {
+    false
+  }
+
+  fn is_stopping(&self) -> bool {
+    false
+  }
+
+  fn door_dropped(&self) {
+    self
+      .door_drops
+      .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+  }
+
+  fn answer(&mut self, _: usize, _: u32) -> Result<(), AlreadySettled<u32>> {
+    Ok(())
+  }
+
+  fn emit_step(
+    &mut self,
+    _: &mut Context<'_>,
+    emit: &mut Emit<Breaks>,
+  ) -> Stepped<Result<(), EmitError<Breaks>>> {
+    if self.parks_left > 0 {
+      self.parks_left -= 1;
+      self.waker.wake_by_ref();
+      return Stepped::Park;
+    }
+    if let Some(output) = emit.output.take() {
+      discard(output);
+    }
+    Stepped::Done(Ok(()))
+  }
+}
+
+#[test]
+fn async_turn_emit_notes_drop_only_when_polled_and_pending() {
+  let items = [1_u32];
+  let (_, waker) = member_waker();
+
+  // Case 1: unpolled drop notes nothing and discards output safely.
+  let mut doors = DropCountingDoors {
+    parks_left: 1,
+    waker: waker.clone(),
+    door_drops: std::sync::atomic::AtomicUsize::new(0),
+  };
+  let unwinding = Arc::new(std::sync::atomic::AtomicBool::new(true));
+  {
+    let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors);
+    let fut = turn.emit(0, Breaks(Arc::clone(&unwinding)));
+    drop(fut);
+  }
+  assert_eq!(
+    doors.door_drops.load(std::sync::atomic::Ordering::SeqCst),
+    0
+  );
+  assert!(!unwinding.load(std::sync::atomic::Ordering::SeqCst));
+
+  // Case 2: polled once -> Pending, then dropped -> notes door_dropped once and discards output.
+  let mut doors = DropCountingDoors {
+    parks_left: 1,
+    waker: waker.clone(),
+    door_drops: std::sync::atomic::AtomicUsize::new(0),
+  };
+  let unwinding = Arc::new(std::sync::atomic::AtomicBool::new(true));
+  {
+    let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors);
+    let mut fut = pin!(turn.emit(0, Breaks(Arc::clone(&unwinding))));
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+  }
+  assert_eq!(
+    doors.door_drops.load(std::sync::atomic::Ordering::SeqCst),
+    1
+  );
+  assert!(!unwinding.load(std::sync::atomic::Ordering::SeqCst));
+
+  // Case 3: polled through Pending to Ready -> notes nothing on drop.
+  let mut doors = DropCountingDoors {
+    parks_left: 1,
+    waker: waker.clone(),
+    door_drops: std::sync::atomic::AtomicUsize::new(0),
+  };
+  let unwinding = Arc::new(std::sync::atomic::AtomicBool::new(true));
+  {
+    let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors);
+    let mut fut = pin!(turn.emit(0, Breaks(Arc::clone(&unwinding))));
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+  }
+  assert_eq!(
+    doors.door_drops.load(std::sync::atomic::Ordering::SeqCst),
+    0
+  );
+  assert!(!unwinding.load(std::sync::atomic::Ordering::SeqCst));
+}
