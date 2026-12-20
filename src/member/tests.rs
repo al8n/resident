@@ -6823,3 +6823,196 @@ fn a_stopped_request_writes_requesting_before_stop_take_on_repoll() {
     assert!(!final_reading.door);
   }
 }
+
+#[test]
+fn a_stop_during_a_request_act_writes_requesting_without_door_before_stop_take() {
+  use crate::{RequestError, requests::Request};
+
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  // Stop raised inside start_reserve (during StartReserve act): after parking the reserve, the
+  // next step routes through ReserveWrite, which writes Requesting(door=false) BEFORE StopTake
+  // releases the reserve.
+  {
+    let log = Log::default();
+    let below = Below::new(8, &log);
+    let mut turn = by_hand(&[7], &log);
+    let cell = filled(&below);
+    let heartbeat = Arc::new(Heartbeat::new());
+    let beat = Beat::new();
+    assert!(
+      heartbeat
+        .set(&beat, Activity::Working, Some(Stage::Work), true, false)
+        .is_ok()
+    );
+    let ctrl = ScriptedControl::new();
+    let stop = Arc::new(StopSignal::new(Waker::noop().clone()));
+    {
+      let stop = Arc::clone(&stop);
+      *ctrl.on_start.lock().unwrap() = Some(Box::new(move || {
+        stop.raise(&mut Vec::new());
+      }));
+    }
+    let seen_at_release = Arc::new(Mutex::new(None));
+    {
+      let heartbeat = Arc::clone(&heartbeat);
+      let seen = Arc::clone(&seen_at_release);
+      *ctrl.on_release.lock().unwrap() = Some(Box::new(move || {
+        let reading = heartbeat.read();
+        *seen.lock().unwrap() = Some((reading.activity, reading.door));
+      }));
+    }
+    let services = services_with(&ctrl);
+    let request_cell = crate::requests::GenRequestCell::new();
+    let mut closed = false;
+    let vacated = AtomicBool::new(false);
+    let dropped = AtomicBool::new(false);
+    let request_dropped = AtomicBool::new(false);
+    let mut doors = MemberDoors::new(
+      &mut turn.ledger,
+      &turn.claims,
+      Downward {
+        cell: &cell,
+        late: &turn.late,
+        flusher: Waker::noop(),
+        record: &turn.record,
+      },
+      &turn.filed,
+      DoorState {
+        heartbeat: &heartbeat,
+        beat: &beat,
+        stop: &stop,
+        closed: &mut closed,
+        vacated: &vacated,
+        dropped: &dropped,
+        request: &request_cell,
+        services: &services,
+        request_dropped: &request_dropped,
+      },
+    );
+
+    let mut req = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(1));
+    assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req).is_ready());
+    assert!(matches!(
+      req.take_answer(),
+      Err(RequestError::Unanswered(Unanswered::Withdrawn))
+    ));
+    assert_eq!(
+      *seen_at_release.lock().unwrap(),
+      Some((Activity::Requesting, false)),
+      "stop raised during StartReserve must write Requesting(door=false) before StopTake"
+    );
+    assert!(ctrl.sent.lock().unwrap().is_empty());
+  }
+}
+
+#[test]
+fn cleanup_cleans_waiter_only_emit_under_emitting_without_door_beside_live_request() {
+  use crate::requests::Request;
+
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  // Check both flush-only waiter and refill-only waiter dropped while a live request is parked.
+  for refill_only in [false, true] {
+    let log = Log::default();
+    let below = Below::new(8, &log);
+    let mut turn = by_hand(&[7], &log);
+    let cell = filled(&below);
+    let heartbeat = Arc::new(Heartbeat::new());
+    let beat = Beat::new();
+    assert!(
+      heartbeat
+        .set(&beat, Activity::Working, Some(Stage::Work), true, false)
+        .is_ok()
+    );
+    let ctrl = ScriptedControl::new();
+    ctrl.ready.store(true, Ordering::SeqCst);
+    let services = services_with(&ctrl);
+    let request_cell = crate::requests::GenRequestCell::new();
+    let mut closed = false;
+    let vacated = AtomicBool::new(false);
+    let dropped = AtomicBool::new(false);
+    let request_dropped = AtomicBool::new(false);
+
+    let seen_at_waiter_drop = Arc::new(Mutex::new(None));
+    let waiter = DropsWith::waker({
+      let heartbeat = Arc::clone(&heartbeat);
+      let seen = Arc::clone(&seen_at_waiter_drop);
+      move || {
+        let reading = heartbeat.read();
+        *seen.lock().unwrap() = Some((reading.activity, reading.door));
+      }
+    });
+    let Taken::Held((clone, None)) = cell.take(None) else {
+      panic!("clone rests in cell");
+    };
+    if refill_only {
+      drop(clone);
+      assert!(cell.vacate(&turn.late).is_ok());
+      assert!(matches!(
+        cell.look(&waiter, &mut Vec::new()),
+        Ok(crate::cell::Looked::Empty)
+      ));
+      drop(waiter);
+    } else {
+      assert!(
+        cell
+          .put_flushed(clone, None, Some(waiter), &turn.late)
+          .is_ok()
+      );
+    }
+    assert!(!cell.is_parked());
+    assert!(cell.has_waiter());
+
+    let way = Downward {
+      cell: &cell,
+      late: &turn.late,
+      flusher: Waker::noop(),
+      record: &turn.record,
+    };
+    let cleanup = Cleanup {
+      heartbeat: &heartbeat,
+      beat: &beat,
+      way,
+      dropped: &dropped,
+      vacated: &vacated,
+      request: &request_cell,
+      request_dropped: &request_dropped,
+    };
+    {
+      let mut doors = MemberDoors::new(
+        &mut turn.ledger,
+        &turn.claims,
+        way,
+        &turn.filed,
+        DoorState {
+          heartbeat: &heartbeat,
+          beat: &beat,
+          stop: &turn.doors.stop,
+          closed: &mut closed,
+          vacated: &vacated,
+          dropped: &dropped,
+          request: &request_cell,
+          services: &services,
+          request_dropped: &request_dropped,
+        },
+      );
+      Doors::<u64, u64>::door_dropped(&doors);
+      let mut req = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(1));
+      assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req).is_pending());
+      assert!(request_cell.has_parked());
+      assert_eq!(heartbeat.read().activity, Activity::Requesting);
+      assert!(heartbeat.read().door);
+    }
+    assert!(cleanup.run(|_| {}).is_ok());
+    assert!(!cell.has_waiter());
+    assert_eq!(
+      *seen_at_waiter_drop.lock().unwrap(),
+      Some((Activity::Emitting, false)),
+      "dropped flush/refill waiter must be detached and dropped under Emitting(door=false)"
+    );
+    let reading = heartbeat.read();
+    assert_eq!(reading.activity, Activity::Requesting);
+    assert!(reading.door);
+  }
+}

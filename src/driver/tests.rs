@@ -1582,7 +1582,7 @@ fn framed_driver_drop_releases_parked_reserves_before_flusher_clone_drops() {
       &mut self,
       _: &mut core::task::Context<'_>,
       _: Parent<'_, u64>,
-    ) -> core::task::Poll<Result<(), DownstreamClosed<()>>> {
+    ) -> core::task::Poll<Result<(), fairlane::Closed>> {
       core::task::Poll::Ready(Ok(()))
     }
 
@@ -1595,17 +1595,71 @@ fn framed_driver_drop_releases_parked_reserves_before_flusher_clone_drops() {
     }
   }
 
+  struct PayloadGuard {
+    service_record: Arc<Record>,
+    order: std::sync::Arc<StdMutex<Vec<&'static str>>>,
+    saw_zero_inputs: std::sync::Arc<AtomicBool>,
+  }
+
+  impl Drop for PayloadGuard {
+    fn drop(&mut self) {
+      self.saw_zero_inputs.store(
+        self.service_record.inputs.load(Ordering::SeqCst) == 0,
+        Ordering::SeqCst,
+      );
+      self.order.lock().unwrap().push("inlet_payload");
+      panic!("inlet wake payload destructor panicked");
+    }
+  }
+
+  struct PanicPayloadWaker {
+    service_record: Arc<Record>,
+    order: std::sync::Arc<StdMutex<Vec<&'static str>>>,
+    saw_zero_inputs: std::sync::Arc<AtomicBool>,
+  }
+
+  impl std::task::Wake for PanicPayloadWaker {
+    fn wake(self: std::sync::Arc<Self>) {
+      std::panic::panic_any(PayloadGuard {
+        service_record: Arc::clone(&self.service_record),
+        order: std::sync::Arc::clone(&self.order),
+        saw_zero_inputs: std::sync::Arc::clone(&self.saw_zero_inputs),
+      });
+    }
+  }
+
   let (service_record, service_token) = Record::new();
   assert_eq!(service_record.inputs.load(Ordering::SeqCst), 1);
 
   let order = std::sync::Arc::new(StdMutex::new(Vec::<&'static str>::new()));
   let flusher_saw_zero_inputs = std::sync::Arc::new(AtomicBool::new(false));
+  let payload_saw_zero_inputs = std::sync::Arc::new(AtomicBool::new(false));
   let drop_panics = std::sync::Arc::new(AtomicUsize::new(0));
 
   let resolved = crate::fixtures::resolved(2, 1);
   let policy =
     crate::policy::TeamPolicy::new(crate::policy::TeamClock::monotonic(), |_| None, |_| None);
   let (tx, rx) = fairlane::channel_with(resolved.bands().clone(), policy).expect("channel");
+  let holder = tx.clone();
+  let mut held_permits = Vec::new();
+  while let Ok(permit) = holder.try_reserve(crate::pooled::Band::Work(Priority::Batch)) {
+    held_permits.push(permit);
+  }
+  let wake_waker = Waker::from(std::sync::Arc::new(PanicPayloadWaker {
+    service_record: Arc::clone(&service_record),
+    order: std::sync::Arc::clone(&order),
+    saw_zero_inputs: std::sync::Arc::clone(&payload_saw_zero_inputs),
+  }));
+  let mut waiting_reserve = holder.reserve_owned(crate::pooled::Band::Work(Priority::Batch));
+  assert!(
+    core::future::Future::poll(
+      core::pin::Pin::new(&mut waiting_reserve),
+      &mut core::task::Context::from_waker(&wake_waker),
+    )
+    .is_pending()
+  );
+  drop(wake_waker);
+
   let (record, _team_token) = Record::new();
   let quarantine = Arc::new(crate::quarantine::Quarantine::new(0));
   let caps = Arc::new(crate::pooled::Caps::new(&resolved));
@@ -1638,11 +1692,18 @@ fn framed_driver_drop_releases_parked_reserves_before_flusher_clone_drops() {
   let observer: std::sync::Arc<dyn Observer> = std::sync::Arc::new(CountingObserver {
     drop_panics: std::sync::Arc::clone(&drop_panics),
   });
+  let inlet = Arc::new(Inlet::new(
+    tx.clone(),
+    Arc::clone(&record),
+    Arc::clone(&quarantine),
+    |_| None,
+    std::sync::Arc::clone(&observer),
+  ));
 
   let frame = FrameGuard {
     active: true,
     services: Arc::clone(&services),
-    inlet: None,
+    inlet: Some(inlet),
     record: Arc::clone(&record),
     late: Arc::clone(&late),
     lends: Arc::clone(&lends),
@@ -1742,15 +1803,21 @@ fn framed_driver_drop_releases_parked_reserves_before_flusher_clone_drops() {
   let framed = FramedDriver { frame, driver };
   let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(framed)));
   assert!(unwound.is_ok());
+  drop(waiting_reserve);
+  drop(held_permits);
   assert_eq!(service_record.inputs.load(Ordering::SeqCst), 0);
   assert!(
     flusher_saw_zero_inputs.load(Ordering::SeqCst),
     "parked request reserve holding the final service input token must release before flusher clone drops"
   );
+  assert!(
+    payload_saw_zero_inputs.load(Ordering::SeqCst),
+    "inlet close panic payload must drop through Guard only after every generation releases its parked reserves"
+  );
   assert!(shutdown_rx.try_recv().expect("shutdown report").is_some());
   assert_eq!(
     *order.lock().unwrap(),
-    vec!["flusher_clone", "driver_clone", "reply"]
+    vec!["flusher_clone", "driver_clone", "reply", "inlet_payload"]
   );
-  assert_eq!(drop_panics.load(Ordering::SeqCst), 2);
+  assert_eq!(drop_panics.load(Ordering::SeqCst), 3);
 }

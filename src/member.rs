@@ -912,11 +912,15 @@ fn change_parked_clone_restoring<D: Clone, Origin>(
     }
     return heartbeat.set(beat, restore.0, kept.stage, kept.call, restore.1);
   }
+  if way.cell.has_waiter() {
+    heartbeat.set(beat, Activity::Emitting, kept.stage, kept.call, false)?;
+    if let Some(waiter) = way.cell.clear_waiter() {
+      let_go(waiter, CallbackKind::Waker, caught);
+    }
+    return heartbeat.set(beat, restore.0, kept.stage, kept.call, restore.1);
+  }
   if kept.activity != restore.0 || kept.door != restore.1 {
     heartbeat.set(beat, restore.0, kept.stage, kept.call, restore.1)?;
-  }
-  if let Some(waiter) = way.cell.clear_waiter() {
-    let_go(waiter, CallbackKind::Waker, caught);
   }
   Ok(())
 }
@@ -1609,11 +1613,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
     };
     match self.request.park(ParkedRequest::Reserve(reserve), waker) {
       Ok(()) => {
-        if self.stop.is_raised() || self.heartbeat.is_fenced() {
-          request.set_step(RequestStep::StopTake);
-        } else {
-          request.set_step(RequestStep::ReserveWrite);
-        }
+        request.set_step(RequestStep::ReserveWrite);
         Stepped::Go
       }
       Err(ParkError::Closed(thing, waker) | ParkError::Occupied(thing, waker)) => {
@@ -1633,7 +1633,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
     stage: Option<Stage>,
   ) -> Stepped<()> {
     if self.stop.is_raised() || self.heartbeat.is_fenced() {
-      request.set_step(RequestStep::StopTake);
+      request.set_step(RequestStep::ReserveWrite);
       return Stepped::Go;
     }
     let (mut reserve, kept) = match self.request.take() {
@@ -1691,7 +1691,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
         match self.request.park(ParkedRequest::Reserve(reserve), waker) {
           Ok(()) => {
             if self.stop.is_raised() || self.heartbeat.is_fenced() {
-              request.set_step(RequestStep::StopTake);
+              request.set_step(RequestStep::ReserveWrite);
               Stepped::Go
             } else {
               self.request_dropped.store(false, Ordering::Relaxed);
@@ -1726,11 +1726,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
         };
         match self.request.park(ParkedRequest::Reply(reply), waker) {
           Ok(()) => {
-            if self.stop.is_raised() || self.heartbeat.is_fenced() {
-              request.set_step(RequestStep::StopTake);
-            } else {
-              request.set_step(RequestStep::ReplyWrite);
-            }
+            request.set_step(RequestStep::ReplyWrite);
             Stepped::Go
           }
           Err(ParkError::Closed(thing, waker) | ParkError::Occupied(thing, waker)) => {
@@ -1752,7 +1748,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
     stage: Option<Stage>,
   ) -> Stepped<()> {
     if self.stop.is_raised() || self.heartbeat.is_fenced() {
-      request.set_step(RequestStep::StopTake);
+      request.set_step(RequestStep::ReplyWrite);
       return Stepped::Go;
     }
     let (mut reply, kept) = match self.request.take() {
@@ -1803,7 +1799,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
         match self.request.park(ParkedRequest::Reply(reply), waker) {
           Ok(()) => {
             if self.stop.is_raised() || self.heartbeat.is_fenced() {
-              request.set_step(RequestStep::StopTake);
+              request.set_step(RequestStep::ReplyWrite);
               Stepped::Go
             } else {
               self.request_dropped.store(false, Ordering::Relaxed);

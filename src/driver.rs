@@ -1315,15 +1315,15 @@ pub(crate) struct FrameGuard<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E,
 impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite>
   FrameGuard<I, G, L, Y, D, E, R>
 {
-  /// Closes the team's inlet so future sends are refused and any caught wake payloads are
-  /// disposed without unwinding.
-  fn close_inlet(&mut self) {
-    let mut payloads = Vec::new();
-    if let Some(inlet) = self.inlet.take() {
-      inlet.close(&mut payloads);
-      discard(inlet);
-    }
-    payloads.drain(..).for_each(dispose);
+  /// Closes the team's inlet so future sends are refused, deferring both caught wake/observer
+  /// panic payloads and the inlet handle itself until after every generation has closed.
+  fn close_inlet_into(
+    &mut self,
+    payloads: &mut Vec<Box<dyn Any + Send>>,
+  ) -> Option<Arc<Inlet<I, G, L, Y>>> {
+    let inlet = self.inlet.take()?;
+    inlet.close(payloads);
+    Some(inlet)
   }
 
   /// Raises every live member's stop signal, collecting any waker panics in `caught`.
@@ -1334,20 +1334,23 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite>
   }
 
   /// Aborts remaining task handles, closes the launch oneshot, marks the team stopped and
-  /// detached, and answers any pending shutdown waiter. Never unwinds.
-  fn finish_cancelled(&mut self) {
+  /// detached, and answers any pending shutdown waiter, deferring any caught panic payloads into
+  /// `payloads`. Never unwinds.
+  fn finish_cancelled_into(&mut self, payloads: &mut Vec<Box<dyn Any + Send>>) {
     for handle in self.member_handles.drain(..).flatten() {
       if let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort())) {
-        dispose(payload);
+        payloads.push(payload);
       }
     }
     if let Some(handle) = self.flusher_handle.take()
       && let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort()))
     {
-      dispose(payload);
+      payloads.push(payload);
     }
-    if let Some(tx) = self.launch_tx.take() {
-      discard(tx);
+    if let Some(tx) = self.launch_tx.take()
+      && let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(tx)))
+    {
+      payloads.push(payload);
     }
     let detached = self.record.mark_stopped_and_detached();
     if let Some(tx) = self.shutdown_tx.take() {
@@ -1355,7 +1358,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite>
       if let Err(payload) = catch_unwind(AssertUnwindSafe(move || {
         let _ = tx.send(report);
       })) {
-        dispose(payload);
+        payloads.push(payload);
       }
     }
   }
@@ -1369,13 +1372,11 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> Drop
       return;
     }
     self.services.close();
-    self.close_inlet();
+    let mut payloads = Vec::new();
+    let closed_inlet = self.close_inlet_into(&mut payloads);
 
     let mut caught = Vec::new();
     self.raise_stops(&mut caught);
-    for item in caught {
-      dispose(item.into_payload());
-    }
 
     for owed in self.late.close() {
       discard(owed.origin);
@@ -1389,7 +1390,14 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> Drop
         discard(error);
       }
     }
-    self.finish_cancelled();
+    self.finish_cancelled_into(&mut payloads);
+    if let Some(inlet) = closed_inlet {
+      discard(inlet);
+    }
+    for item in caught {
+      dispose(item.into_payload());
+    }
+    payloads.drain(..).for_each(dispose);
   }
 }
 
@@ -1487,7 +1495,9 @@ where
     self.frame.active = false;
     self.frame.services.close();
     self.driver.services.close();
-    self.frame.close_inlet();
+    let closed_inlet = self
+      .frame
+      .close_inlet_into(&mut self.driver.letting.payloads);
     let mut caught = Vec::new();
     self.frame.raise_stops(&mut caught);
     self.driver.close_places(&mut caught);
@@ -1497,8 +1507,10 @@ where
         self.driver.untaken_errors.push(error);
       }
     }
-    self.frame.finish_cancelled();
-    self.driver.drop_collected(caught);
+    self
+      .frame
+      .finish_cancelled_into(&mut self.driver.letting.payloads);
+    self.driver.drop_collected(caught, closed_inlet);
   }
 }
 
@@ -1622,8 +1634,13 @@ where
   }
 
   /// Destroys all collected caller values in [`Guard`]'s order (reporting panics to the observer
-  /// when still present), then drops the remaining internal channel ends under catches.
-  fn drop_collected(&mut self, caught: Vec<Caught>) {
+  /// when still present), then drops the deferred inlet handle and remaining internal channel ends
+  /// under catches.
+  fn drop_collected(
+    &mut self,
+    caught: Vec<Caught>,
+    closed_inlet: Option<Arc<Inlet<<B::State as Work>::Item, G, L, Y>>>,
+  ) {
     if let Some(clone) = self.driver_clone.take() {
       self.letting.clones.push(clone);
     }
@@ -1631,20 +1648,21 @@ where
       self.letting.receivers.push(rx);
     }
     if let Some(observer) = self.observer.take() {
-      let observer = Held::new(observer);
       for item in caught {
-        tell_guard_caught(&observer, item);
+        let call = item.call;
+        let payload = item.into_payload();
+        let panicked = CallbackPanic::read(call, &*payload);
+        self.letting.payloads.push(payload);
+        tell(&*observer, &Event::CallbackPanicked(panicked));
       }
-      if let Some(observer) = observer.into_inner() {
-        let guard = Guard::new(
-          mem::take(&mut self.letting),
-          mem::take(&mut self.swept_items),
-          mem::take(&mut self.untaken_errors),
-          self.build.take(),
-          observer,
-        );
-        drop(guard);
-      }
+      let guard = Guard::new(
+        mem::take(&mut self.letting),
+        mem::take(&mut self.swept_items),
+        mem::take(&mut self.untaken_errors),
+        self.build.take(),
+        observer,
+      );
+      drop(guard);
     } else {
       for item in caught {
         dispose(item.into_payload());
@@ -1661,6 +1679,9 @@ where
       if let Some(build) = self.build.take() {
         discard(build);
       }
+    }
+    if let Some(inlet) = closed_inlet {
+      discard(inlet);
     }
     if let Some(tx) = self.tx.take() {
       discard(tx);
@@ -1689,7 +1710,7 @@ where
     let mut caught = Vec::new();
     self.close_places(&mut caught);
     self.close_shared_cells();
-    self.drop_collected(caught);
+    self.drop_collected(caught, None);
   }
 }
 
