@@ -1,4 +1,7 @@
-#![allow(dead_code, reason = "driven from the stepper's task")]
+#![allow(
+  dead_code,
+  reason = "public in step 6; driven from the stepper's task and wiring tests"
+)]
 //! The `Stepper`'s scheduling core, under `test-util`: one lock, one condition variable, and no
 //! atomics.
 //!
@@ -7,7 +10,12 @@
 //! that waits on something other than the crate's park waits on a [`Gate`]; and [`Core::release`]
 //! unblocks every wait so a dropped runtime leaves no resident thread behind.
 
-use core::{marker::PhantomData, mem, task::Waker};
+use core::{
+  future::poll_fn,
+  marker::PhantomData,
+  mem,
+  task::{Poll, Waker},
+};
 use std::{
   collections::BTreeMap,
   rc::Rc,
@@ -607,6 +615,106 @@ impl Gate {
     if let Some(waker) = wake {
       waker.wake();
     }
+  }
+}
+
+/// Deterministic seeded PRNG (splitmix64) for choosing among eligible residents.
+struct Seeded(u64);
+
+impl Seeded {
+  const fn new(seed: u64) -> Self {
+    Self(seed)
+  }
+
+  fn next(&mut self) -> u64 {
+    self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = self.0;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+  }
+
+  fn pick(&mut self, eligible: &[Member]) -> Member {
+    let index = (self.next() as usize) % eligible.len();
+    eligible[index]
+  }
+}
+
+/// Deterministic scheduler task over [`Core`], paired with a [`fairlane::ManualClock`] driven from
+/// the current-thread tokio runtime's paused clock.
+pub(crate) struct Stepper {
+  core: Arc<Core>,
+  clock: fairlane::ManualClock,
+  task: tokio::task::JoinHandle<()>,
+}
+
+impl Stepper {
+  /// Starts a stepper task on the current tokio runtime using `seed` for resident selection.
+  pub(crate) fn new(seed: u64) -> Self {
+    Self::spawn_on(&tokio::runtime::Handle::current(), seed)
+  }
+
+  /// Starts a stepper task on `handle` using `seed` for resident selection.
+  pub(crate) fn spawn_on(handle: &tokio::runtime::Handle, seed: u64) -> Self {
+    let core = Core::new();
+    let clock = fairlane::ManualClock::new();
+    let launch = {
+      let _guard = handle.enter();
+      tokio::time::Instant::now()
+    };
+    let task_core = Arc::clone(&core);
+    let task_clock = clock.clone();
+    let mut prng = Seeded::new(seed);
+    let task = handle.spawn(poll_fn(move |cx| {
+      let sync_clock = || {
+        let elapsed = tokio::time::Instant::now().saturating_duration_since(launch);
+        let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        task_clock.set(fairlane::Moment::from_nanos(nanos));
+      };
+      sync_clock();
+      while task_core.step(cx.waker(), |eligible| prng.pick(eligible)) {
+        sync_clock();
+      }
+      Poll::Pending
+    }));
+    Self { core, clock, task }
+  }
+
+  /// Returns a shared handle to the underlying scheduling core.
+  pub(crate) fn core(&self) -> Arc<Core> {
+    Arc::clone(&self.core)
+  }
+
+  /// Returns a clone of the team's manual clock kept in sync with the runtime clock.
+  pub(crate) fn clock(&self) -> fairlane::ManualClock {
+    self.clock.clone()
+  }
+
+  /// Holds `resident` out of selection while preserving its wakes.
+  pub(crate) fn hold(&self, resident: Member) {
+    self.core.hold(resident);
+  }
+
+  /// Releases a hold on `resident`, allowing it to be chosen again.
+  pub(crate) fn let_run(&self, resident: Member) {
+    self.core.let_run(resident);
+  }
+
+  /// Creates a new closed [`Gate`] bound to this stepper's core.
+  pub(crate) fn gate(&self) -> Gate {
+    self.core.gate()
+  }
+
+  /// Releases the underlying core immediately so every parked or gated resident unblocks.
+  pub(crate) fn release(&self) {
+    self.core.release();
+  }
+}
+
+impl Drop for Stepper {
+  fn drop(&mut self) {
+    self.core.release();
+    self.task.abort();
   }
 }
 

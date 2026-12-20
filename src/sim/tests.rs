@@ -13,8 +13,8 @@ use super::{
   run::{Script, Timed},
 };
 use crate::{
-  Activity, CallbackKind, Displacement, EmitError, Event, Fate, Generation, Loss, LossKind,
-  LossReport, Member, MemberIndex, MemberState, OutcomeKind, Priority, RetirementCause,
+  Activity, CallbackKind, DeathCause, Displacement, EmitError, Event, Fate, Generation, Loss,
+  LossKind, LossReport, Member, MemberIndex, MemberState, OutcomeKind, Priority, RetirementCause,
   ShutdownReport, Stall, Stopping, Unanswered,
   cell::Taken,
   fixtures::{Entry, LABEL},
@@ -2480,4 +2480,123 @@ fn a_last_flush_makes_a_fresh_clone_when_flusher_has_none() {
       crate::flusher::Round::Flushed
     );
   }
+}
+
+#[test]
+fn a_downstream_that_panics_at_every_send_kills_the_team() {
+  let mut plan = Plan::standing(MemberKind::Thread, 1)
+    .batch(1)
+    .room(8)
+    .acts(1, &[Act::PanicNextSend, Act::Emit])
+    .acts(2, &[Act::PanicNextSend, Act::Emit])
+    .acts(3, &[Act::PanicNextSend, Act::Emit])
+    .acts(4, &[Act::Emit]);
+  plan.restart_limit = 3;
+
+  let mut sim = Sim::new(plan);
+  sim.launch();
+
+  let m0 = MemberIndex::new(0);
+  sim.send(Priority::Batch, 1);
+  sim.settle();
+  assert_eq!(
+    sim.outcome(1),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
+
+  // Sample refills the vacated cell; send 2 panics.
+  sim.advance(secs(1));
+  sim.send(Priority::Batch, 2);
+  sim.settle();
+  assert_eq!(
+    sim.outcome(2),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
+
+  // Sample refills the vacated cell; send 3 panics (consecutive faults reaches 3).
+  sim.advance(secs(2));
+  sim.send(Priority::Batch, 3);
+  sim.settle();
+  assert_eq!(
+    sim.outcome(3),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
+
+  // Hold member 0 while item 4 is queued, then advance one sample period.
+  sim.hold(m0);
+  sim.send(Priority::Batch, 4);
+  sim.advance(secs(3));
+
+  let death = sim
+    .events()
+    .iter()
+    .find_map(|(_, event)| match event {
+      Event::Died(death) => Some(death.clone()),
+      _ => None,
+    })
+    .expect("observer hears Event::Died within one sample period");
+  assert_eq!(death.cause(), &DeathCause::Downstream);
+  assert_eq!(death.member(), Member::new(m0, Generation::new(0)));
+  assert_eq!(
+    sim.outcome(4),
+    Some(Err(Unanswered::Stranded(death))),
+    "queued fourth item is stranded with the downstream death"
+  );
+  assert!(losses(&sim).is_empty(), "no Event::Lost was told");
+  assert!(nobody_blamed(&sim, &[1, 2, 3, 4]));
+  assert_eq!(
+    sim.gens[sim.current(m0)].member.generation(),
+    Generation::new(0),
+    "member stays in its first generation"
+  );
+  assert!(sim.refused, "producers are refused after downstream death");
+
+  sim.release(m0);
+  sim.settle();
+  sim.finished();
+}
+
+#[test]
+fn a_send_that_returns_clears_the_downstreams_count() {
+  let mut plan = Plan::standing(MemberKind::Thread, 1)
+    .batch(1)
+    .capacity(32)
+    .room(32);
+  plan.restart_limit = 3;
+  for id in 1..=30u64 {
+    if id % 3 == 0 {
+      plan = plan.acts(id, &[Act::Emit]);
+    } else {
+      plan = plan.acts(id, &[Act::PanicNextSend, Act::Emit]);
+    }
+  }
+
+  let mut sim = Sim::new(plan);
+  sim.launch();
+
+  for id in 1..=30u64 {
+    sim.send(Priority::Batch, id);
+    sim.settle();
+    sim.advance(secs(id));
+  }
+
+  assert!(
+    !sim
+      .events()
+      .iter()
+      .any(|(_, event)| matches!(event, Event::Died(_))),
+    "team never dies when every third send succeeds"
+  );
+  let mut answered = 0usize;
+  let mut displaced = 0usize;
+  for id in 1..=30u64 {
+    match sim.outcome(id) {
+      Some(Ok(ans)) if ans == id => answered += 1,
+      Some(Err(Unanswered::Displaced(Displacement::Undelivered))) => displaced += 1,
+      other => panic!("unexpected outcome for item {id}: {other:?}"),
+    }
+  }
+  assert_eq!(answered, 10);
+  assert_eq!(displaced, 20);
+  end(&mut sim);
 }

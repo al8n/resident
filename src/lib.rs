@@ -74,3 +74,5 @@ mod fixtures;
 mod models;
 #[cfg(all(test, not(loom)))]
 mod sim;
+#[cfg(all(test, feature = "test-util", not(loom)))]
+mod wiring;
