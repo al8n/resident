@@ -1,12 +1,16 @@
 //! Asking another team: the description of a service, and why a request got no answer.
 
-use core::{any::Any, fmt, mem, task::Waker};
-use std::sync::PoisonError;
+use core::{
+  any::{Any, TypeId},
+  fmt, mem,
+  task::{Context, Poll, Waker},
+};
+use std::{collections::BTreeMap, sync::PoisonError};
 
 use fairlane::{Lane, Policy, ReserveOwned};
 
 use crate::{
-  CallbackKind, TeamLane, Unanswered,
+  CallbackKind, Refused, Stopping, TeamLane, Unanswered,
   cell::{Taken, wake_parked},
   claim::{discard, let_go},
   member::Caught,
@@ -368,6 +372,360 @@ impl<Res, Rep> Drop for RequestCell<Res, Rep> {
       RequestState::Reply(reply, waker) => {
         discard(reply);
         discard(waker);
+      }
+    }
+  }
+}
+
+/// Converts a team refusal into the corresponding [`Unanswered`] outcome.
+#[allow(dead_code, reason = "driven by the member's request steps")]
+pub(crate) fn refused_to_unanswered<F>(refused: Refused) -> Unanswered<F> {
+  match refused {
+    Refused::Displaced(displacement) => Unanswered::Displaced(displacement),
+    Refused::Quarantined(loss) => Unanswered::Quarantined(loss),
+    Refused::Stranded(death) => Unanswered::Stranded(death),
+    Refused::Stopped(stopping) => Unanswered::Stopped(stopping),
+  }
+}
+
+/// Why a [`ServiceCell`] refused a lookup or reserve before a request was sent.
+#[allow(
+  dead_code,
+  reason = "driven by the service cell and member request steps"
+)]
+#[derive(Debug)]
+pub(crate) enum ServiceRefusal {
+  /// The service cell is closed, or holds no handle for the requested service key.
+  Undeclared,
+  /// The service itself refused the request.
+  Refused(Box<Refused>),
+}
+
+#[allow(dead_code, reason = "driven by the member's request steps")]
+impl ServiceRefusal {
+  /// Converts this refusal into the public [`RequestError`] returned by a request door.
+  pub(crate) fn into_error<E, F>(self) -> RequestError<E, F> {
+    match self {
+      Self::Undeclared => RequestError::Undeclared,
+      Self::Refused(refused) => RequestError::Unanswered(refused_to_unanswered(*refused)),
+    }
+  }
+}
+
+/// Result of polling a parked reserve and, when capacity is granted, sending the request.
+#[allow(dead_code, reason = "driven by the member's request steps")]
+pub(crate) enum ReservePoll<K: Service> {
+  /// Still waiting for capacity in the service's lane.
+  Pending,
+  /// Capacity was granted and the request was sent; here is the reply receiver to park.
+  Sent(StartedReply<K>),
+  /// The service refused the reserve or the send; any unsent request remains with the caller.
+  Refused(Box<Refused>),
+}
+
+/// Concrete reserve implementation backed by a service's inlet or a test handle.
+#[allow(
+  dead_code,
+  reason = "driven by the service cell and member request steps"
+)]
+pub(crate) trait ReserveImpl<K: Service>: ReleaseReserve + Any + Send {
+  /// Polls for capacity and, when granted, takes the request from `request` and sends it.
+  fn poll_and_send(
+    &mut self,
+    cx: &mut Context<'_>,
+    request: &mut Option<K::Request>,
+    caught: &mut Vec<Caught>,
+  ) -> ReservePoll<K>;
+}
+
+/// Typed poll-and-send entry point for a started reserve of service `K`.
+#[allow(dead_code, reason = "driven by the member's request steps")]
+pub(crate) type PollReserveFn<K> = fn(
+  &mut dyn Any,
+  &mut Context<'_>,
+  &mut Option<<K as Service>::Request>,
+  &mut Vec<Caught>,
+) -> ReservePoll<K>;
+
+/// Downcasts `any` to concrete reserve `R` and invokes [`ReserveImpl::poll_and_send`].
+#[allow(
+  dead_code,
+  reason = "driven by the service cell and member request steps"
+)]
+fn poll_and_send_erased<K: Service, R: ReserveImpl<K>>(
+  any: &mut dyn Any,
+  cx: &mut Context<'_>,
+  request: &mut Option<K::Request>,
+  caught: &mut Vec<Caught>,
+) -> ReservePoll<K> {
+  match any.downcast_mut::<R>() {
+    Some(reserve) => reserve.poll_and_send(cx, request, caught),
+    None => ReservePoll::Refused(Box::new(Refused::Stopped(Stopping::Aborting))),
+  }
+}
+
+/// A started reserve paired with its typed poll-and-send entry point.
+///
+/// The type-erased `reserve` parks directly in [`RequestCell`] with no second allocation.
+#[allow(
+  dead_code,
+  reason = "driven by the service cell and member request steps"
+)]
+pub(crate) struct StartedReserve<K: Service> {
+  /// The parked reserve handle stored in a generation's request cell.
+  pub(crate) reserve: ErasedReserve,
+  /// Typed poll-and-send function pointer for `reserve`.
+  pub(crate) poll_and_send: PollReserveFn<K>,
+}
+
+#[allow(
+  dead_code,
+  reason = "driven by the service cell and member request steps"
+)]
+impl<K: Service> StartedReserve<K> {
+  /// Boxes a concrete reserve `R` into one [`StartedReserve`] without a second allocation.
+  pub(crate) fn from_impl<R: ReserveImpl<K>>(reserve: R) -> Self {
+    Self {
+      reserve: ErasedReserve::new(reserve),
+      poll_and_send: poll_and_send_erased::<K, R>,
+    }
+  }
+}
+
+/// Concrete reply receiver implementation backed by a oneshot receiver or a test fixture.
+#[allow(
+  dead_code,
+  reason = "driven by the service cell and member request steps"
+)]
+pub(crate) trait ReplyImpl<K: Service>: Any + Send {
+  /// Polls for the service's answer.
+  fn poll_reply(
+    &mut self,
+    cx: &mut Context<'_>,
+  ) -> Poll<Result<K::Response, RequestError<K::Error, K::Fault>>>;
+}
+
+/// Typed poll entry point for a parked reply receiver of service `K`.
+#[allow(dead_code, reason = "driven by the member's request steps")]
+pub(crate) type PollReplyFn<K> = fn(
+  &mut dyn Any,
+  &mut Context<'_>,
+) -> Poll<
+  Result<<K as Service>::Response, RequestError<<K as Service>::Error, <K as Service>::Fault>>,
+>;
+
+/// Downcasts `any` to concrete reply receiver `R` and invokes [`ReplyImpl::poll_reply`].
+#[allow(
+  dead_code,
+  reason = "driven by the service cell and member request steps"
+)]
+fn poll_reply_erased<K: Service, R: ReplyImpl<K>>(
+  any: &mut dyn Any,
+  cx: &mut Context<'_>,
+) -> Poll<Result<K::Response, RequestError<K::Error, K::Fault>>> {
+  match any.downcast_mut::<R>() {
+    Some(reply) => reply.poll_reply(cx),
+    None => Poll::Ready(Err(RequestError::Unanswered(Unanswered::Dropped))),
+  }
+}
+
+/// A parked reply receiver paired with its typed poll entry point.
+#[allow(
+  dead_code,
+  reason = "driven by the service cell and member request steps"
+)]
+pub(crate) struct StartedReply<K: Service> {
+  /// The parked reply handle stored in a generation's request cell.
+  pub(crate) reply: ErasedReply,
+  /// Typed poll function pointer for `reply`.
+  pub(crate) poll: PollReplyFn<K>,
+}
+
+#[allow(
+  dead_code,
+  reason = "driven by the service cell and member request steps"
+)]
+impl<K: Service> StartedReply<K> {
+  /// Boxes a concrete reply receiver `R` into one [`StartedReply`] without a second allocation.
+  pub(crate) fn from_impl<R: ReplyImpl<K>>(reply: R) -> Self {
+    Self {
+      reply: ErasedReply::new(reply),
+      poll: poll_reply_erased::<K, R>,
+    }
+  }
+}
+
+/// Crate-private service handle stored inside a [`ServiceCell`] for one service key `K`.
+///
+/// Every call runs under the service cell's lock and performs only brief crate-internal work.
+#[allow(
+  dead_code,
+  reason = "driven by the service cell and member request steps"
+)]
+pub(crate) trait ServiceHandle<K: Service>: Send + Sync + 'static {
+  /// Returns the service's current refusal if it is refusing input, or `None` if open.
+  fn refusal(&self) -> Option<Refused>;
+
+  /// Starts an owned reserve in `lane` synchronously under the service cell's lock.
+  fn start_reserve(&self, lane: K::Lane) -> Result<StartedReserve<K>, Box<Refused>>;
+}
+
+/// Concrete per-service wrapper stored behind `dyn Any` inside a [`ServiceCell`].
+struct ServiceEntry<K: Service>(Box<dyn ServiceHandle<K>>);
+
+/// Type-erased handle returned when a duplicate service declaration replaces an earlier one.
+///
+/// Dropping it discards the inner handle under a catch without unwinding.
+#[allow(dead_code, reason = "driven by team launch and service declarations")]
+pub(crate) struct ErasedServiceHandle(Option<std::sync::Arc<dyn Any + Send + Sync>>);
+
+impl Drop for ErasedServiceHandle {
+  /// Never unwinds: drops the replaced handle under a catch.
+  fn drop(&mut self) {
+    if let Some(handle) = self.0.take() {
+      discard(handle);
+    }
+  }
+}
+
+/// Sorted boxed table of declared service handles keyed by each service's [`TypeId`].
+type ServiceTable = Box<[(TypeId, std::sync::Arc<dyn Any + Send + Sync>)]>;
+
+/// Collects declared service handles before launch into one sorted table for a [`ServiceCell`].
+#[allow(dead_code, reason = "driven by team launch and tests")]
+#[derive(Default)]
+pub(crate) struct ServiceCellBuilder {
+  entries: BTreeMap<TypeId, std::sync::Arc<dyn Any + Send + Sync>>,
+}
+
+#[allow(dead_code, reason = "driven by team launch and tests")]
+impl ServiceCellBuilder {
+  /// An empty service builder.
+  pub(crate) fn new() -> Self {
+    Self {
+      entries: BTreeMap::new(),
+    }
+  }
+
+  /// Registers `handle` for service `K`. If `K` was declared before, the new handle stands and
+  /// the earlier handle is returned so the caller can hand it to the guard.
+  pub(crate) fn insert<K: Service>(
+    &mut self,
+    handle: impl ServiceHandle<K>,
+  ) -> Option<ErasedServiceHandle> {
+    let entry: std::sync::Arc<dyn Any + Send + Sync> =
+      std::sync::Arc::new(ServiceEntry::<K>(Box::new(handle)));
+    self
+      .entries
+      .insert(TypeId::of::<K>(), entry)
+      .map(|replaced| ErasedServiceHandle(Some(replaced)))
+  }
+
+  /// Builds an open [`ServiceCell`] holding one boxed table sorted by [`TypeId`].
+  pub(crate) fn build(self) -> ServiceCell {
+    let table: ServiceTable = self
+      .entries
+      .into_iter()
+      .collect::<Vec<_>>()
+      .into_boxed_slice();
+    ServiceCell {
+      state: Mutex::new(Some(table)),
+    }
+  }
+}
+
+/// The team's cell of declared service handles: open with one boxed table keyed by each service's
+/// [`TypeId`], or closed.
+///
+/// A handle never leaves this cell: [`reserve`](Self::reserve) starts an owned reserve from the
+/// handle while holding the cell's lock, and [`close`](Self::close) takes the table out under the
+/// lock and drops every handle outside the lock under a catch before anything else of the team's.
+#[allow(dead_code, reason = "driven by the driver and member request steps")]
+pub(crate) struct ServiceCell {
+  state: Mutex<Option<ServiceTable>>,
+}
+
+#[allow(dead_code, reason = "driven by the driver and member request steps")]
+impl ServiceCell {
+  /// An open service cell with no declared services.
+  pub(crate) fn empty() -> Self {
+    Self {
+      state: Mutex::new(Some(Box::new([]))),
+    }
+  }
+
+  /// Checks whether service `K` is declared in an open cell and not currently refusing input,
+  /// without starting a reserve or letting any handle leave the lock.
+  pub(crate) fn probe<K: Service>(&self) -> Result<(), ServiceRefusal> {
+    let state = lock(&self.state);
+    let Some(entries) = state.as_ref() else {
+      return Err(ServiceRefusal::Undeclared);
+    };
+    let Ok(at) = entries.binary_search_by_key(&TypeId::of::<K>(), |(id, _)| *id) else {
+      return Err(ServiceRefusal::Undeclared);
+    };
+    let Some(slot) = entries[at].1.downcast_ref::<ServiceEntry<K>>() else {
+      return Err(ServiceRefusal::Undeclared);
+    };
+    match slot.0.refusal() {
+      None => Ok(()),
+      Some(refused) => Err(ServiceRefusal::Refused(Box::new(refused))),
+    }
+  }
+
+  /// Starts an owned reserve in `lane` for service `K` while holding the cell's lock.
+  ///
+  /// The handle never leaves the cell. A closed cell or an undeclared service key answers
+  /// [`ServiceRefusal::Undeclared`] at once.
+  pub(crate) fn reserve<K: Service>(
+    &self,
+    lane: K::Lane,
+  ) -> Result<StartedReserve<K>, ServiceRefusal> {
+    let state = lock(&self.state);
+    let Some(entries) = state.as_ref() else {
+      return Err(ServiceRefusal::Undeclared);
+    };
+    let Ok(at) = entries.binary_search_by_key(&TypeId::of::<K>(), |(id, _)| *id) else {
+      return Err(ServiceRefusal::Undeclared);
+    };
+    let entry = &entries[at].1;
+    let Some(slot) = entry.downcast_ref::<ServiceEntry<K>>() else {
+      return Err(ServiceRefusal::Undeclared);
+    };
+    slot.0.start_reserve(lane).map_err(ServiceRefusal::Refused)
+  }
+
+  /// Closes the cell and drops every handle outside the lock, each under a catch.
+  ///
+  /// A cell that is already closed does nothing.
+  pub(crate) fn close(&self) {
+    let entries = lock(&self.state).take();
+    if let Some(entries) = entries {
+      for (_, handle) in entries {
+        discard(handle);
+      }
+    }
+  }
+
+  /// Whether the cell is closed.
+  pub(crate) fn is_closed(&self) -> bool {
+    lock(&self.state).is_none()
+  }
+}
+
+impl Default for ServiceCell {
+  fn default() -> Self {
+    Self::empty()
+  }
+}
+
+impl Drop for ServiceCell {
+  /// Never unwinds: any handles remaining in an unclosed cell are discarded under a catch.
+  fn drop(&mut self) {
+    let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+    if let Some(entries) = state.take() {
+      for (_, handle) in entries {
+        discard(handle);
       }
     }
   }

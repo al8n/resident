@@ -7,8 +7,8 @@ use core::{
   future::{Future, poll_fn},
   num::{NonZeroU32, NonZeroUsize},
   panic::AssertUnwindSafe,
-  pin::pin,
-  task::Poll,
+  pin::{Pin, pin},
+  task::{Context, Poll},
   time::Duration,
 };
 use std::panic::{catch_unwind, resume_unwind};
@@ -16,7 +16,7 @@ use std::panic::{catch_unwind, resume_unwind};
 use agnostic_lite::{JoinHandle as _, RuntimeLite};
 use fairlane::{
   Lane, LaneOptions, Malformed, Moment, OwnedPermit, PerLane, Permit, Policy, Quota, Receiver,
-  SendError, Sender, TryReserveError, TrySendError,
+  ReserveOwned, SendError, Sender, TryReserveError, TrySendError,
 };
 use futures_channel::{mpsc, oneshot};
 use typenum::Unsigned;
@@ -27,16 +27,17 @@ use crate::{
   Parts, Refused, ResolveError, Returned, Staffed, Stopping, Team, TeamLane, TeamOptions,
   TryRefused, Unanswered, Unstaffed, Work,
   cell::LateMarks,
-  claim::{Guarded, LateLends, discard, dispose},
+  claim::{Guarded, LateLends, discard, dispose, let_go},
   driver::{Counted, Driver, DriverConfig, FrameGuard, FramedDriver, Published, Raised, Record},
   event::{tell, tell_keeping},
   flusher::Flusher,
   held::Held,
   ledger::LostBatch,
-  member::LaunchSlot,
+  member::{Caught, LaunchSlot},
   park::Pinned,
   policy::{TeamClock, TeamPolicy},
   quarantine::Quarantine,
+  requests::ReleaseReserve,
   supervisor::{MemberKind, Supervisor},
   sync::{Arc, AtomicU64, AtomicUsize, Ordering},
   team::{ChannelSnapshot, Finished, LaneReading, UnpackedParts},
@@ -842,6 +843,38 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
       })
   }
 
+  /// Returns the recorded refusal if the team is currently refusing input, or `None` if open.
+  #[allow(dead_code, reason = "driven by the service cell")]
+  pub(crate) fn refusal(&self) -> Option<Refused> {
+    if self.record.is_refusing() {
+      Some(self.refused())
+    } else {
+      None
+    }
+  }
+
+  /// Starts an unpinned owned reserve on `lane` synchronously without polling it, for storage in
+  /// a generation's request cell.
+  ///
+  /// The refusing flag is read before cloning `token`, so a refusing team does not bump its input
+  /// count.
+  #[allow(dead_code, reason = "driven by the service cell")]
+  pub(crate) fn start_reserve_owned(
+    inlet: &Arc<Self>,
+    lane: L,
+    token: &Counted,
+  ) -> Result<ServiceReserve<I, G, L, Y>, Box<Refused>> {
+    if inlet.record.is_refusing() {
+      return Err(Box::new(inlet.refused()));
+    }
+    let reserve = inlet.tx().reserve_owned(Band::Work(lane));
+    Ok(ServiceReserve {
+      reserve: Some(reserve),
+      inlet: Some(Arc::clone(inlet)),
+      token: Some(token.clone()),
+    })
+  }
+
   /// An owned reserve of room in `lane`, read as [`reserve`](Self::reserve) reads it, and let go
   /// as it lets its reserve go. The permit it answers carries `token`, a token of the team's input,
   /// which it lets go only after its send has returned, or its unused room was given back. It
@@ -1066,6 +1099,108 @@ fn reserved<F: Future>(reserve: F) -> impl Future<Output = Result<F::Output, Box
       }
     })
     .await
+  }
+}
+
+/// An unpinned owned reserve on a team's inlet, created synchronously under a service cell's lock
+/// and parked in a generation's request cell between polls.
+///
+/// Releasing it via [`ReleaseReserve::release`] drops the channel reserve first while the inlet
+/// still holds a sender clone (so leaving the reserve cannot close the channel during a waker
+/// unwind), catches any waker panic under [`CallbackKind::Waker`], and then releases its input
+/// token and inlet. Dropping it directly runs the same order under silent catches, never unwinding.
+#[allow(
+  dead_code,
+  reason = "driven by the service cell and member request steps"
+)]
+pub(crate) struct ServiceReserve<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
+  reserve: Option<ReserveOwned<Banded<I, G, L>, Band<L>, Y>>,
+  inlet: Option<Arc<Inlet<I, G, L, Y>>>,
+  token: Option<Counted>,
+}
+
+#[allow(
+  dead_code,
+  reason = "driven by the service cell and member request steps"
+)]
+impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> ServiceReserve<I, G, L, Y> {
+  /// Polls the channel reserve once.
+  ///
+  /// The caller must wrap this poll in a catch so that if a waker clone or drop inside the channel
+  /// unwinds, the reserve stays intact for [`ReleaseReserve::release`] outside the unwind.
+  pub(crate) fn poll(
+    &mut self,
+    cx: &mut Context<'_>,
+    caught: &mut Vec<Caught>,
+  ) -> Poll<Result<Owned<I, G, L, Y>, Box<Refused>>> {
+    let Some(reserve) = self.reserve.as_mut() else {
+      return Poll::Ready(Err(Box::new(Refused::Stopped(Stopping::Aborting))));
+    };
+    match Pin::new(reserve).poll(cx) {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(Ok(permit)) => {
+        let _ = self.reserve.take();
+        let Some(inlet) = self.inlet.take() else {
+          discard(permit);
+          drop(self.token.take());
+          return Poll::Ready(Err(Box::new(Refused::Stopped(Stopping::Aborting))));
+        };
+        let Some(token) = self.token.take() else {
+          discard(permit);
+          discard(inlet);
+          return Poll::Ready(Err(Box::new(Refused::Stopped(Stopping::Aborting))));
+        };
+        Poll::Ready(Ok(Owned {
+          permit: Held::new(permit),
+          inlet,
+          token,
+        }))
+      }
+      Poll::Ready(Err(fairlane::Closed)) => {
+        let refused = self
+          .inlet
+          .as_ref()
+          .map_or(Refused::Stopped(Stopping::Aborting), |inlet| {
+            inlet.refused()
+          });
+        if let Some(reserve) = self.reserve.take() {
+          let_go(reserve, CallbackKind::Waker, caught);
+        }
+        drop(self.token.take());
+        if let Some(inlet) = self.inlet.take() {
+          let_go(inlet, CallbackKind::Drop, caught);
+        }
+        Poll::Ready(Err(Box::new(refused)))
+      }
+    }
+  }
+}
+
+impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> ReleaseReserve for ServiceReserve<I, G, L, Y> {
+  fn release(mut self, caught: &mut Vec<Caught>) {
+    // Drop the channel reserve while `inlet` still holds a sender clone so leaving the reserve
+    // cannot close the channel during a waker unwind.
+    if let Some(reserve) = self.reserve.take() {
+      let_go(reserve, CallbackKind::Waker, caught);
+    }
+    drop(self.token.take());
+    if let Some(inlet) = self.inlet.take() {
+      let_go(inlet, CallbackKind::Drop, caught);
+    }
+  }
+}
+
+impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Drop for ServiceReserve<I, G, L, Y> {
+  /// Never unwinds: drops the channel reserve while the inlet still holds a sender clone, then
+  /// drops the input token and inlet under catches.
+  fn drop(&mut self) {
+    if let Some(reserve) = self.reserve.take() {
+      discard(reserve);
+    }
+    drop(self.token.take());
+    if let Some(inlet) = self.inlet.take() {
+      discard(inlet);
+    }
   }
 }
 
@@ -1396,6 +1531,21 @@ impl<I, G: Claim, L: TeamLane> Producer<I, G, L> {
       let owned = reserve.await?;
       Ok(crate::OwnedPermit::new(owned))
     }
+  }
+
+  /// Returns the team's current refusal if it is refusing input, or `None` if open.
+  #[allow(dead_code, reason = "driven by service handles")]
+  pub(crate) fn refusal(&self) -> Option<Refused> {
+    self.inlet.refusal()
+  }
+
+  /// Starts an unpinned owned reserve on `lane` synchronously for storage in a request cell.
+  #[allow(dead_code, reason = "driven by service handles")]
+  pub(crate) fn start_reserve_owned(
+    &self,
+    lane: L,
+  ) -> Result<ServiceReserve<I, G, L, TeamPolicy<Band<L>>>, Box<Refused>> {
+    Inlet::start_reserve_owned(&self.inlet, lane, &self.token)
   }
 
   /// Returns a handle for changing this team's live options, including its per-lane batch caps

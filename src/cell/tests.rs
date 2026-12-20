@@ -1880,3 +1880,256 @@ fn a_request_cell_dropped_unclosed_never_unwinds() {
   );
   assert!(catch_unwind(AssertUnwindSafe(move || drop(reply_cell))).is_ok());
 }
+
+#[derive(Clone, Copy)]
+struct AlphaService;
+
+impl crate::Service for AlphaService {
+  type Request = u32;
+  type Response = u32;
+  type Error = ();
+  type Fault = ();
+  type Lane = Priority;
+}
+
+#[derive(Clone, Copy)]
+struct BetaService;
+
+impl crate::Service for BetaService {
+  type Request = u32;
+  type Response = u32;
+  type Error = ();
+  type Fault = ();
+  type Lane = Priority;
+}
+
+#[derive(Clone, Copy)]
+struct GammaService;
+
+impl crate::Service for GammaService {
+  type Request = u32;
+  type Response = u32;
+  type Error = ();
+  type Fault = ();
+  type Lane = Priority;
+}
+
+struct DummyServiceReserve;
+
+impl crate::requests::ReleaseReserve for DummyServiceReserve {
+  fn release(self, _caught: &mut Vec<Caught>) {}
+}
+
+impl<K: crate::Service> crate::requests::ReserveImpl<K> for DummyServiceReserve {
+  fn poll_and_send(
+    &mut self,
+    _cx: &mut core::task::Context<'_>,
+    _request: &mut Option<K::Request>,
+    _caught: &mut Vec<Caught>,
+  ) -> crate::requests::ReservePoll<K> {
+    crate::requests::ReservePoll::Pending
+  }
+}
+
+struct MockServiceHandle {
+  started: Arc<AtomicUsize>,
+  refusing: Arc<AtomicBool>,
+  on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl MockServiceHandle {
+  fn new(
+    started: Arc<AtomicUsize>,
+    refusing: Arc<AtomicBool>,
+    on_drop: impl FnOnce() + Send + Sync + 'static,
+  ) -> Self {
+    Self {
+      started,
+      refusing,
+      on_drop: Some(Box::new(on_drop)),
+    }
+  }
+}
+
+impl Drop for MockServiceHandle {
+  fn drop(&mut self) {
+    if let Some(hook) = self.on_drop.take() {
+      hook();
+    }
+  }
+}
+
+impl<K: crate::Service> crate::requests::ServiceHandle<K> for MockServiceHandle {
+  fn refusal(&self) -> Option<crate::Refused> {
+    if self.refusing.load(Ordering::SeqCst) {
+      Some(crate::Refused::Stopped(crate::Stopping::Graceful))
+    } else {
+      None
+    }
+  }
+
+  fn start_reserve(
+    &self,
+    _lane: K::Lane,
+  ) -> Result<crate::requests::StartedReserve<K>, Box<crate::Refused>> {
+    if let Some(refused) = self.refusal() {
+      return Err(Box::new(refused));
+    }
+    self.started.fetch_add(1, Ordering::SeqCst);
+    Ok(crate::requests::StartedReserve::from_impl(
+      DummyServiceReserve,
+    ))
+  }
+}
+
+#[test]
+fn a_service_cell_opens_looks_up_reserves_and_closes() {
+  use crate::requests::{ServiceCell, ServiceCellBuilder, ServiceRefusal};
+
+  // Empty cell: open, undeclared for every key.
+  let empty = ServiceCell::empty();
+  assert!(!empty.is_closed());
+  assert!(matches!(
+    empty.probe::<AlphaService>(),
+    Err(ServiceRefusal::Undeclared)
+  ));
+  assert!(matches!(
+    empty.reserve::<AlphaService>(Priority::Batch),
+    Err(ServiceRefusal::Undeclared)
+  ));
+  empty.close();
+  assert!(empty.is_closed());
+
+  // Duplicate declaration replaces the earlier handle and returns it; handles drop outside lock.
+  let alpha1_started = Arc::new(AtomicUsize::new(0));
+  let alpha2_started = Arc::new(AtomicUsize::new(0));
+  let beta_started = Arc::new(AtomicUsize::new(0));
+  let beta_refusing = Arc::new(AtomicBool::new(false));
+  let alpha1_dropped = Arc::new(AtomicUsize::new(0));
+  let alpha2_dropped = Arc::new(AtomicUsize::new(0));
+  let beta_dropped = Arc::new(AtomicUsize::new(0));
+  let closed_seen_in_drop = Arc::new(AtomicBool::new(false));
+
+  let cell_slot: Arc<std::sync::Mutex<Option<Arc<ServiceCell>>>> =
+    Arc::new(std::sync::Mutex::new(None));
+
+  let mut builder = ServiceCellBuilder::new();
+  let first = builder.insert::<AlphaService>(MockServiceHandle::new(
+    Arc::clone(&alpha1_started),
+    Arc::new(AtomicBool::new(false)),
+    {
+      let alpha1_dropped = Arc::clone(&alpha1_dropped);
+      move || {
+        alpha1_dropped.fetch_add(1, Ordering::SeqCst);
+      }
+    },
+  ));
+  assert!(first.is_none());
+
+  let replaced = builder.insert::<AlphaService>(MockServiceHandle::new(
+    Arc::clone(&alpha2_started),
+    Arc::new(AtomicBool::new(false)),
+    {
+      let alpha2_dropped = Arc::clone(&alpha2_dropped);
+      let closed_seen_in_drop = Arc::clone(&closed_seen_in_drop);
+      let cell_slot = Arc::clone(&cell_slot);
+      move || {
+        if let Some(cell) = cell_slot.lock().unwrap().as_ref() {
+          // Reading `is_closed` inside the handle's drop proves the drop runs outside the lock.
+          closed_seen_in_drop.store(cell.is_closed(), Ordering::SeqCst);
+        }
+        alpha2_dropped.fetch_add(1, Ordering::SeqCst);
+      }
+    },
+  ));
+  assert!(replaced.is_some());
+  assert_eq!(alpha1_dropped.load(Ordering::SeqCst), 0);
+  drop(replaced);
+  assert_eq!(alpha1_dropped.load(Ordering::SeqCst), 1);
+
+  assert!(
+    builder
+      .insert::<BetaService>(MockServiceHandle::new(
+        Arc::clone(&beta_started),
+        Arc::clone(&beta_refusing),
+        {
+          let beta_dropped = Arc::clone(&beta_dropped);
+          move || {
+            beta_dropped.fetch_add(1, Ordering::SeqCst);
+          }
+        },
+      ))
+      .is_none()
+  );
+
+  let cell = Arc::new(builder.build());
+  *cell_slot.lock().unwrap() = Some(Arc::clone(&cell));
+
+  // Declared services succeed; undeclared fails at once.
+  assert!(cell.probe::<AlphaService>().is_ok());
+  assert!(cell.reserve::<AlphaService>(Priority::Batch).is_ok());
+  assert_eq!(alpha1_started.load(Ordering::SeqCst), 0);
+  assert_eq!(alpha2_started.load(Ordering::SeqCst), 1);
+  assert!(matches!(
+    cell.probe::<GammaService>(),
+    Err(ServiceRefusal::Undeclared)
+  ));
+
+  // A refusing service is refused by both probe and reserve without starting a reserve.
+  beta_refusing.store(true, Ordering::SeqCst);
+  assert!(matches!(
+    cell.probe::<BetaService>(),
+    Err(ServiceRefusal::Refused(refused))
+      if matches!(*refused, crate::Refused::Stopped(crate::Stopping::Graceful))
+  ));
+  assert!(matches!(
+    cell.reserve::<BetaService>(Priority::Batch),
+    Err(ServiceRefusal::Refused(refused))
+      if matches!(*refused, crate::Refused::Stopped(crate::Stopping::Graceful))
+  ));
+  assert_eq!(beta_started.load(Ordering::SeqCst), 0);
+
+  // Close releases every handle at once, outside the cell's lock.
+  cell.close();
+  assert!(cell.is_closed());
+  assert!(closed_seen_in_drop.load(Ordering::SeqCst));
+  assert_eq!(alpha2_dropped.load(Ordering::SeqCst), 1);
+  assert_eq!(beta_dropped.load(Ordering::SeqCst), 1);
+  assert!(matches!(
+    cell.probe::<AlphaService>(),
+    Err(ServiceRefusal::Undeclared)
+  ));
+  assert!(matches!(
+    cell.reserve::<AlphaService>(Priority::Batch),
+    Err(ServiceRefusal::Undeclared)
+  ));
+  // Closing a closed cell does nothing.
+  cell.close();
+  assert_eq!(alpha2_dropped.load(Ordering::SeqCst), 1);
+  assert_eq!(beta_dropped.load(Ordering::SeqCst), 1);
+  *cell_slot.lock().unwrap() = None;
+}
+
+#[test]
+fn a_service_cell_close_and_drop_never_unwind() {
+  use crate::requests::ServiceCellBuilder;
+
+  let mut builder = ServiceCellBuilder::new();
+  builder.insert::<AlphaService>(MockServiceHandle::new(
+    Arc::new(AtomicUsize::new(0)),
+    Arc::new(AtomicBool::new(false)),
+    || panic!("service handle drop panic on close"),
+  ));
+  let cell = builder.build();
+  assert!(catch_unwind(AssertUnwindSafe(|| cell.close())).is_ok());
+  assert!(cell.is_closed());
+
+  let mut builder = ServiceCellBuilder::new();
+  builder.insert::<AlphaService>(MockServiceHandle::new(
+    Arc::new(AtomicUsize::new(0)),
+    Arc::new(AtomicBool::new(false)),
+    || panic!("service handle drop panic on drop"),
+  ));
+  let cell = builder.build();
+  assert!(catch_unwind(AssertUnwindSafe(move || drop(cell))).is_ok());
+}
