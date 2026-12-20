@@ -424,6 +424,7 @@ impl Sim {
       )
     });
     if self.fenced
+      || self.reclaimed_by_hook
       || died
       || stopped_early
       || !frozen.is_empty()

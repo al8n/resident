@@ -2653,7 +2653,7 @@ pub(crate) enum Ask {
   reason = "driven from the member's thread and the supervisor's driver"
 )]
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Built {
+pub(crate) enum BuildEnd {
   /// The state was built.
   Built,
   /// The build returned a recoverable or permanent refusal, with its error formatted as text.
@@ -2789,8 +2789,8 @@ impl<I, G: Claim, D> Drop for Lending<'_, I, G, D> {
 enum Phase {
   Build,
   Building,
-  BuildWrite(Built),
-  BuildFact(Built),
+  BuildWrite(BuildEnd),
+  BuildFact(BuildEnd),
   EnlistWrite,
   EnlistPoll,
   TakeWrite,
@@ -2820,6 +2820,13 @@ enum Phase {
   Ended,
 }
 
+/// Shared receiver cell held by a member's [`Loop`].
+#[allow(
+  dead_code,
+  reason = "driven from the member's thread and the supervisor's driver"
+)]
+pub(crate) type LoopReceiver<I, G, L, Y> = Arc<ReceiverCell<Banded<I, G, L>, Band<L>, Y>>;
+
 /// A member's loop, as a machine of steps: shared by a member's thread, a member's task, and the
 /// single-threaded team simulator.
 ///
@@ -2837,7 +2844,7 @@ pub(crate) struct Loop<I, G: Claim, D, O, L: TeamLane, Y: Policy<Band<L>>> {
   words: Arc<Words>,
   beat: Beat,
   waker: Waker,
-  receiver: Arc<ReceiverCell<Banded<I, G, L>, Band<L>, Y>>,
+  receiver: LoopReceiver<I, G, L, Y>,
   caps: Arc<Caps<L>>,
   quota: LiveQuota<L>,
   batch: Batch<I, G, L>,
@@ -2884,7 +2891,7 @@ where
     kind: MemberKind,
     words: Arc<Words>,
     waker: Waker,
-    receiver: Arc<ReceiverCell<Banded<I, G, L>, Band<L>, Y>>,
+    receiver: LoopReceiver<I, G, L, Y>,
     caps: Arc<Caps<L>>,
     hands: Hands<I, G, D, O>,
   ) -> Self {
@@ -2934,18 +2941,18 @@ where
         self.write(Activity::Idle, None, false, false, Phase::BuildFact(built))
       }
       Phase::BuildFact(built) => match built {
-        Built::Built => {
+        BuildEnd::Built => {
           out.facts.push(Fact::Built(self.member));
           self.takes_this_poll = 0;
           self.phase = Phase::EnlistWrite;
           Ask::Yield
         }
-        Built::Unbuilt(reason) => {
+        BuildEnd::Unbuilt(reason) => {
           self.hands = None;
           self.phase = Phase::Ended;
           Ask::End(End::Stated(Fact::Unbuilt(self.member, Ok(reason))))
         }
-        Built::Panicked(reason) => {
+        BuildEnd::Panicked(reason) => {
           self.hands = None;
           self.phase = Phase::Ended;
           Ask::End(End::Stated(Fact::Unbuilt(self.member, Err(reason))))
@@ -3291,8 +3298,8 @@ where
   }
 
   /// Reports how the runner's build ended after [`Ask::Build`].
-  pub(crate) fn built(&mut self, built: Built) {
-    if matches!(built, Built::Built) {
+  pub(crate) fn built(&mut self, built: BuildEnd) {
+    if matches!(built, BuildEnd::Built) {
       self.state_built = true;
     }
     self.phase = Phase::BuildWrite(built);
@@ -3468,6 +3475,12 @@ where
   #[cfg(test)]
   pub(crate) const fn is_at_before(&self) -> bool {
     matches!(self.phase, Phase::Before)
+  }
+
+  /// Whether the next step is running the hands after the call.
+  #[cfg(test)]
+  pub(crate) const fn is_at_after(&self) -> bool {
+    matches!(self.phase, Phase::After)
   }
 
   /// Whether the next step is writing `Idle` before reporting a loss.

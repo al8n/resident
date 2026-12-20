@@ -173,6 +173,7 @@ struct Sim {
   untold_marks: BTreeSet<u64>,
   clones_out: usize,
   fenced: bool,
+  reclaimed_by_hook: bool,
   aborted: bool,
   stop_at: Option<u64>,
   last_settled_at: u64,
@@ -273,6 +274,7 @@ impl Sim {
       untold_marks: BTreeSet::new(),
       clones_out: 0,
       fenced: false,
+      reclaimed_by_hook: false,
       aborted: false,
       stop_at: None,
       last_settled_at: 0,
@@ -542,6 +544,7 @@ impl Sim {
     index: MemberIndex,
     outcome: Unanswered<core::convert::Infallible>,
   ) {
+    self.reclaimed_by_hook = true;
     let g = self.current(index);
     let downstream = Arc::clone(self.gens[g].reach.downstream());
     let claims = Arc::clone(self.gens[g].reach.claims());
@@ -1290,10 +1293,7 @@ impl Sim {
     }
     self.tell_caught(caught);
     let mut batch = GuardBatch::default();
-    batch
-      .letting
-      .origins
-      .extend(self.flusher_lists.spent().drain(..));
+    batch.letting.origins.append(self.flusher_lists.spent());
     if !batch.is_empty() {
       self.guard.push_back(batch);
     }

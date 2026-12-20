@@ -4218,7 +4218,7 @@ fn member_loop_steps_build_enlist_turn_and_graceful_exit() {
 
   let mut out = Outbox::default();
   assert_eq!(machine.step(&mut out), Ask::Build);
-  machine.built(Built::Built);
+  machine.built(BuildEnd::Built);
   assert_eq!(machine.step(&mut out), Ask::Go);
   // Sending `Built` asks a task to yield.
   assert_eq!(machine.step(&mut out), Ask::Yield);
@@ -4318,24 +4318,29 @@ fn member_loop_yields_after_recovered_and_at_takes_per_poll() {
   );
   let mut out = Outbox::default();
   assert_eq!(machine.step(&mut out), Ask::Build);
-  machine.built(Built::Built);
+  machine.built(BuildEnd::Built);
   assert_eq!(machine.step(&mut out), Ask::Go);
   assert_eq!(machine.step(&mut out), Ask::Yield);
   out.facts.clear();
 
-  // Queue TAKES_PER_POLL + 2 items (batch cap 1 -> 1 item per take).
-  for id in 0..=(TAKES_PER_POLL as u64 + 1) {
+  // Send one item at a time (batch cap 1 -> 1 item per take) so a small lane never overflows.
+  let total = TAKES_PER_POLL + 2;
+  let mut sent = 0_u64;
+  let mut send_one = || {
+    let id = sent;
+    sent += 1;
     let (ticket, _) = Ticket::new(id, &log);
     let permit = tx
       .try_reserve(Band::Work(Priority::Batch))
       .expect("lane has room");
     assert!(pooled::send(permit, Envelope::new(Item::new(id), ticket)).is_ok());
-  }
+  };
+  send_one();
 
   let mut recovered_yields = 0;
   let mut budget_yields = 0;
   let mut calls = 0;
-  while calls < TAKES_PER_POLL + 2 {
+  while calls < total {
     match machine.step(&mut out) {
       Ask::Go => {}
       Ask::Yield => {
@@ -4361,6 +4366,9 @@ fn member_loop_yields_after_recovered_and_at_takes_per_poll() {
           assert!(Doors::<u64, u64>::answer(doors, 0, calls as u64).is_ok());
         }
         machine.called(CallEnd::Ended(Ended::returned(Ok(()))));
+        if calls < total {
+          send_one();
+        }
       }
       other => panic!("unexpected ask: {other:?}"),
     }
@@ -4387,7 +4395,7 @@ fn member_loop_waits_for_refill_after_vacate_and_crashes_when_closed_unmarked() 
   );
   let mut out = Outbox::default();
   assert_eq!(machine.step(&mut out), Ask::Build);
-  machine.built(Built::Built);
+  machine.built(BuildEnd::Built);
   assert_eq!(machine.step(&mut out), Ask::Go);
   assert_eq!(machine.step(&mut out), Ask::Yield);
   out.facts.clear();

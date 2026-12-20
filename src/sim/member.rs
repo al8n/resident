@@ -25,7 +25,7 @@ use crate::{
   driver::{Fact, Reach, Record},
   fixtures::{Below, Counter, Edge, Item, LABEL, Ticket, fingerprint},
   heartbeat::Reading,
-  member::{Ask, Built, CallEnd, Caught, End, Ended, Hands, Loop, Outbox, Shares, Stepped},
+  member::{Ask, BuildEnd, CallEnd, Caught, End, Ended, Hands, Loop, Outbox, Shares, Stepped},
   park::{self, MemberWaker},
   pooled::Caps,
   quarantine::Quarantine,
@@ -63,6 +63,8 @@ pub(super) enum At {
   Lend,
   /// One action of the hands, before the call.
   Before,
+  /// One action of the hands, after the call.
+  After,
   /// The `Idle` write before reporting a loss.
   ReportWrite,
   /// Sealing and reporting a loss, after its `Idle` write.
@@ -382,6 +384,7 @@ impl Gen {
     match at {
       At::Lend => matches!(self.script, Script::Machine) && self.machine.is_at_lend(),
       At::Before => matches!(self.script, Script::Machine) && self.machine.is_at_before(),
+      At::After => matches!(self.script, Script::Machine) && self.machine.is_at_after(),
       At::ReportWrite => {
         matches!(self.script, Script::Machine) && self.machine.is_at_report_write()
       }
@@ -459,13 +462,13 @@ impl Gen {
       Script::Build => match ctx.plan.build_of(self.member) {
         BuildAct::Builds => {
           self.has_state = true;
-          self.machine.built(Built::Built);
+          self.machine.built(BuildEnd::Built);
           Script::Machine
         }
         BuildAct::Later => {
           self
             .machine
-            .built(Built::Unbuilt(Unbuilt::Later(Utf8Bytes::from_static(
+            .built(BuildEnd::Unbuilt(Unbuilt::Later(Utf8Bytes::from_static(
               UNBUILT,
             ))));
           Script::Machine
@@ -473,7 +476,7 @@ impl Gen {
         BuildAct::Never => {
           self
             .machine
-            .built(Built::Unbuilt(Unbuilt::Never(Utf8Bytes::from_static(
+            .built(BuildEnd::Unbuilt(Unbuilt::Never(Utf8Bytes::from_static(
               UNBUILT,
             ))));
           Script::Machine
@@ -481,7 +484,7 @@ impl Gen {
         BuildAct::Panic => {
           self
             .machine
-            .built(Built::Panicked(Utf8Bytes::from_static(UNBUILT)));
+            .built(BuildEnd::Panicked(Utf8Bytes::from_static(UNBUILT)));
           Script::Machine
         }
         BuildAct::Die => {
@@ -497,7 +500,7 @@ impl Gen {
       },
       Script::BuildStall(_) => {
         self.has_state = true;
-        self.machine.built(Built::Built);
+        self.machine.built(BuildEnd::Built);
         Script::Machine
       }
       Script::Act => self.act(ctx),

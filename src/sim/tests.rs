@@ -1365,30 +1365,39 @@ proptest! {
   }
 }
 
-/// A drawn run whose member is frozen between the read of its blamed item's fingerprint and the
-/// settle that blames it. Two threads; two items of one fingerprint, sent at period 1 in the
-/// interactive lane: the first emits and panics, and the second has no act. Member 0 takes the
-/// first, and is frozen at the seventeenth step of its place, before that settle. The fence then
-/// settles the item, so nothing is quarantined, and the second item is answered.
+/// A member frozen between the read of its blamed item's fingerprint and the settle that blames
+/// it. Two threads; two items of one fingerprint in the interactive lane: the first emits and
+/// panics, and the second has no act. One member takes the first and is frozen right after the
+/// quarantine read, before the settle that blames it. The fence then settles the item, so nothing
+/// is quarantined, and the second item is answered.
 #[test]
 fn p32_a_member_frozen_before_its_blame_quarantines_nothing() {
-  let item = |acts| DrawnItem {
-    period: 1,
-    lane: Priority::Interactive,
-    acts,
-    let_go: false,
-    fingerprint: 1,
-  };
-  let drawn = Drawn {
-    kind: MemberKind::Thread,
-    width: 2,
-    batch: 1,
-    room: 1,
-    items: vec![item(2), item(0)],
-    end: DrawnEnd::Input,
-    seed: 10_228_123_781_138_779_441,
-  };
-  let sim = drawn_run(&drawn, Some((MemberIndex::new(0), 17)));
+  let mut plan = Plan::standing(MemberKind::Thread, 2)
+    .batch(1)
+    .room(1)
+    .acts(1, &[Act::Emit, Act::Panic])
+    .fingerprint(1, 1)
+    .fingerprint(2, 1);
+  plan.stall_timeout = secs(STALL);
+  plan.restart_limit = 3;
+  let mut sim = Sim::new(plan);
+  sim.launch();
+  sim.send(Priority::Interactive, 1);
+  let m = only(sim.woken());
+  // Run `m` to the actions after its panicking call, then take one step so the fingerprint read
+  // runs while the settle that blames item 1 still stands next.
+  sim.run_to(m, At::After);
+  let g = sim.current(m);
+  sim.member_step(g);
+  sim.audit("a member");
+  assert!(sim.outcome(1).is_none());
+  sim.freeze(m);
+  assert!(sim.gens[g].frozen);
+  sim.below().drain(1);
+  sim.send(Priority::Interactive, 2);
+  sim.settle();
+  sim.advance(secs(STALL + 2));
+  end(&mut sim);
   assert!(sim.quarantine.is_empty());
   assert!(matches!(
     sim.outcome(1),
@@ -1512,11 +1521,15 @@ fn every_settled_item_is_told_settled_once() {
     let mut sim = Sim::new(plan);
     sim.launch();
     sim.send(Priority::Batch, a);
-    sim.send(Priority::Batch, b);
     let m = only(sim.woken());
+    let other = MemberIndex::new(1 - m.get());
+    sim.hold(other);
+    sim.send(Priority::Batch, b);
     sim.run_to(m, At::Lend);
+    assert_eq!(sim.gens[sim.current(m)].taken(), 2);
     sim.hold(m);
-    sim.advance(secs(6));
+    sim.release(other);
+    sim.advance(secs(7));
     sim.release(m);
     sim.settle();
     for id in [a, b] {
@@ -1936,7 +1949,7 @@ fn settled_carries_the_items_fate() {
     let (disp, blame, quar, withd) = (1, 2, 3, 4);
     let plan = Plan::standing(MemberKind::Thread, 1)
       .batch(2)
-      .acts(disp, &[Act::Emit])
+      .acts(disp, &[Act::Emit, Act::Forget])
       .acts(blame, &[Act::Panic])
       .fingerprint(blame, 9)
       .fingerprint(quar, 9)
