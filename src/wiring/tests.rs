@@ -2113,8 +2113,6 @@ async fn a_member_whose_downstream_panicked_serves_on_through_a_fresh_clone() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn unpolled_driver_future_drops_clones_before_observer_without_unwinding() {
-  use agnostic_lite::time::Instant as _;
-
   struct PanicOnDropDownstream {
     tag: &'static str,
     order: Arc<Mutex<Vec<&'static str>>>,
@@ -2250,7 +2248,7 @@ async fn unpolled_driver_future_drops_clones_before_observer_without_unwinding()
     Priority,
     crate::policy::TeamPolicy<crate::pooled::Band<Priority>>,
   >::new(crate::driver::DriverConfig {
-    launch: <TokioRuntime as agnostic_lite::RuntimeLite>::Instant::now(),
+    launch: tokio::time::Instant::now(),
     team_options: resolved.team().clone(),
     supervisor,
     initial_actions,
@@ -2420,7 +2418,7 @@ async fn immediate_snapshot_after_launch_reports_running_and_in_service() {
     snap
       .members()
       .iter()
-      .all(|entry| entry.state() == MemberState::InService)
+      .all(|entry| entry.state() == MemberState::Serving)
   );
 
   drop(producer);
