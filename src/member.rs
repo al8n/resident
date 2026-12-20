@@ -5,9 +5,11 @@ use core::{
   any::Any,
   cell::RefCell,
   fmt,
+  future::{Future, poll_fn},
   marker::PhantomData,
   mem,
   panic::AssertUnwindSafe,
+  pin::pin,
   task::{Context, Poll, Waker},
 };
 use std::{
@@ -15,14 +17,16 @@ use std::{
   panic::{catch_unwind, resume_unwind},
 };
 
+use agnostic_lite::RuntimeLite;
 use fairlane::Policy;
 use futures_channel::mpsc::UnboundedSender;
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  Activity, AlreadySettled, Build, BuildFailure, CallbackKind, CallbackPanic, Claim, Defect,
-  Displacement, Downstream, DownstreamClosed, EmitError, Event, Fate, Fault, Fingerprint, Loss,
-  Observer, Outcome, OutcomeKind, Parent, Stopping, TeamLane, Turn, Unanswered, Unbuilt, Work,
+  Activity, AlreadySettled, AsyncBuild, AsyncTurn, AsyncWork, Build, BuildFailure, CallbackKind,
+  CallbackPanic, Claim, Defect, Displacement, Downstream, DownstreamClosed, EmitError, Event, Fate,
+  Fault, Fingerprint, Loss, Observer, Outcome, OutcomeKind, Parent, Stopping, TeamLane, Turn,
+  Unanswered, Unbuilt, Work,
   cell::{
     Back, DownstreamCell, LateMarks, Looked, Moved, Owed, ReceiverCell, Taken, Took, clone_waker,
     keep,
@@ -33,7 +37,7 @@ use crate::{
   heartbeat::{Beat, Fenced, Heartbeat},
   held::Held,
   ledger::{Action, Input, Ledger, LostBatch, Stage, TurnKind},
-  park::{MemberWaker, park},
+  park::{Called, MemberWaker, Pinned, attended, in_call, park, rest},
   pooled::{Band, Banded, Batch, Caps, Envelope, LiveQuota, Suspects, Unsent},
   quarantine::Quarantine,
   stop::StopSignal,
@@ -3754,6 +3758,63 @@ fn flush_outbox(
   }
 }
 
+/// Applies the result of one build attempt, storing `body` in `state` or any launch failure in
+/// `launch_error`, formatting errors under a catch, and returning the [`BuildEnd`] to feed to
+/// [`Loop::built`].
+fn finish_build_outcome<S, E: fmt::Display>(
+  outcome: Result<Result<S, Unbuilt<E>>, Box<dyn Any + Send>>,
+  state: &mut Held<S>,
+  launch_error: &mut Option<Arc<LaunchSlot<E>>>,
+  observer: &Held<std::sync::Arc<dyn Observer>>,
+) -> BuildEnd {
+  match outcome {
+    Ok(Ok(body)) => {
+      *launch_error = None;
+      if let Some(previous) = state.replace(body) {
+        let_go_telling(previous, observer);
+      }
+      BuildEnd::Built
+    }
+    Ok(Err(unbuilt)) => {
+      let (is_never, error) = match unbuilt {
+        Unbuilt::Later(error) => (false, error),
+        Unbuilt::Never(error) => (true, error),
+      };
+      // The closure formats the build error alone and mutates nothing of the crate's.
+      let text = match catch_unwind(AssertUnwindSafe(|| error.to_string())) {
+        Ok(text) => Utf8Bytes::from(text),
+        Err(payload) => {
+          tell_caught(observer, Caught::new(CallbackKind::Display, payload));
+          Utf8Bytes::from_static(BUILD_ERROR_UNWRITTEN)
+        }
+      };
+      if let Some(slot) = launch_error.take() {
+        if let Some(returned) = slot.put(BuildFailure::Refused(error)) {
+          let_go_telling(returned, observer);
+        }
+      } else {
+        let_go_telling(error, observer);
+      }
+      let end = if is_never {
+        Unbuilt::Never(text)
+      } else {
+        Unbuilt::Later(text)
+      };
+      BuildEnd::Unbuilt(end)
+    }
+    Err(payload) => {
+      let text = message(&*payload);
+      if let Some(slot) = launch_error.take()
+        && let Some(returned) = slot.put(BuildFailure::Panicked(text.clone()))
+      {
+        let_go_telling(returned, observer);
+      }
+      let_go_telling(payload, observer);
+      BuildEnd::Panicked(text)
+    }
+  }
+}
+
 /// Runs one generation of a pooled thread member to completion.
 ///
 /// The frame order ensures that `_ended` drops last (after `exit_guard` queues the end fact), and
@@ -3817,61 +3878,15 @@ where
         Ask::Go | Ask::Yield => {}
         Ask::Park => park(&member_waker),
         Ask::Build => {
-          let built = build.get().map(|factory| {
-            // The closure calls the caller's build factory alone; no crate state is mutated.
-            catch_unwind(AssertUnwindSafe(|| factory.build(member)))
-          });
-          match built {
-            Some(Ok(Ok(body))) => {
-              launch_error = None;
-              if let Some(previous) = state.replace(body) {
-                let_go_telling(previous, &observer);
-              }
-              machine.built(BuildEnd::Built);
+          let built = match build.get() {
+            Some(factory) => {
+              // The closure calls the caller's build factory alone; no crate state is mutated.
+              let outcome = catch_unwind(AssertUnwindSafe(|| factory.build(member)));
+              finish_build_outcome(outcome, &mut state, &mut launch_error, &observer)
             }
-            Some(Ok(Err(unbuilt))) => {
-              let (is_never, error) = match unbuilt {
-                Unbuilt::Later(error) => (false, error),
-                Unbuilt::Never(error) => (true, error),
-              };
-              // The closure formats the build error alone and mutates nothing of the crate's.
-              let text = match catch_unwind(AssertUnwindSafe(|| error.to_string())) {
-                Ok(text) => Utf8Bytes::from(text),
-                Err(payload) => {
-                  tell_caught(&observer, Caught::new(CallbackKind::Display, payload));
-                  Utf8Bytes::from_static(BUILD_ERROR_UNWRITTEN)
-                }
-              };
-              if let Some(slot) = launch_error.take() {
-                if let Some(returned) = slot.put(BuildFailure::Refused(error)) {
-                  let_go_telling(returned, &observer);
-                }
-              } else {
-                let_go_telling(error, &observer);
-              }
-              let end = if is_never {
-                Unbuilt::Never(text)
-              } else {
-                Unbuilt::Later(text)
-              };
-              machine.built(BuildEnd::Unbuilt(end));
-            }
-            Some(Err(payload)) => {
-              let text = message(&*payload);
-              if let Some(slot) = launch_error.take()
-                && let Some(returned) = slot.put(BuildFailure::Panicked(text.clone()))
-              {
-                let_go_telling(returned, &observer);
-              }
-              let_go_telling(payload, &observer);
-              machine.built(BuildEnd::Panicked(text));
-            }
-            None => {
-              machine.built(BuildEnd::Panicked(Utf8Bytes::from_static(
-                "build factory missing",
-              )));
-            }
-          }
+            None => BuildEnd::Panicked(Utf8Bytes::from_static("build factory missing")),
+          };
+          machine.built(built);
         }
         Ask::Call => {
           let Some(body) = state.get_mut() else {
@@ -3915,5 +3930,301 @@ where
     }
     dispose(payload);
     exit_guard.crashed();
+  }
+}
+
+/// Everything the supervisor's driver hands a member's task at spawn.
+///
+/// The driver constructs [`ExitGuard`] before spawning and moves it in here so a future dropped
+/// unpolled by its runtime still drops its guard after letting go of everything the task owns.
+#[allow(dead_code, reason = "called from the task team driver")]
+pub(crate) struct TaskArgs<B: AsyncBuild, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>>
+where
+  B::State: AsyncWork,
+{
+  pub(crate) member: Member,
+  pub(crate) label: Utf8Bytes,
+  pub(crate) words: Arc<Words>,
+  pub(crate) member_waker: std::sync::Arc<MemberWaker>,
+  pub(crate) receiver: LoopReceiver<<B::State as AsyncWork>::Item, G, L, Y>,
+  pub(crate) caps: Arc<Caps<L>>,
+  pub(crate) shares: Shares<<B::State as AsyncWork>::Item, G, D>,
+  pub(crate) facts: UnboundedSender<Fact>,
+  pub(crate) exit_guard: ExitGuard,
+  pub(crate) observer: std::sync::Arc<dyn Observer>,
+  pub(crate) build: std::sync::Arc<B>,
+  pub(crate) launch_error: Option<Arc<LaunchSlot<B::Error>>>,
+}
+
+/// Owned state held inside a task member's attended loop.
+///
+/// Its `Drop` guarantees ordered cleanup on every exit path (normal completion, external abort,
+/// unpolled drop, or unexpected panic caught by [`attended`]): the machine lets go of any unlent
+/// batch and its hands, caught panics and defects flush to the observer, any built body state is
+/// let go under a catch, and `build`, `facts`, and `observer` drop through [`Held`] without
+/// unwinding.
+struct TaskState<B, G, D, L, Y>
+where
+  B: AsyncBuild,
+  B::State: AsyncWork,
+  <B::State as AsyncWork>::Item: Send + 'static,
+  <B::State as AsyncWork>::Fault: fmt::Display,
+  G: Claim<Answer = <B::State as AsyncWork>::Answer, Fault = <B::State as AsyncWork>::Fault>,
+  D: Downstream<G::Origin, <B::State as AsyncWork>::Output>,
+  L: TeamLane,
+  Y: Policy<Band<L>>,
+{
+  member: Member,
+  machine: Loop<<B::State as AsyncWork>::Item, G, D, <B::State as AsyncWork>::Output, L, Y>,
+  outbox: Outbox,
+  body: Held<B::State>,
+  launch_error: Option<Arc<LaunchSlot<B::Error>>>,
+  build: Held<std::sync::Arc<B>>,
+  facts: Held<UnboundedSender<Fact>>,
+  observer: Held<std::sync::Arc<dyn Observer>>,
+}
+
+impl<B, G, D, L, Y> Drop for TaskState<B, G, D, L, Y>
+where
+  B: AsyncBuild,
+  B::State: AsyncWork,
+  <B::State as AsyncWork>::Item: Send + 'static,
+  <B::State as AsyncWork>::Fault: fmt::Display,
+  G: Claim<Answer = <B::State as AsyncWork>::Answer, Fault = <B::State as AsyncWork>::Fault>,
+  D: Downstream<G::Origin, <B::State as AsyncWork>::Output>,
+  L: TeamLane,
+  Y: Policy<Band<L>>,
+{
+  fn drop(&mut self) {
+    self.machine.let_go(&mut self.outbox);
+    flush_outbox(&mut self.outbox, &self.facts, &self.observer);
+    if let Some(body) = self.body.take() {
+      let_go_telling(body, &self.observer);
+    }
+    if let Some(slot) = self.launch_error.take() {
+      discard(slot);
+    }
+  }
+}
+
+/// Calls and awaits `factory.build(member)` under catches for construction, polling, and future
+/// teardown.
+async fn run_build<B: AsyncBuild>(
+  factory: &B,
+  member: Member,
+  observer: &Held<std::sync::Arc<dyn Observer>>,
+) -> Result<Held<Result<B::State, Unbuilt<B::Error>>>, Held<Box<dyn Any + Send>>> {
+  // The closure calls the caller's build factory alone; no crate state is mutated.
+  let future = match catch_unwind(AssertUnwindSafe(|| factory.build(member))) {
+    Ok(future) => Held::new(future),
+    Err(payload) => return Err(Held::new(payload)),
+  };
+  let future = pin!(future.into_inner());
+  let mut future = Pinned::new(future);
+  poll_fn(|cx| {
+    // The closure polls the pinned build future alone: one that unwinds is let go below.
+    let polled = catch_unwind(AssertUnwindSafe(|| match future.future() {
+      Some(fut) => fut.poll(cx),
+      None => Poll::Pending,
+    }));
+    match polled {
+      Ok(Poll::Ready(result)) => {
+        // Hold the returned value outside the future's drop so a drop panic never runs beside it.
+        let result = Held::new(result);
+        let mut payloads = Vec::new();
+        future.let_go_into(&mut payloads);
+        for dropped in payloads {
+          if let Some(dropped) = dropped.into_inner() {
+            tell_caught(observer, Caught::new(CallbackKind::Drop, dropped));
+          }
+        }
+        Poll::Ready(Ok(result))
+      }
+      Ok(Poll::Pending) => Poll::Pending,
+      Err(payload) => {
+        let payload = Held::new(payload);
+        let mut payloads = Vec::new();
+        future.let_go_into(&mut payloads);
+        for dropped in payloads {
+          if let Some(dropped) = dropped.into_inner() {
+            tell_caught(observer, Caught::new(CallbackKind::Drop, dropped));
+          }
+        }
+        Poll::Ready(Err(payload))
+      }
+    }
+  })
+  .await
+}
+
+/// Steps one task member's loop inside [`attended`], returning how its generation ended.
+async fn drive_task<R, B, G, D, L, Y>(mut state: TaskState<B, G, D, L, Y>) -> End
+where
+  R: RuntimeLite,
+  B: AsyncBuild,
+  B::State: AsyncWork<Stream = ()>,
+  <B::State as AsyncWork>::Item: Send + Sync + 'static,
+  <B::State as AsyncWork>::Fault: fmt::Display + Send + Sync,
+  B::Error: fmt::Display + Send + 'static,
+  G: Claim<Answer = <B::State as AsyncWork>::Answer, Fault = <B::State as AsyncWork>::Fault>,
+  D: Downstream<G::Origin, <B::State as AsyncWork>::Output>,
+  L: TeamLane,
+  Y: Policy<Band<L>>,
+{
+  loop {
+    let ask = state.machine.step(&mut state.outbox);
+    flush_outbox(&mut state.outbox, &state.facts, &state.observer);
+    match ask {
+      Ask::Go => {}
+      Ask::Park => rest().await,
+      Ask::Yield => R::yield_now().await,
+      Ask::Build => {
+        let built = match state.build.get().map(std::sync::Arc::as_ref) {
+          Some(factory) => match run_build(factory, state.member, &state.observer).await {
+            Ok(result) => match result.into_inner() {
+              Some(result) => finish_build_outcome(
+                Ok(result),
+                &mut state.body,
+                &mut state.launch_error,
+                &state.observer,
+              ),
+              None => BuildEnd::Panicked(Utf8Bytes::from_static("build result missing")),
+            },
+            Err(payload) => match payload.into_inner() {
+              Some(payload) => finish_build_outcome(
+                Err(payload),
+                &mut state.body,
+                &mut state.launch_error,
+                &state.observer,
+              ),
+              None => BuildEnd::Panicked(Utf8Bytes::from_static("build panicked")),
+            },
+          },
+          None => BuildEnd::Panicked(Utf8Bytes::from_static("build factory missing")),
+        };
+        state.machine.built(built);
+      }
+      Ask::Call => {
+        let Some(body) = state.body.get_mut() else {
+          state
+            .machine
+            .called(CallEnd::Ended(Ended::returned(Ok(()))));
+          continue;
+        };
+        let ended = {
+          let Some(mut lending) = state.machine.lend() else {
+            state.machine.called(CallEnd::Fenced);
+            continue;
+          };
+          let cleanup = lending.cleanup();
+          let (items, doors) = lending.split();
+          let mut unit = ();
+          let mut turn = AsyncTurn::<B::State>::new(items, false, doors);
+          // The closure constructs the body's call future alone; no crate state is mutated.
+          match catch_unwind(AssertUnwindSafe(|| body.work(&mut unit, &mut turn))) {
+            Ok(future) => {
+              let called = in_call(cleanup.heartbeat(), cleanup.beat(), || Ok(()), future).await;
+              match called {
+                Called::Returned(returned) => CallEnd::Ended(Ended::Returned(returned)),
+                Called::Panicked(payload) => CallEnd::Ended(Ended::Panicked(payload)),
+                Called::Fenced => CallEnd::Fenced,
+              }
+            }
+            Err(payload) => CallEnd::Ended(Ended::panicked(payload)),
+          }
+        };
+        state.machine.called(ended);
+      }
+      Ask::DropState => {
+        if let Some(body) = state.body.take() {
+          let_go_telling(body, &state.observer);
+        }
+        state.machine.state_dropped();
+      }
+      Ask::End(end) => return end,
+    }
+  }
+}
+
+/// Holds the attended member task ahead of its [`ExitGuard`] so struct field drop order always
+/// lets go of the machine, hands, body state, build factory, facts sender, and observer before
+/// [`ExitGuard`] sends the end fact — whether dropped unpolled, cancelled mid-poll, or finished.
+struct TaskRunner<F> {
+  task: Option<F>,
+  exit_guard: ExitGuard,
+}
+
+/// Runs one generation of a pooled task member to completion, inside [`attended`].
+#[allow(dead_code, reason = "called from the task team driver")]
+pub(crate) fn task_loop<R, B, G, D, L, Y>(
+  args: TaskArgs<B, G, D, L, Y>,
+) -> impl Future<Output = ()> + Send
+where
+  R: RuntimeLite,
+  B: AsyncBuild,
+  B::State: AsyncWork<Stream = ()>,
+  <B::State as AsyncWork>::Item: Send + Sync + 'static,
+  <B::State as AsyncWork>::Fault: fmt::Display + Send + Sync,
+  B::Error: fmt::Display + Send + 'static,
+  G: Claim<Answer = <B::State as AsyncWork>::Answer, Fault = <B::State as AsyncWork>::Fault>,
+  D: Downstream<G::Origin, <B::State as AsyncWork>::Output>,
+  L: TeamLane,
+  Y: Policy<Band<L>>,
+{
+  let TaskArgs {
+    member,
+    label,
+    words,
+    member_waker,
+    receiver,
+    caps,
+    shares,
+    facts,
+    exit_guard,
+    observer,
+    build,
+    launch_error,
+  } = args;
+
+  let waker = Waker::from(std::sync::Arc::clone(&member_waker));
+  let state = TaskState {
+    member,
+    machine: Loop::new(
+      member,
+      MemberKind::Task,
+      words,
+      waker,
+      receiver,
+      caps,
+      Hands::new(member, label, shares),
+    ),
+    outbox: Outbox::default(),
+    body: Held::empty(),
+    launch_error,
+    build: Held::new(build),
+    facts: Held::new(facts),
+    observer: Held::new(observer),
+  };
+  let task = attended(member_waker, drive_task::<R, B, G, D, L, Y>(state));
+  let runner = TaskRunner {
+    task: Some(task),
+    exit_guard,
+  };
+  async move {
+    let mut runner = runner;
+    let outcome = {
+      let task = runner
+        .task
+        .take()
+        .expect("task runner polls its attended future once");
+      task.await
+    };
+    match outcome {
+      Ok(end) => runner.exit_guard.tell(end),
+      Err(payload) => {
+        drop(payload);
+        runner.exit_guard.crashed();
+      }
+    }
   }
 }

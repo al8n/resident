@@ -592,7 +592,6 @@ pub struct AsyncTurn<'t, W: AsyncWork + ?Sized> {
 
 impl<'t, W: AsyncWork + ?Sized> AsyncTurn<'t, W> {
   /// The awaited turn that lends `items` through `doors`. `last`: its one item ends its stream.
-  #[allow(dead_code, reason = "called from the task member runner")]
   pub(crate) fn new(
     items: &'t [W::Item],
     last: bool,
