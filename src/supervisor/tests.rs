@@ -215,6 +215,7 @@ const fn flusher(generation: u64, woken: bool, polls: u64) -> Input {
         polls,
       },
     )),
+    downstream_faults: 0,
   }
 }
 
@@ -272,6 +273,7 @@ fn sampled(members: Vec<Sample>) -> Input {
   Input::Sampled {
     members,
     flusher: None,
+    downstream_faults: 0,
   }
 }
 
@@ -984,6 +986,7 @@ fn s6_a_serving_member_that_dies_is_lost_with_what_it_last_held() {
   let sampled = Input::Sampled {
     members: vec![sample(member(0, 0), 2)],
     flusher: None,
+    downstream_faults: 0,
   };
   assert!(supervisor.handle(secs(4), sampled).is_empty());
   let crash = loss(member(0, 0), LossKind::Crashed, 2, "");
@@ -3904,6 +3907,7 @@ fn drawn(draw: Draw) -> Input {
           number / 4 % 3,
         ),
       )),
+      downstream_faults: 0,
     },
     26 => Input::Fenced(named),
     27..=29 => Input::Fired(match number % 5 {
@@ -4055,4 +4059,81 @@ proptest! {
     drive(MemberKind::Task, &draws);
     drive(MemberKind::Thread, &draws);
   }
+}
+
+#[test]
+fn downstream_faults_at_restart_limit_abort_with_stranded() {
+  let options = team().with_restart_limit(3);
+  let mut supervisor = running(&options, 2, MemberKind::Thread);
+  let below = supervisor.handle(
+    secs(1),
+    Input::Sampled {
+      members: Vec::new(),
+      flusher: None,
+      downstream_faults: 2,
+    },
+  );
+  assert!(below.is_empty());
+  assert_eq!(supervisor.phase(), Phase::Running);
+
+  let actions = supervisor.handle(
+    secs(2),
+    Input::Sampled {
+      members: Vec::new(),
+      flusher: None,
+      downstream_faults: 3,
+    },
+  );
+  let death = Death::new(member(0, 0), DeathCause::Downstream);
+  let stranded = Unanswered::Stranded(death.clone());
+  assert_eq!(actions[0], Action::Tell(Event::Died(death)));
+  assert_eq!(actions[1], Action::Refuse(stranded.clone()));
+  assert_eq!(actions[2], Action::Close);
+  assert_eq!(actions[3], Action::Sweep(stranded.clone()));
+  assert!(actions.contains(&Action::Reclaim {
+    member: member(0, 0),
+    outcome: Some(stranded.clone()),
+  }));
+  assert!(actions.contains(&Action::Reclaim {
+    member: member(1, 0),
+    outcome: Some(stranded),
+  }));
+  assert_eq!(supervisor.phase(), Phase::Stopped);
+}
+
+#[test]
+fn downstream_faults_of_zero_never_kill_even_with_zero_restart_limit() {
+  let options = team().with_restart_limit(0);
+  let mut supervisor = running(&options, 1, MemberKind::Thread);
+  let actions = supervisor.handle(
+    secs(1),
+    Input::Sampled {
+      members: Vec::new(),
+      flusher: None,
+      downstream_faults: 0,
+    },
+  );
+  assert!(actions.is_empty());
+  assert_eq!(supervisor.phase(), Phase::Running);
+}
+
+#[test]
+fn downstream_faults_are_ignored_during_launch() {
+  let options = team().with_restart_limit(1);
+  let (mut supervisor, _) = Supervisor::launch(
+    &options,
+    NonZeroUsize::MIN,
+    MemberKind::Thread,
+    Moment::from_nanos(0),
+  );
+  let actions = supervisor.handle(
+    secs(1),
+    Input::Sampled {
+      members: Vec::new(),
+      flusher: None,
+      downstream_faults: 5,
+    },
+  );
+  assert!(actions.is_empty());
+  assert_eq!(supervisor.phase(), Phase::Launching);
 }

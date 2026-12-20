@@ -155,6 +155,10 @@ pub enum MemberState {
 }
 
 /// Where the team stands in its lifecycle.
+///
+/// A team whose downstream panicked as many times in a row as the restart limit dies with its
+/// members still standing: it moves through [`Phase::Aborting`] to [`Phase::Stopped`] without
+/// passing through [`Phase::Dead`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Phase {

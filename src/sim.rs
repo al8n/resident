@@ -36,8 +36,8 @@ use self::{
   stand::{Heard, SimClock},
 };
 use crate::{
-  CallbackKind, CallbackPanic, Defect, Downstream, EmitError, Event, Fate, Member, MemberIndex,
-  MemberState, Outcome, Parent, Priority, ShutdownReport, Stopping, Unanswered,
+  CallbackKind, CallbackPanic, DeathCause, Defect, Downstream, EmitError, Event, Fate, Member,
+  MemberIndex, MemberState, Outcome, Parent, Priority, ShutdownReport, Stopping, Unanswered,
   cell::{LateMarks, Owed},
   claim::{Claims, LateLends, let_go, wake_caught},
   driver::{self, Counted, Enlisted, Fact, Raised, Reach, Record, TeamWords},
@@ -802,6 +802,7 @@ impl Sim {
     if filled {
       self.enlist_pending();
     }
+    let downstream_faults = u32::try_from(self.record.faults()).unwrap_or(u32::MAX);
     let live: Vec<usize> = {
       let supervisor = self
         .supervisor
@@ -852,7 +853,11 @@ impl Sim {
     } else {
       self.flusher.sampled()
     };
-    Input::Sampled { members, flusher }
+    Input::Sampled {
+      members,
+      flusher,
+      downstream_faults,
+    }
   }
 
   /// Runs one action of the supervisor's.
@@ -924,7 +929,12 @@ impl Sim {
       }
       Action::Refuse(outcome) => {
         self.refused = true;
-        if outcome == Unanswered::Stopped(Stopping::Aborting) {
+        if outcome == Unanswered::Stopped(Stopping::Aborting)
+          || matches!(
+            &outcome,
+            Unanswered::Stranded(death) if *death.cause() == DeathCause::Downstream
+          )
+        {
           self.aborted = true;
         }
       }

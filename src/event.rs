@@ -79,7 +79,8 @@ pub enum Event {
   OutOfService(Stall),
   /// A lost member's streams were dealt with: handed off, or displaced.
   Reassigned(Reassignment),
-  /// The team is dead: no member is left to serve it.
+  /// The team is dead: no member is left to serve it, or its downstream panicked as many times in
+  /// a row as the restart limit.
   Died(Death),
   /// A thread was left behind: at a stop, or at its build's timeout.
   Detached(Member),
@@ -553,24 +554,27 @@ pub struct Death {
 }
 
 impl Death {
-  /// The member that left last.
+  /// The member that left last, or, where the team died of its downstream, the team's lowest
+  /// member, since no member left.
   pub const fn member(&self) -> Member {
     self.member
   }
 
-  /// Why that member left: the team had no other.
+  /// Why the team died: why its last member left, or why the team ended with its members still
+  /// standing.
   pub const fn cause(&self) -> &DeathCause {
     &self.cause
   }
 
-  /// The team, dead with `member`, which left for `cause`.
+  /// The team, dead with `member` and `cause`.
   #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
   pub(crate) const fn new(member: Member, cause: DeathCause) -> Self {
     Self { member, cause }
   }
 }
 
-/// Why the team died: how its last member left.
+/// Why the team died: how its last member left, or why the team ended with its members still
+/// standing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DeathCause {
@@ -579,6 +583,10 @@ pub enum DeathCause {
   /// The last member went out of service: a thread silent past its limit, or a task that did not
   /// yield once it was cancelled.
   OutOfService(Stall),
+  /// The downstream's own code panicked as many times in a row as the restart limit, with no
+  /// `send` returned between. [`Death::member`] then names the team's lowest member, since no
+  /// member left.
+  Downstream,
 }
 
 /// One of the caller's own calls that panicked, and the team caught.

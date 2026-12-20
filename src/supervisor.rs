@@ -43,10 +43,12 @@ pub(crate) enum Input {
   Fact(Fact),
   /// The system gave no thread: its error, as text.
   Unspawned { member: Member, reason: Utf8Bytes },
-  /// What one sample read: each member's words; and the flusher's generation, with its run word.
+  /// What one sample read: each member's words; the flusher's generation, with its run word; and
+  /// the count of consecutive panics in the downstream's own code.
   Sampled {
     members: Vec<Sample>,
     flusher: Option<(u64, Run)>,
+    downstream_faults: u32,
   },
   /// The driver's swap of a member's heartbeat won.
   Fenced(Member),
@@ -188,6 +190,9 @@ pub(crate) struct Supervisor {
   /// One place for each member, where a sample puts the first reading that names it: kept from
   /// one sample to the next, so that a sample allocates nothing once the first has.
   samples: Vec<Option<Sample>>,
+  /// Set when the team aborts because its downstream panicked as many times in a row as the
+  /// restart limit: every abort refusal and settlement then reads `Stranded` with this death.
+  downstream_death: Option<Death>,
 }
 
 /// The team's live numbers, each limit as its tiers wrote it.
@@ -260,6 +265,7 @@ impl Supervisor {
       detached: 0,
       proofs: Vec::new(),
       samples: Vec::new(),
+      downstream_death: None,
     };
     let mut actions = vec![Action::Tell(Event::Watched(supervisor.numbers.watch()))];
     for at in 0..width.get() {
@@ -286,10 +292,16 @@ impl Supervisor {
     match input {
       Input::Fact(fact) => self.fact(now, fact, &mut actions),
       Input::Unspawned { member, reason } => self.unspawned(now, member, reason, &mut actions),
-      Input::Sampled { members, flusher } => {
-        self.sampled(now, &members, &mut actions);
-        if let Some((generation, run)) = flusher {
-          self.flusher_sampled(now, generation, run, &mut actions);
+      Input::Sampled {
+        members,
+        flusher,
+        downstream_faults,
+      } => {
+        if !self.downstream_died(now, downstream_faults, &mut actions) {
+          self.sampled(now, &members, &mut actions);
+          if let Some((generation, run)) = flusher {
+            self.flusher_sampled(now, generation, run, &mut actions);
+          }
         }
       }
       Input::Fenced(member) => self.fenced(now, member, proofs, &mut actions),
@@ -1296,7 +1308,10 @@ impl Supervisor {
       Phase::Launching | Phase::Running | Phase::Dead | Phase::Stopped => return,
     };
     let outcome = match self.members[at].state() {
-      MemberState::Serving | MemberState::Leaving => Some(Unanswered::Stopped(stopping)),
+      MemberState::Serving | MemberState::Leaving => Some(match self.phase {
+        Phase::Aborting => self.abort_outcome(),
+        _ => Unanswered::Stopped(stopping),
+      }),
       MemberState::Building => None,
       MemberState::Backoff
       | MemberState::Cancelling
@@ -1361,7 +1376,7 @@ impl Supervisor {
   /// next start.
   fn abort(&mut self, now: Moment, grace: Option<Duration>, actions: &mut Vec<Action>) {
     self.phase = Phase::Aborting;
-    let stopped = Unanswered::Stopped(Stopping::Aborting);
+    let stopped = self.abort_outcome();
     actions.push(Action::Refuse(stopped.clone()));
     actions.push(Action::Close);
     actions.push(Action::Sweep(stopped));
@@ -1435,9 +1450,7 @@ impl Supervisor {
   fn grace_over(&mut self, actions: &mut Vec<Action>) {
     for at in 0..self.members.len() {
       let outcome = match self.members[at].state() {
-        MemberState::Serving | MemberState::Leaving => {
-          Some(Unanswered::Stopped(Stopping::Aborting))
-        }
+        MemberState::Serving | MemberState::Leaving => Some(self.abort_outcome()),
         MemberState::Building => None,
         MemberState::Backoff
         | MemberState::Cancelling
@@ -2178,6 +2191,36 @@ pub(crate) fn delay(consecutive_losses: u32, backoff: Duration, max_backoff: Dur
 }
 
 impl Supervisor {
+  /// Outcome used for abort refusals and settlements: `Stranded` with the downstream death if the
+  /// team ended on consecutive downstream panics, and `Stopped(Aborting)` otherwise.
+  fn abort_outcome(&self) -> Unanswered<Infallible> {
+    match &self.downstream_death {
+      Some(death) => Unanswered::Stranded(death.clone()),
+      None => Unanswered::Stopped(Stopping::Aborting),
+    }
+  }
+
+  /// Checks whether consecutive downstream panics reached the restart limit in `Running` or
+  /// `Graceful`, ending the team with `DeathCause::Downstream` and an immediate abort.
+  fn downstream_died(
+    &mut self,
+    now: Moment,
+    downstream_faults: u32,
+    actions: &mut Vec<Action>,
+  ) -> bool {
+    if !matches!(self.phase, Phase::Running | Phase::Graceful)
+      || downstream_faults == 0
+      || downstream_faults < self.numbers.restart_limit
+    {
+      return false;
+    }
+    let death = Death::new(self.members[0].member(), DeathCause::Downstream);
+    actions.push(Action::Tell(Event::Died(death.clone())));
+    self.downstream_death = Some(death);
+    self.abort(now, None, actions);
+    true
+  }
+
   /// Number of members in the team.
   pub(crate) fn width(&self) -> usize {
     self.members.len()

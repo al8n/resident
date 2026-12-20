@@ -1671,7 +1671,7 @@ where
       let fired_at = now.max(moment);
       match timer {
         Timer::Sample => self.run_sample(fired_at, frame),
-        Timer::Backoff(_) | Timer::BuildTimeout(_) | Timer::Deadline | Timer::Grace => {
+        Timer::Rebuild(_) | Timer::BuildTimeout(_) | Timer::Deadline | Timer::Grace => {
           self.feed(fired_at, Input::Fired(timer), frame);
         }
       }
@@ -1723,6 +1723,7 @@ where
     if filled {
       self.enlist_pending();
     }
+    let downstream_faults = u32::try_from(self.record.faults()).unwrap_or(u32::MAX);
     let width = self.supervisor.width();
     let mut members = Vec::with_capacity(width);
     for at in 0..width {
@@ -1774,7 +1775,11 @@ where
     } else {
       self.flusher.sampled()
     };
-    Input::Sampled { members, flusher }
+    Input::Sampled {
+      members,
+      flusher,
+      downstream_faults,
+    }
   }
 
   /// Feeds one input to the supervisor, runs all resulting actions, drains any owed `Fenced` and
