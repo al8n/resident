@@ -1266,3 +1266,230 @@ fn a_reclaim_closes_the_request_cell_after_claims_and_before_receiver() {
   assert_eq!(reply_dropped.load(Ordering::SeqCst), 1);
   assert!(caught.is_empty());
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn driver_drop_closes_every_generation_before_dropping_parked_replies() {
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+  use crate::{
+    Build, Event, Fault, Member, Observer, Priority, Turn, Unbuilt, Work,
+    requests::{ErasedReply, ErasedReserve, ParkedRequest, ServiceCell},
+  };
+
+  struct NoopWork;
+  impl Work for NoopWork {
+    type Item = crate::fixtures::Message;
+    type Output = u64;
+    type Answer = u64;
+    type Fault = core::convert::Infallible;
+    type Stream = ();
+
+    fn work(&mut self, _: &mut (), _: &mut Turn<'_, Self>) -> Result<(), Fault<Self::Fault>> {
+      Ok(())
+    }
+  }
+
+  struct NoopBuild;
+  impl Build for NoopBuild {
+    type State = NoopWork;
+    type Error = core::convert::Infallible;
+
+    fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(NoopWork)
+    }
+  }
+
+  struct RecordingObserver {
+    drop_panics: std::sync::Arc<AtomicUsize>,
+  }
+
+  impl Observer for RecordingObserver {
+    fn observe(&self, event: &Event) {
+      if let Event::CallbackPanicked(panicked) = event
+        && panicked.call() == crate::CallbackKind::Drop
+      {
+        self.drop_panics.fetch_add(1, Ordering::SeqCst);
+      }
+    }
+  }
+
+  let log = crate::fixtures::Log::default();
+  let below = crate::fixtures::Below::<u64>::new(8, &log);
+  let resolved = crate::fixtures::resolved(2, 1);
+  let policy =
+    crate::policy::TeamPolicy::new(crate::policy::TeamClock::monotonic(), |_| None, |_| None);
+  let (tx, rx) = fairlane::channel_with(resolved.bands().clone(), policy).expect("channel");
+  let (record, _token) = Record::new();
+  let quarantine = Arc::new(crate::quarantine::Quarantine::new(0));
+  let caps = Arc::new(crate::pooled::Caps::new(&resolved));
+  let late = Arc::new(LateMarks::new());
+  let lends = Arc::new(crate::claim::LateLends::new());
+  let flusher = Arc::new(crate::flusher::Flusher::new());
+  let (facts_tx, facts_rx) = futures_channel::mpsc::unbounded();
+  let (supervisor, initial_actions) = crate::supervisor::Supervisor::launch(
+    resolved.team(),
+    resolved.width(),
+    crate::supervisor::MemberKind::Thread,
+    fairlane::Moment::from_nanos(0),
+  );
+  let drop_panics = std::sync::Arc::new(AtomicUsize::new(0));
+  let observer: std::sync::Arc<dyn Observer> = std::sync::Arc::new(RecordingObserver {
+    drop_panics: std::sync::Arc::clone(&drop_panics),
+  });
+  let mut driver = Driver::<
+    agnostic_lite::tokio::TokioRuntime,
+    NoopBuild,
+    Ticket,
+    crate::fixtures::Edge<u64>,
+    Priority,
+    crate::policy::TeamPolicy<crate::pooled::Band<Priority>>,
+  >::new(DriverConfig {
+    launch: tokio::time::Instant::now(),
+    team_options: resolved.team().clone(),
+    supervisor,
+    initial_actions,
+    facts_tx,
+    facts_rx,
+    tx,
+    rx: rx.clone(),
+    caps,
+    quarantine,
+    record,
+    late,
+    lends,
+    flusher: Arc::clone(&flusher),
+    services: Arc::new(ServiceCell::empty()),
+    driver_clone: below.edge(),
+    build: std::sync::Arc::new(NoopBuild),
+    observer,
+    #[cfg(all(feature = "test-util", not(loom)))]
+    stepper: None,
+  });
+
+  // Generation 0 holds a parked reply whose drop checks that gen 0's receiver and gen 1's request
+  // reserve & receiver have already been closed/released, then panics to verify Guard reporting.
+  let reach0 = PoolReach::new(
+    Member::new(MemberIndex::new(0), Generation::new(1)),
+    crate::park::MemberWaker::thread(),
+  );
+  let reach1 = PoolReach::new(
+    Member::new(MemberIndex::new(1), Generation::new(1)),
+    crate::park::MemberWaker::thread(),
+  );
+  let mut letting = Letting::default();
+  let mut caught = Vec::new();
+  assert!(matches!(
+    reach0.enlist(
+      flusher.cell(),
+      below.edge(),
+      rx.clone(),
+      &mut letting,
+      &mut caught
+    ),
+    Enlisted::Done
+  ));
+  assert!(matches!(
+    reach1.enlist(flusher.cell(), below.edge(), rx, &mut letting, &mut caught),
+    Enlisted::Done
+  ));
+
+  let recv0_closed = std::sync::Arc::new(AtomicBool::new(false));
+  let recv1_closed = std::sync::Arc::new(AtomicBool::new(false));
+  let gen1_reserve_released = std::sync::Arc::new(AtomicBool::new(false));
+  let reply_saw_all_closed = std::sync::Arc::new(AtomicBool::new(false));
+
+  // Park waiters in both receivers so close drops their wakers.
+  let mut batch = Vec::new();
+  let r0_waker = {
+    let flag = std::sync::Arc::clone(&recv0_closed);
+    crate::fixtures::DropsWith::waker(move || flag.store(true, Ordering::SeqCst))
+  };
+  assert!(
+    reach0
+      .receiver()
+      .poll_take(
+        &mut core::task::Context::from_waker(&r0_waker),
+        &mut batch,
+        &resolved.quota(),
+        0,
+        &mut caught,
+      )
+      .is_pending()
+  );
+  drop(r0_waker);
+
+  let r1_waker = {
+    let flag = std::sync::Arc::clone(&recv1_closed);
+    crate::fixtures::DropsWith::waker(move || flag.store(true, Ordering::SeqCst))
+  };
+  assert!(
+    reach1
+      .receiver()
+      .poll_take(
+        &mut core::task::Context::from_waker(&r1_waker),
+        &mut batch,
+        &resolved.quota(),
+        0,
+        &mut caught,
+      )
+      .is_pending()
+  );
+  drop(r1_waker);
+
+  assert!(
+    reach1
+      .request()
+      .park(
+        ParkedRequest::Reserve(ErasedReserve::new(HookReserve::new({
+          let released = std::sync::Arc::clone(&gen1_reserve_released);
+          move || released.store(true, Ordering::SeqCst)
+        }))),
+        Waker::noop().clone(),
+      )
+      .is_ok()
+  );
+
+  assert!(
+    reach0
+      .request()
+      .park(
+        ParkedRequest::Reply(ErasedReply::new(crate::fixtures::DropsWith::new({
+          let recv0_closed = std::sync::Arc::clone(&recv0_closed);
+          let recv1_closed = std::sync::Arc::clone(&recv1_closed);
+          let gen1_reserve_released = std::sync::Arc::clone(&gen1_reserve_released);
+          let saw = std::sync::Arc::clone(&reply_saw_all_closed);
+          move || {
+            let all = recv0_closed.load(Ordering::SeqCst)
+              && recv1_closed.load(Ordering::SeqCst)
+              && gen1_reserve_released.load(Ordering::SeqCst);
+            saw.store(all, Ordering::SeqCst);
+            panic!("buffered response destructor panicked");
+          }
+        }))),
+        Waker::noop().clone(),
+      )
+      .is_ok()
+  );
+
+  driver.places[0] = Some(DriverPlace {
+    reach: reach0,
+    enlisted: true,
+    closed: false,
+  });
+  driver.places[1] = Some(DriverPlace {
+    reach: reach1,
+    enlisted: true,
+    closed: false,
+  });
+
+  // Dropping the driver must close every generation and release gen 1's reserve BEFORE running
+  // gen 0's reply destructor, catch its panic without unwinding, and report it to the observer.
+  let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(driver)));
+  assert!(unwound.is_ok());
+  assert!(
+    reply_saw_all_closed.load(Ordering::SeqCst),
+    "every generation's receiver and parked reserve must close before reply destructors run"
+  );
+  assert_eq!(drop_panics.load(Ordering::SeqCst), 1);
+}

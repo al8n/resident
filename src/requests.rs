@@ -736,18 +736,31 @@ impl Drop for ServiceCell {
 /// the step that follows.
 #[allow(dead_code, reason = "driven by request doors and member tests")]
 pub(crate) enum RequestStep {
-  /// Check immediate refusals without writing the heartbeat; otherwise write `Requesting`.
+  /// Check immediate refusals without writing the heartbeat; otherwise either clean a stale
+  /// dropped request under `Requesting` with the door bit clear, or write `Requesting` with the
+  /// door bit set.
   Begin,
-  /// Start an owned reserve under the service cell's lock and park it in the request cell.
+  /// Evict a stale parked reserve or reply from an earlier dropped request under `Requesting`
+  /// with the door bit clear.
+  CleanStale,
+  /// Write `Working` after evicting a stale dropped request, before writing `Requesting` for the
+  /// successor.
+  CleanStaleWrite,
+  /// Check stop or closed cell, then write `Requesting` with the door bit set before starting a
+  /// reserve.
+  StartReserveWrite,
+  /// Recheck stop/fence/closed, start an owned reserve under the service cell's lock, and park it
+  /// in the request cell.
   StartReserve,
-  /// Check stop or fence on a resumed poll of a parked reserve, then write `Requesting`.
+  /// Check stop, then write `Requesting` with the door bit set before polling a parked reserve.
   ReserveWrite,
-  /// Take the reserve out of the request cell, poll it under a catch, and send or re-park.
+  /// Recheck stop/fence, take the reserve out of the request cell, poll it under a catch, and
+  /// send or re-park.
   PollReserve,
-  /// Check stop or fence on a resumed poll of a parked reply, then write `Requesting`.
+  /// Check stop, then write `Requesting` with the door bit set before polling a parked reply.
   ReplyWrite,
-  /// Take the reply receiver out of the request cell, poll it under a catch, and answer or
-  /// re-park.
+  /// Recheck stop/fence, take the reply receiver out of the request cell, poll it under a catch,
+  /// and answer or re-park.
   PollReply,
   /// Write `Working` after a reply arrived, then hand the answer back.
   AnsweredWrite,

@@ -1548,47 +1548,61 @@ where
       if !place.closed {
         let closing = place.reach.downstream().close(&mut caught);
         if let Some(clone) = closing.rested {
-          discard(clone);
+          self.letting.clones.push(clone);
         }
         if let Some(reply) = place.reach.request().close(&mut caught) {
-          discard(reply);
+          self.letting.replies.push(reply);
         }
         place.reach.receiver().close(&mut caught);
       }
     }
-    for item in caught {
-      dispose(item.into_payload());
-    }
     if let Some(clone) = self.driver_clone.take() {
-      discard(clone);
+      self.letting.clones.push(clone);
     }
-    self.letting.clones.drain(..).for_each(discard);
-    self.letting.receivers.drain(..).for_each(discard);
     if let Some(rx) = self.rx.take() {
-      discard(rx);
+      self.letting.receivers.push(rx);
+    }
+    if let Some(observer) = self.observer.take() {
+      let observer = Held::new(observer);
+      for item in caught {
+        tell_guard_caught(&observer, item);
+      }
+      if let Some(observer) = observer.into_inner() {
+        let guard = Guard::new(
+          mem::take(&mut self.letting),
+          mem::take(&mut self.swept_items),
+          mem::take(&mut self.untaken_errors),
+          self.build.take(),
+          observer,
+        );
+        drop(guard);
+      }
+    } else {
+      for item in caught {
+        dispose(item.into_payload());
+      }
+      self.letting.clones.drain(..).for_each(discard);
+      self.letting.receivers.drain(..).for_each(discard);
+      self.letting.claims.drain(..).for_each(drop);
+      self.letting.lends.drain(..).for_each(drop);
+      self.letting.origins.drain(..).for_each(discard);
+      self.letting.replies.drain(..).for_each(discard);
+      self.swept_items.drain(..).for_each(discard);
+      self.untaken_errors.drain(..).for_each(discard);
+      self.letting.payloads.drain(..).for_each(dispose);
+      if let Some(build) = self.build.take() {
+        discard(build);
+      }
     }
     if let Some(tx) = self.tx.take() {
       discard(tx);
     }
-    self.letting.claims.drain(..).for_each(drop);
-    self.letting.lends.drain(..).for_each(drop);
-    self.letting.origins.drain(..).for_each(discard);
-    self.letting.replies.drain(..).for_each(discard);
     self.sweep_batch.drain(..).for_each(discard);
-    self.swept_items.drain(..).for_each(discard);
-    self.untaken_errors.drain(..).for_each(discard);
-    self.letting.payloads.drain(..).for_each(dispose);
-    if let Some(build) = self.build.take() {
-      discard(build);
-    }
     if let Some(facts) = self.facts_tx.take() {
       discard(facts);
     }
     if let Some(facts) = self.facts_rx.take() {
       discard(facts);
-    }
-    if let Some(observer) = self.observer.take() {
-      discard(observer);
     }
   }
 }

@@ -850,6 +850,29 @@ pub(crate) fn change_parked_clone<D: Clone, Origin>(
   vacated: &AtomicBool,
   caught: &mut Vec<Caught>,
 ) -> Result<(), Fenced> {
+  change_parked_clone_restoring(
+    way,
+    heartbeat,
+    beat,
+    dropped,
+    vacated,
+    (Activity::Working, false),
+    caught,
+  )
+}
+
+/// Replaces a dropped emit door's parked clone under `Emitting` with the door bit clear, then
+/// writes `restore` (either `Working` with the door bit clear, or a different live door's active
+/// heartbeat).
+fn change_parked_clone_restoring<D: Clone, Origin>(
+  way: Downward<'_, D, Origin>,
+  heartbeat: &Heartbeat,
+  beat: &Beat,
+  dropped: &AtomicBool,
+  vacated: &AtomicBool,
+  restore: (Activity, bool),
+  caught: &mut Vec<Caught>,
+) -> Result<(), Fenced> {
   if !dropped.swap(false, Ordering::Relaxed) {
     return Ok(());
   }
@@ -860,7 +883,7 @@ pub(crate) fn change_parked_clone<D: Clone, Origin>(
       if let Some(waiter) = way.cell.clear_waiter() {
         let_go(waiter, CallbackKind::Waker, caught);
       }
-      return heartbeat.set(beat, Activity::Working, kept.stage, kept.call, false);
+      return heartbeat.set(beat, restore.0, kept.stage, kept.call, restore.1);
     };
     if out.parked.is_some() {
       // The closure reads the clone alone, and touches nothing of the crate's.
@@ -887,10 +910,10 @@ pub(crate) fn change_parked_clone<D: Clone, Origin>(
     if let Some(waiter) = way.cell.clear_waiter() {
       let_go(waiter, CallbackKind::Waker, caught);
     }
-    return heartbeat.set(beat, Activity::Working, kept.stage, kept.call, false);
+    return heartbeat.set(beat, restore.0, kept.stage, kept.call, restore.1);
   }
-  if kept.activity != Activity::Working || kept.door {
-    heartbeat.set(beat, Activity::Working, kept.stage, kept.call, false)?;
+  if kept.activity != restore.0 || kept.door != restore.1 {
+    heartbeat.set(beat, restore.0, kept.stage, kept.call, restore.1)?;
   }
   if let Some(waiter) = way.cell.clear_waiter() {
     let_go(waiter, CallbackKind::Waker, caught);
@@ -920,6 +943,27 @@ pub(crate) fn clean_parked_request(
   request_dropped: &AtomicBool,
   caught: &mut Vec<Caught>,
 ) -> Result<(), Fenced> {
+  clean_parked_request_restoring(
+    request,
+    heartbeat,
+    beat,
+    request_dropped,
+    (Activity::Working, false),
+    caught,
+  )
+}
+
+/// Empties a dropped request door's cell under `Requesting` with the door bit clear, then writes
+/// `restore` (either `Working` with the door bit clear, or a different live door's active
+/// heartbeat).
+fn clean_parked_request_restoring(
+  request: &GenRequestCell,
+  heartbeat: &Heartbeat,
+  beat: &Beat,
+  request_dropped: &AtomicBool,
+  restore: (Activity, bool),
+  caught: &mut Vec<Caught>,
+) -> Result<(), Fenced> {
   if !request_dropped.swap(false, Ordering::Relaxed) {
     return Ok(());
   }
@@ -937,10 +981,10 @@ pub(crate) fn clean_parked_request(
       }
       Taken::Nothing | Taken::Closed => {}
     }
-    return heartbeat.set(beat, Activity::Working, kept.stage, kept.call, false);
+    return heartbeat.set(beat, restore.0, kept.stage, kept.call, restore.1);
   }
-  if kept.activity != Activity::Working || kept.door {
-    heartbeat.set(beat, Activity::Working, kept.stage, kept.call, false)?;
+  if kept.activity != restore.0 || kept.door != restore.1 {
+    heartbeat.set(beat, restore.0, kept.stage, kept.call, restore.1)?;
   }
   Ok(())
 }
@@ -1542,9 +1586,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
     request: &mut dyn RequestDrive,
     stage: Option<Stage>,
   ) -> Stepped<()> {
-    if self.request_dropped.swap(false, Ordering::Relaxed)
-      && !evict_request_cell(self.request, self.caught.get_mut())
-    {
+    if self.stop.is_raised() || self.heartbeat.is_fenced() || self.request.is_closed() {
       request.set_step(RequestStep::StopWrite);
       return Stepped::Go;
     }
@@ -1567,32 +1609,17 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
     };
     match self.request.park(ParkedRequest::Reserve(reserve), waker) {
       Ok(()) => {
-        request.set_step(RequestStep::PollReserve);
+        if self.stop.is_raised() || self.heartbeat.is_fenced() {
+          request.set_step(RequestStep::StopTake);
+        } else {
+          request.set_step(RequestStep::ReserveWrite);
+        }
         Stepped::Go
       }
-      Err(ParkError::Closed(thing, waker)) => {
+      Err(ParkError::Closed(thing, waker) | ParkError::Occupied(thing, waker)) => {
         release_park_rejected(thing, waker, request, self.caught.get_mut());
         request.set_step(RequestStep::StopWrite);
         Stepped::Go
-      }
-      Err(ParkError::Occupied(thing, waker)) => {
-        if evict_request_cell(self.request, self.caught.get_mut()) {
-          match self.request.park(thing, waker) {
-            Ok(()) => {
-              request.set_step(RequestStep::PollReserve);
-              Stepped::Go
-            }
-            Err(ParkError::Closed(thing, waker) | ParkError::Occupied(thing, waker)) => {
-              release_park_rejected(thing, waker, request, self.caught.get_mut());
-              request.set_step(RequestStep::StopWrite);
-              Stepped::Go
-            }
-          }
-        } else {
-          release_park_rejected(thing, waker, request, self.caught.get_mut());
-          request.set_step(RequestStep::StopWrite);
-          Stepped::Go
-        }
       }
     }
   }
@@ -1605,16 +1632,20 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
     request: &mut dyn RequestDrive,
     stage: Option<Stage>,
   ) -> Stepped<()> {
+    if self.stop.is_raised() || self.heartbeat.is_fenced() {
+      request.set_step(RequestStep::StopTake);
+      return Stepped::Go;
+    }
     let (mut reserve, kept) = match self.request.take() {
       Taken::Closed => {
         request.set_step(RequestStep::StopWrite);
         return Stepped::Go;
       }
       Taken::Nothing => {
-        if self.stop.is_raised() {
+        if self.stop.is_raised() || self.heartbeat.is_fenced() {
           request.set_step(RequestStep::StopWrite);
         } else {
-          request.set_step(RequestStep::StartReserve);
+          request.set_step(RequestStep::StartReserveWrite);
         }
         return Stepped::Go;
       }
@@ -1626,6 +1657,12 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
         return Stepped::Go;
       }
     };
+    if self.stop.is_raised() || self.heartbeat.is_fenced() {
+      reserve.release(self.caught.get_mut());
+      let_go(kept, CallbackKind::Waker, self.caught.get_mut());
+      request.set_step(RequestStep::StopWrite);
+      return Stepped::Go;
+    }
     let polled = {
       let caught = self.caught.get_mut();
       // The closure polls the parked reserve and may send through it; `reserve` stays intact on
@@ -1653,7 +1690,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
         };
         match self.request.park(ParkedRequest::Reserve(reserve), waker) {
           Ok(()) => {
-            if self.stop.is_raised() {
+            if self.stop.is_raised() || self.heartbeat.is_fenced() {
               request.set_step(RequestStep::StopTake);
               Stepped::Go
             } else {
@@ -1689,10 +1726,10 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
         };
         match self.request.park(ParkedRequest::Reply(reply), waker) {
           Ok(()) => {
-            if self.stop.is_raised() {
+            if self.stop.is_raised() || self.heartbeat.is_fenced() {
               request.set_step(RequestStep::StopTake);
             } else {
-              request.set_step(RequestStep::PollReply);
+              request.set_step(RequestStep::ReplyWrite);
             }
             Stepped::Go
           }
@@ -1714,6 +1751,10 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
     request: &mut dyn RequestDrive,
     stage: Option<Stage>,
   ) -> Stepped<()> {
+    if self.stop.is_raised() || self.heartbeat.is_fenced() {
+      request.set_step(RequestStep::StopTake);
+      return Stepped::Go;
+    }
     let (mut reply, kept) = match self.request.take() {
       Taken::Closed | Taken::Nothing => {
         request.set_step(RequestStep::StopWrite);
@@ -1727,6 +1768,12 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
         return Stepped::Go;
       }
     };
+    if self.stop.is_raised() || self.heartbeat.is_fenced() {
+      let_go(kept, CallbackKind::Waker, self.caught.get_mut());
+      request.stash_reply(reply);
+      request.set_step(RequestStep::StopWrite);
+      return Stepped::Go;
+    }
     // The closure polls the parked reply receiver alone; `reply` stays intact on unwind so it is
     // dropped on this thread under a `Drop` catch before the panic goes on to the body.
     let polled = catch_unwind(AssertUnwindSafe(|| request.poll_reply(cx, &mut reply)));
@@ -1755,7 +1802,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
         };
         match self.request.park(ParkedRequest::Reply(reply), waker) {
           Ok(()) => {
-            if self.stop.is_raised() {
+            if self.stop.is_raised() || self.heartbeat.is_fenced() {
               request.set_step(RequestStep::StopTake);
               Stepped::Go
             } else {
@@ -2022,6 +2069,22 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
           request.finish_refused(refusal);
           return Stepped::Done(());
         }
+        if self.request_dropped.load(Ordering::Relaxed) || self.request.has_parked() {
+          if self.request.has_parked() {
+            if self
+              .heartbeat
+              .set(self.beat, Activity::Requesting, stage, true, false)
+              .is_err()
+            {
+              request.drop_pending(self.caught.get_mut());
+              request.finish_withdrawn();
+              return Stepped::Done(());
+            }
+            request.set_step(RequestStep::CleanStale);
+            return Stepped::Go;
+          }
+          self.request_dropped.store(false, Ordering::Relaxed);
+        }
         if self
           .heartbeat
           .set(self.beat, Activity::Requesting, stage, true, true)
@@ -2030,6 +2093,45 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
           request.drop_pending(self.caught.get_mut());
           request.finish_withdrawn();
           return Stepped::Done(());
+        }
+        request.set_step(RequestStep::StartReserve);
+        Stepped::Go
+      }
+      RequestStep::CleanStale => {
+        self.request_dropped.store(false, Ordering::Relaxed);
+        if evict_request_cell(self.request, self.caught.get_mut()) {
+          request.set_step(RequestStep::CleanStaleWrite);
+        } else {
+          request.set_step(RequestStep::StopWrite);
+        }
+        Stepped::Go
+      }
+      RequestStep::CleanStaleWrite => {
+        if self
+          .heartbeat
+          .set(self.beat, Activity::Working, stage, true, false)
+          .is_err()
+          || self.stop.is_raised()
+          || self.request.is_closed()
+        {
+          request.set_step(RequestStep::StopDrop);
+          return Stepped::Go;
+        }
+        request.set_step(RequestStep::StartReserveWrite);
+        Stepped::Go
+      }
+      RequestStep::StartReserveWrite => {
+        if self.stop.is_raised() || self.request.is_closed() {
+          request.set_step(RequestStep::StopWrite);
+          return Stepped::Go;
+        }
+        if self
+          .heartbeat
+          .set(self.beat, Activity::Requesting, stage, true, true)
+          .is_err()
+        {
+          request.set_step(RequestStep::StopWrite);
+          return Stepped::Go;
         }
         request.set_step(RequestStep::StartReserve);
         Stepped::Go
@@ -3247,27 +3349,48 @@ impl<'a, D, Origin> Cleanup<'a, D, Origin> {
   }
 
   /// Runs [`change_parked_clone`] and [`clean_parked_request`] over the generation's shared
-  /// references, forwarding every caught panic to `on_caught` before returning so none are
-  /// retained across pending polls.
+  /// references, preserving any different live door's active heartbeat and forwarding every caught
+  /// panic to `on_caught` before returning so none are retained across pending polls.
   pub(crate) fn run(&self, mut on_caught: impl FnMut(Caught)) -> Result<(), Fenced>
   where
     D: Clone,
   {
+    let emit_dropped = self.dropped.load(Ordering::Relaxed);
+    let request_dropped = self.request_dropped.load(Ordering::Relaxed);
+    if !emit_dropped && !request_dropped {
+      return Ok(());
+    }
+    let kept = self.beat.reading();
+    let live_request = !request_dropped
+      && ((kept.activity == Activity::Requesting && kept.door) || self.request.has_parked());
+    let live_emit = !emit_dropped
+      && ((kept.activity == Activity::Emitting && kept.door)
+        || self.way.cell.is_parked()
+        || self.way.cell.has_waiter());
+    let restore = if live_request {
+      (Activity::Requesting, true)
+    } else if live_emit {
+      (Activity::Emitting, true)
+    } else {
+      (Activity::Working, false)
+    };
     let mut caught = Vec::new();
-    let emit = change_parked_clone(
+    let emit = change_parked_clone_restoring(
       self.way,
       self.heartbeat,
       self.beat,
       self.dropped,
       self.vacated,
+      restore,
       &mut caught,
     );
     let request = if emit.is_ok() {
-      clean_parked_request(
+      clean_parked_request_restoring(
         self.request,
         self.heartbeat,
         self.beat,
         self.request_dropped,
+        restore,
         &mut caught,
       )
     } else {

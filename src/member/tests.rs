@@ -6021,3 +6021,545 @@ fn a_let_go_request_cleans_up_under_requesting_without_door_bit() {
     assert!(!reading.door);
   }
 }
+
+#[test]
+fn a_request_stops_between_every_write_and_act() {
+  use crate::{RequestError, requests::Request};
+
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  // For each cancellation kind (stop raised, or heartbeat fenced), verify cancellation landing
+  // between each write and its act prevents the service call from running.
+  for fence in [false, true] {
+    // 1. Between Begin (Requesting write) and StartReserve: reserve must not start.
+    {
+      let log = Log::default();
+      let below = Below::new(8, &log);
+      let mut turn = by_hand(&[7], &log);
+      let ctrl = ScriptedControl::new();
+      ctrl.ready.store(true, Ordering::SeqCst);
+      *ctrl.answer.lock().unwrap() = Some(Ok(11));
+      turn.doors.services = services_with(&ctrl);
+      let cell = filled(&below);
+      let mut req = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(1));
+      {
+        let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+        assert!(matches!(
+          Doors::<u64, u64>::request_step(&mut doors, cx, &mut req),
+          Stepped::Go
+        ));
+      }
+      if fence {
+        assert!(turn.doors.heartbeat.fence(turn.doors.heartbeat.read()));
+      } else {
+        turn.doors.stop.raise(&mut Vec::new());
+      }
+      {
+        let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+        assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req).is_ready());
+      }
+      assert_eq!(ctrl.started.load(Ordering::SeqCst), 0);
+      assert!(ctrl.sent.lock().unwrap().is_empty());
+      assert!(matches!(
+        req.take_answer(),
+        Err(RequestError::Unanswered(Unanswered::Withdrawn))
+      ));
+    }
+
+    // 2. Between ReserveWrite and PollReserve with an immediately ready reserve: must not send.
+    {
+      let log = Log::default();
+      let below = Below::new(8, &log);
+      let mut turn = by_hand(&[7], &log);
+      let ctrl = ScriptedControl::new();
+      ctrl.ready.store(true, Ordering::SeqCst);
+      *ctrl.answer.lock().unwrap() = Some(Ok(22));
+      turn.doors.services = services_with(&ctrl);
+      let cell = filled(&below);
+      let mut req = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(2));
+      // Step 1: Begin (writes Requesting)
+      // Step 2: StartReserve (starts and parks reserve, sets ReserveWrite)
+      // Step 3: ReserveWrite (writes fresh Requesting, sets PollReserve)
+      let count_after_begin;
+      {
+        let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+        assert!(matches!(
+          Doors::<u64, u64>::request_step(&mut doors, cx, &mut req),
+          Stepped::Go
+        ));
+      }
+      count_after_begin = turn.doors.heartbeat.read().count;
+      {
+        let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+        assert!(matches!(
+          Doors::<u64, u64>::request_step(&mut doors, cx, &mut req),
+          Stepped::Go
+        ));
+        assert!(matches!(
+          Doors::<u64, u64>::request_step(&mut doors, cx, &mut req),
+          Stepped::Go
+        ));
+      }
+      assert_eq!(
+        turn.doors.heartbeat.read().count,
+        count_after_begin + 1,
+        "ReserveWrite performs a fresh Requesting CAS before PollReserve"
+      );
+      if fence {
+        assert!(turn.doors.heartbeat.fence(turn.doors.heartbeat.read()));
+      } else {
+        turn.doors.stop.raise(&mut Vec::new());
+      }
+      {
+        let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+        assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req).is_ready());
+      }
+      assert_eq!(ctrl.started.load(Ordering::SeqCst), 1);
+      assert_eq!(ctrl.released.load(Ordering::SeqCst), 1);
+      assert!(
+        ctrl.sent.lock().unwrap().is_empty(),
+        "a stopped or fenced member must not send a request"
+      );
+      assert!(!turn.doors.request.has_parked());
+      assert!(matches!(
+        req.take_answer(),
+        Err(RequestError::Unanswered(Unanswered::Withdrawn))
+      ));
+    }
+
+    // 3. Between ReplyWrite and PollReply with an immediately ready reply: must withdraw.
+    {
+      let log = Log::default();
+      let below = Below::new(8, &log);
+      let mut turn = by_hand(&[7], &log);
+      let ctrl = ScriptedControl::new();
+      ctrl.ready.store(true, Ordering::SeqCst);
+      *ctrl.answer.lock().unwrap() = Some(Ok(33));
+      turn.doors.services = services_with(&ctrl);
+      let cell = filled(&below);
+      let mut req = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(3));
+      // Steps 1-4: Begin -> StartReserve -> ReserveWrite -> PollReserve (sends and parks reply)
+      // Step 5: ReplyWrite (fresh Requesting CAS, sets PollReply)
+      let count_before_reply_write;
+      {
+        let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+        for _ in 0..4 {
+          assert!(matches!(
+            Doors::<u64, u64>::request_step(&mut doors, cx, &mut req),
+            Stepped::Go
+          ));
+        }
+      }
+      assert_eq!(*ctrl.sent.lock().unwrap(), [3]);
+      count_before_reply_write = turn.doors.heartbeat.read().count;
+      {
+        let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+        assert!(matches!(
+          Doors::<u64, u64>::request_step(&mut doors, cx, &mut req),
+          Stepped::Go
+        ));
+      }
+      assert_eq!(
+        turn.doors.heartbeat.read().count,
+        count_before_reply_write + 1,
+        "ReplyWrite performs a fresh Requesting CAS before PollReply"
+      );
+      if fence {
+        assert!(turn.doors.heartbeat.fence(turn.doors.heartbeat.read()));
+      } else {
+        turn.doors.stop.raise(&mut Vec::new());
+      }
+      {
+        let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+        assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req).is_ready());
+      }
+      assert_eq!(ctrl.reply_dropped.load(Ordering::SeqCst), 1);
+      assert!(!turn.doors.request.has_parked());
+      assert!(matches!(
+        req.take_answer(),
+        Err(RequestError::Unanswered(Unanswered::Withdrawn))
+      ));
+    }
+
+    // 4. After pass_on empties the cell, restarting must go through a fresh Requesting CAS.
+    {
+      let log = Log::default();
+      let below = Below::new(8, &log);
+      let mut turn = by_hand(&[7], &log);
+      let ctrl = ScriptedControl::new();
+      turn.doors.services = services_with(&ctrl);
+      let cell = filled(&below);
+      let mut req = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(4));
+      {
+        let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+        assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req).is_pending());
+      }
+      assert!(turn.doors.request.pass_on(&mut Vec::new()));
+      // Resume: ReserveWrite -> PollReserve (sees Nothing, sets StartReserveWrite).
+      {
+        let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+        assert!(matches!(
+          Doors::<u64, u64>::request_step(&mut doors, cx, &mut req),
+          Stepped::Go
+        ));
+        assert!(matches!(
+          Doors::<u64, u64>::request_step(&mut doors, cx, &mut req),
+          Stepped::Go
+        ));
+      }
+      if fence {
+        assert!(turn.doors.heartbeat.fence(turn.doors.heartbeat.read()));
+      } else {
+        turn.doors.stop.raise(&mut Vec::new());
+      }
+      {
+        let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+        assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req).is_ready());
+      }
+      assert_eq!(
+        ctrl.started.load(Ordering::SeqCst),
+        1,
+        "must not restart a reserve after stop or fence"
+      );
+      assert!(matches!(
+        req.take_answer(),
+        Err(RequestError::Unanswered(Unanswered::Withdrawn))
+      ));
+    }
+  }
+}
+
+#[test]
+fn a_same_poll_request_replacement_cleans_stale_under_requesting_without_door_bit() {
+  use crate::{RequestError, requests::Request};
+
+  let cx = &mut Context::from_waker(Waker::noop());
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = filled(&below);
+  let heartbeat = Arc::new(Heartbeat::new());
+  let beat = Beat::new();
+  assert!(
+    heartbeat
+      .set(&beat, Activity::Working, Some(Stage::Work), true, false)
+      .is_ok()
+  );
+
+  let ctrl = ScriptedControl::new();
+  let seen_at_release = Arc::new(Mutex::new(None));
+  let seen_at_start = Arc::new(Mutex::new(Vec::new()));
+  {
+    let heartbeat = Arc::clone(&heartbeat);
+    let seen = Arc::clone(&seen_at_release);
+    *ctrl.on_release.lock().unwrap() = Some(Box::new(move || {
+      let reading = heartbeat.read();
+      *seen.lock().unwrap() = Some((reading.activity, reading.door, reading.count));
+    }));
+  }
+  {
+    let heartbeat = Arc::clone(&heartbeat);
+    let seen = Arc::clone(&seen_at_start);
+    *ctrl.on_start.lock().unwrap() = Some(Box::new(move || {
+      let reading = heartbeat.read();
+      seen
+        .lock()
+        .unwrap()
+        .push((reading.activity, reading.door, reading.count));
+    }));
+  }
+  let services = services_with(&ctrl);
+  let request_cell = crate::requests::GenRequestCell::new();
+  let mut closed = false;
+  let vacated = AtomicBool::new(false);
+  let dropped = AtomicBool::new(false);
+  let request_dropped = AtomicBool::new(false);
+  let mut doors = MemberDoors::new(
+    &mut turn.ledger,
+    &turn.claims,
+    Downward {
+      cell: &cell,
+      late: &turn.late,
+      flusher: Waker::noop(),
+      record: &turn.record,
+    },
+    &turn.filed,
+    DoorState {
+      heartbeat: &heartbeat,
+      beat: &beat,
+      stop: &turn.doors.stop,
+      closed: &mut closed,
+      vacated: &vacated,
+      dropped: &dropped,
+      request: &request_cell,
+      services: &services,
+      request_dropped: &request_dropped,
+    },
+  );
+
+  // Park first request and drop it inside the same poll.
+  let mut req1 = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(1));
+  assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req1).is_pending());
+  Doors::<u64, u64>::request_dropped(&doors);
+  drop(req1);
+
+  // An immediate refusal on a successor writes zero heartbeats and preserves request_dropped.
+  ctrl.refusing.store(true, Ordering::SeqCst);
+  let before_refused = heartbeat.read();
+  let mut refused_req = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(2));
+  assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut refused_req).is_ready());
+  assert!(matches!(
+    refused_req.take_answer(),
+    Err(RequestError::Unanswered(Unanswered::Stopped(
+      Stopping::Graceful
+    )))
+  ));
+  assert_eq!(heartbeat.read(), before_refused);
+  assert!(request_dropped.load(Ordering::Relaxed));
+  assert!(seen_at_release.lock().unwrap().is_none());
+
+  // Now open the service and start a live successor in the same poll: stale eviction must run
+  // under Requesting(door=false), restore Working(door=false), then write Requesting(door=true)
+  // before starting the successor's reserve.
+  ctrl.refusing.store(false, Ordering::SeqCst);
+  let mut req2 = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(3));
+  assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req2).is_pending());
+
+  let (rel_act, rel_door, rel_count) = seen_at_release.lock().unwrap().expect("stale released");
+  assert_eq!(rel_act, Activity::Requesting);
+  assert!(!rel_door, "stale eviction runs with door bit clear");
+
+  let starts = seen_at_start.lock().unwrap();
+  assert_eq!(starts.len(), 2);
+  let (start_act, start_door, start_count) = starts[1];
+  assert_eq!(start_act, Activity::Requesting);
+  assert!(start_door, "successor start runs with door bit set");
+  assert!(
+    start_count >= rel_count + 2,
+    "Working restore and fresh Requesting CAS precede successor reserve start"
+  );
+  assert!(!request_dropped.load(Ordering::Relaxed));
+}
+
+#[test]
+fn cleanup_preserves_a_different_live_doors_heartbeat() {
+  use crate::requests::Request;
+
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  // 1. Drop pending emit, then park live request (both Reserve and Reply): Cleanup preserves
+  //    Requesting(door=true) after replacing the dropped emit's clone.
+  for reply_phase in [false, true] {
+    let log = Log::default();
+    let below = Below::new(0, &log);
+    let mut turn = by_hand(&[7], &log);
+    let cell = filled(&below);
+    let heartbeat = Arc::new(Heartbeat::new());
+    let beat = Beat::new();
+    assert!(
+      heartbeat
+        .set(&beat, Activity::Working, Some(Stage::Work), true, false)
+        .is_ok()
+    );
+    let ctrl = ScriptedControl::new();
+    ctrl.ready.store(reply_phase, Ordering::SeqCst);
+    let services = services_with(&ctrl);
+    let request_cell = crate::requests::GenRequestCell::new();
+    let mut closed = false;
+    let vacated = AtomicBool::new(false);
+    let dropped = AtomicBool::new(false);
+    let request_dropped = AtomicBool::new(false);
+    let way = Downward {
+      cell: &cell,
+      late: &turn.late,
+      flusher: Waker::noop(),
+      record: &turn.record,
+    };
+    let cleanup = Cleanup {
+      heartbeat: &heartbeat,
+      beat: &beat,
+      way,
+      dropped: &dropped,
+      vacated: &vacated,
+      request: &request_cell,
+      request_dropped: &request_dropped,
+    };
+    {
+      let mut doors = MemberDoors::new(
+        &mut turn.ledger,
+        &turn.claims,
+        way,
+        &turn.filed,
+        DoorState {
+          heartbeat: &heartbeat,
+          beat: &beat,
+          stop: &turn.doors.stop,
+          closed: &mut closed,
+          vacated: &vacated,
+          dropped: &dropped,
+          request: &request_cell,
+          services: &services,
+          request_dropped: &request_dropped,
+        },
+      );
+      let mut emit = Emit::new(0, 70);
+      assert!(doors.poll_emit(cx, &mut emit).is_pending());
+      Doors::<u64, u64>::door_dropped(&doors);
+      drop(emit);
+
+      let mut req = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(1));
+      assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req).is_pending());
+      assert_eq!(request_cell.is_parked(), !reply_phase);
+      assert!(request_cell.has_parked());
+    }
+    assert!(cleanup.run(|_| {}).is_ok());
+    assert!(!cell.is_parked(), "dropped emit's clone was replaced");
+    assert!(request_cell.has_parked(), "live request stays parked");
+    let reading = heartbeat.read();
+    assert_eq!(reading.activity, Activity::Requesting);
+    assert!(reading.door, "live request heartbeat must stay active");
+  }
+
+  // 2. Reverse order: drop pending request, then park live emit: Cleanup evicts the dropped
+  //    request and preserves Emitting(door=true).
+  {
+    let log = Log::default();
+    let below = Below::new(0, &log);
+    let mut turn = by_hand(&[7], &log);
+    let cell = filled(&below);
+    let heartbeat = Arc::new(Heartbeat::new());
+    let beat = Beat::new();
+    assert!(
+      heartbeat
+        .set(&beat, Activity::Working, Some(Stage::Work), true, false)
+        .is_ok()
+    );
+    let ctrl = ScriptedControl::new();
+    let services = services_with(&ctrl);
+    let request_cell = crate::requests::GenRequestCell::new();
+    let mut closed = false;
+    let vacated = AtomicBool::new(false);
+    let dropped = AtomicBool::new(false);
+    let request_dropped = AtomicBool::new(false);
+    let way = Downward {
+      cell: &cell,
+      late: &turn.late,
+      flusher: Waker::noop(),
+      record: &turn.record,
+    };
+    let cleanup = Cleanup {
+      heartbeat: &heartbeat,
+      beat: &beat,
+      way,
+      dropped: &dropped,
+      vacated: &vacated,
+      request: &request_cell,
+      request_dropped: &request_dropped,
+    };
+    {
+      let mut doors = MemberDoors::new(
+        &mut turn.ledger,
+        &turn.claims,
+        way,
+        &turn.filed,
+        DoorState {
+          heartbeat: &heartbeat,
+          beat: &beat,
+          stop: &turn.doors.stop,
+          closed: &mut closed,
+          vacated: &vacated,
+          dropped: &dropped,
+          request: &request_cell,
+          services: &services,
+          request_dropped: &request_dropped,
+        },
+      );
+      let mut req = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(1));
+      assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req).is_pending());
+      Doors::<u64, u64>::request_dropped(&doors);
+      drop(req);
+
+      let mut emit = Emit::new(0, 70);
+      assert!(doors.poll_emit(cx, &mut emit).is_pending());
+    }
+    assert!(cleanup.run(|_| {}).is_ok());
+    assert!(!request_cell.has_parked(), "dropped request was evicted");
+    assert!(cell.is_parked(), "live emit stays parked");
+    let reading = heartbeat.read();
+    assert_eq!(reading.activity, Activity::Emitting);
+    assert!(reading.door, "live emit heartbeat must stay active");
+  }
+
+  // 3. Join order: park live pending reply first, then park emit and drop emit: Cleanup replaces
+  //    emit's clone and restores Requesting(door=true) for the surviving reply wait.
+  {
+    let log = Log::default();
+    let below = Below::new(0, &log);
+    let mut turn = by_hand(&[7], &log);
+    let cell = filled(&below);
+    let heartbeat = Arc::new(Heartbeat::new());
+    let beat = Beat::new();
+    assert!(
+      heartbeat
+        .set(&beat, Activity::Working, Some(Stage::Work), true, false)
+        .is_ok()
+    );
+    let ctrl = ScriptedControl::new();
+    ctrl.ready.store(true, Ordering::SeqCst);
+    let services = services_with(&ctrl);
+    let request_cell = crate::requests::GenRequestCell::new();
+    let mut closed = false;
+    let vacated = AtomicBool::new(false);
+    let dropped = AtomicBool::new(false);
+    let request_dropped = AtomicBool::new(false);
+    let way = Downward {
+      cell: &cell,
+      late: &turn.late,
+      flusher: Waker::noop(),
+      record: &turn.record,
+    };
+    let cleanup = Cleanup {
+      heartbeat: &heartbeat,
+      beat: &beat,
+      way,
+      dropped: &dropped,
+      vacated: &vacated,
+      request: &request_cell,
+      request_dropped: &request_dropped,
+    };
+    {
+      let mut doors = MemberDoors::new(
+        &mut turn.ledger,
+        &turn.claims,
+        way,
+        &turn.filed,
+        DoorState {
+          heartbeat: &heartbeat,
+          beat: &beat,
+          stop: &turn.doors.stop,
+          closed: &mut closed,
+          vacated: &vacated,
+          dropped: &dropped,
+          request: &request_cell,
+          services: &services,
+          request_dropped: &request_dropped,
+        },
+      );
+      let mut req = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(1));
+      assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req).is_pending());
+      assert!(!request_cell.is_parked());
+      assert!(request_cell.has_parked());
+
+      let mut emit = Emit::new(0, 70);
+      assert!(doors.poll_emit(cx, &mut emit).is_pending());
+      Doors::<u64, u64>::door_dropped(&doors);
+      drop(emit);
+    }
+    assert!(cleanup.run(|_| {}).is_ok());
+    assert!(!cell.is_parked());
+    assert!(request_cell.has_parked());
+    let reading = heartbeat.read();
+    assert_eq!(reading.activity, Activity::Requesting);
+    assert!(reading.door);
+  }
+}
