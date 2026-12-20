@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index 5fa19d5..c8f449c 100644
+index df148ea..5c4375f 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -2017,11 +2017,6 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+@@ -2064,11 +2064,6 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
            request.finish_withdrawn();
            return Stepped::Done(());
          }
@@ -11,10 +11,10 @@ index 5fa19d5..c8f449c 100644
 -          request.finish_refused(refusal);
 -          return Stepped::Done(());
 -        }
-         if self
-           .heartbeat
-           .set(self.beat, Activity::Requesting, stage, true, true)
-@@ -2031,6 +2026,11 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+         if self.request_dropped.load(Ordering::Relaxed) || self.request.has_parked() {
+           if self.request.has_parked() {
+             if self
+@@ -2094,6 +2089,11 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
            request.finish_withdrawn();
            return Stepped::Done(());
          }
