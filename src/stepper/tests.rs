@@ -1,0 +1,337 @@
+use core::{task::Waker, time::Duration};
+use std::{
+  sync::{Arc, mpsc},
+  thread,
+};
+
+use super::*;
+use crate::fixtures::Counter;
+
+/// Upper bound each test waits for a step or thread transition before declaring a hang.
+const LIMIT: Duration = Duration::from_secs(3);
+
+/// A resident at index `index`, generation 0.
+const fn resident(index: u32) -> Member {
+  Member::new(MemberIndex::new(index), Generation::new(0))
+}
+
+/// Runs one `core.step` on a helper thread with a timeout so a hung scheduler fails cleanly.
+fn step_timed(
+  core: &Arc<Core>,
+  waker: Waker,
+  choose: impl FnOnce(&[Member]) -> Member + Send + 'static,
+) -> bool {
+  let core_for_thread = Arc::clone(core);
+  let (tx, rx) = mpsc::channel();
+  let handle = thread::spawn(move || {
+    let stepped = core_for_thread.step(&waker, choose);
+    let _ = tx.send(stepped);
+  });
+  match rx.recv_timeout(LIMIT) {
+    Ok(stepped) => {
+      handle.join().expect("step helper thread did not panic");
+      stepped
+    }
+    Err(_) => {
+      core.release();
+      panic!("stepper core step did not return within {LIMIT:?}");
+    }
+  }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_wake_inside_a_run_is_kept() {
+  let core = Core::new();
+  let r = resident(0);
+  core.enroll(r);
+
+  let (done_tx, done_rx) = mpsc::channel();
+  let core_thread = Arc::clone(&core);
+  let handle = thread::spawn(move || {
+    // First park claims the initial run turn.
+    core_thread.parked(r);
+    // Wake arrives while the resident is running.
+    core_thread.runnable(r);
+    // Park at end of turn 1: the wake inside the run must keep the resident runnable.
+    core_thread.parked(r);
+    let _ = done_tx.send(());
+    core_thread.ended(r);
+  });
+
+  // First step runs turn 1 until the second park.
+  assert!(step_timed(&core, Waker::noop().clone(), |ready| {
+    assert_eq!(ready, [r]);
+    ready[0]
+  }));
+
+  // Second step must still see `r` as runnable (not parked).
+  let second = step_timed(&core, Waker::noop().clone(), |ready| {
+    assert_eq!(ready, [r]);
+    ready[0]
+  });
+  if !second {
+    core.release();
+  }
+  assert!(second, "a wake that arrived during a run must not be lost");
+  assert_eq!(
+    done_rx.recv_timeout(LIMIT),
+    Ok(()),
+    "resident must finish its second run"
+  );
+  handle.join().expect("resident thread joined cleanly");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_held_resident_is_never_chosen() {
+  let core = Core::new();
+  let r1 = resident(0);
+  let r2 = resident(1);
+  core.enroll(r1);
+  core.enroll(r2);
+  core.hold(r1);
+
+  let (r1_tx, r1_rx) = mpsc::channel();
+  let (r2_tx, r2_rx) = mpsc::channel();
+
+  let core1 = Arc::clone(&core);
+  let h1 = thread::spawn(move || {
+    core1.parked(r1);
+    let _ = r1_tx.send(());
+    core1.ended(r1);
+  });
+  let core2 = Arc::clone(&core);
+  let h2 = thread::spawn(move || {
+    core2.parked(r2);
+    let _ = r2_tx.send(());
+    core2.ended(r2);
+  });
+
+  // A wake on a held resident still does not make it selectable.
+  core.runnable(r1);
+
+  let (wakes, task_waker) = Counter::waker();
+  assert!(step_timed(&core, task_waker.clone(), |ready| {
+    assert_eq!(ready, [r2]);
+    ready[0]
+  }));
+  assert_eq!(r2_rx.recv_timeout(LIMIT), Ok(()));
+  h2.join().expect("r2 joined");
+
+  // Only held r1 remains: step reports all parked and stores task_waker.
+  assert!(!step_timed(&core, task_waker.clone(), |ready| {
+    panic!("held resident must not be chosen: {ready:?}");
+  }));
+  assert!(r1_rx.try_recv().is_err());
+
+  // Releasing the hold wakes the task waker and lets r1 be chosen.
+  let before = wakes.wakes();
+  core.let_run(r1);
+  assert_eq!(wakes.wakes(), before + 1);
+  assert!(step_timed(&core, task_waker, |ready| {
+    assert_eq!(ready, [r1]);
+    ready[0]
+  }));
+  assert_eq!(r1_rx.recv_timeout(LIMIT), Ok(()));
+  h1.join().expect("r1 joined");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_gate_holds_a_resident_as_parked() {
+  let core = Core::new();
+  let gate = core.gate();
+  let r = resident(0);
+  core.enroll(r);
+
+  let (resumed_tx, resumed_rx) = mpsc::channel();
+  let core_res = Arc::clone(&core);
+  let gate_res = gate.clone();
+  let h_res = thread::spawn(move || {
+    core_res.parked(r);
+    gate_res.wait();
+    let _ = resumed_tx.send(());
+    core_res.ended(r);
+  });
+
+  // A non-resident thread waiting on the same gate also blocks until open.
+  let (other_tx, other_rx) = mpsc::channel();
+  let gate_other = gate.clone();
+  let h_other = thread::spawn(move || {
+    gate_other.wait();
+    let _ = other_tx.send(());
+  });
+
+  // Step 1 runs r into `gate.wait()`, releasing the stepper.
+  let (wakes, task_waker) = Counter::waker();
+  assert!(step_timed(&core, task_waker.clone(), |ready| {
+    assert_eq!(ready, [r]);
+    ready[0]
+  }));
+
+  // While the gate is closed, step sees no runnable residents.
+  assert!(!step_timed(&core, task_waker.clone(), |ready| {
+    panic!("gated resident must appear parked: {ready:?}");
+  }));
+  assert!(resumed_rx.try_recv().is_err());
+
+  // Opening the gate unblocks the non-resident thread and wakes the stepper task for r.
+  let before = wakes.wakes();
+  gate.open();
+  assert_eq!(wakes.wakes(), before + 1);
+  assert_eq!(other_rx.recv_timeout(LIMIT), Ok(()));
+  h_other.join().expect("non-resident thread joined");
+
+  // Resident r still waits to be chosen by `step`, then resumes and ends.
+  assert!(step_timed(&core, task_waker, |ready| {
+    assert_eq!(ready, [r]);
+    ready[0]
+  }));
+  assert_eq!(resumed_rx.recv_timeout(LIMIT), Ok(()));
+  h_res.join().expect("resident thread joined");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_dropped_stepper_releases_every_resident() {
+  let core = Core::new();
+  let gate = core.gate();
+  let r1 = resident(0);
+  let r2 = resident(1);
+  let r3 = resident(2);
+  core.enroll(r1);
+  core.enroll(r2);
+  core.enroll(r3);
+
+  let (r1_done_tx, r1_done_rx) = mpsc::channel();
+  let core1 = Arc::clone(&core);
+  let h1 = thread::spawn(move || {
+    // Run turn 1, then park waiting for a second turn.
+    core1.parked(r1);
+    core1.parked(r1);
+    let _ = r1_done_tx.send(());
+    core1.ended(r1);
+  });
+
+  let (r2_done_tx, r2_done_rx) = mpsc::channel();
+  let core2 = Arc::clone(&core);
+  let gate2 = gate.clone();
+  let h2 = thread::spawn(move || {
+    core2.parked(r2);
+    gate2.wait();
+    let _ = r2_done_tx.send(());
+    core2.ended(r2);
+  });
+
+  let (r3_parked_tx, r3_parked_rx) = mpsc::channel();
+  let (r3_done_tx, r3_done_rx) = mpsc::channel();
+  let core3 = Arc::clone(&core);
+  let h3 = thread::spawn(move || {
+    core3.parked(r3);
+    // Park before release, then park a second time AFTER release to verify post-release plain wait.
+    core3.parked(r3);
+    let _ = r3_parked_tx.send(());
+    core3.parked(r3);
+    let _ = r3_done_tx.send(());
+    core3.ended(r3);
+  });
+
+  // Drive all three to their waits (r1 parked, r2 at gate, r3 parked).
+  for target in [r1, r2, r3] {
+    assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
+      assert!(ready.contains(&target));
+      target
+    }));
+  }
+  assert!(!step_timed(&core, Waker::noop().clone(), |ready| {
+    panic!("all residents should be parked or gated: {ready:?}");
+  }));
+
+  // Release unblocks every waiting resident and opens every gate.
+  core.release();
+  assert_eq!(
+    r1_done_rx.recv_timeout(LIMIT),
+    Ok(()),
+    "parked resident must unblock on release"
+  );
+  assert_eq!(
+    r2_done_rx.recv_timeout(LIMIT),
+    Ok(()),
+    "gated resident must unblock on release"
+  );
+  assert_eq!(
+    r3_parked_rx.recv_timeout(LIMIT),
+    Ok(()),
+    "r3 must exit its pre-release park on release"
+  );
+  // Post-release park waits on `runnable` and returns when woken.
+  core.runnable(r3);
+  assert_eq!(
+    r3_done_rx.recv_timeout(LIMIT),
+    Ok(()),
+    "post-release park must return once runnable is called"
+  );
+  h1.join().expect("r1 joined");
+  h2.join().expect("r2 joined");
+  h3.join().expect("r3 joined");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_wake_at_a_gate_keeps_the_resident_there() {
+  let core = Core::new();
+  let gate = core.gate();
+  let r = resident(0);
+  core.enroll(r);
+
+  let (done_tx, done_rx) = mpsc::channel();
+  let core_res = Arc::clone(&core);
+  let gate_res = gate.clone();
+  let handle = thread::spawn(move || {
+    core_res.parked(r);
+    gate_res.wait();
+    // After leaving the gate, park once more; the wake that arrived at the gate must be kept.
+    core_res.parked(r);
+    let _ = done_tx.send(());
+    core_res.ended(r);
+  });
+
+  // Step 1 puts r at the gate.
+  assert!(step_timed(&core, Waker::noop().clone(), |ready| {
+    assert_eq!(ready, [r]);
+    ready[0]
+  }));
+
+  // Wake arrives while r is at the gate: r must stay at the gate and never be chosen.
+  core.runnable(r);
+  assert!(!step_timed(&core, Waker::noop().clone(), |ready| {
+    ready[0]
+  }));
+
+  // Once the gate opens, r runs to its next park and remains runnable because of the earlier wake.
+  gate.open();
+  assert!(step_timed(&core, Waker::noop().clone(), |ready| {
+    assert_eq!(ready, [r]);
+    ready[0]
+  }));
+  assert!(step_timed(&core, Waker::noop().clone(), |ready| {
+    assert_eq!(ready, [r]);
+    ready[0]
+  }));
+  assert_eq!(done_rx.recv_timeout(LIMIT), Ok(()));
+  handle.join().expect("resident thread joined");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn an_unstarted_resident_is_never_chosen() {
+  let core = Core::new();
+  let r = resident(0);
+  core.enroll(r);
+  // Thread never started: driver ends the enrolled row at once.
+  core.ended(r);
+  assert!(!step_timed(&core, Waker::noop().clone(), |ready| {
+    ready[0]
+  }));
+}

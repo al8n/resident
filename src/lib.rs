@@ -57,6 +57,8 @@ mod park;
 mod permit;
 mod quarantine;
 mod requests;
+#[cfg(all(feature = "test-util", not(loom)))]
+mod stepper;
 mod stop;
 mod streams;
 mod supervisor;
