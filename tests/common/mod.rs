@@ -1103,6 +1103,7 @@ pub async fn task_that_holds_the_supervisors_wake<R: RuntimeLite>(runtime: R) {
       async move {
         let id = turn.items()[0];
         if generation == 0 {
+          let _ = turn.answer(0, id);
           return Err(Fault::Fatal("trigger rebuild to gen 1"));
         }
         if id == 2 {
@@ -1113,6 +1114,7 @@ pub async fn task_that_holds_the_supervisors_wake<R: RuntimeLite>(runtime: R) {
           let _ = turn.answer(0, id);
           return Ok(());
         }
+        assert_eq!(id, 3, "unexpected item {id} on gen {generation}");
         // Item 3 runs right after `Recovered` on gen 1 and blocks the worker synchronously.
         hang_gate.wait();
         let _ = turn.answer(0, id);

@@ -2730,9 +2730,9 @@ fn a_cancellation_is_two_instants() {
     "fenced task poll must take nothing new"
   );
 
-  // Now let the supervisor reclaim `x` as `Blamed(Stalled)`, cancel `g0`, receive `g0`'s end, and
-  // build gen 1 to serve `y`.
-  sim.settle();
+  // Now let the supervisor reclaim `x` as `Blamed(Stalled)`, cancel `g0`, receive `g0`'s end,
+  // fire the zero-backoff rebuild timer at 6 s, and build gen 1 to serve `y`.
+  sim.advance(secs(6));
   assert!(
     matches!(
       sim.outcome(x),

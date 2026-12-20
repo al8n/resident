@@ -37,6 +37,14 @@ fn assert_send<T: Send>(_value: &T) {}
 
 #[test]
 fn public_futures_are_send() {
+  type AsyncTaskArgs = crate::member::TaskArgs<
+    super::AsyncAnswerBuild,
+    Ticket,
+    Edge<(u64, u64)>,
+    Priority,
+    crate::policy::TeamPolicy<crate::pooled::Band<Priority>>,
+  >;
+
   #[allow(dead_code, reason = "compile-time Send proof for public futures")]
   fn check(
     options: pooled::Resolved<Priority>,
@@ -45,13 +53,7 @@ fn public_futures_are_send() {
     producer: pooled::Producer<Item, Ticket, Priority>,
     team: Team,
     turn: &mut AsyncTurn<'_, super::AsyncAnswerWork>,
-    task_args: crate::member::TaskArgs<
-      super::AsyncAnswerBuild,
-      Ticket,
-      Edge<(u64, u64)>,
-      Priority,
-      crate::policy::TeamPolicy<crate::pooled::Band<Priority>>,
-    >,
+    task_args: AsyncTaskArgs,
   ) {
     let launch = pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, options.clone(), parts);
     assert_send(&launch);
@@ -3065,14 +3067,12 @@ async fn task_a_loss_is_reported_after_its_claims() {
     type Fault = &'static str;
     type Stream = ();
 
-    fn work(
+    async fn work(
       &mut self,
       _stream: &mut (),
       _turn: &mut AsyncTurn<'_, Self>,
-    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
-      async move {
-        panic!("body panic for ordering check");
-      }
+    ) -> Result<(), Fault<Self::Fault>> {
+      panic!("body panic for ordering check");
     }
   }
   struct PanicBuild;
@@ -4990,7 +4990,8 @@ fn task_a_supervisor_dropped_by_its_runtime_aborts_the_team() {
 fn task_a_flush_after_a_mark_that_hangs_blames_nobody() {
   struct FlushHangWork {
     hold_gate: AsyncGate,
-    armed: Arc<AtomicBool>,
+    below: Below<(u64, u64)>,
+    sync_gate: SyncGate,
   }
   impl AsyncWork for FlushHangWork {
     type Item = Item;
@@ -5005,7 +5006,8 @@ fn task_a_flush_after_a_mark_that_hangs_blames_nobody() {
       turn: &mut AsyncTurn<'_, Self>,
     ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
       let hold_gate = self.hold_gate.clone();
-      let armed = Arc::clone(&self.armed);
+      let below = self.below.clone();
+      let sync_gate = self.sync_gate.clone();
       async move {
         if turn.items()[0].id == 0 {
           hold_gate.wait().await;
@@ -5015,7 +5017,9 @@ fn task_a_flush_after_a_mark_that_hangs_blames_nobody() {
         assert_eq!(turn.items().len(), 2);
         let id0 = turn.items()[0].id;
         let id1 = turn.items()[1].id;
-        armed.store(true, Ordering::SeqCst);
+        below.on_flush(move || {
+          sync_gate.wait();
+        });
         // Answering item 0 tells its `settled` mark and runs one poll of `poll_flush`, which
         // blocks Worker A on `sync_gate` while item 1 stays untouched in hand.
         let _ = turn.answer(0, id0);
@@ -5026,7 +5030,8 @@ fn task_a_flush_after_a_mark_that_hangs_blames_nobody() {
   }
   struct FlushHangBuild {
     hold_gate: AsyncGate,
-    armed: Arc<AtomicBool>,
+    below: Below<(u64, u64)>,
+    sync_gate: SyncGate,
   }
   impl AsyncBuild for FlushHangBuild {
     type State = FlushHangWork;
@@ -5038,7 +5043,8 @@ fn task_a_flush_after_a_mark_that_hangs_blames_nobody() {
     ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
       ready(Ok(FlushHangWork {
         hold_gate: self.hold_gate.clone(),
-        armed: Arc::clone(&self.armed),
+        below: self.below.clone(),
+        sync_gate: self.sync_gate.clone(),
       }))
     }
   }
@@ -5055,15 +5061,6 @@ fn task_a_flush_after_a_mark_that_hangs_blames_nobody() {
   let mut hold_guard = OpenAsyncOnDrop::new(hold_gate.clone());
   let sync_gate = SyncGate::new();
   let mut sync_guard = OpenSyncOnDrop::new(sync_gate.clone());
-  let armed = Arc::new(AtomicBool::new(false));
-
-  let armed_flush = Arc::clone(&armed);
-  let gate_flush = sync_gate.clone();
-  below.on_flush(move || {
-    if armed_flush.swap(false, Ordering::SeqCst) {
-      gate_flush.wait();
-    }
-  });
 
   let team = team_opts(
     1,
@@ -5073,7 +5070,11 @@ fn task_a_flush_after_a_mark_that_hangs_blames_nobody() {
   .with_sample_period(Duration::from_millis(100));
   let resolved = resolve_opts(team, 2, 2, 8);
   let parts = Parts::new(
-    FlushHangBuild { hold_gate, armed },
+    FlushHangBuild {
+      hold_gate,
+      below: below.clone(),
+      sync_gate,
+    },
     below.edge(),
     observer.clone(),
   );
@@ -5119,9 +5120,11 @@ fn task_a_flush_after_a_mark_that_hangs_blames_nobody() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn task_is_given_up_reads_what_the_team_settled() {
+  type ObservedFlags = Arc<Mutex<Option<([bool; 3], [bool; 3])>>>;
+
   struct GivenUpWork {
     hold_gate: AsyncGate,
-    observed: Arc<Mutex<Option<([bool; 3], [bool; 3])>>>,
+    observed: ObservedFlags,
   }
   impl AsyncWork for GivenUpWork {
     type Item = Item;
@@ -5169,7 +5172,7 @@ async fn task_is_given_up_reads_what_the_team_settled() {
   }
   struct GivenUpBuild {
     hold_gate: AsyncGate,
-    observed: Arc<Mutex<Option<([bool; 3], [bool; 3])>>>,
+    observed: ObservedFlags,
   }
   impl AsyncBuild for GivenUpBuild {
     type State = GivenUpWork;
@@ -5336,19 +5339,17 @@ fn task_the_node_below_sees_the_end_after_every_act() {
     type Fault = &'static str;
     type Stream = ();
 
-    fn work(
+    async fn work(
       &mut self,
       _stream: &mut (),
       turn: &mut AsyncTurn<'_, Self>,
-    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
-      async move {
-        let ids: Vec<u64> = turn.items().iter().map(|item| item.id).collect();
-        for (at, id) in ids.into_iter().enumerate() {
-          let _ = turn.emit(at, (id, 0)).await;
-          let _ = turn.answer(at, id);
-        }
-        Ok(())
+    ) -> Result<(), Fault<Self::Fault>> {
+      let ids: Vec<u64> = turn.items().iter().map(|item| item.id).collect();
+      for (at, id) in ids.into_iter().enumerate() {
+        let _ = turn.emit(at, (id, 0)).await;
+        let _ = turn.answer(at, id);
       }
+      Ok(())
     }
   }
   struct EmitAndAnswerBuild;
@@ -5454,19 +5455,17 @@ async fn task_a_member_whose_downstream_panicked_serves_on_through_a_fresh_clone
     type Fault = &'static str;
     type Stream = ();
 
-    fn work(
+    async fn work(
       &mut self,
       _stream: &mut (),
       turn: &mut AsyncTurn<'_, Self>,
-    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
-      async move {
-        let ids: Vec<u64> = turn.items().iter().map(|item| item.id).collect();
-        for (at, id) in ids.into_iter().enumerate() {
-          let _ = turn.emit(at, (id, 0)).await;
-          let _ = turn.answer(at, id);
-        }
-        Ok(())
+    ) -> Result<(), Fault<Self::Fault>> {
+      let ids: Vec<u64> = turn.items().iter().map(|item| item.id).collect();
+      for (at, id) in ids.into_iter().enumerate() {
+        let _ = turn.emit(at, (id, 0)).await;
+        let _ = turn.answer(at, id);
       }
+      Ok(())
     }
   }
   struct CountBuild(Arc<AtomicUsize>);
