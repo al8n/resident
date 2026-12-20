@@ -215,11 +215,11 @@ impl Claim for TicketCell {
   }
 }
 
-/// Runs R22's third arm: the cell is already closed (as after a reclaim's first close) and the
-/// stop is raised; the driver closes the claims with `Stopped(Aborting)` and tells the mark of any
-/// claim or owed mark that comes back; the member runs the shipped `poll_emit` door (either with
-/// an unsent output when `!output_left`, or with the output already below and only its flush
-/// pending when `output_left`), and then the shipped `answer` door.
+/// Exercises a door meeting an already-closed downstream cell (as after a reclaim's first close)
+/// while the stop is raised: the driver closes the claims with `Stopped(Aborting)` and tells the
+/// mark of any claim or owed mark that comes back; the member runs the shipped `poll_emit` door
+/// (either with an unsent output when `!output_left`, or with the output already below and only
+/// its flush pending when `output_left`), and then the shipped `answer` door.
 fn r22_closed_cell_door(output_left: bool) {
   model(move || {
     let cell = Arc::new(DownstreamCell::<Dummy, ()>::new());
