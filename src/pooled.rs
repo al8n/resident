@@ -1213,16 +1213,96 @@ impl Drop for LaunchGuard {
 ///
 /// Cloning shares the same queue and keeps the team's input open until the last producer and the
 /// last owned permit have been dropped.
-#[allow(
-  dead_code,
-  reason = "doors added with Producer, Permit, and LiveOptions"
-)]
+///
+/// # Wakers, payloads and lanes: the contract of a team
+///
+/// A team has no executor of its own. Whoever waits on it is woken on whichever thread makes its
+/// capacity, or closes its lane: a member's, inside a take; the team's supervisor's task; or
+/// another caller's, which lets its own reserve go. So this contract binds every caller of a
+/// producer and of a [`Team`]. It is `resident`'s own. It includes `fairlane`'s, and is stricter
+/// than it in the first clause:
+///
+/// - the `Waker` of a task that waits here must not panic, must not block beyond a brief wait that
+///   needs no other party (as std's `Thread::unpark` may wait for its thread to reach its park),
+///   and must not call into a team or a channel, from `wake`, `wake_by_ref`, `clone` or `drop`: no
+///   door of a producer, a permit, or `Team`, no operation of a `fairlane` channel, and no drop of
+///   a handle or a future of either;
+/// - an item's `Drop` and a claim's must not block on anyone who waits on the same team. One that
+///   panics is caught by the team. Where the team lets the item go, the observer hears
+///   [`Event::CallbackPanicked`]. Where a channel's teardown drops it, the panic is disposed of:
+///   so no item of a team's unwinds out of a teardown, and a second such panic cannot abort the
+///   process;
+/// - a lane vocabulary's methods are pure, and do not block: they run under a channel's choice
+///   lock, where one that blocks holds every receive of that channel, and so every member of a
+///   pooled team;
+/// - a wait of the caller's own that is woken must be polled promptly, or dropped: a `reserve`
+///   that is woken and left unpolled keeps the unit it was granted, and holds back the lane's
+///   other producers until it is polled or dropped. A member's own such wait is passed on by the
+///   team. A caller's is the caller's.
+///
+/// A breach loses no item, and no unit of capacity. A waker that panics is caught where the team
+/// runs it, and the observer hears [`Event::CallbackPanicked`]. A waker that blocks for good holds
+/// the thread that runs it. On a member, inside a take, that take's batch and the wakes it staged
+/// after that waker wait with it, and nothing else does. On the team's supervisor, every decision
+/// of the team waits.
+#[allow(dead_code, reason = "live-options fields read by Producer::live")]
 pub struct Producer<I, G: Claim, L: TeamLane> {
   inlet: Arc<Inlet<I, G, L, TeamPolicy<Band<L>>>>,
   token: Counted,
   caps: Arc<Caps<L>>,
   ceilings: PerLane<NonZeroUsize, L>,
   policy: TeamPolicy<Band<L>>,
+}
+
+impl<I, G: Claim, L: TeamLane> Producer<I, G, L> {
+  /// Reserves one unit of capacity in `lane`, waiting until room is available or the team refuses.
+  ///
+  /// # Errors
+  ///
+  /// [`Refused`], where the team is stopping or has died.
+  pub fn reserve(
+    &self,
+    lane: L,
+  ) -> impl Future<Output = Result<crate::Permit<'_, I, G, L>, Refused>> + '_ {
+    async move {
+      let permit = self.inlet.reserve(lane).await?;
+      Ok(crate::Permit::new(&self.inlet, permit))
+    }
+  }
+
+  /// Reserves one unit of capacity in `lane` without waiting.
+  ///
+  /// # Errors
+  ///
+  /// [`TryRefused::Full`] where `lane` has no room now, or [`TryRefused::Refused`] where the team
+  /// is stopping or has died.
+  #[expect(
+    clippy::result_large_err,
+    reason = "the refusal is the cold path, and its type is the public refusal"
+  )]
+  pub fn try_reserve(&self, lane: L) -> Result<crate::Permit<'_, I, G, L>, TryRefused> {
+    let permit = self.inlet.try_reserve(lane)?;
+    Ok(crate::Permit::new(&self.inlet, permit))
+  }
+
+  /// Reserves an owned unit of capacity in `lane` whose future does not borrow `self`.
+  ///
+  /// Keeps the team's input open while the reserve is pending and until the returned
+  /// [`OwnedPermit`](crate::OwnedPermit) is sent or dropped.
+  ///
+  /// # Errors
+  ///
+  /// [`Refused`], where the team is stopping or has died.
+  pub fn reserve_owned(
+    &self,
+    lane: L,
+  ) -> impl Future<Output = Result<crate::OwnedPermit<I, G, L>, Refused>> + use<I, G, L> {
+    let reserve = Inlet::reserve_owned(&self.inlet, lane, self.token.clone());
+    async move {
+      let owned = reserve.await?;
+      Ok(crate::OwnedPermit::new(owned))
+    }
+  }
 }
 
 impl<I, G: Claim, L: TeamLane> Clone for Producer<I, G, L> {

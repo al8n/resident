@@ -26,7 +26,7 @@ pub use options::{
   Width,
 };
 pub use outcome::{Displacement, Outcome, OutcomeKind, Unanswered};
-pub use permit::{Refused, Returned, TryRefused};
+pub use permit::{OwnedPermit, Permit, Refused, Returned, TryRefused};
 pub use requests::{Calls, RequestError, Service};
 pub use team::{
   Activity, BuildFailure, LaunchFailure, MemberFailure, MemberState, Parts, Phase, Staffed, Team,
