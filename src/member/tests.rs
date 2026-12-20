@@ -5267,6 +5267,8 @@ impl crate::Service for TestSvc {
   type Lane = Priority;
 }
 
+type TestHook = Box<dyn FnMut() + Send>;
+
 /// Shared control state for [`ScriptedService`].
 struct ScriptedControl {
   refusing: AtomicBool,
@@ -5277,10 +5279,10 @@ struct ScriptedControl {
   released: AtomicUsize,
   reply_dropped: AtomicUsize,
   sent: Mutex<Vec<u32>>,
-  answer: Mutex<Option<Result<u32, crate::RequestError<u32, ()>>>>,
-  on_start: Mutex<Option<Box<dyn FnMut() + Send>>>,
-  on_release: Mutex<Option<Box<dyn FnMut() + Send>>>,
-  on_reply_drop: Mutex<Option<Box<dyn FnMut() + Send>>>,
+  answer: Mutex<Option<crate::requests::RequestOutcome<TestSvc>>>,
+  on_start: Mutex<Option<TestHook>>,
+  on_release: Mutex<Option<TestHook>>,
+  on_reply_drop: Mutex<Option<TestHook>>,
 }
 
 impl ScriptedControl {
@@ -5325,7 +5327,7 @@ impl crate::requests::ReplyImpl<TestSvc> for ScriptedReply {
   fn poll_reply(
     &mut self,
     _cx: &mut Context<'_>,
-  ) -> Poll<Result<u32, crate::RequestError<u32, ()>>> {
+  ) -> Poll<crate::requests::RequestOutcome<TestSvc>> {
     if self.ctrl.panic_reply_poll.swap(false, Ordering::SeqCst) {
       panic!("reply poll waker panicked");
     }

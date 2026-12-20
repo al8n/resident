@@ -1972,7 +1972,7 @@ impl<K: crate::Service> crate::requests::ServiceHandle<K> for MockServiceHandle 
     &self,
     _lane: K::Lane,
   ) -> Result<crate::requests::StartedReserve<K>, Box<crate::Refused>> {
-    if let Some(refused) = self.refusal() {
+    if let Some(refused) = <Self as crate::requests::ServiceHandle<K>>::refusal(self) {
       return Err(Box::new(refused));
     }
     self.started.fetch_add(1, Ordering::SeqCst);

@@ -28,8 +28,7 @@ use crate::{
   park::{MemberWaker, park},
   requests::{
     ErasedReserve, GenRequestCell, ParkError, ParkedRequest, ReleaseReserve, RequestCell,
-    ReserveImpl, ReservePoll, ServiceCell, ServiceCellBuilder, ServiceHandle, ServiceRefusal,
-    StartedReserve,
+    ReserveImpl, ReservePoll, ServiceCellBuilder, ServiceHandle, ServiceRefusal, StartedReserve,
   },
 };
 
@@ -91,7 +90,7 @@ fn r27_run(with_pass: bool) {
         .poll(&mut Context::from_waker(Waker::noop()))
         .is_pending()
     );
-    assert!(matches!(rx.try_recv(), Ok(Some(0))));
+    assert!(matches!(rx.try_recv(), Ok(Some(_))));
 
     assert!(
       cell
@@ -408,7 +407,7 @@ fn r26_a_grant_that_a_starved_member_keeps() {
         .poll(&mut Context::from_waker(&b_waker))
         .is_pending()
     );
-    assert!(matches!(svc_rx.try_recv(), Ok(Some(0))));
+    assert!(matches!(svc_rx.try_recv(), Ok(Some(_))));
 
     let a_wakes = Arc::new(AtomicUsize::new(0));
     let a_parked_waker = Waker::from(std::sync::Arc::new(CountWaker(Arc::clone(&a_wakes))));

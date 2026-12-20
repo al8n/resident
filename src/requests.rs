@@ -492,6 +492,14 @@ impl<K: Service> StartedReserve<K> {
   }
 }
 
+/// Outcome of a request to service `K`: its response, or why it got no answer.
+#[allow(
+  dead_code,
+  reason = "driven by the service cell and member request steps"
+)]
+pub(crate) type RequestOutcome<K> =
+  Result<<K as Service>::Response, RequestError<<K as Service>::Error, <K as Service>::Fault>>;
+
 /// Concrete reply receiver implementation backed by a oneshot receiver or a test fixture.
 #[allow(
   dead_code,
@@ -499,20 +507,12 @@ impl<K: Service> StartedReserve<K> {
 )]
 pub(crate) trait ReplyImpl<K: Service>: Any + Send {
   /// Polls for the service's answer.
-  fn poll_reply(
-    &mut self,
-    cx: &mut Context<'_>,
-  ) -> Poll<Result<K::Response, RequestError<K::Error, K::Fault>>>;
+  fn poll_reply(&mut self, cx: &mut Context<'_>) -> Poll<RequestOutcome<K>>;
 }
 
 /// Typed poll entry point for a parked reply receiver of service `K`.
 #[allow(dead_code, reason = "driven by the member's request steps")]
-pub(crate) type PollReplyFn<K> = fn(
-  &mut dyn Any,
-  &mut Context<'_>,
-) -> Poll<
-  Result<<K as Service>::Response, RequestError<<K as Service>::Error, <K as Service>::Fault>>,
->;
+pub(crate) type PollReplyFn<K> = fn(&mut dyn Any, &mut Context<'_>) -> Poll<RequestOutcome<K>>;
 
 /// Downcasts `any` to concrete reply receiver `R` and invokes [`ReplyImpl::poll_reply`].
 #[allow(
@@ -522,7 +522,7 @@ pub(crate) type PollReplyFn<K> = fn(
 fn poll_reply_erased<K: Service, R: ReplyImpl<K>>(
   any: &mut dyn Any,
   cx: &mut Context<'_>,
-) -> Poll<Result<K::Response, RequestError<K::Error, K::Fault>>> {
+) -> Poll<RequestOutcome<K>> {
   match any.downcast_mut::<R>() {
     Some(reply) => reply.poll_reply(cx),
     None => Poll::Ready(Err(RequestError::Unanswered(Unanswered::Dropped))),
@@ -826,7 +826,7 @@ pub(crate) struct Request<K: Service> {
   poll_reserve: Option<PollReserveFn<K>>,
   poll_reply: Option<PollReplyFn<K>>,
   stashed_reply: Option<ErasedReply>,
-  answer: Option<Result<K::Response, RequestError<K::Error, K::Fault>>>,
+  answer: Option<RequestOutcome<K>>,
 }
 
 #[allow(dead_code, reason = "driven by request doors and member tests")]
@@ -846,7 +846,11 @@ impl<K: Service> Request<K> {
 
   /// Takes the final answer once [`Doors::request_step`](crate::work::Doors::request_step) has
   /// returned [`Stepped::Done`](crate::member::Stepped::Done).
-  pub(crate) fn take_answer(&mut self) -> Result<K::Response, RequestError<K::Error, K::Fault>> {
+  #[expect(
+    clippy::result_large_err,
+    reason = "the error variant carries the public RequestError type"
+  )]
+  pub(crate) fn take_answer(&mut self) -> RequestOutcome<K> {
     self
       .answer
       .take()

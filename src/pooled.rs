@@ -1102,6 +1102,16 @@ fn reserved<F: Future>(reserve: F) -> impl Future<Output = Result<F::Output, Box
   }
 }
 
+/// Channel reserve type wrapped inside [`ServiceReserve`].
+type BandedReserve<I, G, L, Y> = ReserveOwned<Banded<I, G, L>, Band<L>, Y>;
+
+/// Outcome of polling [`ServiceReserve`]: a granted owned permit, or the team's refusal.
+type ReserveGrant<I, G, L, Y> = Result<Owned<I, G, L, Y>, Box<Refused>>;
+
+/// Team-policy owned service reserve returned by [`Producer::start_reserve_owned`].
+#[allow(dead_code, reason = "driven by service handles")]
+pub(crate) type TeamReserve<I, G, L> = ServiceReserve<I, G, L, TeamPolicy<Band<L>>>;
+
 /// An unpinned owned reserve on a team's inlet, created synchronously under a service cell's lock
 /// and parked in a generation's request cell between polls.
 ///
@@ -1114,7 +1124,7 @@ fn reserved<F: Future>(reserve: F) -> impl Future<Output = Result<F::Output, Box
   reason = "driven by the service cell and member request steps"
 )]
 pub(crate) struct ServiceReserve<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
-  reserve: Option<ReserveOwned<Banded<I, G, L>, Band<L>, Y>>,
+  reserve: Option<BandedReserve<I, G, L, Y>>,
   inlet: Option<Arc<Inlet<I, G, L, Y>>>,
   token: Option<Counted>,
 }
@@ -1132,7 +1142,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> ServiceReserve<I, G, L, Y> {
     &mut self,
     cx: &mut Context<'_>,
     caught: &mut Vec<Caught>,
-  ) -> Poll<Result<Owned<I, G, L, Y>, Box<Refused>>> {
+  ) -> Poll<ReserveGrant<I, G, L, Y>> {
     let Some(reserve) = self.reserve.as_mut() else {
       return Poll::Ready(Err(Box::new(Refused::Stopped(Stopping::Aborting))));
     };
@@ -1541,10 +1551,7 @@ impl<I, G: Claim, L: TeamLane> Producer<I, G, L> {
 
   /// Starts an unpinned owned reserve on `lane` synchronously for storage in a request cell.
   #[allow(dead_code, reason = "driven by service handles")]
-  pub(crate) fn start_reserve_owned(
-    &self,
-    lane: L,
-  ) -> Result<ServiceReserve<I, G, L, TeamPolicy<Band<L>>>, Box<Refused>> {
+  pub(crate) fn start_reserve_owned(&self, lane: L) -> Result<TeamReserve<I, G, L>, Box<Refused>> {
     Inlet::start_reserve_owned(&self.inlet, lane, &self.token)
   }
 
