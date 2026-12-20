@@ -36,7 +36,7 @@ use crate::{
 
 /// Wakes `waker`, with which a wait was parked in a cell, and then lets it go, each under a catch:
 /// what either panicked with goes into `caught`, as a `Waker`.
-fn wake_parked(waker: Waker, caught: &mut Vec<Caught>) {
+pub(crate) fn wake_parked(waker: Waker, caught: &mut Vec<Caught>) {
   // The closure wakes another party's waker alone, and touches nothing of the crate's.
   if let Err(payload) = catch_unwind(AssertUnwindSafe(|| waker.wake_by_ref())) {
     caught.push(Caught::new(CallbackKind::Waker, payload));

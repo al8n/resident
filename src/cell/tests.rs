@@ -1571,3 +1571,312 @@ fn a_close_and_a_pass_wake_every_waiter_before_a_waker_goes() {
   }
   assert!(caught.is_empty());
 }
+
+/// Test reserve that records drops or panics on release.
+struct TestReserve {
+  id: u32,
+  on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl TestReserve {
+  fn new(id: u32) -> Self {
+    Self { id, on_drop: None }
+  }
+
+  fn with_drop(id: u32, hook: impl FnOnce() + Send + 'static) -> Self {
+    Self {
+      id,
+      on_drop: Some(Box::new(hook)),
+    }
+  }
+}
+
+impl Drop for TestReserve {
+  fn drop(&mut self) {
+    if let Some(hook) = self.on_drop.take() {
+      hook();
+    }
+  }
+}
+
+impl crate::requests::ReleaseReserve for TestReserve {
+  fn release(self, caught: &mut Vec<Caught>) {
+    let_go(self, CallbackKind::Waker, caught);
+  }
+}
+
+fn empty_request_cell() -> crate::requests::RequestCell<TestReserve, u32> {
+  crate::requests::RequestCell::new()
+}
+
+fn reserve_request_cell(id: u32, waker: Waker) -> crate::requests::RequestCell<TestReserve, u32> {
+  let cell = empty_request_cell();
+  assert!(
+    cell
+      .park(
+        crate::requests::ParkedRequest::Reserve(TestReserve::new(id)),
+        waker
+      )
+      .is_ok()
+  );
+  cell
+}
+
+fn reply_request_cell(id: u32, waker: Waker) -> crate::requests::RequestCell<TestReserve, u32> {
+  let cell = empty_request_cell();
+  assert!(
+    cell
+      .park(crate::requests::ParkedRequest::Reply(id), waker)
+      .is_ok()
+  );
+  cell
+}
+
+fn closed_request_cell() -> crate::requests::RequestCell<TestReserve, u32> {
+  let cell = empty_request_cell();
+  assert_eq!(cell.close(&mut Vec::new()), None);
+  cell
+}
+
+#[test]
+fn a_request_cell_moves_between_its_four_states() {
+  use crate::requests::{ParkError, ParkedRequest};
+
+  let mut caught = Vec::new();
+  let noop = Waker::noop();
+
+  // Empty.
+  let cell = empty_request_cell();
+  assert!(!cell.is_parked());
+  assert!(!cell.has_parked());
+  assert!(!cell.is_closed());
+  assert!(matches!(cell.take(), Taken::Nothing));
+  assert!(!cell.pass_on(&mut caught));
+  assert_eq!(cell.close(&mut caught), None);
+  assert!(cell.is_closed());
+  assert!(matches!(cell.take(), Taken::Closed));
+
+  // Reserve.
+  let cell = reserve_request_cell(1, noop.clone());
+  assert!(cell.is_parked());
+  assert!(cell.has_parked());
+  assert!(!cell.is_closed());
+  assert!(matches!(
+    cell.park(ParkedRequest::Reserve(TestReserve::new(2)), noop.clone()),
+    Err(ParkError::Occupied(ParkedRequest::Reserve(res), _)) if res.id == 2
+  ));
+  assert!(matches!(
+    cell.park(ParkedRequest::Reply(9), noop.clone()),
+    Err(ParkError::Occupied(ParkedRequest::Reply(9), _))
+  ));
+  assert!(matches!(
+    cell.take(),
+    Taken::Held((ParkedRequest::Reserve(res), _)) if res.id == 1
+  ));
+  assert!(!cell.is_parked());
+  assert!(!cell.has_parked());
+  assert!(matches!(cell.take(), Taken::Nothing));
+
+  // Reply.
+  let cell = reply_request_cell(42, noop.clone());
+  assert!(!cell.is_parked(), "a parked reply does not read as parked");
+  assert!(cell.has_parked());
+  assert!(!cell.is_closed());
+  assert!(matches!(
+    cell.park(ParkedRequest::Reserve(TestReserve::new(3)), noop.clone()),
+    Err(ParkError::Occupied(ParkedRequest::Reserve(res), _)) if res.id == 3
+  ));
+  assert!(!cell.pass_on(&mut caught), "pass_on leaves a parked reply");
+  assert!(cell.has_parked());
+  assert!(matches!(
+    cell.take(),
+    Taken::Held((ParkedRequest::Reply(42), _))
+  ));
+  assert!(!cell.has_parked());
+  assert!(matches!(cell.take(), Taken::Nothing));
+
+  // Closed.
+  let cell = closed_request_cell();
+  assert!(!cell.is_parked());
+  assert!(!cell.has_parked());
+  assert!(cell.is_closed());
+  assert!(matches!(
+    cell.park(ParkedRequest::Reserve(TestReserve::new(4)), noop.clone()),
+    Err(ParkError::Closed(ParkedRequest::Reserve(res), _)) if res.id == 4
+  ));
+  assert!(matches!(
+    cell.park(ParkedRequest::Reply(7), noop.clone()),
+    Err(ParkError::Closed(ParkedRequest::Reply(7), _))
+  ));
+  assert!(!cell.pass_on(&mut caught));
+  assert_eq!(cell.close(&mut caught), None);
+  assert!(matches!(cell.take(), Taken::Closed));
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn a_request_cells_pass_wakes_its_parked_reserve() {
+  use crate::requests::{ParkedRequest, RequestCell};
+
+  let mut caught = Vec::new();
+  let (wakes, waker) = Counter::waker();
+  let wakes_at_release = Arc::new(AtomicUsize::new(usize::MAX));
+  let released = Arc::new(AtomicUsize::new(0));
+  let cell = RequestCell::<TestReserve, u32>::new();
+  {
+    let wakes = Arc::clone(&wakes);
+    let wakes_at_release = Arc::clone(&wakes_at_release);
+    let released = Arc::clone(&released);
+    assert!(
+      cell
+        .park(
+          ParkedRequest::Reserve(TestReserve::with_drop(1, move || {
+            wakes_at_release.store(wakes.wakes(), Ordering::SeqCst);
+            released.fetch_add(1, Ordering::SeqCst);
+          })),
+          waker.clone(),
+        )
+        .is_ok()
+    );
+  }
+  assert!(cell.pass_on(&mut caught));
+  assert_eq!(released.load(Ordering::SeqCst), 1);
+  assert_eq!(
+    wakes_at_release.load(Ordering::SeqCst),
+    0,
+    "the reserve is released before the parked waker is woken"
+  );
+  assert_eq!(wakes.wakes(), 1);
+  assert!(!cell.is_parked());
+  assert!(!cell.has_parked());
+  assert!(!cell.is_closed());
+  assert!(caught.is_empty());
+
+  // A reply stays on pass_on, and wakes nobody.
+  assert!(cell.park(ParkedRequest::Reply(99), waker.clone()).is_ok());
+  assert!(!cell.pass_on(&mut caught));
+  assert_eq!(wakes.wakes(), 1);
+  assert!(matches!(
+    cell.take(),
+    Taken::Held((ParkedRequest::Reply(99), _))
+  ));
+
+  // A reserve whose release panics still wakes its parked waker, and records the panic as Waker.
+  assert!(
+    cell
+      .park(
+        ParkedRequest::Reserve(TestReserve::with_drop(2, || {
+          panic!("next waiter's waker panicked");
+        })),
+        waker,
+      )
+      .is_ok()
+  );
+  assert!(cell.pass_on(&mut caught));
+  assert_eq!(wakes.wakes(), 2);
+  assert_eq!(caught.len(), 1);
+  assert_eq!(caught[0].call, CallbackKind::Waker);
+}
+
+#[test]
+fn a_request_cells_close_wakes_what_is_parked() {
+  use crate::requests::{ParkedRequest, RequestCell};
+
+  let mut caught = Vec::new();
+
+  // Closing over a parked reserve releases it at once (returns None) and wakes its waker once.
+  let (wakes, waker) = Counter::waker();
+  let released = Arc::new(AtomicUsize::new(0));
+  let cell = RequestCell::<TestReserve, u32>::new();
+  {
+    let released = Arc::clone(&released);
+    assert!(
+      cell
+        .park(
+          ParkedRequest::Reserve(TestReserve::with_drop(1, move || {
+            released.fetch_add(1, Ordering::SeqCst);
+          })),
+          waker,
+        )
+        .is_ok()
+    );
+  }
+  assert_eq!(cell.close(&mut caught), None);
+  assert_eq!(released.load(Ordering::SeqCst), 1);
+  assert_eq!(wakes.wakes(), 1);
+  assert!(cell.is_closed());
+  assert!(caught.is_empty());
+
+  // Closing over a parked reply wakes its waker once and hands the reply back undropped.
+  let (wakes, waker) = Counter::waker();
+  let dropped = Arc::new(AtomicUsize::new(0));
+  let cell = RequestCell::<TestReserve, DropsWith>::new();
+  let reply = DropsWith::new({
+    let dropped = Arc::clone(&dropped);
+    move || {
+      dropped.fetch_add(1, Ordering::SeqCst);
+    }
+  });
+  assert!(cell.park(ParkedRequest::Reply(reply), waker).is_ok());
+  let returned = cell.close(&mut caught);
+  assert!(returned.is_some());
+  assert_eq!(wakes.wakes(), 1);
+  assert_eq!(dropped.load(Ordering::SeqCst), 0);
+  assert!(cell.is_closed());
+  drop(returned);
+  assert_eq!(dropped.load(Ordering::SeqCst), 1);
+  assert!(caught.is_empty());
+}
+
+#[test]
+fn r27_a_reserve_brought_back_to_a_closed_request_cell_is_handed_back() {
+  use crate::requests::{ParkError, ParkedRequest, RequestCell};
+
+  let cell = RequestCell::<TestReserve, u32>::new();
+  assert!(
+    cell
+      .park(
+        ParkedRequest::Reserve(TestReserve::new(7)),
+        Waker::noop().clone()
+      )
+      .is_ok()
+  );
+  let Taken::Held((ParkedRequest::Reserve(reserve), waker)) = cell.take() else {
+    panic!("the reserve rests in its cell");
+  };
+  assert_eq!(cell.close(&mut Vec::new()), None);
+  assert!(matches!(
+    cell.park(ParkedRequest::Reserve(reserve), waker),
+    Err(ParkError::Closed(ParkedRequest::Reserve(res), _)) if res.id == 7
+  ));
+  assert!(cell.is_closed());
+  assert!(!cell.is_parked());
+  assert!(!cell.has_parked());
+}
+
+#[test]
+fn a_request_cell_dropped_unclosed_never_unwinds() {
+  use crate::requests::{ParkedRequest, RequestCell};
+
+  let reserve_cell = RequestCell::<TestReserve, DropsWith>::new();
+  assert!(
+    reserve_cell
+      .park(
+        ParkedRequest::Reserve(TestReserve::with_drop(1, || panic!("reserve drop panic"))),
+        DropsWith::waker(|| panic!("waker drop panic")),
+      )
+      .is_ok()
+  );
+  assert!(catch_unwind(AssertUnwindSafe(move || drop(reserve_cell))).is_ok());
+
+  let reply_cell = RequestCell::<TestReserve, DropsWith>::new();
+  assert!(
+    reply_cell
+      .park(
+        ParkedRequest::Reply(DropsWith::new(|| panic!("reply drop panic"))),
+        DropsWith::waker(|| panic!("waker drop panic")),
+      )
+      .is_ok()
+  );
+  assert!(catch_unwind(AssertUnwindSafe(move || drop(reply_cell))).is_ok());
+}
