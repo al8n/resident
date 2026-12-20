@@ -1326,6 +1326,7 @@ fn driver_drop_closes_every_generation_before_dropping_parked_replies() {
   let late = Arc::new(LateMarks::new());
   let lends = Arc::new(crate::claim::LateLends::new());
   let flusher = Arc::new(crate::flusher::Flusher::new());
+  assert!(flusher.cell().fill(below.edge()).is_ok());
   let (facts_tx, facts_rx) = futures_channel::mpsc::unbounded();
   let (supervisor, initial_actions) = crate::supervisor::Supervisor::launch(
     resolved.team(),
@@ -1820,4 +1821,235 @@ fn framed_driver_drop_releases_parked_reserves_before_flusher_clone_drops() {
     vec!["flusher_clone", "driver_clone", "reply", "inlet_payload"]
   );
   assert_eq!(drop_panics.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn framed_driver_drop_reports_cancel_wakes_and_defers_observer_panics() {
+  use std::sync::{
+    Mutex as StdMutex,
+    atomic::{AtomicUsize, Ordering},
+  };
+
+  use crate::{
+    Build, Downstream, DownstreamClosed, Event, Fault, Member, Observer, Parent, Priority, Turn,
+    Unbuilt, Work, requests::ServiceCell,
+  };
+
+  struct NoopWork;
+  impl Work for NoopWork {
+    type Item = crate::fixtures::Message;
+    type Output = u64;
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(&mut self, _: &mut (), _: &mut Turn<'_, Self>) -> Result<(), Fault<Self::Fault>> {
+      Ok(())
+    }
+  }
+
+  struct NoopBuild;
+  impl Build for NoopBuild {
+    type State = NoopWork;
+    type Error = core::convert::Infallible;
+
+    fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(NoopWork)
+    }
+  }
+
+  #[derive(Clone)]
+  struct LoggingDownstream {
+    tag: &'static str,
+    order: std::sync::Arc<StdMutex<Vec<&'static str>>>,
+  }
+
+  impl Drop for LoggingDownstream {
+    fn drop(&mut self) {
+      self.order.lock().unwrap().push(self.tag);
+    }
+  }
+
+  impl Downstream<u64, u64> for LoggingDownstream {
+    fn poll_ready(
+      &mut self,
+      _: &mut core::task::Context<'_>,
+      _: Parent<'_, u64>,
+    ) -> core::task::Poll<Result<(), fairlane::Closed>> {
+      core::task::Poll::Ready(Ok(()))
+    }
+
+    fn send(&mut self, _: Parent<'_, u64>, _: u64) -> Result<(), DownstreamClosed<u64>> {
+      Ok(())
+    }
+
+    fn poll_flush(&mut self, _: &mut core::task::Context<'_>) -> core::task::Poll<()> {
+      core::task::Poll::Ready(())
+    }
+  }
+
+  struct TaggedPayload {
+    tag: &'static str,
+    order: std::sync::Arc<StdMutex<Vec<&'static str>>>,
+  }
+
+  impl Drop for TaggedPayload {
+    fn drop(&mut self) {
+      self.order.lock().unwrap().push(self.tag);
+    }
+  }
+
+  struct ShutdownPanicWaker {
+    order: std::sync::Arc<StdMutex<Vec<&'static str>>>,
+  }
+
+  impl std::task::Wake for ShutdownPanicWaker {
+    fn wake(self: std::sync::Arc<Self>) {
+      std::panic::panic_any(TaggedPayload {
+        tag: "shutdown_waker_payload",
+        order: std::sync::Arc::clone(&self.order),
+      });
+    }
+  }
+
+  struct PanickingObserver {
+    waker_panics: std::sync::Arc<AtomicUsize>,
+    order: std::sync::Arc<StdMutex<Vec<&'static str>>>,
+  }
+
+  impl Observer for PanickingObserver {
+    fn observe(&self, event: &Event) {
+      if let Event::CallbackPanicked(panicked) = event
+        && panicked.call() == crate::CallbackKind::Waker
+      {
+        self.waker_panics.fetch_add(1, Ordering::SeqCst);
+        std::panic::panic_any(TaggedPayload {
+          tag: "observer_panic_payload",
+          order: std::sync::Arc::clone(&self.order),
+        });
+      }
+    }
+  }
+
+  let order = std::sync::Arc::new(StdMutex::new(Vec::<&'static str>::new()));
+  let waker_panics = std::sync::Arc::new(AtomicUsize::new(0));
+  let resolved = crate::fixtures::resolved(1, 1);
+  let policy =
+    crate::policy::TeamPolicy::new(crate::policy::TeamClock::monotonic(), |_| None, |_| None);
+  let (tx, rx) = fairlane::channel_with(resolved.bands().clone(), policy).expect("channel");
+  let (record, _team_token) = Record::new();
+  let quarantine = Arc::new(crate::quarantine::Quarantine::new(0));
+  let caps = Arc::new(crate::pooled::Caps::new(&resolved));
+  let late = Arc::new(LateMarks::new());
+  let lends = Arc::new(crate::claim::LateLends::new());
+  let flusher = Arc::new(crate::flusher::Flusher::new());
+  let services = Arc::new(ServiceCell::empty());
+  assert!(
+    flusher
+      .cell()
+      .fill(LoggingDownstream {
+        tag: "flusher_clone",
+        order: std::sync::Arc::clone(&order),
+      })
+      .is_ok()
+  );
+
+  let (facts_tx, facts_rx) = futures_channel::mpsc::unbounded();
+  let (launch_tx, _launch_rx) = futures_channel::oneshot::channel();
+  let (shutdown_tx, mut shutdown_rx) = futures_channel::oneshot::channel();
+  let shutdown_waker = Waker::from(std::sync::Arc::new(ShutdownPanicWaker {
+    order: std::sync::Arc::clone(&order),
+  }));
+  assert!(
+    core::future::Future::poll(
+      core::pin::Pin::new(&mut shutdown_rx),
+      &mut core::task::Context::from_waker(&shutdown_waker),
+    )
+    .is_pending()
+  );
+  drop(shutdown_waker);
+
+  let (supervisor, initial_actions) = crate::supervisor::Supervisor::launch(
+    resolved.team(),
+    resolved.width(),
+    crate::supervisor::MemberKind::Thread,
+    fairlane::Moment::from_nanos(0),
+  );
+  let observer: std::sync::Arc<dyn Observer> = std::sync::Arc::new(PanickingObserver {
+    waker_panics: std::sync::Arc::clone(&waker_panics),
+    order: std::sync::Arc::clone(&order),
+  });
+  let inlet = Arc::new(Inlet::new(
+    tx.clone(),
+    Arc::clone(&record),
+    Arc::clone(&quarantine),
+    |_| None,
+    std::sync::Arc::clone(&observer),
+  ));
+
+  let frame = FrameGuard {
+    active: true,
+    services: Arc::clone(&services),
+    inlet: Some(inlet),
+    record: Arc::clone(&record),
+    late: Arc::clone(&late),
+    lends: Arc::clone(&lends),
+    flusher: Arc::clone(&flusher),
+    finished: Arc::new(crate::team::Finished::new()),
+    stops: vec![None],
+    member_handles: vec![None],
+    flusher_handle: None,
+    shutdown_tx: Some(shutdown_tx),
+    launch_tx: Some(launch_tx),
+    launch_slots: vec![crate::member::LaunchSlot::new()],
+  };
+
+  let driver = Driver::<
+    agnostic_lite::tokio::TokioRuntime,
+    NoopBuild,
+    Ticket,
+    LoggingDownstream,
+    Priority,
+    crate::policy::TeamPolicy<crate::pooled::Band<Priority>>,
+  >::new(DriverConfig {
+    launch: tokio::time::Instant::now(),
+    team_options: resolved.team().clone(),
+    supervisor,
+    initial_actions,
+    facts_tx,
+    facts_rx,
+    tx,
+    rx,
+    caps,
+    quarantine,
+    record,
+    late,
+    lends,
+    flusher,
+    services,
+    driver_clone: LoggingDownstream {
+      tag: "driver_clone",
+      order: std::sync::Arc::clone(&order),
+    },
+    build: std::sync::Arc::new(NoopBuild),
+    observer,
+    #[cfg(all(feature = "test-util", not(loom)))]
+    stepper: None,
+  });
+
+  let framed = FramedDriver { frame, driver };
+  let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(framed)));
+  assert!(unwound.is_ok());
+  assert_eq!(waker_panics.load(Ordering::SeqCst), 1);
+  assert_eq!(
+    *order.lock().unwrap(),
+    vec![
+      "flusher_clone",
+      "driver_clone",
+      "shutdown_waker_payload",
+      "observer_panic_payload",
+    ]
+  );
+  assert!(shutdown_rx.try_recv().expect("shutdown report").is_some());
 }

@@ -3361,7 +3361,7 @@ impl<'a, D, Origin> Cleanup<'a, D, Origin> {
     let request_dropped = self.request_dropped.load(Ordering::Relaxed);
     let kept = self.beat.reading();
     if !emit_dropped && !request_dropped {
-      if !kept.door {
+      if !kept.door || kept.activity == Activity::Working {
         if self.request.has_parked() {
           return self
             .heartbeat
@@ -3371,6 +3371,11 @@ impl<'a, D, Origin> Cleanup<'a, D, Origin> {
           return self
             .heartbeat
             .set(self.beat, Activity::Emitting, kept.stage, kept.call, true);
+        }
+        if kept.door {
+          return self
+            .heartbeat
+            .set(self.beat, Activity::Working, kept.stage, kept.call, false);
         }
       }
       return Ok(());

@@ -6080,7 +6080,6 @@ fn a_request_stops_between_every_write_and_act() {
       // Step 1: Begin (writes Requesting)
       // Step 2: StartReserve (starts and parks reserve, sets ReserveWrite)
       // Step 3: ReserveWrite (writes fresh Requesting, sets PollReserve)
-      let count_after_begin;
       {
         let mut doors = doors_of(&mut turn, &cell, Waker::noop());
         assert!(matches!(
@@ -6088,7 +6087,7 @@ fn a_request_stops_between_every_write_and_act() {
           Stepped::Go
         ));
       }
-      count_after_begin = turn.doors.heartbeat.read().count;
+      let count_after_begin = turn.doors.heartbeat.read().count;
       {
         let mut doors = doors_of(&mut turn, &cell, Waker::noop());
         assert!(matches!(
@@ -6140,7 +6139,6 @@ fn a_request_stops_between_every_write_and_act() {
       let mut req = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(3));
       // Steps 1-4: Begin -> StartReserve -> ReserveWrite -> PollReserve (sends and parks reply)
       // Step 5: ReplyWrite (fresh Requesting CAS, sets PollReply)
-      let count_before_reply_write;
       {
         let mut doors = doors_of(&mut turn, &cell, Waker::noop());
         for _ in 0..4 {
@@ -6151,7 +6149,7 @@ fn a_request_stops_between_every_write_and_act() {
         }
       }
       assert_eq!(*ctrl.sent.lock().unwrap(), [3]);
-      count_before_reply_write = turn.doors.heartbeat.read().count;
+      let count_before_reply_write = turn.doors.heartbeat.read().count;
       {
         let mut doors = doors_of(&mut turn, &cell, Waker::noop());
         assert!(matches!(
@@ -7015,4 +7013,83 @@ fn cleanup_cleans_waiter_only_emit_under_emitting_without_door_beside_live_reque
     assert_eq!(reading.activity, Activity::Requesting);
     assert!(reading.door);
   }
+}
+
+#[test]
+fn cleanup_restores_parked_door_activity_after_one_shot_flush() {
+  use crate::requests::Request;
+
+  let cx = &mut Context::from_waker(Waker::noop());
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = filled(&below);
+  let heartbeat = Arc::new(Heartbeat::new());
+  let beat = Beat::new();
+  assert!(
+    heartbeat
+      .set(&beat, Activity::Working, Some(Stage::Work), true, false)
+      .is_ok()
+  );
+  let ctrl = ScriptedControl::new();
+  ctrl.ready.store(true, Ordering::SeqCst);
+  let services = services_with(&ctrl);
+  let request_cell = crate::requests::GenRequestCell::new();
+  let mut closed = false;
+  let vacated = AtomicBool::new(false);
+  let dropped = AtomicBool::new(false);
+  let request_dropped = AtomicBool::new(false);
+  let way = Downward {
+    cell: &cell,
+    late: &turn.late,
+    flusher: Waker::noop(),
+    record: &turn.record,
+  };
+  let cleanup = Cleanup {
+    heartbeat: &heartbeat,
+    beat: &beat,
+    way,
+    dropped: &dropped,
+    vacated: &vacated,
+    request: &request_cell,
+    request_dropped: &request_dropped,
+  };
+
+  let mut req = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(1));
+  {
+    let mut doors = MemberDoors::new(
+      &mut turn.ledger,
+      &turn.claims,
+      way,
+      &turn.filed,
+      DoorState {
+        heartbeat: &heartbeat,
+        beat: &beat,
+        stop: &turn.doors.stop,
+        closed: &mut closed,
+        vacated: &vacated,
+        dropped: &dropped,
+        request: &request_cell,
+        services: &services,
+        request_dropped: &request_dropped,
+      },
+    );
+    assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req).is_pending());
+    assert!(request_cell.has_parked());
+  }
+
+  // A one-shot flush writes Working while preserving the door bit from the parked request.
+  let mut caught = Vec::new();
+  assert!(flush_once::<u64, u64, Edge<u64>>(way, &heartbeat, &beat, &mut caught).is_ok());
+  assert!(caught.is_empty());
+  let after_flush = heartbeat.read();
+  assert_eq!(after_flush.activity, Activity::Working);
+  assert!(after_flush.door);
+
+  // Cleanup must reconcile Working(door=true) back to Requesting(door=true).
+  assert!(cleanup.run(|_| {}).is_ok());
+  let reading = heartbeat.read();
+  assert_eq!(reading.activity, Activity::Requesting);
+  assert!(reading.door);
+  drop(req);
 }

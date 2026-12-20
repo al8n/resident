@@ -1334,23 +1334,23 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite>
   }
 
   /// Aborts remaining task handles, closes the launch oneshot, marks the team stopped and
-  /// detached, and answers any pending shutdown waiter, deferring any caught panic payloads into
-  /// `payloads`. Never unwinds.
-  fn finish_cancelled_into(&mut self, payloads: &mut Vec<Box<dyn Any + Send>>) {
+  /// detached, and answers any pending shutdown waiter, recording any caught waker panics in
+  /// `caught`. Never unwinds.
+  fn finish_cancelled_into(&mut self, caught: &mut Vec<Caught>) {
     for handle in self.member_handles.drain(..).flatten() {
       if let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort())) {
-        payloads.push(payload);
+        caught.push(Caught::new(CallbackKind::Waker, payload));
       }
     }
     if let Some(handle) = self.flusher_handle.take()
       && let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort()))
     {
-      payloads.push(payload);
+      caught.push(Caught::new(CallbackKind::Waker, payload));
     }
     if let Some(tx) = self.launch_tx.take()
       && let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(tx)))
     {
-      payloads.push(payload);
+      caught.push(Caught::new(CallbackKind::Waker, payload));
     }
     let detached = self.record.mark_stopped_and_detached();
     if let Some(tx) = self.shutdown_tx.take() {
@@ -1358,7 +1358,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite>
       if let Err(payload) = catch_unwind(AssertUnwindSafe(move || {
         let _ = tx.send(report);
       })) {
-        payloads.push(payload);
+        caught.push(Caught::new(CallbackKind::Waker, payload));
       }
     }
   }
@@ -1390,7 +1390,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> Drop
         discard(error);
       }
     }
-    self.finish_cancelled_into(&mut payloads);
+    self.finish_cancelled_into(&mut caught);
     if let Some(inlet) = closed_inlet {
       discard(inlet);
     }
@@ -1461,6 +1461,9 @@ type DriverPlaces<B, G, L, Y, D> =
 pub(crate) type DriverFrame<B, G, L, Y, D, R> =
   FrameGuard<<<B as Build>::State as Work>::Item, G, L, Y, D, <B as Build>::Error, R>;
 
+/// Type alias simplifying the driver's closed inlet parameter during drop.
+type ClosedInlet<B, G, L, Y> = Option<Arc<Inlet<<<B as Build>::State as Work>::Item, G, L, Y>>>;
+
 /// Bundles the supervisor's frame guard ahead of its driver state so struct field drop order
 /// always runs [`FrameGuard::drop`] before [`Driver::drop`], whether the task future is dropped
 /// unpolled, cancelled mid-run, or completed normally.
@@ -1507,9 +1510,7 @@ where
         self.driver.untaken_errors.push(error);
       }
     }
-    self
-      .frame
-      .finish_cancelled_into(&mut self.driver.letting.payloads);
+    self.frame.finish_cancelled_into(&mut caught);
     self.driver.drop_collected(caught, closed_inlet);
   }
 }
@@ -1636,11 +1637,7 @@ where
   /// Destroys all collected caller values in [`Guard`]'s order (reporting panics to the observer
   /// when still present), then drops the deferred inlet handle and remaining internal channel ends
   /// under catches.
-  fn drop_collected(
-    &mut self,
-    caught: Vec<Caught>,
-    closed_inlet: Option<Arc<Inlet<<B::State as Work>::Item, G, L, Y>>>,
-  ) {
+  fn drop_collected(&mut self, caught: Vec<Caught>, closed_inlet: ClosedInlet<B, G, L, Y>) {
     if let Some(clone) = self.driver_clone.take() {
       self.letting.clones.push(clone);
     }
@@ -1653,7 +1650,11 @@ where
         let payload = item.into_payload();
         let panicked = CallbackPanic::read(call, &*payload);
         self.letting.payloads.push(payload);
-        tell(&*observer, &Event::CallbackPanicked(panicked));
+        tell_keeping(
+          &*observer,
+          &Event::CallbackPanicked(panicked),
+          &mut self.letting.payloads,
+        );
       }
       let guard = Guard::new(
         mem::take(&mut self.letting),
