@@ -1,0 +1,13 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 9788c9f..de7ab7e 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -1611,7 +1611,7 @@ where
+     mode: PhantomData,
+   });
+ 
+-  R::spawn(Driver::run_framed(FramedDriver { frame, driver })).detach();
++  R::spawn_detach(Driver::run_framed(FramedDriver { frame, driver }));
+ 
+   let mut launch_guard = LaunchGuard {
+     record: Arc::clone(&record),

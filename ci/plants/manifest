@@ -3,9 +3,11 @@
 # feature on, and takes the patch back out.
 #
 # A third word names a runner: `stress` runs an integration test of `tests/stress.rs` under
-# `--release --all-features --test stress -- --include-ignored --test-threads=1`; `loom` names a
+# `--release --all-features --test stress -- --include-ignored --test-threads=1`; `strict` runs an
+# integration test of `tests/strict.rs` under
+# `--release --all-features --test strict -- --include-ignored --test-threads=1`; `loom` names a
 # loom model built with `--cfg loom`, the `loom` feature and `--release`. The `stress` lines come
-# before the `loom` lines, and the `loom` lines come last: a change of `RUSTFLAGS` builds
+# before the `strict` lines, and the `loom` lines come last: a change of `RUSTFLAGS` builds
 # everything again.
 o1-the-last-word-decides.patch options::tests::o1_a_declaration_written_after_the_document_does_not_decide
 o2-a-silent-tier-reads-unlimited.patch options::tests::o2_a_silent_document_leaves_the_declaration_in_force
@@ -409,8 +411,38 @@ a-dead-downstream-is-not-judged.patch sim::tests::a_downstream_that_panics_at_ev
 a-returned-send-clears-nothing.patch sim::tests::a_send_that_returns_clears_the_downstreams_count
 a-close-names-no-act-in-flight.patch wiring::tests::the_node_below_sees_the_end_after_every_act
 a-sample-refills-no-vacated-cell.patch wiring::tests::a_member_whose_downstream_panicked_serves_on_through_a_fresh_clone
+p28-a-task-does-not-yield-after-a-fact.patch member::tests::p28_a_task_yields_after_built_and_after_each_recovered
+p28-a-task-counts-no-take.patch member::tests::p28_a_task_takes_work_a_bounded_number_of_times_in_one_poll
+p33-a-let-go-door-keeps-its-wait.patch member::tests::p33_a_door_that_is_let_go_leaves_nothing_behind
+pass-on-leaves-a-clone-with-a-wait-parked.patch sim::tests::a_door_its_body_holds_open_and_no_longer_polls
+r17-a-heartbeat-is-written-with-a-plain-store.patch sim::tests::a_cancellation_is_two_instants
+the-launch-names-the-last-failure.patch wiring::tests::task_the_launch_names_the_lowest_member_whose_build_failed
+a-cancelled-launch-is-not-answered.patch wiring::tests::task_a_launch_whose_supervisor_is_dropped_is_refused
+p25-a-refused-door-writes-the-heartbeat.patch wiring::tests::task_p25_a_spin_on_a_closed_downstream_is_stalled
+a-parked-wait-polls-its-receive-with-no-catch.patch wiring::tests::task_a_waker_that_panics_inside_a_take_costs_no_item
+a-panicked-last-flush-waits-for-a-wake.patch wiring::tests::task_a_flusher_whose_last_flush_panics_still_ends_the_stop
+a-stopped-emit-keeps-its-output.patch wiring::tests::task_a_stop_that_ends_a_wait_for_room_hands_the_output_back
+a-send-that-panics-unwinds-the-body.patch wiring::tests::task_a_downstream_that_panics_in_emit_gives_its_item_up
+an-enlistment-that-cannot-clone-is-left-waiting.patch wiring::tests::task_a_downstream_that_cannot_be_cloned_costs_a_rebuild
+r31-a-raise-overwrites.patch wiring::tests::task_two_stops_in_one_sample_period_abort
+a-quota-is-made-once.patch wiring::tests::task_a_live_batch_cap_is_read_at_the_next_take
+a-flush-after-a-mark-is-polled-under-working.patch wiring::tests::task_a_flush_after_a_mark_that_hangs_blames_nobody
+is-given-up-reads-every-settled-item.patch wiring::tests::task_is_given_up_reads_what_the_team_settled
+a-sample-feeds-no-count.patch wiring::tests::task_a_dead_downstream_is_named
+a-close-names-no-act-in-flight.patch wiring::tests::task_the_node_below_sees_the_end_after_every_act
+a-sample-refills-no-vacated-cell.patch wiring::tests::task_a_member_whose_downstream_panicked_serves_on_through_a_fresh_clone
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
+pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress
+p28-a-task-does-not-yield-after-a-fact.patch a_task_that_holds_the_supervisors_wake stress
+a-stop-is-sent-as-a-fact.patch a_stop_from_a_caller_that_then_hangs stress
+a-fence-is-set-with-no-swap.patch a_cancelled_task_settles_nothing_twice strict
+a-supervisor-is-started-with-spawn-detach.patch no_handle_is_dropped_plainly strict
+a-member-handle-is-dropped-at-cancel.patch no_handle_is_dropped_plainly strict
+a-frame-guard-drops-its-member-handles.patch no_handle_is_dropped_plainly strict
+a-blocking-handle-is-dropped-at-finish.patch no_handle_is_dropped_plainly strict
+p35-an-envelope-drops-its-payload-with-no-catch.patch a_teardown_with_an_item_whose_drop_panics strict
+r7-an-exit-guard-reads-every-drop-by-the-mark.patch a_crash_on_a_task_team strict
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom

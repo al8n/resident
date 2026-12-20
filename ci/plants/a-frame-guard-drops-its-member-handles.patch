@@ -1,0 +1,13 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index aacff44..381b700 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -1312,7 +1312,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> Drop
+       discard(clone);
+     }
+     for (_, handle) in self.member_handles.drain(..).flatten() {
+-      if let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort())) {
++      if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(handle))) {
+         dispose(payload);
+       }
+     }

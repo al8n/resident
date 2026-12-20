@@ -1,3 +1,16 @@
+diff --git a/src/member.rs b/src/member.rs
+index 0dec6f0..896a9f1 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -4119,7 +4119,7 @@ where
+               )
+               .await;
+               match called {
+-                Called::Returned(returned) => CallEnd::Ended(Ended::Returned(returned)),
++                Called::Returned(returned) => CallEnd::Ended(Ended::returned(returned)),
+                 Called::Panicked(payload) => CallEnd::Ended(Ended::Panicked(payload)),
+                 Called::Fenced => CallEnd::Fenced,
+               }
 diff --git a/src/park.rs b/src/park.rs
 index 62f5567..1ab8513 100644
 --- a/src/park.rs

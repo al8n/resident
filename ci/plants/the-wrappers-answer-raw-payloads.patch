@@ -1,8 +1,8 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index c2fcd99..f1492fb 100644
+index aacff44..6cc6f05 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -2356,9 +2356,7 @@ where
+@@ -2602,9 +2602,7 @@ where
      let attended = flusher::attended(words, generation, inner);
      let handle = R::spawn(async move {
        let observer = outer_observer;
@@ -44,6 +44,19 @@ index c5157df..0ef899c 100644
          }
        }
      })
+diff --git a/src/member.rs b/src/member.rs
+index 0dec6f0..e58c95d 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -4120,7 +4120,7 @@ where
+               .await;
+               match called {
+                 Called::Returned(returned) => CallEnd::Ended(Ended::Returned(returned)),
+-                Called::Panicked(payload) => CallEnd::Ended(Ended::Panicked(payload)),
++                Called::Panicked(payload) => CallEnd::Ended(Ended::panicked(payload)),
+                 Called::Fenced => CallEnd::Fenced,
+               }
+             }
 diff --git a/src/park.rs b/src/park.rs
 index 62f5567..693e594 100644
 --- a/src/park.rs

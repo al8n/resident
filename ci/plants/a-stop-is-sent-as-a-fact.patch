@@ -1,0 +1,50 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index aacff44..b2bd064 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -366,6 +366,7 @@ impl Raised {
+ /// The stop's flag: one lock around the stop that was raised since the driver last took it.
+ pub(crate) struct Stop {
+   raised: Mutex<Option<Raised>>,
++  facts: Mutex<Option<UnboundedSender<Fact>>>,
+ }
+ 
+ impl Stop {
+@@ -373,9 +374,14 @@ impl Stop {
+   pub(crate) fn new() -> Self {
+     Self {
+       raised: Mutex::new(None),
++      facts: Mutex::new(None),
+     }
+   }
+ 
++  pub(crate) fn attach(&self, facts: UnboundedSender<Fact>) {
++    *lock(&self.facts) = Some(facts);
++  }
++
+   /// Raises `stop`: it is merged into what was raised, in one hold of the lock.
+   pub(crate) fn raise(&self, stop: Raised) {
+     let mut raised = lock(&self.raised);
+@@ -384,6 +390,10 @@ impl Stop {
+       None => stop,
+     };
+     *raised = Some(merged);
++    drop(raised);
++    if let Some(facts) = lock(&self.facts).as_ref() {
++      let _ = facts.unbounded_send(Fact::FlusherEnded(u64::MAX));
++    }
+   }
+ 
+   /// The stop that was raised since the last take, if any: it is answered, and the flag emptied,
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 9788c9f..09a0691 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -1558,6 +1558,7 @@ where
+   let flusher = Arc::new(Flusher::new());
+   let finished = Arc::new(Finished::new());
+   let (facts_tx, facts_rx) = mpsc::unbounded();
++  record.stop.attach(facts_tx.clone());
+   let (launch_tx, launch_rx) = oneshot::channel();
+   let (shutdown_tx, shutdown_rx) = oneshot::channel();
+ 
