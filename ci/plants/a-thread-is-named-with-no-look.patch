@@ -1,0 +1,23 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 7b94b9c..8d639bf 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -1868,17 +1868,7 @@ where
+       *slot = Some(Arc::clone(reach.words()));
+     }
+ 
+-    let name = match thread_name(self.team_options.label().as_str(), member.index()) {
+-      Ok(name) => name,
+-      Err(error) => {
+-        member_waker.ended();
+-        if let Some(slot) = frame.stops.get_mut(at) {
+-          *slot = None;
+-        }
+-        self.record_spawn_failure(member, error, frame);
+-        return;
+-      }
+-    };
++    let name = format!("{}/{}", self.team_options.label().as_str(), member.index());
+ 
+     let (Some(tx), Some(build), Some(observer), Some(facts)) = (
+       self.tx.as_ref().cloned(),

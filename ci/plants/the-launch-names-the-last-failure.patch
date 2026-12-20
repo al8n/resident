@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 3ba87c3..702ec1e 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1657,7 +1657,7 @@ impl Supervisor {
+     let failed = self
+       .members
+       .iter()
+-      .find(|record| record.built.is_none())
++      .rfind(|record| record.built.is_none())
+       .map(|record| record.index);
+     let built: Vec<usize> = (0..self.members.len())
+       .filter(|&at| self.members[at].built.is_some())

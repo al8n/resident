@@ -1,0 +1,24 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 7b94b9c..513822e 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -1108,9 +1108,6 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Drop for Guard<T, L, Y, G,
+   /// Never unwinds: every downstream clone goes first, then the rest, each under a catch of its
+   /// own; the observer goes last.
+   fn drop(&mut self) {
+-    for clone in self.letting.clones.drain(..) {
+-      drop_telling(clone, &self.observer);
+-    }
+     for receiver in self.letting.receivers.drain(..) {
+       drop_telling(receiver, &self.observer);
+     }
+@@ -1136,6 +1133,9 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Drop for Guard<T, L, Y, G,
+     for item in self.items.drain(..) {
+       drop_telling(item, &self.observer);
+     }
++    for clone in self.letting.clones.drain(..) {
++      drop_telling(clone, &self.observer);
++    }
+     for error in self.build_errors.drain(..) {
+       drop_telling(error, &self.observer);
+     }

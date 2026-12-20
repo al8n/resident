@@ -1,0 +1,18 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index f279598..09e26e3 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -411,12 +411,7 @@ impl<L: TeamLane> LiveQuota<L> {
+   /// The quota of one take, with its version: made again over `caps` only where their version
+   /// moved since it was made, and kept with the version that the take read. A take hands both to
+   /// its receiver cell, whose parked wait takes again where the version moved.
+-  pub(crate) fn take(&mut self, caps: &Caps<L>) -> (u64, &Quota<Band<L>>) {
+-    if caps.version() != self.version {
+-      let (version, quota) = caps.read();
+-      self.version = version;
+-      self.quota = quota;
+-    }
++  pub(crate) fn take(&mut self, _caps: &Caps<L>) -> (u64, &Quota<Band<L>>) {
+     (self.version, &self.quota)
+   }
+ }

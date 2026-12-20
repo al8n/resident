@@ -1,0 +1,14 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 7b94b9c..f349855 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -2022,9 +2022,6 @@ where
+       }
+       Err(payload) => {
+         caught.push(Caught::new(CallbackKind::Clone, payload));
+-        place
+-          .reach
+-          .enlist_failed(&self.record, &mut self.letting, &mut caught);
+       }
+     }
+     self.tell_caught(caught);

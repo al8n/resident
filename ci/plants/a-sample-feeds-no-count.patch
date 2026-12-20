@@ -1,0 +1,13 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 7b94b9c..63cbc0a 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -1730,7 +1730,7 @@ where
+     if filled {
+       self.enlist_pending();
+     }
+-    let downstream_faults = u32::try_from(self.record.faults()).unwrap_or(u32::MAX);
++    let downstream_faults = 0;
+     let width = self.supervisor.width();
+     let mut members = Vec::with_capacity(width);
+     for at in 0..width {

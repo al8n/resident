@@ -1,0 +1,20 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index f279598..3c32955 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -1581,14 +1581,7 @@ where
+       Ok(Staffed { team, producer })
+     }
+     Ok(Err(unstaffed)) => Err(unstaffed),
+-    Err(_) => {
+-      let index = record.first_unbuilt_member();
+-      let error = std::io::Error::other("the runtime dropped the team's supervisor");
+-      Err(Unstaffed::new(LaunchFailure::Member(MemberFailure::new(
+-        index,
+-        BuildFailure::Thread(error),
+-      ))))
+-    }
++    Err(_) => core::future::pending().await,
+   }
+ }
+ 

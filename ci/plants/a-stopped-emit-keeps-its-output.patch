@@ -1,0 +1,17 @@
+diff --git a/src/member.rs b/src/member.rs
+index 388b8b3..00ce0ca 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1607,10 +1607,8 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+       EmitStep::GiveUpStopping => {
+         self.give_up::<O>(at, Unanswered::Stopped(Stopping::Aborting));
+         emit.step = EmitStep::Begin;
+-        Stepped::Done(match emit.output.take() {
+-          Some(output) => Err(EmitError::Stopping(output)),
+-          None => Ok(()),
+-        })
++        drop(emit.output.take());
++        Stepped::Done(Ok(()))
+       }
+       EmitStep::ClosedCellWrite => {
+         if self

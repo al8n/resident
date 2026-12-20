@@ -1,0 +1,13 @@
+diff --git a/src/work.rs b/src/work.rs
+index b1b033d..a2ad2e1 100644
+--- a/src/work.rs
++++ b/src/work.rs
+@@ -432,7 +432,7 @@ impl<'t, W: Work + ?Sized> Turn<'t, W> {
+   /// Where `at` is past the end of [`items`](Self::items).
+   pub fn is_given_up(&self, at: usize) -> bool {
+     self.assert_lent(at);
+-    self.doors.is_given_up(at)
++    self.doors.is_answered(at)
+   }
+ 
+   /// Whether the caller of the item at `at` let go of it since it was received. `false` once the

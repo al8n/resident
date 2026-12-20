@@ -1,14 +1,14 @@
 diff --git a/src/supervisor.rs b/src/supervisor.rs
-index a67b8b4..9321cd8 100644
+index 3ba87c3..66172a9 100644
 --- a/src/supervisor.rs
 +++ b/src/supervisor.rs
-@@ -1351,8 +1351,8 @@
+@@ -1378,8 +1378,8 @@ impl Supervisor {
      self.phase = Phase::Aborting;
-     let stopped = Unanswered::Stopped(Stopping::Aborting);
+     let stopped = self.abort_outcome();
      actions.push(Action::Refuse(stopped.clone()));
-+    actions.push(Action::Sweep(stopped));
-     actions.push(Action::Close);
--    actions.push(Action::Sweep(stopped));
+-    actions.push(Action::Close);
+     actions.push(Action::Sweep(stopped));
++    actions.push(Action::Close);
      self.leave(true, actions);
      match grace {
        Some(grace) => {

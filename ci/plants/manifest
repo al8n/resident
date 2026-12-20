@@ -2,9 +2,11 @@
 # turn red. `ci/plants.sh` applies each patch alone to a clean tree, runs that one test with every
 # feature on, and takes the patch back out.
 #
-# A third word, `loom`, names a loom model: the runner builds it with `--cfg loom`, the `loom`
-# feature and `--release`. The `loom` lines come last: a change of `RUSTFLAGS` builds everything
-# again.
+# A third word names a runner: `stress` runs an integration test of `tests/stress.rs` under
+# `--release --all-features --test stress -- --include-ignored --test-threads=1`; `loom` names a
+# loom model built with `--cfg loom`, the `loom` feature and `--release`. The `stress` lines come
+# before the `loom` lines, and the `loom` lines come last: a change of `RUSTFLAGS` builds
+# everything again.
 o1-the-last-word-decides.patch options::tests::o1_a_declaration_written_after_the_document_does_not_decide
 o2-a-silent-tier-reads-unlimited.patch options::tests::o2_a_silent_document_leaves_the_declaration_in_force
 o2-none-reads-as-unlimited.patch options::tests::o2_none_is_refused_by_name
@@ -386,6 +388,29 @@ a-sample-refills-no-vacated-cell.patch sim::tests::a_downstream_panic_gives_its_
 a-handed-back-output-leaves-its-item.patch sim::tests::an_item_whose_output_was_refused_never_reads_answered
 a-door-at-a-closed-cell-takes-nothing.patch sim::tests::an_item_whose_output_was_refused_never_reads_answered
 a-sample-retries-no-flusher-clone.patch sim::tests::a_flusher_whose_first_clone_panicked_tells_what_was_owed
+a-thread-is-named-with-no-look.patch wiring::tests::a_label_with_a_nul_starts_no_thread
+the-launch-names-the-last-failure.patch wiring::tests::the_launch_names_the_lowest_member_whose_build_failed
+a-cancelled-launch-is-not-answered.patch wiring::tests::a_launch_whose_supervisor_is_dropped_is_refused
+p25-a-refused-door-writes-the-heartbeat.patch wiring::tests::p25_a_spin_on_a_closed_downstream_is_stalled
+pass-on-leaves-a-parked-wait-for-work.patch wiring::tests::a_woken_waiter_that_never_runs_is_passed_over
+a-parked-wait-polls-its-receive-with-no-catch.patch wiring::tests::a_waker_that_panics_inside_a_take_costs_no_item
+a-panicked-last-flush-waits-for-a-wake.patch wiring::tests::a_flusher_whose_last_flush_panics_still_ends_the_stop
+a-stopped-emit-keeps-its-output.patch wiring::tests::a_stop_that_ends_a_wait_for_room_hands_the_output_back
+a-send-that-panics-unwinds-the-body.patch wiring::tests::a_downstream_that_panics_in_emit_gives_its_item_up
+an-enlistment-that-cannot-clone-is-left-waiting.patch wiring::tests::a_downstream_that_cannot_be_cloned_costs_a_rebuild
+r31-a-raise-overwrites.patch wiring::tests::two_stops_in_one_sample_period_abort
+a-quota-is-made-once.patch wiring::tests::a_live_batch_cap_is_read_at_the_next_take
+the-guard-drops-in-the-order-it-was-filled.patch wiring::tests::the_guard_lets_every_clone_go_first
+the-frame-guard-raises-no-stop.patch wiring::tests::a_supervisor_dropped_by_its_runtime_aborts_the_team
+a-flush-after-a-mark-is-polled-under-working.patch wiring::tests::a_flush_after_a_mark_that_hangs_blames_nobody
+is-given-up-reads-every-settled-item.patch wiring::tests::is_given_up_reads_what_the_team_settled
+a-sample-feeds-no-count.patch wiring::tests::a_dead_downstream_is_named
+a-dead-downstream-is-not-judged.patch sim::tests::a_downstream_that_panics_at_every_send_kills_the_team
+a-returned-send-clears-nothing.patch sim::tests::a_send_that_returns_clears_the_downstreams_count
+a-close-names-no-act-in-flight.patch wiring::tests::the_node_below_sees_the_end_after_every_act
+a-sample-refills-no-vacated-cell.patch wiring::tests::a_member_whose_downstream_panicked_serves_on_through_a_fresh_clone
+p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
+a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom

@@ -1,0 +1,19 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 7b94b9c..e0c4bf0 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -1292,14 +1292,6 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D, E, R: RuntimeLite> Drop
+     }
+     payloads.drain(..).for_each(dispose);
+ 
+-    let mut caught = Vec::new();
+-    for words in self.stops.iter().flatten() {
+-      words.stop().raise(&mut caught);
+-    }
+-    for item in caught {
+-      dispose(item.into_payload());
+-    }
+-
+     for owed in self.late.close() {
+       discard(owed.origin);
+     }
