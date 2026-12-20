@@ -55,6 +55,7 @@ mod options;
 mod outcome;
 mod park;
 mod permit;
+mod policy;
 mod quarantine;
 mod requests;
 #[cfg(all(feature = "test-util", not(loom)))]
