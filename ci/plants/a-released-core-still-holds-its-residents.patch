@@ -1,8 +1,8 @@
 diff --git a/src/stepper.rs b/src/stepper.rs
-index f08fd0d..3d469b9 100644
+index bc8311e..7b0df43 100644
 --- a/src/stepper.rs
 +++ b/src/stepper.rs
-@@ -242,22 +242,7 @@ impl Core {
+@@ -245,22 +245,7 @@ impl Core {
  
    /// Releases the core, as at the `Stepper`'s drop: every wait in progress returns, every gate is
    /// treated as open, and subsequent parks wait on their own row's wakes.
@@ -11,7 +11,7 @@ index f08fd0d..3d469b9 100644
 -      let mut state = lock(&self.state);
 -      state.released = true;
 -      for entry in state.rows.values_mut() {
--        if entry.state.is_eligible() {
+-        if entry.state.is_eligible() || (matches!(entry.state, Row::Running) && !entry.started) {
 -          entry.woken = true;
 -        }
 -      }

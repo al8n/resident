@@ -47,8 +47,6 @@ enum Row {
   Running,
   /// Waiting at the named [`Gate`]; a wake never makes a gate row runnable.
   AtGate(u64),
-  /// Ended; never chosen again.
-  Gone,
 }
 
 impl Row {
@@ -59,7 +57,7 @@ impl Row {
 }
 
 /// One resident's scheduling record under [`Core`]'s lock.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Entry {
   member: Member,
   state: Row,
@@ -69,13 +67,17 @@ struct Entry {
   woken: bool,
   /// Whether the resident has claimed its first run turn through [`Core::parked`].
   started: bool,
+  /// Threads that have run this resident through [`Core::parked`] (its home thread plus any
+  /// scoped helper that polled a migrated turn), so [`Gate::wait`] recognizes the active resident
+  /// even after a helper returns to its home thread.
+  threads: Vec<ThreadId>,
 }
 
 /// Everything the [`Core`]'s single lock guards.
 struct State {
   rows: BTreeMap<(MemberIndex, Generation), Entry>,
-  /// The resident currently running, and the thread executing it, so [`Gate::wait`] recognizes it.
-  running: Option<(Member, ThreadId)>,
+  /// The resident currently holding the single run token, so [`Gate::wait`] recognizes it.
+  running: Option<Member>,
   /// The stepper task's waker, stored while no resident is runnable.
   task_waker: Option<Waker>,
   /// Set by [`Core::release`]: every wait returns, gates are open, and future parks wait on wakes.
@@ -123,6 +125,7 @@ impl Core {
           held: false,
           woken: released,
           started: false,
+          threads: Vec::new(),
         },
       );
       if released {
@@ -247,7 +250,7 @@ impl Core {
       let mut state = lock(&self.state);
       state.released = true;
       for entry in state.rows.values_mut() {
-        if entry.state.is_eligible() {
+        if entry.state.is_eligible() || (matches!(entry.state, Row::Running) && !entry.started) {
           entry.woken = true;
         }
       }
@@ -268,6 +271,21 @@ impl Core {
       core: Arc::clone(self),
       id,
     }
+  }
+
+  /// Whether `resident` is currently marked [`Row::Running`].
+  #[cfg(test)]
+  pub(crate) fn is_running(&self, resident: Member) -> bool {
+    lock(&self.state)
+      .rows
+      .get(&key(resident))
+      .is_some_and(|entry| matches!(entry.state, Row::Running))
+  }
+
+  /// How many live resident rows are currently stored in the core.
+  #[cfg(test)]
+  pub(crate) fn row_count(&self) -> usize {
+    lock(&self.state).rows.len()
   }
 }
 
@@ -298,7 +316,7 @@ impl Stepping for Core {
           Row::GateReady => {
             entry.woken = true;
           }
-          Row::Runnable | Row::Gone => {}
+          Row::Runnable => {}
         }
       }
       wake
@@ -314,7 +332,7 @@ impl Stepping for Core {
       while state
         .rows
         .get(&key(resident))
-        .is_some_and(|entry| !entry.woken && !matches!(entry.state, Row::Gone))
+        .is_some_and(|entry| !entry.woken)
       {
         state = wait(&self.condvar, state);
       }
@@ -334,7 +352,7 @@ impl Stepping for Core {
       } else {
         Row::Parked
       };
-      if state.running.is_some_and(|(member, _)| member == resident) {
+      if state.running == Some(resident) {
         state.running = None;
       }
       self.condvar.notify_all();
@@ -343,7 +361,7 @@ impl Stepping for Core {
       && state
         .rows
         .get(&key(resident))
-        .is_some_and(|entry| !matches!(entry.state, Row::Running | Row::Gone))
+        .is_some_and(|entry| !matches!(entry.state, Row::Running))
     {
       state = wait(&self.condvar, state);
     }
@@ -352,19 +370,19 @@ impl Stepping for Core {
       && matches!(entry.state, Row::Running)
     {
       entry.started = true;
-      state.running = Some((resident, me));
+      if !entry.threads.contains(&me) {
+        entry.threads.push(me);
+      }
+      state.running = Some(resident);
     }
   }
 
   fn ended(&self, resident: Member) {
     let mut state = lock(&self.state);
-    if state.running.is_some_and(|(member, _)| member == resident) {
+    if state.running == Some(resident) {
       state.running = None;
     }
-    if let Some(entry) = state.rows.get_mut(&key(resident)) {
-      entry.state = Row::Gone;
-      entry.woken = false;
-    }
+    state.rows.remove(&key(resident));
     self.condvar.notify_all();
   }
 }
@@ -390,9 +408,13 @@ impl Gate {
       return;
     }
     let me = thread::current().id();
-    if let Some((resident, thread)) = state.running
-      && thread == me
-    {
+    let active_resident = state.running.filter(|&resident| {
+      state
+        .rows
+        .get(&key(resident))
+        .is_some_and(|entry| entry.threads.contains(&me))
+    });
+    if let Some(resident) = active_resident {
       if let Some(entry) = state.rows.get_mut(&key(resident)) {
         entry.state = Row::AtGate(self.id);
       }
@@ -400,8 +422,7 @@ impl Gate {
       self.core.condvar.notify_all();
       while !state.released
         && state.rows.get(&key(resident)).is_some_and(|entry| {
-          !matches!(entry.state, Row::Gone)
-            && !(state.open_gates.contains(&self.id) && matches!(entry.state, Row::Running))
+          !(state.open_gates.contains(&self.id) && matches!(entry.state, Row::Running))
         })
       {
         state = wait(&self.core.condvar, state);
@@ -411,7 +432,10 @@ impl Gate {
         && matches!(entry.state, Row::Running)
       {
         entry.started = true;
-        state.running = Some((resident, me));
+        if !entry.threads.contains(&me) {
+          entry.threads.push(me);
+        }
+        state.running = Some(resident);
       }
     } else {
       while !state.released && !state.open_gates.contains(&self.id) {

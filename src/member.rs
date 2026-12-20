@@ -835,37 +835,52 @@ pub(crate) fn change_parked_clone<D: Clone, Origin>(
   vacated: &AtomicBool,
   caught: &mut Vec<Caught>,
 ) -> Result<(), Fenced> {
-  if !dropped.swap(false, Ordering::Relaxed) || !way.cell.is_parked() {
+  if !dropped.swap(false, Ordering::Relaxed) {
     return Ok(());
   }
   let kept = beat.reading();
-  heartbeat.set(beat, Activity::Emitting, kept.stage, kept.call, false)?;
-  let Taken::Held(mut out) = Out::of(way, None) else {
-    return heartbeat.set(beat, Activity::Working, kept.stage, kept.call, false);
-  };
-  if out.parked.is_some() {
-    // The closure reads the clone alone, and touches nothing of the crate's.
-    match catch_unwind(AssertUnwindSafe(|| D::clone(out.downstream()))) {
-      Ok(fresh) => {
-        let left = mem::replace(out.downstream(), fresh);
-        let spent = out.parked.take();
-        out.put(caught);
-        if let Some(spent) = spent {
-          let_go(spent, CallbackKind::Waker, caught);
+  if way.cell.is_parked() {
+    heartbeat.set(beat, Activity::Emitting, kept.stage, kept.call, false)?;
+    let Taken::Held(mut out) = Out::of(way, None) else {
+      if let Some(waiter) = way.cell.clear_waiter() {
+        let_go(waiter, CallbackKind::Waker, caught);
+      }
+      return heartbeat.set(beat, Activity::Working, kept.stage, kept.call, false);
+    };
+    if out.parked.is_some() {
+      // The closure reads the clone alone, and touches nothing of the crate's.
+      match catch_unwind(AssertUnwindSafe(|| D::clone(out.downstream()))) {
+        Ok(fresh) => {
+          let left = mem::replace(out.downstream(), fresh);
+          let spent = out.parked.take();
+          out.put(caught);
+          if let Some(spent) = spent {
+            let_go(spent, CallbackKind::Waker, caught);
+          }
+          let_go(left, CallbackKind::Drop, caught);
         }
-        let_go(left, CallbackKind::Drop, caught);
+        Err(payload) => {
+          way.record.faulted();
+          caught.push(Caught::new(CallbackKind::Clone, payload));
+          out.vacate(caught);
+          vacated.store(true, Ordering::Relaxed);
+        }
       }
-      Err(payload) => {
-        way.record.faulted();
-        caught.push(Caught::new(CallbackKind::Clone, payload));
-        out.vacate(caught);
-        vacated.store(true, Ordering::Relaxed);
-      }
+    } else {
+      out.put(caught);
     }
-  } else {
-    out.put(caught);
+    if let Some(waiter) = way.cell.clear_waiter() {
+      let_go(waiter, CallbackKind::Waker, caught);
+    }
+    return heartbeat.set(beat, Activity::Working, kept.stage, kept.call, false);
   }
-  heartbeat.set(beat, Activity::Working, kept.stage, kept.call, false)
+  if kept.activity != Activity::Working || kept.door {
+    heartbeat.set(beat, Activity::Working, kept.stage, kept.call, false)?;
+  }
+  if let Some(waiter) = way.cell.clear_waiter() {
+    let_go(waiter, CallbackKind::Waker, caught);
+  }
+  Ok(())
 }
 
 /// Whether a member parks on a poll of its flush, and with which waker.
@@ -1119,9 +1134,15 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
       }
       Ok(Looked::Empty) => {
         if self.stop.is_raised() {
+          if let Some(waiter) = self.way.cell.clear_waiter() {
+            let_go(waiter, CallbackKind::Waker, self.caught.get_mut());
+          }
           emit.step = EmitStep::StopWrite;
           Stepped::Go
         } else {
+          // This live door parked its refill waiter in the cell: clear any dropped-door mark from
+          // an earlier door in the same poll so cleanup preserves this live wait.
+          self.dropped.store(false, Ordering::Relaxed);
           emit.step = EmitStep::Begin;
           Stepped::Park
         }
@@ -1170,9 +1191,15 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
       }
       Flushed::Pending => {
         if self.stop.is_raised() {
+          if let Some(waiter) = self.way.cell.clear_waiter() {
+            let_go(waiter, CallbackKind::Waker, self.caught.get_mut());
+          }
           emit.step = EmitStep::StopWrite;
           Stepped::Go
         } else {
+          // This live door parked its flush waiter in the cell: clear any dropped-door mark from
+          // an earlier door in the same poll so cleanup preserves this live wait.
+          self.dropped.store(false, Ordering::Relaxed);
           emit.step = EmitStep::Begin;
           Stepped::Park
         }
@@ -1291,13 +1318,16 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
       Poll::Pending => {
         // This live door is parking its wait in the cell: clear any dropped-door mark from an
         // earlier door in the same poll so cleanup does not replace this door's clone.
-        self.dropped.store(false, Ordering::Relaxed);
+        let had_dropped = self.dropped.swap(false, Ordering::Relaxed);
         // A clone that came back to a closed cell was let go with the wait its `poll_ready`
         // parked, and nothing would wake this door: it enters the closed-cell path.
         if !out.put(caught) {
           emit.output = Some(output);
           emit.step = EmitStep::ClosedCellWrite;
           return Stepped::Go;
+        }
+        if had_dropped && let Some(waiter) = self.way.cell.clear_waiter() {
+          let_go(waiter, CallbackKind::Waker, caught);
         }
         emit.output = Some(output);
         if self.stop.is_raised() {

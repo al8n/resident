@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index 4f1696c..99fa75e 100644
+index 1a27ee9..9d0b3d5 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -968,9 +968,7 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
+@@ -983,9 +983,7 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
        }
      }
    };
@@ -13,8 +13,8 @@ index 4f1696c..99fa75e 100644
    match polled {
      Poll::Ready(()) => Flushed::Ready,
      Poll::Pending => Flushed::Pending,
-@@ -1294,11 +1292,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
-         self.dropped.store(false, Ordering::Relaxed);
+@@ -1321,11 +1319,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+         let had_dropped = self.dropped.swap(false, Ordering::Relaxed);
          // A clone that came back to a closed cell was let go with the wait its `poll_ready`
          // parked, and nothing would wake this door: it enters the closed-cell path.
 -        if !out.put(caught) {
@@ -23,6 +23,6 @@ index 4f1696c..99fa75e 100644
 -          return Stepped::Go;
 -        }
 +        out.put(caught);
-         emit.output = Some(output);
-         if self.stop.is_raised() {
-           emit.step = EmitStep::StopWrite;
+         if had_dropped && let Some(waiter) = self.way.cell.clear_waiter() {
+           let_go(waiter, CallbackKind::Waker, caught);
+         }

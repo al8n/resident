@@ -4641,3 +4641,152 @@ fn a_resumed_flush_into_a_closed_cell_gives_its_item_up() {
     }
   }
 }
+
+#[test]
+fn dropped_flush_and_refill_waits_clean_up_waiter_and_heartbeat() {
+  // Arm 1: dropped pending flush wait detaches its waiter and restores `Working` with `door=false`.
+  {
+    let log = Log::default();
+    let below = Below::new(1, &log);
+    below.hold_flushes();
+    let mut turn = by_hand(&[7], &log);
+    let cell = filled(&below);
+    let (_, waker) = Counter::waker();
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    let mut emit = Emit::new(0, 70);
+    let mut cx = Context::from_waker(&waker);
+    while matches!(
+      Doors::<u64, u64>::emit_step(&mut doors, &mut cx, &mut emit),
+      Stepped::Go
+    ) {}
+    assert!(cell.has_waiter());
+    assert!(!cell.is_parked());
+    Doors::<u64, u64>::door_dropped(&doors);
+    drop(doors);
+
+    let way = Downward {
+      cell: &cell,
+      late: &turn.late,
+      flusher: Waker::noop(),
+      record: &turn.record,
+    };
+    let mut caught = Vec::new();
+    assert!(
+      change_parked_clone::<Edge<u64>, u64>(
+        way,
+        &turn.doors.heartbeat,
+        &turn.doors.beat,
+        &turn.doors.dropped,
+        &turn.doors.vacated,
+        &mut caught,
+      )
+      .is_ok()
+    );
+    assert!(caught.is_empty());
+    assert!(!cell.has_waiter());
+    let reading = turn.doors.heartbeat.read();
+    assert_eq!(reading.activity, Activity::Working);
+    assert!(!reading.door);
+  }
+
+  // Arm 2: dropped pending refill wait detaches its waiter and restores `Working` with `door=false`.
+  {
+    let log = Log::default();
+    let below = Below::new(1, &log);
+    let mut turn = by_hand(&[7], &log);
+    let cell = filled(&below);
+    // Vacate the cell so `emit_step` enters `look_vacated` and parks a refill waiter.
+    let Taken::Held((clone, _)) = cell.take(None) else {
+      panic!("filled cell holds clone");
+    };
+    drop(clone);
+    assert!(cell.vacate(&turn.late).is_ok());
+    let (_, waker) = Counter::waker();
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    let mut emit = Emit::new(0, 70);
+    let mut cx = Context::from_waker(&waker);
+    while matches!(
+      Doors::<u64, u64>::emit_step(&mut doors, &mut cx, &mut emit),
+      Stepped::Go
+    ) {}
+    assert!(cell.has_waiter());
+    assert!(!cell.is_parked());
+    Doors::<u64, u64>::door_dropped(&doors);
+    drop(doors);
+
+    let way = Downward {
+      cell: &cell,
+      late: &turn.late,
+      flusher: Waker::noop(),
+      record: &turn.record,
+    };
+    let mut caught = Vec::new();
+    assert!(
+      change_parked_clone::<Edge<u64>, u64>(
+        way,
+        &turn.doors.heartbeat,
+        &turn.doors.beat,
+        &turn.doors.dropped,
+        &turn.doors.vacated,
+        &mut caught,
+      )
+      .is_ok()
+    );
+    assert!(caught.is_empty());
+    assert!(!cell.has_waiter());
+    let reading = turn.doors.heartbeat.read();
+    assert_eq!(reading.activity, Activity::Working);
+    assert!(!reading.door);
+  }
+
+  // Arm 3: dropping an earlier door and parking a newer live flush door in the same poll
+  // preserves the newer door's waiter and heartbeat.
+  {
+    let log = Log::default();
+    let below = Below::new(2, &log);
+    below.hold_flushes();
+    let mut turn = by_hand(&[7, 8], &log);
+    let cell = filled(&below);
+    let (_, waker1) = Counter::waker();
+    let (_, waker2) = Counter::waker();
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    let mut emit1 = Emit::new(0, 70);
+    let mut cx1 = Context::from_waker(&waker1);
+    while matches!(
+      Doors::<u64, u64>::emit_step(&mut doors, &mut cx1, &mut emit1),
+      Stepped::Go
+    ) {}
+    Doors::<u64, u64>::door_dropped(&doors);
+    let mut emit2 = Emit::new(1, 80);
+    let mut cx2 = Context::from_waker(&waker2);
+    while matches!(
+      Doors::<u64, u64>::emit_step(&mut doors, &mut cx2, &mut emit2),
+      Stepped::Go
+    ) {}
+    drop(doors);
+
+    let way = Downward {
+      cell: &cell,
+      late: &turn.late,
+      flusher: Waker::noop(),
+      record: &turn.record,
+    };
+    let mut caught = Vec::new();
+    assert!(
+      change_parked_clone::<Edge<u64>, u64>(
+        way,
+        &turn.doors.heartbeat,
+        &turn.doors.beat,
+        &turn.doors.dropped,
+        &turn.doors.vacated,
+        &mut caught,
+      )
+      .is_ok()
+    );
+    assert!(caught.is_empty());
+    assert!(cell.has_waiter(), "live flush waiter must stay parked");
+    let reading = turn.doors.heartbeat.read();
+    assert_eq!(reading.activity, Activity::Emitting);
+    assert!(reading.door);
+  }
+}

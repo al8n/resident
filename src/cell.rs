@@ -739,6 +739,31 @@ impl<D, Origin> DownstreamCell<D, Origin> {
     matches!(&*lock(&self.state), Down::Resting(_, Some(_), _))
   }
 
+  /// Detaches any parked flush waiter or refill waiter resting in this cell without disturbing a
+  /// clone's `poll_ready` wait, answering the detached waker for the caller to drop outside the
+  /// lock under a catch.
+  pub(crate) fn clear_waiter(&self) -> Option<Waker> {
+    let mut state = lock(&self.state);
+    match &mut *state {
+      Down::Resting(_, _, waiter) => waiter.take(),
+      Down::Empty { waiting, .. } => waiting.take(),
+      Down::Out(..) | Down::Closed(_) => None,
+    }
+  }
+
+  /// Whether a flush waiter or refill waiter is currently stored in this cell.
+  #[cfg(all(test, not(loom)))]
+  pub(crate) fn has_waiter(&self) -> bool {
+    matches!(
+      &*lock(&self.state),
+      Down::Resting(_, _, Some(_))
+        | Down::Empty {
+          waiting: Some(_),
+          ..
+        }
+    )
+  }
+
   /// The origin of a mark withheld in this closed cell for an act still in flight, if any.
   #[cfg(test)]
   pub(crate) fn withheld_origin(&self) -> Option<Origin>

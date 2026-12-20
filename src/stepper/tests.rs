@@ -461,3 +461,116 @@ fn a_selector_may_reenter_core_without_deadlocking() {
     core.ended(r);
   }
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn release_after_selection_before_first_park_unblocks_resident() {
+  let core = Core::new();
+  let r = resident(0);
+  core.enroll(r);
+
+  // Select `r` as `Running` BEFORE its thread even reaches its first `parked`.
+  let core_step = Arc::clone(&core);
+  let step_handle = thread::spawn(move || core_step.step(Waker::noop(), |ready| ready[0]));
+  while !core.is_running(r) {
+    thread::yield_now();
+  }
+
+  // Release while `r` is `Running` with `started == false`, then join the step thread.
+  core.release();
+  assert!(step_handle.join().expect("step thread joined"));
+
+  // Now start `r`'s thread with NO subsequent `runnable(r)`: it must not strand on its first
+  // `parked`.
+  let (done_tx, done_rx) = mpsc::channel();
+  let core_res = Arc::clone(&core);
+  let handle = thread::spawn(move || {
+    core_res.parked(r);
+    let _ = done_tx.send(());
+    core_res.ended(r);
+  });
+  assert_eq!(
+    done_rx.recv_timeout(LIMIT),
+    Ok(()),
+    "resident selected before release must not strand on its first park"
+  );
+  handle.join().expect("resident thread joined");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn migrated_turn_preserves_gate_ownership_for_home_thread() {
+  let core = Core::new();
+  let gate = core.gate();
+  let r0 = resident(0);
+  let r1 = resident(1);
+  core.enroll(r0);
+  core.enroll(r1);
+
+  let (done0_tx, done0_rx) = mpsc::channel();
+  let core0 = Arc::clone(&core);
+  let gate0 = gate.clone();
+  let h0 = thread::spawn(move || {
+    // Home thread A claims first turn for `r0`.
+    core0.parked(r0);
+    // Delegate a park/resume to scoped helper thread B, then join B.
+    thread::scope(|scope| {
+      let core_helper = Arc::clone(&core0);
+      scope.spawn(move || {
+        core_helper.parked(r0);
+      });
+    });
+    // Back on home thread A without another `parked`: waiting at `gate` must still surrender
+    // `r0`'s run token so `r1` can run and open `gate`.
+    gate0.wait();
+    let _ = done0_tx.send(());
+    core0.ended(r0);
+  });
+
+  let (done1_tx, done1_rx) = mpsc::channel();
+  let core1 = Arc::clone(&core);
+  let gate1 = gate.clone();
+  let h1 = thread::spawn(move || {
+    core1.parked(r1);
+    gate1.open();
+    let _ = done1_tx.send(());
+    core1.ended(r1);
+  });
+
+  // Step 1: A spawns B; B parks `r0`.
+  assert!(step_timed(&core, Waker::noop().clone(), move |_| r0));
+  // Wake `r0` and step 2: B resumes and exits, A resumes from join and waits at `gate`.
+  core.runnable(r0);
+  assert!(step_timed(&core, Waker::noop().clone(), move |_| r0));
+  // Step 3: `r1` runs, opens `gate`, and ends.
+  assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
+    assert_eq!(ready, [r1]);
+    ready[0]
+  }));
+  assert_eq!(done1_rx.recv_timeout(LIMIT), Ok(()));
+  // Step 4: A resumes from `gate` and ends.
+  assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
+    assert_eq!(ready, [r0]);
+    ready[0]
+  }));
+  assert_eq!(done0_rx.recv_timeout(LIMIT), Ok(()));
+  h0.join().expect("r0 joined");
+  h1.join().expect("r1 joined");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn ended_residents_do_not_accumulate_rows() {
+  let core = Core::new();
+  for g in 0..128_u64 {
+    let member = Member::new(MemberIndex::new(0), Generation::new(g));
+    core.enroll(member);
+    core.ended(member);
+    // Late wakes after `ended` must remain harmless no-ops.
+    core.runnable(member);
+  }
+  assert_eq!(core.row_count(), 0);
+  assert!(!step_timed(&core, Waker::noop().clone(), |ready| {
+    ready[0]
+  }));
+}
