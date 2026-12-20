@@ -7,10 +7,11 @@
 #
 # Each line of the manifest names a patch of `ci/plants`, and the full path of one unit test. For
 # each line the patch is applied to a clean tree, that one test is run with every feature on, and
-# the patch is taken back out. The line passes only where libtest printed `test <path> ... FAILED`:
-# a law that never ran was not seen red. A patch that no longer applies, or that does not compile,
-# fails its line, and any failed line fails the run. Blank lines and lines that start with `#` are
-# skipped.
+# the patch is taken back out. The line passes only where libtest printed `test <path> ... FAILED`
+# (or, for a `loom` model whose planted defect is a deadlock, where loom panicked with a deadlock
+# inside that named test before libtest could summarize). A law that never ran was not seen red. A
+# patch that no longer applies, or that does not compile, fails its line, and any failed line fails
+# the run. Blank lines and lines that start with `#` are skipped.
 #
 # A third word, `loom`, runs a loom model in its place: the test is built with `--cfg loom`, the
 # `loom` feature and `--release`, under a preemption bound of 3. Any other third word, and any
@@ -142,6 +143,11 @@ while read -r patch test runner rest || [ -n "${patch:-}" ]; do
   fi
   if grep -qxF "test $test ... FAILED" <<<"$output"; then
     echo "$patch: \`$test\` was seen red"
+  elif [ "${runner:-}" = loom ] \
+    && [ "$status" -ne 0 ] \
+    && grep -qF "thread '$test' " <<<"$output" \
+    && grep -qF "deadlock; threads = " <<<"$output"; then
+    echo "$patch: \`$test\` was seen red (loom deadlock)"
   else
     echo "::error::$patch: libtest did not print \`test $test ... FAILED\` (cargo exited $status)"
     failed=1

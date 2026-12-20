@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index 91397f5..5fcff41 100644
+index 1f4fad4..10ed0c1 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1075,11 +1075,18 @@ pub(crate) fn hand_back<G: Claim, D>(
+@@ -1716,11 +1716,18 @@ pub(crate) fn hand_back<G: Claim, D>(
    outcome: &Unanswered<core::convert::Infallible>,
    caught: &mut Vec<Caught>,
  ) {
@@ -21,7 +21,7 @@ index 91397f5..5fcff41 100644
 +      fate,
 +    };
 +    match way.cell.owe(owed, way.late) {
-+      Ok(moved) => ended(way, moved, caught),
++      Ok(moved) => let_go_origin(ended(way, moved, caught), caught),
 +      Err(owed) => let_go(owed.origin, CallbackKind::Drop, caught),
      }
    }
