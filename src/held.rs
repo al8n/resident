@@ -33,6 +33,12 @@ impl<T> Held<T> {
     self.0.as_ref()
   }
 
+  /// A mutable reference to the value it keeps, where it keeps one.
+  #[allow(dead_code, reason = "used by the member's thread")]
+  pub(crate) fn get_mut(&mut self) -> Option<&mut T> {
+    self.0.as_mut()
+  }
+
   /// Takes the value out: whoever takes it lets it go.
   pub(crate) fn take(&mut self) -> Option<T> {
     self.0.take()

@@ -22,7 +22,7 @@ use crate::{
   park::MemberWaker,
   stop::StopSignal,
   supervisor::Change,
-  sync::{Arc, AtomicBool, AtomicUsize, Mutex, Ordering, lock},
+  sync::{Arc, AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering, lock},
 };
 
 /// Sends `fact`, the end fact of a member's or of a flusher's, through `facts`, under a catch: the
@@ -424,21 +424,26 @@ pub(crate) fn sample<D, Origin, G: Claim>(
   }
 }
 
-/// A generation's words that its member and its driver share, in ONE allocation: its heartbeat and
-/// its stop signal. Its waker, which holds its run word, is the generation's one other allocation
-/// of a fixed size: a clone of it may wait in a line or a cell after the generation, and it holds
-/// nothing else.
+/// A generation's words that its member and its driver share, in ONE allocation: its heartbeat,
+/// its stop signal, and its turn and item counts. Its waker, which holds its run word, is the
+/// generation's one other allocation of a fixed size: a clone of it may wait in a line or a cell
+/// after the generation, and it holds nothing else.
 pub(crate) struct Words {
   heartbeat: Heartbeat,
   stop: StopSignal,
+  turns: AtomicU64,
+  items: AtomicU64,
 }
 
 impl Words {
-  /// The words of a generation that `member` wakes: a build's heartbeat, and a stop not raised.
+  /// The words of a generation that `member` wakes: a build's heartbeat, a stop not raised, and
+  /// zero turns and items.
   pub(crate) fn new(member: Waker) -> Self {
     Self {
       heartbeat: Heartbeat::new(),
       stop: StopSignal::new(member),
+      turns: AtomicU64::new(0),
+      items: AtomicU64::new(0),
     }
   }
 
@@ -450,6 +455,26 @@ impl Words {
   /// The generation's stop signal.
   pub(crate) const fn stop(&self) -> &StopSignal {
     &self.stop
+  }
+
+  /// How many turns this generation has begun, as last written by its member.
+  pub(crate) fn turns(&self) -> u64 {
+    self.turns.load(Ordering::Relaxed)
+  }
+
+  /// How many items this generation has taken into its turns, as last written by its member.
+  pub(crate) fn items(&self) -> u64 {
+    self.items.load(Ordering::Relaxed)
+  }
+
+  /// Records the generation's turn count from its single member writer.
+  pub(crate) fn store_turns(&self, turns: u64) {
+    self.turns.store(turns, Ordering::Relaxed);
+  }
+
+  /// Records the generation's item count from its single member writer.
+  pub(crate) fn store_items(&self, items: u64) {
+    self.items.store(items, Ordering::Relaxed);
   }
 }
 

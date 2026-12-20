@@ -20,23 +20,25 @@ use futures_channel::mpsc::UnboundedSender;
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  Activity, AlreadySettled, CallbackKind, Claim, Defect, Displacement, Downstream,
-  DownstreamClosed, EmitError, Fate, Fault, Fingerprint, Loss, Outcome, OutcomeKind, Parent,
-  Stopping, TeamLane, Unanswered, Unbuilt,
+  Activity, AlreadySettled, Build, BuildFailure, CallbackKind, CallbackPanic, Claim, Defect,
+  Displacement, Downstream, DownstreamClosed, EmitError, Event, Fate, Fault, Fingerprint, Loss,
+  Observer, Outcome, OutcomeKind, Parent, Stopping, TeamLane, Turn, Unanswered, Unbuilt, Work,
   cell::{
     Back, DownstreamCell, LateMarks, Looked, Moved, Owed, ReceiverCell, Taken, Took, clone_waker,
     keep,
   },
   claim::{Claims, Guarded, LateLends, Owing, Settlement, discard, dispose, let_go, message},
   driver::{Fact, Record, Words, send_end},
+  event::tell,
   heartbeat::{Beat, Fenced, Heartbeat},
   held::Held,
   ledger::{Action, Input, Ledger, LostBatch, Stage, TurnKind},
+  park::{MemberWaker, park},
   pooled::{Band, Banded, Batch, Caps, Envelope, LiveQuota, Suspects, Unsent},
   quarantine::Quarantine,
   stop::StopSignal,
   supervisor::MemberKind,
-  sync::{Arc, AtomicBool, Ordering},
+  sync::{Arc, AtomicBool, Mutex, Ordering, lock},
   work::{Doors, Emit, EmitStep},
 };
 
@@ -2905,6 +2907,7 @@ pub(crate) struct Loop<I, G: Claim, D, O, L: TeamLane, Y: Policy<Band<L>>> {
   lost: bool,
   crashing: bool,
   turns: u64,
+  items: u64,
   takes_this_poll: usize,
   ended: Option<Ended<G::Fault>>,
   stated_end: Option<Fact>,
@@ -2963,6 +2966,7 @@ where
       lost: false,
       crashing: false,
       turns: 0,
+      items: 0,
       takes_this_poll: 0,
       ended: None,
       stated_end: None,
@@ -3131,6 +3135,12 @@ where
           self.phase = Phase::LetGo;
         } else {
           self.turns = self.turns.saturating_add(1);
+          self.words.store_turns(self.turns);
+          if let Some(hands) = self.hands.as_ref() {
+            let lent = u64::try_from(hands.places.len()).unwrap_or(u64::MAX);
+            self.items = self.items.saturating_add(lent);
+            self.words.store_items(self.items);
+          }
           self.phase = Phase::Begin;
         }
         Ask::Go
@@ -3610,3 +3620,311 @@ where
 
 #[cfg(all(test, not(loom)))]
 mod tests;
+
+/// What a build failure's text reads where the error's own `Display` panicked.
+#[allow(dead_code, reason = "used by the member's thread")]
+const BUILD_ERROR_UNWRITTEN: &str = "a build's error panicked while being written";
+
+/// Builds the OS thread name `<label>/<index>` for a member, rejecting a label that contains a
+/// NUL byte before `std::thread::Builder::spawn` could panic on it.
+#[allow(dead_code, reason = "used by the supervisor's driver")]
+pub(crate) fn thread_name(label: &str, index: MemberIndex) -> Result<String, std::io::Error> {
+  if label.as_bytes().contains(&0) {
+    return Err(std::io::Error::new(
+      std::io::ErrorKind::InvalidInput,
+      "a team's label must not contain a NUL byte",
+    ));
+  }
+  Ok(format!("{label}/{index}"))
+}
+
+/// One member's typed first-build failure slot, shared between the launch and generation 0.
+#[allow(dead_code, reason = "used by the member's thread and the launch")]
+pub(crate) struct LaunchSlot<E> {
+  inner: Mutex<LaunchSlotState<E>>,
+}
+
+#[allow(dead_code, reason = "used by the member's thread and the launch")]
+struct LaunchSlotState<E> {
+  closed: bool,
+  failure: Held<BuildFailure<E>>,
+}
+
+#[allow(dead_code, reason = "used by the member's thread and the launch")]
+impl<E> LaunchSlot<E> {
+  /// An open slot holding no failure yet.
+  pub(crate) fn new() -> Arc<Self> {
+    Arc::new(Self {
+      inner: Mutex::new(LaunchSlotState {
+        closed: false,
+        failure: Held::empty(),
+      }),
+    })
+  }
+
+  /// Stores `failure` if the launch has not closed this slot; otherwise hands `failure` back so
+  /// the caller drops it outside the lock under a catch.
+  pub(crate) fn put(&self, failure: BuildFailure<E>) -> Option<BuildFailure<E>> {
+    let mut state = lock(&self.inner);
+    if state.closed {
+      Some(failure)
+    } else {
+      state.failure.replace(failure)
+    }
+  }
+
+  /// Closes the slot and takes whatever failure was stored there, if any.
+  pub(crate) fn close_and_take(&self) -> Option<BuildFailure<E>> {
+    let mut state = lock(&self.inner);
+    state.closed = true;
+    state.failure.take()
+  }
+}
+
+/// Everything the supervisor's driver hands a member's OS thread at spawn.
+///
+/// The thread constructs [`Hands`] and [`Loop`] itself from these shares so `pooled::threads`
+/// requires no `Send` or `Sync` bound on the body's `Fault`, and no `Send` bound on `B::State`.
+#[allow(dead_code, reason = "driven from the supervisor's driver")]
+pub(crate) struct ThreadArgs<B: Build, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>>
+where
+  B::State: Work,
+{
+  pub(crate) member: Member,
+  pub(crate) label: Utf8Bytes,
+  pub(crate) words: Arc<Words>,
+  pub(crate) member_waker: std::sync::Arc<MemberWaker>,
+  pub(crate) receiver: LoopReceiver<<B::State as Work>::Item, G, L, Y>,
+  pub(crate) caps: Arc<Caps<L>>,
+  pub(crate) shares: Shares<<B::State as Work>::Item, G, D>,
+  pub(crate) facts: UnboundedSender<Fact>,
+  pub(crate) end_facts: UnboundedSender<Fact>,
+  pub(crate) observer: std::sync::Arc<dyn Observer>,
+  pub(crate) build: std::sync::Arc<B>,
+  pub(crate) launch_error: Option<Arc<LaunchSlot<B::Error>>>,
+}
+
+/// Notifies the stepper seam that this generation's thread has exited, after [`ExitGuard`] has
+/// queued its end fact.
+#[allow(dead_code, reason = "driven from the member's thread")]
+struct EndStepper(std::sync::Arc<MemberWaker>);
+
+impl Drop for EndStepper {
+  fn drop(&mut self) {
+    self.0.ended();
+  }
+}
+
+/// Tells `observer` about one caught panic of a caller's callback.
+#[allow(dead_code, reason = "driven from the member's thread")]
+fn tell_caught(observer: &Held<std::sync::Arc<dyn Observer>>, caught: Caught) {
+  let call = caught.call;
+  let panicked = CallbackPanic::caught(call, caught.into_payload());
+  if let Some(observer) = observer.get() {
+    tell(&**observer, &Event::CallbackPanicked(panicked));
+  }
+}
+
+/// Lets `value` go under a catch, telling `observer` as [`CallbackKind::Drop`] if its destructor
+/// panics.
+#[allow(dead_code, reason = "driven from the member's thread")]
+fn let_go_telling<T>(value: T, observer: &Held<std::sync::Arc<dyn Observer>>) {
+  let mut caught = Vec::new();
+  let_go(value, CallbackKind::Drop, &mut caught);
+  for item in caught {
+    tell_caught(observer, item);
+  }
+}
+
+/// Drains `outbox`: tells caught panics and defects to `observer`, and sends non-end facts through
+/// `facts` under a catch.
+#[allow(dead_code, reason = "driven from the member's thread")]
+fn flush_outbox(
+  outbox: &mut Outbox,
+  facts: &Held<UnboundedSender<Fact>>,
+  observer: &Held<std::sync::Arc<dyn Observer>>,
+) {
+  for caught in outbox.caught.drain(..) {
+    tell_caught(observer, caught);
+  }
+  for defect in outbox.defects.drain(..) {
+    if let Some(observer) = observer.get() {
+      tell(&**observer, &Event::Defect(defect));
+    }
+  }
+  for fact in outbox.facts.drain(..) {
+    if let Some(sender) = facts.get() {
+      // The closure sends the crate's own fact alone; only the runtime's wake may unwind.
+      if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+        let _ = sender.unbounded_send(fact);
+      })) {
+        tell_caught(observer, Caught::new(CallbackKind::Waker, payload));
+      }
+    }
+  }
+}
+
+/// Runs one generation of a pooled thread member to completion.
+///
+/// The frame order ensures that `_ended` drops last (after `exit_guard` queues the end fact), and
+/// `exit_guard` drops after `state`, `machine`, `build`, `facts`, and `observer`. The outer catch
+/// owns none of those values, so an unexpected panic leaves them intact for ordered teardown
+/// outside the unwind.
+#[allow(dead_code, reason = "driven from the supervisor's driver")]
+pub(crate) fn member_loop<B, G, D, L, Y>(args: ThreadArgs<B, G, D, L, Y>)
+where
+  B: Build,
+  B::State: Work<Stream = ()>,
+  <B::State as Work>::Item: Send + 'static,
+  <B::State as Work>::Fault: fmt::Display,
+  B::Error: fmt::Display + Send + 'static,
+  G: Claim<Answer = <B::State as Work>::Answer, Fault = <B::State as Work>::Fault>,
+  D: Downstream<G::Origin, <B::State as Work>::Output>,
+  L: TeamLane,
+  Y: Policy<Band<L>>,
+{
+  let ThreadArgs {
+    member,
+    label,
+    words,
+    member_waker,
+    receiver,
+    caps,
+    shares,
+    facts,
+    end_facts,
+    observer,
+    build,
+    launch_error,
+  } = args;
+
+  let _ended = EndStepper(std::sync::Arc::clone(&member_waker));
+  let mut exit_guard = ExitGuard::new(end_facts, member, MemberKind::Thread, Arc::clone(&words));
+  let observer = Held::new(observer);
+  let facts = Held::new(facts);
+  let build = Held::new(build);
+  let mut launch_error = launch_error;
+  let waker = Waker::from(std::sync::Arc::clone(&member_waker));
+  let mut state: Held<B::State> = Held::empty();
+  let mut outbox = Outbox::default();
+  let mut machine = Loop::new(
+    member,
+    MemberKind::Thread,
+    words,
+    waker.clone(),
+    receiver,
+    caps,
+    Hands::new(member, label, shares),
+  );
+
+  // The closure borrows the frame's values and owns none of them: if a panic reaches this catch,
+  // the machine, its hands, its batch, and the body's state remain whole for cleanup below.
+  let ran = catch_unwind(AssertUnwindSafe(|| {
+    park(&member_waker);
+    loop {
+      let ask = machine.step(&mut outbox);
+      flush_outbox(&mut outbox, &facts, &observer);
+      match ask {
+        Ask::Go | Ask::Yield => {}
+        Ask::Park => park(&member_waker),
+        Ask::Build => {
+          let built = build.get().map(|factory| {
+            // The closure calls the caller's build factory alone; no crate state is mutated.
+            catch_unwind(AssertUnwindSafe(|| factory.build(member)))
+          });
+          match built {
+            Some(Ok(Ok(body))) => {
+              launch_error = None;
+              if let Some(previous) = state.replace(body) {
+                let_go_telling(previous, &observer);
+              }
+              machine.built(BuildEnd::Built);
+            }
+            Some(Ok(Err(unbuilt))) => {
+              let (is_never, error) = match unbuilt {
+                Unbuilt::Later(error) => (false, error),
+                Unbuilt::Never(error) => (true, error),
+              };
+              // The closure formats the build error alone and mutates nothing of the crate's.
+              let text = match catch_unwind(AssertUnwindSafe(|| error.to_string())) {
+                Ok(text) => Utf8Bytes::from(text),
+                Err(payload) => {
+                  tell_caught(&observer, Caught::new(CallbackKind::Display, payload));
+                  Utf8Bytes::from_static(BUILD_ERROR_UNWRITTEN)
+                }
+              };
+              if let Some(slot) = launch_error.take() {
+                if let Some(returned) = slot.put(BuildFailure::Refused(error)) {
+                  let_go_telling(returned, &observer);
+                }
+              } else {
+                let_go_telling(error, &observer);
+              }
+              let end = if is_never {
+                Unbuilt::Never(text)
+              } else {
+                Unbuilt::Later(text)
+              };
+              machine.built(BuildEnd::Unbuilt(end));
+            }
+            Some(Err(payload)) => {
+              let text = message(&*payload);
+              if let Some(slot) = launch_error.take()
+                && let Some(returned) = slot.put(BuildFailure::Panicked(text.clone()))
+              {
+                let_go_telling(returned, &observer);
+              }
+              let_go_telling(payload, &observer);
+              machine.built(BuildEnd::Panicked(text));
+            }
+            None => {
+              machine.built(BuildEnd::Panicked(Utf8Bytes::from_static(
+                "build factory missing",
+              )));
+            }
+          }
+        }
+        Ask::Call => {
+          let Some(body) = state.get_mut() else {
+            machine.called(CallEnd::Ended(Ended::returned(Ok(()))));
+            continue;
+          };
+          let ended = {
+            let Some(mut lending) = machine.lend() else {
+              continue;
+            };
+            let (items, doors) = lending.split();
+            let mut unit = ();
+            let mut turn = Turn::<B::State>::new(items, false, doors, &member_waker, &waker);
+            // The closure runs the body's work call alone; `lending`'s drop returns caught panics.
+            match catch_unwind(AssertUnwindSafe(|| body.work(&mut unit, &mut turn))) {
+              Ok(returned) => Ended::returned(returned),
+              Err(payload) => Ended::panicked(payload),
+            }
+          };
+          machine.called(CallEnd::Ended(ended));
+        }
+        Ask::DropState => {
+          if let Some(body) = state.take() {
+            let_go_telling(body, &observer);
+          }
+          machine.state_dropped();
+        }
+        Ask::End(end) => {
+          exit_guard.tell(end);
+          break;
+        }
+      }
+    }
+  }));
+
+  if let Err(payload) = ran {
+    machine.let_go(&mut outbox);
+    flush_outbox(&mut outbox, &facts, &observer);
+    if let Some(body) = state.take() {
+      let_go_telling(body, &observer);
+    }
+    dispose(payload);
+    exit_guard.crashed();
+  }
+}
