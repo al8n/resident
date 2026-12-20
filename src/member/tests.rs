@@ -962,6 +962,7 @@ where
         return (ran, fact);
       }
       Ran::Call => panic!("no second call comes in one turn"),
+      Ran::Fenced => panic!("a non-fenced turn does not meet the fence"),
     }
   }
 }
@@ -4447,4 +4448,196 @@ fn member_loop_waits_for_refill_after_vacate_and_crashes_when_closed_unmarked() 
   };
   assert!(dropped);
   assert_eq!(end, End::Crash);
+}
+
+#[test]
+fn a_fenced_pre_call_flush_lets_go_before_begun() {
+  // Arm 1: mixed batch (one withdrawn, one live) fenced right before `lend_to_the_call`'s
+  // pre-call flush -> lets go without compacting claims or telling `Mark::Begun`.
+  {
+    let bench = Bench::new(None);
+    let words = Arc::new(crate::driver::Words::new(Waker::noop().clone()));
+    let receiver = Arc::new(ReceiverCell::new());
+    assert!(receiver.fill(bench.rx.clone()).is_ok());
+    let caps = Arc::new(Caps::new(&bench.resolved));
+    let mut machine = Loop::new(
+      member(),
+      MemberKind::Thread,
+      Arc::clone(&words),
+      Waker::noop().clone(),
+      Arc::clone(&receiver),
+      caps,
+      bench.hands(),
+    );
+    let mut out = Outbox::default();
+    assert_eq!(machine.step(&mut out), Ask::Build);
+    machine.built(BuildEnd::Built);
+    assert_eq!(machine.step(&mut out), Ask::Go);
+    assert_eq!(machine.step(&mut out), Ask::Yield);
+    out.facts.clear();
+
+    let stubs = bench.send(&[Item::new(1), Item::new(2)]);
+    stubs[0].let_go();
+
+    // Advance into `Phase::Before`, then run one `Before` step (`Action::Refuse` on item 1).
+    while !machine.is_at_before() {
+      assert_eq!(machine.step(&mut out), Ask::Go);
+    }
+    assert_eq!(machine.step(&mut out), Ask::Go);
+    assert!(machine.is_at_before());
+    assert_eq!(stubs[0].outcome(), Some(Err(Unanswered::Withdrawn)));
+    assert!(stubs[1].outcome().is_none());
+
+    // Fence before `Action::Lend` runs `flush_once`, keeping the downstream cell open.
+    assert!(words.heartbeat().fence(words.heartbeat().read()));
+
+    let mut dropped = false;
+    let end = loop {
+      match machine.step(&mut out) {
+        Ask::Go | Ask::Yield => {}
+        Ask::DropState => {
+          dropped = true;
+          machine.state_dropped();
+        }
+        Ask::End(end) => break end,
+        other => panic!("fenced pre-call flush must not call body: {other:?}"),
+      }
+    };
+    assert!(dropped);
+    assert_eq!(end, End::Stated(Fact::Late(member())));
+    assert!(
+      !bench
+        .marks()
+        .iter()
+        .any(|(mark, _)| matches!(mark, Mark::Begun)),
+      "no begun mark may follow a fenced pre-call flush: {:?}",
+      bench.marks()
+    );
+    // Claim for item 2 remained at its original uncompacted slot (index 1).
+    assert!(!bench.claims.holds(0));
+    assert!(bench.claims.holds(1));
+  }
+
+  // Arm 2: all-refused batch fenced right before `Hands::done`'s flush -> lets go directly.
+  {
+    let bench = Bench::new(None);
+    let words = Arc::new(crate::driver::Words::new(Waker::noop().clone()));
+    let receiver = Arc::new(ReceiverCell::new());
+    assert!(receiver.fill(bench.rx.clone()).is_ok());
+    let caps = Arc::new(Caps::new(&bench.resolved));
+    let mut machine = Loop::new(
+      member(),
+      MemberKind::Thread,
+      Arc::clone(&words),
+      Waker::noop().clone(),
+      Arc::clone(&receiver),
+      caps,
+      bench.hands(),
+    );
+    let mut out = Outbox::default();
+    assert_eq!(machine.step(&mut out), Ask::Build);
+    machine.built(BuildEnd::Built);
+    assert_eq!(machine.step(&mut out), Ask::Go);
+    assert_eq!(machine.step(&mut out), Ask::Yield);
+    out.facts.clear();
+
+    let stubs = bench.send(&[Item::new(1)]);
+    stubs[0].let_go();
+
+    while !machine.is_at_before() {
+      assert_eq!(machine.step(&mut out), Ask::Go);
+    }
+    // Runs `Action::Refuse(0, Withdrawn)`; next `Before` step runs `Hands::done`.
+    assert_eq!(machine.step(&mut out), Ask::Go);
+    assert!(machine.is_at_before());
+    assert!(words.heartbeat().fence(words.heartbeat().read()));
+
+    let mut dropped = false;
+    let end = loop {
+      match machine.step(&mut out) {
+        Ask::Go | Ask::Yield => {}
+        Ask::DropState => {
+          dropped = true;
+          machine.state_dropped();
+        }
+        Ask::End(end) => break end,
+        other => panic!("fenced done flush must let go: {other:?}"),
+      }
+    };
+    assert!(dropped);
+    assert_eq!(end, End::Stated(Fact::Late(member())));
+  }
+}
+
+#[test]
+fn a_resumed_flush_into_a_closed_cell_gives_its_item_up() {
+  for panic_flush in [false, true] {
+    let log = Log::default();
+    let below = Below::new(1, &log);
+    below.hold_flushes();
+    let mut turn = by_hand(&[7], &log);
+    let stub = Arc::clone(&turn.stubs[0]);
+    let cell = Arc::new(filled(&below));
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    let mut emit = Emit::new(0, 70);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // First emit sends output 70 below and parks on Pending `poll_flush`.
+    let parked = loop {
+      match Doors::<u64, u64>::emit_step(&mut doors, &mut cx, &mut emit) {
+        Stepped::Go => {}
+        Stepped::Park => break true,
+        Stepped::Done(reply) => panic!("expected Pending flush before close: {reply:?}"),
+      }
+    };
+    assert!(parked);
+    assert_eq!(below.sent().len(), 1);
+
+    // Unblock flushes (or make the resumed flush panic), and close the cell during the resumed
+    // `poll_flush` while the claim is still live.
+    below.flushable();
+    if panic_flush {
+      below.panic_next_flush();
+    }
+    let cell_close = Arc::clone(&cell);
+    below.on_flush(move || {
+      drop(cell_close.close(&mut Vec::new()));
+    });
+
+    let reply = loop {
+      match Doors::<u64, u64>::emit_step(&mut doors, &mut cx, &mut emit) {
+        Stepped::Go => {}
+        Stepped::Done(reply) => break reply,
+        Stepped::Park => panic!("closed-cell resumed flush must not park"),
+      }
+    };
+    assert!(reply.is_ok(), "already-sent output answers Ok");
+    assert!(
+      Doors::<u64, u64>::is_given_up(&doors, 0),
+      "item must be given up when cell closes during resumed flush (panic_flush={panic_flush})"
+    );
+    assert!(
+      Doors::<u64, u64>::answer(&mut doors, 0, 7).is_err(),
+      "subsequent answer must be refused"
+    );
+    let caught = doors.caught();
+    drop(doors);
+
+    assert_eq!(
+      stub.outcome(),
+      Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+    );
+    let mut drained = Vec::new();
+    turn.late.drain(&mut drained);
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].fate, Fate::GivenUp(OutcomeKind::Displaced));
+    if panic_flush {
+      assert_eq!(
+        caught.iter().map(|c| c.call).collect::<Vec<_>>(),
+        [CallbackKind::PollFlush]
+      );
+    } else {
+      assert!(caught.is_empty());
+    }
+  }
 }

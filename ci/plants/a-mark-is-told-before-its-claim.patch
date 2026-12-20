@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index 41b64f3..a3f21fc 100644
+index 4f1696c..ef5b7a6 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1437,13 +1437,23 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+@@ -1432,13 +1432,23 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
        return Err(AlreadySettled::new(answer));
      };
      let caught = self.caught.get_mut();
@@ -20,11 +20,11 @@ index 41b64f3..a3f21fc 100644
          .claims
          .settle_taken(at, claim, answer, Outcome::Answered, |_| {}, caught);
 -    if settled_mark::<G, O, D>(self.way, self.claims, at, mark, caught) {
--      flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);
+-      let _ = flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);
 +    if let Owing::InPlace(_) = mark {
 +      drop(self.claims.take_mark(at));
      }
-+    flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);
++    let _ = flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);
      // Empty, and so with nothing allocated: an answer, and an item given up, call for nothing.
      let mut recorded = Vec::new();
      let reply = match own {

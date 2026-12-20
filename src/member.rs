@@ -882,34 +882,28 @@ enum Parks {
 /// What one poll of `poll_flush` answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Flushed {
-  /// The flush is done, or panicked (counted and caught).
+  /// The flush is done, or panicked (counted and caught), and the clone returned to an open cell.
   Ready,
   /// The flush waits below, and the clone rests in its open cell.
   Pending,
-  /// The flush answered `Pending`, and the clone came back to a closed cell: nothing would wake
-  /// the door.
+  /// The clone came back to a closed cell: the cell closed during `poll_flush`.
   Closed,
 }
 
 /// One poll of the downstream's `poll_flush`, with the flusher's waker, so that what a mark made
 /// ready below does not wait for the turn's end. The poll runs under `Emitting`, with the door bit
-/// clear, and `Working` is written again after it; a write that meets the fence skips the poll.
-/// The clone is out for that one poll, and goes back with the waker it came out with. A cell that
-/// is empty or closed polls nothing.
+/// clear, and `Working` is written again after it; a write that meets the fence skips the poll and
+/// answers `Err(Fenced)`. The clone is out for that one poll, and goes back with the waker it came
+/// out with. A cell that is empty or closed polls nothing.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) fn flush_once<Origin, O, D: Downstream<Origin, O>>(
   way: Downward<'_, D, Origin>,
   heartbeat: &Heartbeat,
   beat: &Beat,
   caught: &mut Vec<Caught>,
-) {
+) -> Result<(), Fenced> {
   let kept = beat.reading();
-  if heartbeat
-    .set(beat, Activity::Emitting, kept.stage, kept.call, false)
-    .is_err()
-  {
-    return;
-  }
+  heartbeat.set(beat, Activity::Emitting, kept.stage, kept.call, false)?;
   if let Taken::Held(out) = Out::of(way, None) {
     let _ = flush::<Origin, O, D>(
       out,
@@ -918,14 +912,13 @@ pub(crate) fn flush_once<Origin, O, D: Downstream<Origin, O>>(
       caught,
     );
   }
-  let _ = heartbeat.set(beat, Activity::Working, kept.stage, kept.call, kept.door);
+  heartbeat.set(beat, Activity::Working, kept.stage, kept.call, kept.door)
 }
 
 /// One poll of the downstream's `poll_flush` on the clone that `out` holds, under a catch; then the
 /// clone goes back, with the waker it came out with: a flush lets no wait go. A panic there goes
-/// into `caught`, as a `PollFlush`, and reads as [`Flushed::Ready`]. A `Pending` whose clone came
-/// back to a closed cell answers [`Flushed::Closed`]: the clone was let go with the wait its poll
-/// parked, and nothing would wake it.
+/// into `caught`, as a `PollFlush`, and reads as [`Flushed::Ready`] while the cell is open. A clone
+/// that comes back to a closed cell answers [`Flushed::Closed`] whatever the poll returned.
 ///
 /// Where its member `parks` on this flush, a `Pending` leaves the waker of `cx` in the cell, apart
 /// from any door's wait, in the same hold as the put: a reclaim that closes the cell after that
@@ -975,9 +968,11 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
       }
     }
   };
+  if !back {
+    return Flushed::Closed;
+  }
   match polled {
     Poll::Ready(()) => Flushed::Ready,
-    Poll::Pending if !back => Flushed::Closed,
     Poll::Pending => Flushed::Pending,
   }
 }
@@ -1079,7 +1074,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
         .claims
         .settle_taken(at, claim, outcome, Outcome::Unanswered, |_| {}, caught);
     if settled_mark::<G, O, D>(self.way, self.claims, at, mark, caught) {
-      flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);
+      let _ = flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);
     }
     if let Some(own) = own {
       let_go(own, CallbackKind::Drop, caught);
@@ -1442,7 +1437,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
         .claims
         .settle_taken(at, claim, answer, Outcome::Answered, |_| {}, caught);
     if settled_mark::<G, O, D>(self.way, self.claims, at, mark, caught) {
-      flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);
+      let _ = flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);
     }
     // Empty, and so with nothing allocated: an answer, and an item given up, call for nothing.
     let mut recorded = Vec::new();
@@ -1807,6 +1802,8 @@ pub(crate) enum Ran {
   Exit,
   /// Nothing is left of this turn.
   Done,
+  /// A heartbeat write inside the hands met the fence: the member lets go at once.
+  Fenced,
 }
 
 /// A fact that waits for its member's last write.
@@ -2032,8 +2029,11 @@ where
         Ran::More
       }
       Action::Lend => {
-        self.lend_to_the_call(heartbeat, beat);
-        Ran::Call
+        if self.lend_to_the_call(heartbeat, beat).is_err() {
+          Ran::Fenced
+        } else {
+          Ran::Call
+        }
       }
       Action::Settle(at, kind) => {
         self.settle(at, kind);
@@ -2259,10 +2259,11 @@ where
 
   /// The lend to the call, once the refusals are done: the flush their marks called for; the
   /// claims, the payloads and what each is filed under, compacted to the places of the call; and a
-  /// `begun` mark for each item lent, in order.
-  fn lend_to_the_call(&mut self, heartbeat: &Heartbeat, beat: &Beat) {
+  /// `begun` mark for each item lent, in order. A flush write that meets the fence stops before
+  /// compaction or any `begun` mark.
+  fn lend_to_the_call(&mut self, heartbeat: &Heartbeat, beat: &Beat) -> Result<(), Fenced> {
     if mem::take(&mut self.marked) {
-      flush_once::<G::Origin, O, D>(self.shares.way(), heartbeat, beat, &mut self.caught);
+      flush_once::<G::Origin, O, D>(self.shares.way(), heartbeat, beat, &mut self.caught)?;
     }
     self.shares.claims.compact();
     for place in self.places.drain(..).flatten() {
@@ -2278,6 +2279,7 @@ where
         &mut self.caught,
       );
     }
+    Ok(())
   }
 
   /// What the ledger's `kind` settles a claim with, after the call. `None` for a kind it never
@@ -2480,9 +2482,9 @@ where
   /// Nothing is left of the turn: where every entry was refused, the flush their marks called for
   /// is polled now; every payload left is let go, and so is a fault that no claim took.
   fn done(&mut self, heartbeat: &Heartbeat, beat: &Beat) -> Ran {
-    if mem::take(&mut self.marked) {
-      flush_once::<G::Origin, O, D>(self.shares.way(), heartbeat, beat, &mut self.caught);
-    }
+    let fenced = mem::take(&mut self.marked)
+      && flush_once::<G::Origin, O, D>(self.shares.way(), heartbeat, beat, &mut self.caught)
+        .is_err();
     self.let_go_of_places();
     if let Some(fault) = self.fault.take() {
       let_go(fault, CallbackKind::Drop, &mut self.caught);
@@ -2495,7 +2497,7 @@ where
     self.explain = false;
     self.lost = None;
     self.kind = TurnKind::Fresh;
-    Ran::Done
+    if fenced { Ran::Fenced } else { Ran::Done }
   }
 
   /// Lets one payload go, and the member's copy of its origin, each under a catch of its own.
@@ -3430,6 +3432,10 @@ where
       }
       Ran::Done => {
         self.phase = Phase::FlushWrite;
+        Ask::Go
+      }
+      Ran::Fenced => {
+        self.phase = Phase::LetGo;
         Ask::Go
       }
     }

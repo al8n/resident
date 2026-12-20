@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index 41b64f3..fea3787 100644
+index 4f1696c..a1fbd36 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1430,9 +1430,6 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+@@ -1425,9 +1425,6 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
      if !self.claims.holds(at) {
        return Err(AlreadySettled::new(answer));
      }
@@ -12,11 +12,11 @@ index 41b64f3..fea3787 100644
      let Some(claim) = self.claims.take(at) else {
        return Err(AlreadySettled::new(answer));
      };
-@@ -1441,6 +1438,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+@@ -1436,6 +1433,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
        self
          .claims
          .settle_taken(at, claim, answer, Outcome::Answered, |_| {}, caught);
 +    let _ = self.heartbeat.progress(self.beat);
      if settled_mark::<G, O, D>(self.way, self.claims, at, mark, caught) {
-       flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);
+       let _ = flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);
      }

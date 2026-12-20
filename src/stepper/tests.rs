@@ -335,3 +335,129 @@ fn an_unstarted_resident_is_never_chosen() {
     ready[0]
   }));
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_wake_between_gate_open_and_reselection_is_kept() {
+  let core = Core::new();
+  let gate = core.gate();
+  let r = resident(0);
+  core.enroll(r);
+
+  let (done_tx, done_rx) = mpsc::channel();
+  let core_res = Arc::clone(&core);
+  let gate_res = gate.clone();
+  let handle = thread::spawn(move || {
+    core_res.parked(r);
+    gate_res.wait();
+    // Resuming from the gate continues the existing poll; parking afterwards must keep the wake
+    // that arrived after `gate.open()` and before reselection.
+    core_res.parked(r);
+    let _ = done_tx.send(());
+    core_res.ended(r);
+  });
+
+  // Step 1 puts `r` at the gate.
+  assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
+    assert_eq!(ready, [r]);
+    ready[0]
+  }));
+
+  // Open the gate, then deliver a wake BEFORE reselecting `r`.
+  gate.open();
+  core.runnable(r);
+
+  // Step 2 resumes `r` from the gate through its poll to `parked(r)`.
+  assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
+    assert_eq!(ready, [r]);
+    ready[0]
+  }));
+
+  // Step 3 must still find `r` runnable from the wake preserved across gate resumption.
+  assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
+    assert_eq!(ready, [r]);
+    ready[0]
+  }));
+  assert_eq!(done_rx.recv_timeout(LIMIT), Ok(()));
+  handle.join().expect("resident thread joined");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_selector_may_reenter_core_without_deadlocking() {
+  // Arm 1: selector opens a gate and wakes the gated resident while choosing another resident.
+  {
+    let core = Core::new();
+    let gate = core.gate();
+    let r0 = resident(0);
+    let r1 = resident(1);
+    core.enroll(r0);
+
+    let (done0_tx, done0_rx) = mpsc::channel();
+    let core0 = Arc::clone(&core);
+    let gate0 = gate.clone();
+    let h0 = thread::spawn(move || {
+      core0.parked(r0);
+      gate0.wait();
+      core0.parked(r0);
+      let _ = done0_tx.send(());
+      core0.ended(r0);
+    });
+
+    assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
+      assert_eq!(ready, [r0]);
+      ready[0]
+    }));
+
+    core.enroll(r1);
+    let (done1_tx, done1_rx) = mpsc::channel();
+    let core1 = Arc::clone(&core);
+    let h1 = thread::spawn(move || {
+      core1.parked(r1);
+      let _ = done1_tx.send(());
+      core1.ended(r1);
+    });
+
+    let core_sel = Arc::clone(&core);
+    let gate_sel = gate.clone();
+    assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
+      assert_eq!(ready, [r1]);
+      gate_sel.open();
+      core_sel.runnable(r0);
+      ready[0]
+    }));
+    assert_eq!(done1_rx.recv_timeout(LIMIT), Ok(()));
+
+    // `r0` must now run twice (gate resume + preserved wake) to finish.
+    assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
+      assert_eq!(ready, [r0]);
+      ready[0]
+    }));
+    assert!(step_timed(&core, Waker::noop().clone(), move |ready| {
+      assert_eq!(ready, [r0]);
+      ready[0]
+    }));
+    assert_eq!(done0_rx.recv_timeout(LIMIT), Ok(()));
+    h0.join().expect("r0 joined");
+    h1.join().expect("r1 joined");
+  }
+
+  // Arm 2: selector holds the only runnable resident -> step returns false and registers waker,
+  // which `let_run` wakes cleanly.
+  {
+    let core = Core::new();
+    let r = resident(0);
+    core.enroll(r);
+    let (wakes, task_waker) = Counter::waker();
+    let core_sel = Arc::clone(&core);
+    assert!(!step_timed(&core, task_waker, move |ready| {
+      assert_eq!(ready, [r]);
+      core_sel.hold(r);
+      ready[0]
+    }));
+    assert_eq!(wakes.wakes(), 0);
+    core.let_run(r);
+    assert_eq!(wakes.wakes(), 1);
+    core.ended(r);
+  }
+}

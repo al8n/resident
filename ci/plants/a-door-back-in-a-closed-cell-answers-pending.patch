@@ -1,19 +1,19 @@
 diff --git a/src/member.rs b/src/member.rs
-index 41b64f3..70dcaf8 100644
+index 4f1696c..99fa75e 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -975,9 +975,9 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
+@@ -968,9 +968,7 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
        }
      }
    };
+-  if !back {
+-    return Flushed::Closed;
+-  }
 +  let _ = back;
    match polled {
      Poll::Ready(()) => Flushed::Ready,
--    Poll::Pending if !back => Flushed::Closed,
      Poll::Pending => Flushed::Pending,
-   }
- }
-@@ -1299,11 +1299,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+@@ -1294,11 +1292,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
          self.dropped.store(false, Ordering::Relaxed);
          // A clone that came back to a closed cell was let go with the wait its `poll_ready`
          // parked, and nothing would wake this door: it enters the closed-cell path.

@@ -39,14 +39,23 @@ const fn key(member: Member) -> (MemberIndex, Generation) {
 enum Row {
   /// Parked at the seam, waiting for a wake.
   Parked,
-  /// Eligible to be chosen by [`Core::step`].
+  /// Eligible to be chosen by [`Core::step`] to enter a fresh poll.
   Runnable,
+  /// Released from a [`Gate`] and eligible to resume its existing poll in [`Core::step`].
+  GateReady,
   /// Currently holding the single run token.
   Running,
   /// Waiting at the named [`Gate`]; a wake never makes a gate row runnable.
   AtGate(u64),
   /// Ended; never chosen again.
   Gone,
+}
+
+impl Row {
+  /// Whether a resident in this state can be selected by [`Core::step`].
+  const fn is_eligible(self) -> bool {
+    matches!(self, Self::Runnable | Self::GateReady)
+  }
 }
 
 /// One resident's scheduling record under [`Core`]'s lock.
@@ -133,10 +142,13 @@ impl Core {
   ///
   /// Answers `true` when a resident was stepped, and `false` when no unheld resident is runnable
   /// (or the core has been released). In the parked case `waker` is kept, cloned outside the lock
-  /// only when the stored slot is empty or does not match `waker`.
+  /// only when the stored slot is empty or does not match `waker`. `choose` runs outside the lock
+  /// so a selector may inspect or signal the core without reentering its mutex.
   pub(crate) fn step(&self, waker: &Waker, choose: impl FnOnce(&[Member]) -> Member) -> bool {
+    let mut choose = Some(choose);
     let mut fresh: Option<Waker> = None;
     let mut replaced: Option<Waker> = None;
+    let mut wake_caller = false;
     let stepped = loop {
       let mut state = lock(&self.state);
       if state.released {
@@ -145,13 +157,24 @@ impl Core {
       let runnable: Vec<Member> = state
         .rows
         .values()
-        .filter(|entry| matches!(entry.state, Row::Runnable) && !entry.held)
+        .filter(|entry| entry.state.is_eligible() && !entry.held)
         .map(|entry| entry.member)
         .collect();
       if !runnable.is_empty() {
-        let chosen = choose(&runnable);
+        let Some(selector) = choose.take() else {
+          // A previous selection became ineligible while `choose` ran, yet another resident is
+          // still eligible: wake the caller's task so the next poll supplies a fresh selector.
+          wake_caller = true;
+          break false;
+        };
+        drop(state);
+        let chosen = selector(&runnable);
+        let mut state = lock(&self.state);
+        if state.released {
+          break false;
+        }
         if let Some(entry) = state.rows.get_mut(&key(chosen))
-          && matches!(entry.state, Row::Runnable)
+          && entry.state.is_eligible()
           && !entry.held
         {
           entry.state = Row::Running;
@@ -166,7 +189,7 @@ impl Core {
           }
           break true;
         }
-        break false;
+        continue;
       }
       if state
         .task_waker
@@ -184,6 +207,9 @@ impl Core {
     };
     drop(fresh);
     drop(replaced);
+    if wake_caller {
+      waker.wake_by_ref();
+    }
     stepped
   }
 
@@ -203,7 +229,7 @@ impl Core {
       let released = state.released;
       if let Some(entry) = state.rows.get_mut(&key(resident)) {
         entry.held = false;
-        if !released && matches!(entry.state, Row::Runnable) {
+        if !released && entry.state.is_eligible() {
           wake = state.task_waker.take();
         }
       }
@@ -221,7 +247,7 @@ impl Core {
       let mut state = lock(&self.state);
       state.released = true;
       for entry in state.rows.values_mut() {
-        if matches!(entry.state, Row::Runnable) {
+        if entry.state.is_eligible() {
           entry.woken = true;
         }
       }
@@ -267,6 +293,9 @@ impl Stepping for Core {
             entry.woken = true;
           }
           Row::AtGate(_) => {
+            entry.woken = true;
+          }
+          Row::GateReady => {
             entry.woken = true;
           }
           Row::Runnable | Row::Gone => {}
@@ -402,7 +431,7 @@ impl Gate {
       let mut any_runnable = false;
       for entry in state.rows.values_mut() {
         if matches!(entry.state, Row::AtGate(id) if id == self.id) {
-          entry.state = Row::Runnable;
+          entry.state = Row::GateReady;
           if !entry.held {
             any_runnable = true;
           }
