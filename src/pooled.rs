@@ -579,6 +579,7 @@ pub(crate) enum Banded<I, G: Claim, L> {
   /// One item, in the caller's lane it was reserved in.
   Work(L, Envelope<I, G>),
   /// A wake token: it carries nothing, and a member that takes one lets it go.
+  #[allow(dead_code, reason = "constructed by keyed/pipelined teams and tests")]
   Wake,
 }
 
@@ -1119,9 +1120,12 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Owned<I, G, L, Y> {
 #[cfg(feature = "serde")]
 mod serde_impls;
 
+/// Channel sender type for a pooled team.
+type PooledSender<I, G, L> = Sender<Banded<I, G, L>, Band<L>, TeamPolicy<Band<L>>>;
+
 /// Channel halves and live policy produced by the single pooled-team channel constructor.
 type PooledChannel<I, G, L> = (
-  Sender<Banded<I, G, L>, Band<L>, TeamPolicy<Band<L>>>,
+  PooledSender<I, G, L>,
   Receiver<Banded<I, G, L>, Band<L>, TeamPolicy<Band<L>>>,
   TeamPolicy<Band<L>>,
 );
@@ -1148,7 +1152,7 @@ fn make_channel<I, G: Claim, L: TeamLane>(
 
 /// Type-erased snapshot handle over a pooled team's channel sender.
 struct PooledChannelView<I, G: Claim, L: TeamLane> {
-  tx: Held<Sender<Banded<I, G, L>, Band<L>, TeamPolicy<Band<L>>>>,
+  tx: Held<PooledSender<I, G, L>>,
 }
 
 impl<I: Send + 'static, G: Claim, L: TeamLane> ChannelSnapshot for PooledChannelView<I, G, L> {
@@ -1347,14 +1351,13 @@ impl<I, G: Claim, L: TeamLane> Producer<I, G, L> {
   /// # Errors
   ///
   /// [`Refused`], where the team is stopping or has died.
-  pub fn reserve(
-    &self,
-    lane: L,
-  ) -> impl Future<Output = Result<crate::Permit<'_, I, G, L>, Refused>> + '_ {
-    async move {
-      let permit = self.inlet.reserve(lane).await?;
-      Ok(crate::Permit::new(&self.inlet, permit))
-    }
+  #[expect(
+    clippy::result_large_err,
+    reason = "the refusal is the cold path, and its type is the public refusal"
+  )]
+  pub async fn reserve(&self, lane: L) -> Result<crate::Permit<'_, I, G, L>, Refused> {
+    let permit = self.inlet.reserve(lane).await?;
+    Ok(crate::Permit::new(&self.inlet, permit))
   }
 
   /// Reserves one unit of capacity in `lane` without waiting.
@@ -1380,6 +1383,10 @@ impl<I, G: Claim, L: TeamLane> Producer<I, G, L> {
   /// # Errors
   ///
   /// [`Refused`], where the team is stopping or has died.
+  #[expect(
+    clippy::result_large_err,
+    reason = "the refusal is the cold path, and its type is the public refusal"
+  )]
   pub fn reserve_owned(
     &self,
     lane: L,

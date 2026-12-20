@@ -1378,6 +1378,14 @@ pub(crate) struct DriverConfig<
   pub(crate) stepper: Option<std::sync::Arc<crate::stepper::Core>>,
 }
 
+/// Type alias simplifying driver place storage.
+type DriverPlaces<B, G, L, Y, D> =
+  Vec<Option<DriverPlace<<<B as Build>::State as Work>::Item, G, L, Y, D>>>;
+
+/// Type alias simplifying the driver's frame guard parameter.
+type DriverFrame<B, G, L, Y, D, R> =
+  FrameGuard<<<B as Build>::State as Work>::Item, G, L, Y, D, <B as Build>::Error, R>;
+
 /// The pooled team's supervisor driver task, running on `R`.
 pub(crate) struct Driver<R: RuntimeLite, B: Build, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>>
 where
@@ -1404,7 +1412,7 @@ where
   driver_clone: Option<D>,
   build: Option<std::sync::Arc<B>>,
   observer: Option<std::sync::Arc<dyn Observer>>,
-  places: Vec<Option<DriverPlace<<B::State as Work>::Item, G, L, Y, D>>>,
+  places: DriverPlaces<B, G, L, Y, D>,
   totals: Vec<MemberTotals>,
   pending_enlist: VecDeque<Member>,
   owed_fences: VecDeque<Member>,
@@ -1559,10 +1567,7 @@ where
   }
 
   /// Runs the supervisor driver task to completion.
-  pub(crate) async fn run(
-    mut self,
-    mut frame: FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
-  ) {
+  pub(crate) async fn run(mut self, mut frame: DriverFrame<B, G, L, Y, D, R>) {
     let initial = mem::take(&mut self.initial_actions);
     self.run_actions(Moment::from_nanos(0), initial, &mut frame);
     self.drain_owed_and_immediate(Moment::from_nanos(0), &mut frame);
@@ -1656,11 +1661,7 @@ where
   }
 
   /// Drains all facts currently queued in `facts_rx`, oldest first, before any timer.
-  fn drain_facts(
-    &mut self,
-    now: Moment,
-    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
-  ) {
+  fn drain_facts(&mut self, now: Moment, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
     while !self.finished {
       match self.facts_rx.try_recv() {
         Ok(fact) => {
@@ -1673,11 +1674,7 @@ where
   }
 
   /// Fires every armed timer whose moment has arrived (`moment <= now`), earliest first.
-  fn fire_due(
-    &mut self,
-    now: Moment,
-    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
-  ) {
+  fn fire_due(&mut self, now: Moment, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
     while !self.finished {
       let Some((timer, moment)) = self.timers.next_due(now) else {
         break;
@@ -1694,11 +1691,7 @@ where
 
   /// Runs one complete sample tick at `now`: `Fired(Sample)`, then `Stop`, then each live
   /// `Changed`, then `Sampled`.
-  fn run_sample(
-    &mut self,
-    now: Moment,
-    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
-  ) {
+  fn run_sample(&mut self, now: Moment, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
     self.feed(now, Input::Fired(Timer::Sample), frame);
     if self.finished {
       return;
@@ -1798,12 +1791,7 @@ where
 
   /// Feeds one input to the supervisor, runs all resulting actions, drains any owed `Fenced` and
   /// immediate inputs in order, and publishes the updated snapshot rows.
-  fn feed(
-    &mut self,
-    now: Moment,
-    input: Input,
-    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
-  ) {
+  fn feed(&mut self, now: Moment, input: Input, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
     if self.finished {
       return;
     }
@@ -1817,11 +1805,7 @@ where
 
   /// Runs every owed `Fenced` first, then any immediate input produced by an action (such as a
   /// failed spawn), before returning to the next fact or timer.
-  fn drain_owed_and_immediate(
-    &mut self,
-    now: Moment,
-    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
-  ) {
+  fn drain_owed_and_immediate(&mut self, now: Moment, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
     while !self.finished {
       if let Some(member) = self.owed_fences.pop_front() {
         let actions = self.supervisor.handle(now, Input::Fenced(member));
@@ -1842,7 +1826,7 @@ where
     &mut self,
     now: Moment,
     actions: Vec<Action>,
-    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
+    frame: &mut DriverFrame<B, G, L, Y, D, R>,
   ) {
     for action in actions {
       self.act(now, action, frame);
@@ -1853,11 +1837,7 @@ where
   }
 
   /// Spawns one generation of `member` on a fresh OS thread named `<label>/<index>`.
-  fn spawn(
-    &mut self,
-    member: Member,
-    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
-  ) {
+  fn spawn(&mut self, member: Member, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
     let at = member.index().get() as usize;
     if at >= self.places.len() {
       return;
@@ -1976,7 +1956,7 @@ where
     &mut self,
     member: Member,
     error: std::io::Error,
-    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
+    frame: &mut DriverFrame<B, G, L, Y, D, R>,
   ) {
     let reason = Utf8Bytes::from(error.to_string());
     let at = member.index().get() as usize;
@@ -2127,10 +2107,7 @@ where
 
   /// Advances the flusher generation, fills its first clone if needed, aborts any prior flusher
   /// handle, and spawns the new flusher task on `R`.
-  fn spawn_flusher(
-    &mut self,
-    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
-  ) {
+  fn spawn_flusher(&mut self, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
     let mut caught = Vec::new();
     let generation = self.flusher.advance(&mut caught);
     let filled = self.driver_clone.as_ref().is_some_and(|driver| {
@@ -2188,7 +2165,7 @@ where
             tell_keeping(&**obs, &Event::CallbackPanicked(panicked), &mut payloads);
           }
         }
-        let spent: Vec<G::Origin> = lists.spent().drain(..).collect();
+        let spent = mem::take(lists.spent());
         if !spent.is_empty() || !payloads.is_empty() {
           if let Some(obs) = observer.get() {
             let drop_guard = FlusherDropGuard::new(spent, payloads, std::sync::Arc::clone(obs));
@@ -2279,7 +2256,7 @@ where
   }
 
   /// Resolves the launch as staffed and moves any stray launch errors to the guard.
-  fn staff(&mut self, frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>) {
+  fn staff(&mut self, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
     for slot in &frame.launch_slots {
       if let Some(error) = slot.close_and_take() {
         self.untaken_errors.push(error);
@@ -2292,11 +2269,7 @@ where
 
   /// Resolves the launch as refused for `index`, keeping its typed failure and handing all other
   /// members' untaken launch errors to the guard.
-  fn unstaff(
-    &mut self,
-    index: MemberIndex,
-    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
-  ) {
+  fn unstaff(&mut self, index: MemberIndex, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
     let at = index.get() as usize;
     let failure = if let Some(limit) = self
       .totals
@@ -2334,12 +2307,7 @@ where
   /// Finishes the team: closes remaining state, releases the flusher handle, drops channel ends
   /// under catch, tells `Stopped`, answers `shutdown`, disarms the frame guard, and hands all
   /// caller values (clones first, observer last) to `R::spawn_blocking`.
-  fn finish(
-    &mut self,
-    now: Moment,
-    detached: usize,
-    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
-  ) {
+  fn finish(&mut self, now: Moment, detached: usize, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
     let mut caught = Vec::new();
     for place in self.places.iter_mut().flatten() {
       if !place.closed {
@@ -2418,12 +2386,7 @@ where
   }
 
   /// Runs one action of the supervisor's.
-  fn act(
-    &mut self,
-    now: Moment,
-    action: Action,
-    frame: &mut FrameGuard<<B::State as Work>::Item, G, L, Y, D, B::Error, R>,
-  ) {
+  fn act(&mut self, now: Moment, action: Action, frame: &mut DriverFrame<B, G, L, Y, D, R>) {
     match action {
       Action::Spawn(member) => self.spawn(member, frame),
       Action::Enlist(member) => self.enlist(member),
