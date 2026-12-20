@@ -3762,82 +3762,40 @@ async fn task_p25_a_spin_on_a_closed_downstream_is_stalled() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn task_a_waker_that_panics_inside_a_take_costs_no_item() {
-  struct HoldThenAnswerWork {
-    hold_gate: AsyncGate,
-  }
-  impl AsyncWork for HoldThenAnswerWork {
-    type Item = Item;
-    type Output = (u64, u64);
-    type Answer = u64;
-    type Fault = &'static str;
-    type Stream = ();
-
-    fn work(
-      &mut self,
-      _stream: &mut (),
-      turn: &mut AsyncTurn<'_, Self>,
-    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
-      let hold_gate = self.hold_gate.clone();
-      async move {
-        if turn.items()[0].id == 0 {
-          hold_gate.wait().await;
-        }
-        for (at, item) in turn.items().iter().enumerate() {
-          let _ = turn.answer(at, item.id);
-        }
-        Ok(())
-      }
-    }
-  }
-  struct HoldThenAnswerBuild(AsyncGate);
-  impl AsyncBuild for HoldThenAnswerBuild {
-    type State = HoldThenAnswerWork;
-    type Error = &'static str;
-
-    fn build(
-      &self,
-      _who: Member,
-    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
-      ready(Ok(HoldThenAnswerWork {
-        hold_gate: self.0.clone(),
-      }))
-    }
-  }
-
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
-  let hold_gate = AsyncGate::new();
-  let mut hold_guard = OpenAsyncOnDrop::new(hold_gate.clone());
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 4, 4, 4);
-  let parts = Parts::new(
-    HoldThenAnswerBuild(hold_gate),
-    below.edge(),
-    observer.clone(),
-  );
+  let parts = Parts::new(async_answer_build(), below.edge(), observer.clone());
   let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
+  // Let member 0 park its receive wait in ReceiverCell first.
   settle().await;
 
-  let _s0 = send_item(&producer, Priority::Interactive, 0, &log).await;
-  settle().await;
-  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
-  let s2 = send_item(&producer, Priority::Batch, 2, &log).await;
-  let s3 = send_item(&producer, Priority::Batch, 3, &log).await;
-  let s4 = send_item(&producer, Priority::Batch, 4, &log).await;
+  // Fill the Batch lane synchronously without yielding so member 0 stays parked in ReceiverCell
+  // until the 5th reserve registers its panicking waker.
+  let mut stubs = Vec::with_capacity(4);
+  for id in 1..=4u64 {
+    let (ticket, stub) = Ticket::new(id, &log);
+    producer
+      .try_reserve(Priority::Batch)
+      .expect("try_reserve succeeds while Batch lane has room")
+      .send(Item::new(id), ticket)
+      .expect("send succeeds");
+    stubs.push((id, stub));
+  }
 
   let mut waiter = Box::pin(producer.reserve(Priority::Batch));
   let panicking = super::PanickingWaker::waker();
   let mut cx = Context::from_waker(&panicking);
   assert!(waiter.as_mut().poll(&mut cx).is_pending());
 
-  hold_guard.open();
   settle().await;
 
-  for (id, stub) in [(1, &s1), (2, &s2), (3, &s3), (4, &s4)] {
-    assert_eq!(stub.outcome(), Some(Ok(id)));
+  for (id, stub) in &stubs {
+    assert_eq!(stub.outcome(), Some(Ok(*id)));
   }
   assert!(observer.callback_panics().contains(&CallbackKind::Waker));
   assert!(observer.losses().is_empty());

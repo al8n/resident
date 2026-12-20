@@ -922,11 +922,18 @@ fn a_teardown_with_an_item_whose_drop_panics() {
   struct PanicItem {
     id: u64,
     panic_on_drop: bool,
+    panicked: Arc<AtomicUsize>,
+    dropped_while_unwinding: Arc<AtomicUsize>,
   }
 
   impl Drop for PanicItem {
     fn drop(&mut self) {
+      if std::thread::panicking() {
+        self.dropped_while_unwinding.fetch_add(1, Ordering::SeqCst);
+        return;
+      }
       if self.panic_on_drop {
+        self.panicked.fetch_add(1, Ordering::SeqCst);
         panic!("queued item {} panicked in Drop", self.id);
       }
     }
@@ -983,6 +990,8 @@ fn a_teardown_with_an_item_whose_drop_panics() {
       .build()
       .expect("build teardown runtime");
 
+    let panicked = Arc::new(AtomicUsize::new(0));
+    let dropped_while_unwinding = Arc::new(AtomicUsize::new(0));
     let (entered_tx, entered_rx) = mpsc::channel();
     let stubs = rt.block_on(async {
       let team = TeamOptions::new(
@@ -1016,6 +1025,8 @@ fn a_teardown_with_an_item_whose_drop_panics() {
           PanicItem {
             id: 0,
             panic_on_drop: false,
+            panicked: Arc::clone(&panicked),
+            dropped_while_unwinding: Arc::clone(&dropped_while_unwinding),
           },
           blocker_ticket,
         )
@@ -1034,7 +1045,9 @@ fn a_teardown_with_an_item_whose_drop_panics() {
           .send(
             PanicItem {
               id,
-              panic_on_drop: id == 1 || id == 20,
+              panic_on_drop: id == 20,
+              panicked: Arc::clone(&panicked),
+              dropped_while_unwinding: Arc::clone(&dropped_while_unwinding),
             },
             ticket,
           )
@@ -1051,11 +1064,21 @@ fn a_teardown_with_an_item_whose_drop_panics() {
     // Dropping the runtime drops the supervisor and member tasks with all 40 items queued.
     rt.shutdown_timeout(LIMIT);
 
+    assert_eq!(
+      panicked.load(Ordering::SeqCst),
+      1,
+      "the panicking queued item must have run its Drop during teardown"
+    );
+    assert_eq!(
+      dropped_while_unwinding.load(Ordering::SeqCst),
+      0,
+      "a queued item's panicking Drop must be caught before unwinding teardown into sibling items"
+    );
     for (id, stub) in stubs {
       assert_eq!(
         stub.outcome(),
         Some(Err(Unanswered::Dropped)),
-        "queued item {id} must still settle as Dropped even when an earlier item's Drop panicked"
+        "queued item {id} must still settle as Dropped even when a queued item's Drop panicked"
       );
     }
   });
