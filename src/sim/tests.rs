@@ -6,7 +6,7 @@ use proptest::{prelude::*, test_runner::RngSeed};
 use smol_bytes::Utf8Bytes;
 
 use super::{
-  Sim,
+  Out, Sim,
   freeze::landings,
   member::{At, Gen},
   plan::{Act, DropAct, FAIL, Gate, PANIC, Plan},
