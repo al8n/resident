@@ -1,0 +1,22 @@
+diff --git a/src/member.rs b/src/member.rs
+index 0dec6f0..abc4d48 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -2988,7 +2988,7 @@ where
+           out.facts.push(Fact::Built(self.member));
+           self.takes_this_poll = 0;
+           self.phase = Phase::EnlistWrite;
+-          Ask::Yield
++          Ask::Go
+         }
+         BuildEnd::Unbuilt(reason) => {
+           self.hands = None;
+@@ -3466,7 +3466,7 @@ where
+           out.facts.push(unsealed.seal());
+           self.takes_this_poll = 0;
+           self.phase = Phase::After;
+-          Ask::Yield
++          Ask::Go
+         }
+       }
+       Ran::Exit => {

@@ -1,0 +1,13 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index 0ac8308..013f499 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -570,7 +570,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+   }
+   // The flag is read again after the drain: a last flush is not done while a raise waits for a
+   // round, and the raise has already woken the flusher's task for it.
+-  if ready && last && !flusher.words.is_raised() {
++  if ready && last {
+     Round::Flushed
+   } else {
+     Round::Rest

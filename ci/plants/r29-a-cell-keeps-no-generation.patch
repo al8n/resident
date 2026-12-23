@@ -1,0 +1,14 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index ca3db70..6b40d9b 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -137,9 +137,6 @@
+     let mut state = lock(&self.state);
+     if matches!(state.clone, Holding::Closed) {
+       return FlusherTaken::Closed;
+-    }
+-    if state.standing != Some(generation) {
+-      return FlusherTaken::Replaced;
+     }
+     match mem::replace(&mut state.clone, Holding::Out) {
+       Holding::Resting(clone) => FlusherTaken::Held(clone),

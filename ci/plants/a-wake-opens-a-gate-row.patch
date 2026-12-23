@@ -1,0 +1,16 @@
+diff --git a/src/stepper.rs b/src/stepper.rs
+index f08fd0d..046a8a7 100644
+--- a/src/stepper.rs
++++ b/src/stepper.rs
+@@ -293,7 +293,10 @@ impl Stepping for Core {
+             entry.woken = true;
+           }
+           Row::AtGate(_) => {
+-            entry.woken = true;
++            entry.state = Row::GateReady;
++            if !entry.held {
++              wake = state.task_waker.take();
++            }
+           }
+           Row::GateReady => {
+             entry.woken = true;

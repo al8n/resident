@@ -1,0 +1,29 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 914b9a4..3140ec2 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -743,7 +743,7 @@
+ /// that drop is another party's code, and its place lets it go under a catch, whoever lets the
+ /// permit go, and however.
+ pub(crate) struct InletPermit<'a, I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
+-  Held<ChannelPermit<'a, I, G, L, Y>>,
++  Option<ChannelPermit<'a, I, G, L, Y>>,
+ );
+ 
+ /// A team's channel's permit, as the channel grants it.
+@@ -753,14 +753,13 @@
+ impl<'a, I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> InletPermit<'a, I, G, L, Y> {
+   /// The permit the channel granted, held in its place.
+   const fn new(permit: ChannelPermit<'a, I, G, L, Y>) -> Self {
+-    Self(Held::new(permit))
++    Self(Some(permit))
+   }
+ 
+   /// The permit, out of its place, for its send.
+   fn into_permit(self) -> ChannelPermit<'a, I, G, L, Y> {
+     self
+       .0
+-      .into_inner()
+       .expect("a borrowed permit holds its permit until its send")
+   }
+ }

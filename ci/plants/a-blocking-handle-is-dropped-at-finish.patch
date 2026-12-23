@@ -1,0 +1,19 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 9fdf498..42142d0 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -3077,12 +3077,11 @@ where
+       let guard = Arc::new(Mutex::new(Some(guard)));
+       let job = Arc::clone(&guard);
+       if let Err(payload) = catch_unwind(AssertUnwindSafe(move || {
+-        R::spawn_blocking(move || {
++        drop(R::spawn_blocking(move || {
+           // Taken out first: nothing of a caller's is dropped under the lock.
+           let guard = lock(&job).take();
+           drop(guard);
+-        })
+-        .detach();
++        }));
+       })) {
+         let left = lock(&guard).take();
+         match left {

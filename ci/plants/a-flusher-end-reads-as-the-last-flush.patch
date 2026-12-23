@@ -1,0 +1,15 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index e39e8fe..1a19902 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1509,6 +1509,10 @@ impl Supervisor {
+     }
+     let defect = Action::Tell(Event::Defect(Defect::new(FLUSHER_ENDED)));
+     match self.phase {
++      Phase::Graceful | Phase::Dead if self.last_flush => {
++        actions.push(defect);
++        self.finish(actions);
++      }
+       Phase::Running | Phase::Graceful | Phase::Dead => {
+         if self.spawn_flusher(actions) {
+           actions.push(Action::Flush {

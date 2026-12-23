@@ -1,0 +1,18 @@
+diff --git a/src/requests.rs b/src/requests.rs
+index a3fca6e..4d1969f 100644
+--- a/src/requests.rs
++++ b/src/requests.rs
+@@ -136,12 +136,7 @@ impl<Resp, E, F> ReplyHalf<Resp, E, F> {
+   /// made; then the notification receiver goes under a catch, which `Reply::is_withdrawn` reads. An
+   /// outcome that came before stays in the slot, for this half's drop.
+   fn withdraw(&mut self, caught: &mut Vec<Caught>) {
+-    if let Some(slot) = self.slot.as_ref() {
+-      lock(slot).closed = true;
+-    }
+-    if let Some(rx) = self.rx.take() {
+-      let_go(rx, CallbackKind::Waker, caught);
+-    }
++    let _ = caught;
+   }
+ 
+   /// Non-blocking receive for unit tests.

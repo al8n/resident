@@ -1,0 +1,16 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index d4f23d2..691fa78 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -381,10 +381,10 @@
+   /// and rest, and the last flush would never be done. What the runtime's waker panicked with goes
+   /// into `caught`, as a `Waker`.
+   pub(crate) fn flush(&self, last: bool, caught: &mut Vec<Caught>) {
++    self.words.raise_caught(caught);
+     if last {
+       self.words.last.store(true, Ordering::SeqCst);
+     }
+-    self.words.raise_caught(caught);
+   }
+ 
+   /// The driver's `SpawnFlusher`: the cell's generation moves on; the place is emptied, tagged with

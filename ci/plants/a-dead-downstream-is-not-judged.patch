@@ -1,0 +1,23 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 23f3886..44fd279 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -2214,16 +2214,8 @@ impl Supervisor {
+     downstream_faults: u32,
+     actions: &mut Vec<Action>,
+   ) -> bool {
+-    if !matches!(self.phase, Phase::Running | Phase::Graceful)
+-      || downstream_faults == 0
+-      || downstream_faults < self.numbers.restart_limit
+-    {
+-      return false;
+-    }
+-    let death = Death::new(self.members[0].member(), DeathCause::Downstream);
+-    self.downstream_death = Some(death);
+-    self.abort(now, None, actions);
+-    true
++    let _ = (now, downstream_faults, actions);
++    false
+   }
+ 
+   pub(crate) fn width(&self) -> usize {

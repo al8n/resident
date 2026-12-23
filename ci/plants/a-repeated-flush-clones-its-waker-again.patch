@@ -1,0 +1,17 @@
+diff --git a/src/member.rs b/src/member.rs
+index 0f22669..571687b 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1061,10 +1061,10 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
+   };
+   let back = match (parks, polled) {
+     // Nobody parks on this flush, or its waiter rests in the cell already: the put keeps it.
+-    (Parks::Nobody, _) | (Parks::Kept, Poll::Pending) => out.put(caught),
++    (Parks::Nobody, _) => out.put(caught),
+     (Parks::Kept | Parks::Changed, Poll::Ready(())) => out.put_flushed(None, caught),
+     // The closure clones another party's waker alone, and touches nothing of the crate's.
+-    (Parks::Changed, Poll::Pending) => {
++    (Parks::Kept | Parks::Changed, Poll::Pending) => {
+       match catch_unwind(AssertUnwindSafe(|| clone_waker(cx.waker()))) {
+         Ok(waiter) => out.put_flushed(Some(waiter), caught),
+         Err(payload) => {

@@ -1,0 +1,16 @@
+diff --git a/src/requests.rs b/src/requests.rs
+index 41fe191..243561a 100644
+--- a/src/requests.rs
++++ b/src/requests.rs
+@@ -939,8 +939,9 @@ impl ServiceCell {
+   pub(crate) fn close(&self) {
+     let entries = lock(&self.state).take();
+     if let Some(entries) = entries {
+-      for (_, handle) in entries {
+-        discard(handle);
++      static KEPT: std::sync::Mutex<Vec<ServiceTable>> = std::sync::Mutex::new(Vec::new());
++      if let Ok(mut kept) = KEPT.lock() {
++        kept.push(entries);
+       }
+     }
+   }

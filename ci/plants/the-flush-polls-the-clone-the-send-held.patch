@@ -1,0 +1,34 @@
+diff --git a/src/member.rs b/src/member.rs
+index 5fa19d5..6726b4a 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1498,25 +1498,13 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+     // named the item; only then is the waker let go. Its drop is another party's code: a reclaim
+     // that lands inside it finds no act in flight, and tells that item's mark at once. The flush
+     // takes the clone again, and a cell closed by then is called no more.
+-    let spent = out.parked.take();
+-    let back = out.put(caught);
+-    if let Some(spent) = spent {
+-      #[cfg(all(test, not(loom)))]
+-      tests::hook(tests::Hook::WhileTheSpentWakerGoes);
+-      let_go(spent, CallbackKind::Waker, caught);
+-    }
+-    if !back {
++    if !out.end_named_act(caught) {
++      out.put(caught);
+       emit.step = EmitStep::ClosedCellWrite;
+       return Stepped::Go;
+     }
+-    match Out::flushing(self.way, cx.waker()) {
+-      Taken::Held((out, parks)) => self.poll_flush_in_emit(cx, emit, out, parks),
+-      Taken::Nothing => self.look_vacated(cx, emit),
+-      Taken::Closed => {
+-        emit.step = EmitStep::ClosedCellWrite;
+-        Stepped::Go
+-      }
+-    }
++    out.spent(caught);
++    self.poll_flush_in_emit(cx, emit, out, Parks::Changed)
+   }
+ 
+   /// Restores `Working`, drops pending request values under a catch, and resumes a caught waker

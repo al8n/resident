@@ -1,0 +1,18 @@
+diff --git a/src/member.rs b/src/member.rs
+index 41b64f3..7c2d6ed 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1344,12 +1344,10 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+       }
+       Err(payload) => {
+         self.way.record.faulted();
+-        caught.push(Caught::new(CallbackKind::Send, payload));
+         emitted(self.ledger, at);
+         out.vacate(caught);
+         self.vacated.store(true, Ordering::Relaxed);
+-        emit.step = EmitStep::PanickedWrite;
+-        return Stepped::Go;
++        resume_unwind(payload);
+       }
+     }
+     emitted(self.ledger, at);

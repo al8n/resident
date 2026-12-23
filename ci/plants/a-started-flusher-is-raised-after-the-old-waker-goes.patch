@@ -1,0 +1,16 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index 7943f49..0cdc0b6 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -429,10 +429,10 @@ impl<D> Flusher<D> {
+       place.standing = Some(standing);
+       (place.waker.take(), mem::replace(&mut place.run, fresh))
+     };
+-    self.words.raise_caught(caught);
+     if let Some(replaced) = replaced {
+       let_go(replaced, CallbackKind::Waker, caught);
+     }
++    self.words.raise_caught(caught);
+     Some(standing)
+   }
+ 

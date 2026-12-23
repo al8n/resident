@@ -1,13 +1,22 @@
 diff --git a/src/claim.rs b/src/claim.rs
-index 1df09ad..ae6e215 100644
+index d66b1d7..0584843 100644
 --- a/src/claim.rs
 +++ b/src/claim.rs
-@@ -381,9 +381,7 @@ impl<G: Claim> Claims<G> {
+@@ -441,18 +441,7 @@
        );
        drop(displaced);
      }
 -    if let Some((claim, outcome)) = closed {
--      claim.settle(Outcome::Unanswered(outcome.cast()), caught);
+-      let fate = Fate::of(outcome.kind());
+-      let (origin, first) = claim.settle_for_mark(Outcome::Unanswered(outcome.cast()), caught);
+-      owe(
+-        Owed {
+-          origin,
+-          first: first.unwrap_or_default(),
+-          fate,
+-        },
+-        caught,
+-      );
 -    }
 +    drop(closed);
      match answer {

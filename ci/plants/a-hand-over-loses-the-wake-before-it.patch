@@ -1,0 +1,14 @@
+diff --git a/src/park.rs b/src/park.rs
+index 79a206d..8005638 100644
+--- a/src/park.rs
++++ b/src/park.rs
+@@ -107,9 +107,6 @@ impl MemberWaker {
+       stepper.parked(*resident);
+       // That turn's wait took one wake, and a wake that came inside the poll was merged with it:
+       // the woken mark still says so, and the next park must find that wake.
+-      if self.run.is_woken() {
+-        stepper.runnable(*resident);
+-      }
+     }
+   }
+ 

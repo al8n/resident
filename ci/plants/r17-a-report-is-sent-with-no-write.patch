@@ -1,0 +1,23 @@
+diff --git a/src/member.rs b/src/member.rs
+index 41b64f3..8d0b7f1 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -3176,17 +3176,7 @@ where
+         Ask::DropState
+       }
+       Phase::ReportWrite(unsealed) => {
+-        if self
+-          .words
+-          .heartbeat()
+-          .set(&self.beat, Activity::Idle, None, false, false)
+-          .is_err()
+-        {
+-          // The fact is never sealed: an explanation is spent only where it is told.
+-          self.phase = Phase::LetGo;
+-        } else {
+-          self.phase = Phase::ReportSend(unsealed);
+-        }
++        self.phase = Phase::ReportSend(unsealed);
+         Ask::Go
+       }
+       Phase::ReportSend(unsealed) => {

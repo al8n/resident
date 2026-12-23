@@ -1,0 +1,12 @@
+diff --git a/src/member.rs b/src/member.rs
+index 41b64f3..872cf73 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1546,7 +1546,6 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+         Stepped::Go
+       }
+       EmitStep::GiveUpPanicked => {
+-        self.give_up::<O>(at, Unanswered::Displaced(Displacement::Undelivered));
+         emit.step = EmitStep::Begin;
+         Stepped::Done(match emit.output.take() {
+           Some(output) => Err(EmitError::GivenUp(output)),

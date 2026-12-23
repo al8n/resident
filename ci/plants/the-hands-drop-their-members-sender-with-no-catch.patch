@@ -1,13 +1,13 @@
 diff --git a/src/member.rs b/src/member.rs
-index a571d40..1d500b8 100644
+index 1dfbc08..7a0a949 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1270,7 +1270,7 @@ impl<I, G: Claim, D, O> Drop for Hands<I, G, D, O> {
-     if let Some(payload) = self.panic.take() {
-       dispose(payload);
-     }
--    discard(mem::replace(&mut self.shares.suspects, Box::new(Nowhere)));
-+    drop(mem::replace(&mut self.shares.suspects, Box::new(Nowhere)));
-     discard(mem::replace(
-       &mut self.shares.flusher,
-       Waker::noop().clone(),
+@@ -1023,7 +1023,7 @@
+   /// their hands or before they reach them. What they share besides lets go of what it holds
+   /// under catches of its own.
+   fn drop(&mut self) {
+-    discard(mem::replace(&mut self.suspects, Box::new(Nowhere)));
++    drop(mem::replace(&mut self.suspects, Box::new(Nowhere)));
+     discard(mem::replace(&mut self.flusher, Waker::noop().clone()));
+   }
+ }

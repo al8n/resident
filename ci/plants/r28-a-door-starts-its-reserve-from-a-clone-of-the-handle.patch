@@ -1,0 +1,14 @@
+diff --git a/src/requests.rs b/src/requests.rs
+index eca396b..06cfd2c 100644
+--- a/src/requests.rs
++++ b/src/requests.rs
+@@ -688,7 +688,8 @@ impl ServiceCell {
+     let Ok(at) = entries.binary_search_by_key(&TypeId::of::<K>(), |(id, _)| *id) else {
+       return Err(ServiceRefusal::Undeclared);
+     };
+-    let entry = &entries[at].1;
++    let entry = std::sync::Arc::clone(&entries[at].1);
++    drop(state);
+     let Some(slot) = entry.downcast_ref::<ServiceEntry<K>>() else {
+       return Err(ServiceRefusal::Undeclared);
+     };

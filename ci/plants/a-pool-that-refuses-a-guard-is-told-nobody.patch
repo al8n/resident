@@ -1,0 +1,15 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 6d0f2a9..5b67a41 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -1129,8 +1129,8 @@ fn drop_on_the_pool<R: RuntimeLite, V: Send + 'static>(guard: V, observer: &dyn
+   if let Err(payload) = catch_unwind(AssertUnwindSafe(move || {
+     R::spawn_blocking(move || drop(guard)).detach();
+   })) {
+-    let panicked = CallbackPanic::caught(CallbackKind::Waker, payload);
+-    tell(observer, &Event::CallbackPanicked(panicked));
++    let _ = observer;
++    dispose(payload);
+   }
+ }
+ 

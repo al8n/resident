@@ -1,0 +1,16 @@
+diff --git a/src/park.rs b/src/park.rs
+index e43fb90..7e05c00 100644
+--- a/src/park.rs
++++ b/src/park.rs
+@@ -358,10 +358,7 @@ impl<T> Called<T> {
+ /// with the stage and the door bit as that word has them. A door that the body polls then writes
+ /// its wait's word again. A write that meets the fence answers [`Fenced`].
+ pub(crate) fn begin_call_poll(heartbeat: &Heartbeat, beat: &Beat) -> Result<(), Fenced> {
+-  let kept = beat.reading();
+-  if kept.call && kept.activity != Activity::Working {
+-    heartbeat.set(beat, Activity::Working, kept.stage, true, kept.door)?;
+-  }
++  let _ = (heartbeat, beat);
+   Ok(())
+ }
+ 

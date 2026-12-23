@@ -1,0 +1,16 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 641d7a7..e6741d6 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -3004,11 +3004,6 @@ where
+     // The report is out. The clones of the downstream go first, here, so that the node below sees
+     // its producer's end, and whatever they hold of another team's goes back, with no wait for a
+     // thread.
+-    let mut caught = Vec::new();
+-    for clone in mem::take(&mut self.letting.clones) {
+-      let_go(clone, CallbackKind::Drop, &mut caught);
+-    }
+-    self.tell_caught(caught);
+     // A runtime whose `abort` drops a parked future at once runs that task's destructors here.
+     for (_, handle) in mem::take(&mut frame.member_handles).into_iter().flatten() {
+       self.abort(handle);

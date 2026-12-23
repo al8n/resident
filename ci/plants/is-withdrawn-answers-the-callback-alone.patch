@@ -1,13 +1,13 @@
 diff --git a/src/member.rs b/src/member.rs
-index 6cc0c29..f3979f9 100644
+index 479fc47..a6a92b1 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -582,7 +582,7 @@ fn withdrawn<G: Claim>(claims: &Claims<G>, at: usize, caught: &mut Vec<Caught>)
-     claims.read(at, caught, G::is_withdrawn)
+@@ -1188,7 +1188,7 @@
+     )
    }));
    match read {
 -    Ok(withdrawn) => withdrawn == Some(true) && claims.holds(at),
 +    Ok(withdrawn) => withdrawn == Some(true),
      Err(payload) => {
-       caught.push(Caught {
-         call: CallbackKind::IsWithdrawn,
+       caught.push(Caught::new(CallbackKind::IsWithdrawn, payload));
+       false

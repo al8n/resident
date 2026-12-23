@@ -1,0 +1,13 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 86ae82c..dff1de3 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -2254,7 +2254,7 @@ where
+         .is_some_and(|(generation, _)| *generation == member.generation())
+       && let Some((_, handle)) = slot.take()
+     {
+-      self.abort(handle);
++      drop(handle);
+     }
+   }
+ 

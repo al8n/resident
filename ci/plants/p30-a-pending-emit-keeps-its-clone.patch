@@ -1,15 +1,17 @@
 diff --git a/src/member.rs b/src/member.rs
-index a46f16a..46e27b0 100644
+index 1a27ee9..e133afe 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -435,9 +435,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
-             // A clone that came back to a closed cell was let go with the wait its `poll_ready`
-             // parked, and nothing would wake this door: it hands its output back, as a door that
-             // finds its cell closed does.
--            if !out.put(true, caught) {
--              return Poll::Ready(Err(EmitError::Stopping(output)));
--            }
-+            mem::forget(out);
-             emit.output = Some(output);
-             return Poll::Pending;
-           }
+@@ -1321,11 +1321,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+         let had_dropped = self.dropped.swap(false, Ordering::Relaxed);
+         // A clone that came back to a closed cell was let go with the wait its `poll_ready`
+         // parked, and nothing would wake this door: it enters the closed-cell path.
+-        if !out.put(caught) {
+-          emit.output = Some(output);
+-          emit.step = EmitStep::ClosedCellWrite;
+-          return Stepped::Go;
+-        }
++        mem::forget(out);
+         if had_dropped && let Some(waiter) = self.way.cell.clear_waiter() {
+           let_go(waiter, CallbackKind::Waker, caught);
+         }

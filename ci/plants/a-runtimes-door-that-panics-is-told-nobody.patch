@@ -1,0 +1,13 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 9fdf498..5d3d4f9 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -2098,7 +2098,7 @@ where
+   /// Tells a panic of one of the runtime's doors, or of a wake that a reply made, as a `Waker`'s,
+   /// and keeps its payload for the guard.
+   fn tell_runtime(&mut self, payload: Box<dyn Any + Send>) {
+-    self.tell_caught(vec![Caught::new(CallbackKind::Waker, payload)]);
++    self.letting.payloads.push(payload);
+   }
+ 
+   /// Writes the current supervisor state into the record's published snapshot rows, in place: the

@@ -1,0 +1,13 @@
+diff --git a/src/team.rs b/src/team.rs
+index a762919..f5ed486 100644
+--- a/src/team.rs
++++ b/src/team.rs
+@@ -310,7 +310,7 @@ impl<B, D, Obs> Parts<B, D, Obs> {
+     K::Fault: Send + Sync + 'static,
+   {
+     let _ = service;
+-    drop(self.services.insert::<K>(requests));
++    core::mem::forget(self.services.insert::<K>(requests));
+     self
+   }
+ 

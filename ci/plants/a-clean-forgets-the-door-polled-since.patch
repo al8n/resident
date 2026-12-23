@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index 6d365ca..0428b74 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -3335,7 +3335,7 @@ impl<'a, D, Origin> Cleanup<'a, D, Origin> {
+         Activity::Requesting => !request_dropped,
+         Activity::Idle | Activity::Working => false,
+       };
+-    let restore = if live {
++    let restore = if live && !kept.door {
+       (kept.activity, true)
+     } else {
+       (Activity::Working, false)

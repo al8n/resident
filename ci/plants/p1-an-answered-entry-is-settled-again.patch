@@ -1,13 +1,13 @@
 diff --git a/src/ledger.rs b/src/ledger.rs
-index 373d27f..b256db0 100644
+index b2ce73e..c0f260d 100644
 --- a/src/ledger.rs
 +++ b/src/ledger.rs
-@@ -174,7 +174,7 @@ impl Ledger {
+@@ -188,7 +188,7 @@
          entries,
        } => self.began(kind, second, entries, actions),
        Input::Emitted(at) => self.record(at, |lent| lent.emitted = true),
 -      Input::Answered(at) => self.record(at, |lent| lent.answered = true),
 +      Input::Answered(_) => {}
+       Input::GivenUp(at) => self.record(at, |lent| lent.given_up = true),
        Input::CallReturned(Ok(())) => self.returned(true, actions),
        Input::CallReturned(Err(Fault::Recoverable(()))) => self.returned(false, actions),
-       Input::CallReturned(Err(Fault::Fatal(()))) => self.lost(LossKind::Declared, actions),

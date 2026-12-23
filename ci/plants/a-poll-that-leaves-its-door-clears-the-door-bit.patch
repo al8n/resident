@@ -1,0 +1,22 @@
+diff --git a/src/member.rs b/src/member.rs
+index 6d365ca..c792214 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -3326,6 +3326,17 @@ impl<'a, D, Origin> Cleanup<'a, D, Origin> {
+     let emit_dropped = self.dropped.load(Ordering::Relaxed);
+     let request_dropped = self.request_dropped.load(Ordering::Relaxed);
+     if !emit_dropped && !request_dropped {
++      let kept = self.beat.reading();
++      if kept.door
++        && kept.activity == Activity::Working
++        && !self.request.has_parked()
++        && !self.way.cell.is_parked()
++        && !self.way.cell.has_waiter()
++      {
++        return self
++          .heartbeat
++          .set(self.beat, Activity::Working, kept.stage, kept.call, false);
++      }
+       return Ok(());
+     }
+     let kept = self.beat.reading();

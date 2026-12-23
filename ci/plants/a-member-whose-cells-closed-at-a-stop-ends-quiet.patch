@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index f4b0ad9..66a8a05 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -3953,7 +3953,7 @@ where
+             MemberKind::Thread => End::Stated(Fact::Late(self.member)),
+             MemberKind::Task => End::Stated(Fact::Crashed(self.member)),
+           }
+-        } else if self.reclaimed {
++        } else if self.reclaimed || self.words.stop().is_raised() {
+           End::Quiet
+         } else {
+           // Its cells were closed under it, and its claims were not: a clone could not be made for

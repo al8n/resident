@@ -1,0 +1,51 @@
+diff --git a/src/member.rs b/src/member.rs
+index 0dec6f0..15a4bec 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1809,7 +1809,7 @@ pub(crate) enum Lent {
+ #[allow(dead_code, reason = "driven from step 2")]
+ pub(crate) enum Ended<F> {
+   /// It returned, with the body's own words.
+-  Returned(Held<Result<(), Fault<F>>>),
++  Returned(Result<(), Fault<F>>),
+   /// It panicked, with this payload.
+   Panicked(Held<Box<dyn Any + Send>>),
+ }
+@@ -1818,7 +1818,7 @@ pub(crate) enum Ended<F> {
+ impl<F> Ended<F> {
+   /// The end of a call that returned `returned`.
+   pub(crate) const fn returned(returned: Result<(), Fault<F>>) -> Self {
+-    Self::Returned(Held::new(returned))
++    Self::Returned(returned)
+   }
+ 
+   /// The end of a call that panicked with `payload`.
+@@ -2147,7 +2147,7 @@ where
+         .map(|(item, filed)| Some(Place { item, filed })),
+     );
+     let ended = match ended {
+-      Ended::Returned(returned) => Ok(returned.into_inner()),
++      Ended::Returned(returned) => Ok(Some(returned)),
+       Ended::Panicked(payload) => Err(payload),
+     };
+     let input = match ended {
+@@ -3385,7 +3385,7 @@ where
+       CallEnd::Ended(ended) => {
+         self.lost = match &ended {
+           Ended::Panicked(_) => true,
+-          Ended::Returned(returned) => matches!(returned.get(), Some(Err(Fault::Fatal(_)))),
++          Ended::Returned(returned) => matches!(returned, Err(Fault::Fatal(_))),
+         };
+         self.ended = Some(ended);
+         self.phase = Phase::CallEnd;
+@@ -4119,7 +4119,9 @@ where
+               )
+               .await;
+               match called {
+-                Called::Returned(returned) => CallEnd::Ended(Ended::Returned(returned)),
++                Called::Returned(returned) => {
++                  CallEnd::Ended(Ended::Returned(returned.into_inner().unwrap_or(Ok(()))))
++                }
+                 Called::Panicked(payload) => CallEnd::Ended(Ended::Panicked(payload)),
+                 Called::Fenced => CallEnd::Fenced,
+               }

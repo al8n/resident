@@ -1,0 +1,22 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index 5786dcb..9b68e6c 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -597,7 +597,8 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+ ) -> Round {
+   #[cfg(all(test, not(loom)))]
+   tests::before_the_flag();
+-  let Some(raised) = flusher.take_flag(generation) else {
++  let stands = flusher.cell.standing() == Some(generation);
++  let Some(raised) = stands.then(|| flusher.words.is_raised()) else {
+     return Round::Ended;
+   };
+   if !raised {
+@@ -640,6 +641,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+     let polled = catch_unwind(AssertUnwindSafe(|| {
+       clone.poll_flush(&mut Context::from_waker(&flusher.waker))
+     }));
++    flusher.words.take_flag();
+     match polled {
+       Ok(poll) => poll.is_ready(),
+       Err(payload) => {

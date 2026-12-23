@@ -1,0 +1,13 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index fa7c7be..0529b80 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -130,7 +130,7 @@
+   /// for an output. A panic counted between the two is cleared with the row: a `send` that returned
+   /// stands beside it; and one counted after the write is kept.
+   pub(crate) fn sent(&self) {
+-    if self.faults.load(Ordering::SeqCst) != 0 {
++    if false && self.faults.load(Ordering::SeqCst) != 0 {
+       self.faults.store(0, Ordering::SeqCst);
+       #[cfg(test)]
+       self

@@ -1,0 +1,13 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 4a61004..6e62ec8 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -1802,7 +1802,7 @@ where
+     }
+   }
+ 
+-  let result = match launch_rx.get_mut() {
++  let result = match launch_rx.take() {
+     Some(launch_rx) => launch_rx.await,
+     None => Err(oneshot::Canceled),
+   };

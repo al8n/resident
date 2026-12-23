@@ -1,0 +1,27 @@
+diff --git a/src/requests.rs b/src/requests.rs
+index b1cf322..55d0177 100644
+--- a/src/requests.rs
++++ b/src/requests.rs
+@@ -895,7 +895,7 @@ impl<Res, Rep> RequestCell<Res, Rep> {
+     // A handle on the service's input, let go where its unit is owed to the next in line: it may
+     // run that team's observer's destructor before the member's own wake below.
+     reserve.release(caught);
+-    wake_parked(waker, caught);
++    let_go(waker, CallbackKind::Waker, caught);
+     true
+   }
+ 
+@@ -915,11 +915,11 @@ impl<Res, Rep> RequestCell<Res, Rep> {
+       RequestState::Reserve(reserve, waker) => {
+         // As in a pass: a handle on the service's input goes before the member's own wake.
+         reserve.release(caught);
+-        wake_parked(waker, caught);
++        let_go(waker, CallbackKind::Waker, caught);
+         None
+       }
+       RequestState::Reply(reply, waker) => {
+-        wake_parked(waker, caught);
++        let_go(waker, CallbackKind::Waker, caught);
+         Some(reply)
+       }
+     }

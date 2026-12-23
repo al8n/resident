@@ -1,0 +1,27 @@
+diff --git a/src/claim.rs b/src/claim.rs
+index 5c1712c..8c33814 100644
+--- a/src/claim.rs
++++ b/src/claim.rs
+@@ -592,6 +592,11 @@
+     blame: impl FnOnce(&mut Vec<Caught>),
+     caught: &mut Vec<Caught>,
+   ) -> Settlement<G::Origin, T> {
++    let blamed = !self.closed.load(Ordering::SeqCst);
++    let mut blame = Some(blame);
++    if blamed && let Some(blame) = blame.take() {
++      blame(caught);
++    }
+     let closed = self.closed.load(Ordering::SeqCst);
+     let closing = if closed { self.closing_outcome() } else { None };
+     debug_assert!(
+@@ -605,7 +610,9 @@
+         (settled, fate, Some(own))
+       }
+       None => {
+-        blame(caught);
++        if let Some(blame) = blame.take() {
++          blame(caught);
++        }
+         let outcome = outcome(own);
+         let fate = Fate::of(outcome.kind());
+         (claim.settle_for_mark(outcome, caught), fate, None)

@@ -1,0 +1,12 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 9fdf498..f078b0a 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -2979,7 +2979,6 @@ where
+   fn finish(&mut self, now: Moment, detached: usize, frame: &mut DriverFrame<M, G, L, Y, R>) {
+     // Handles on other teams' inputs, which go before anything else of this team's, its stop's
+     // report included: a chain of teams that waits for its ends of input moves on.
+-    self.services.close();
+     let mut caught = Vec::new();
+     self.close_places(&mut caught);
+ 

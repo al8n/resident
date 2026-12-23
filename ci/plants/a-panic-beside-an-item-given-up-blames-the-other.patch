@@ -1,0 +1,13 @@
+diff --git a/src/ledger.rs b/src/ledger.rs
+index dd4f34b..9aff05e 100644
+--- a/src/ledger.rs
++++ b/src/ledger.rs
+@@ -319,7 +319,7 @@ impl Ledger {
+     let given_up = turn.lent.iter().any(|lent| lent.given_up);
+     let blamed = match (kind, left.as_slice()) {
+       (LossKind::Panicked, &[]) => false,
+-      (LossKind::Panicked, &[(at, _)]) if !given_up => {
++      (LossKind::Panicked, &[(at, _)]) if !given_up || !left.is_empty() => {
+         actions.push(Action::Quarantine(at));
+         actions.push(Action::Settle(at, OutcomeKind::Blamed));
+         true

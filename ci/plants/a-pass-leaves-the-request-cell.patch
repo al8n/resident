@@ -1,0 +1,12 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 9fdf498..a90b171 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -909,7 +909,6 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
+         }
+       }
+     }
+-    self.request.pass_on(caught);
+     if woken || passed.is_some() {
+       wake_caught(team.flusher, caught);
+     }

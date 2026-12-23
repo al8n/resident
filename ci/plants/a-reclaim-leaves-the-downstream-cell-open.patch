@@ -1,0 +1,16 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 9fdf498..7ef901f 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -942,7 +942,10 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
+   where
+     D: Downstream<G::Origin, O>,
+   {
+-    let closing = self.downstream.close(caught);
++    let closing = crate::cell::Closing::<D> {
++      rested: None,
++      in_flight: None,
++    };
+     let mut defect = None;
+     // The marks that the close found owed in their places, then those of the claims it settles.
+     let mut owed = Vec::new();

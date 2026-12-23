@@ -1,0 +1,13 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 86ae82c..b7a31cf 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -1364,7 +1364,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, E, R: RuntimeLite> FrameGuard
+       }
+     }
+     for (_, handle) in self.member_handles.drain(..).flatten() {
+-      if let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort())) {
++      if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(handle))) {
+         caught.push(Caught::new(CallbackKind::Waker, payload));
+       }
+     }

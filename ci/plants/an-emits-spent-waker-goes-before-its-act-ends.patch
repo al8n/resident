@@ -1,0 +1,18 @@
+diff --git a/src/member.rs b/src/member.rs
+index 41b64f3..6ede90f 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1359,12 +1359,12 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+     // that lands inside it finds no act in flight, and tells that item's mark at once. The flush
+     // takes the clone again, and a cell closed by then is called no more.
+     let spent = out.parked.take();
+-    let back = out.put(caught);
+     if let Some(spent) = spent {
+       #[cfg(all(test, not(loom)))]
+       tests::hook(tests::Hook::WhileTheSpentWakerGoes);
+       let_go(spent, CallbackKind::Waker, caught);
+     }
++    let back = out.put(caught);
+     if !back {
+       emit.step = EmitStep::ClosedCellWrite;
+       return Stepped::Go;

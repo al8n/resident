@@ -1,0 +1,43 @@
+diff --git a/src/member.rs b/src/member.rs
+index 0dec6f0..896a9f1 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -4119,7 +4119,7 @@ where
+               )
+               .await;
+               match called {
+-                Called::Returned(returned) => CallEnd::Ended(Ended::Returned(returned)),
++                Called::Returned(returned) => CallEnd::Ended(Ended::returned(returned)),
+                 Called::Panicked(payload) => CallEnd::Ended(Ended::Panicked(payload)),
+                 Called::Fenced => CallEnd::Fenced,
+               }
+diff --git a/src/park.rs b/src/park.rs
+index 62f5567..1ab8513 100644
+--- a/src/park.rs
++++ b/src/park.rs
+@@ -333,7 +333,7 @@ pub(crate) fn attended<F: Future>(
+ /// caller takes it out, so that an answer dropped with it lets it go under a catch.
+ pub(crate) enum Called<T> {
+   /// It returned this.
+-  Returned(Held<T>),
++  Returned(T),
+   /// A poll of it panicked, with this.
+   Panicked(Held<Box<dyn Any + Send>>),
+   /// A write that begins a poll met the fence: the call's future was polled no more, and was let
+@@ -346,7 +346,7 @@ impl<T> Called<T> {
+   /// and what it panicked with is let go under a catch.
+   pub(crate) fn into_returned(self) -> Option<T> {
+     match self {
+-      Self::Returned(returned) => returned.into_inner(),
++      Self::Returned(returned) => Some(returned),
+       Self::Panicked(_) | Self::Fenced => None,
+     }
+   }
+@@ -403,7 +403,6 @@ pub(crate) fn in_call<F: Future>(
+       match polled {
+         Ok(Poll::Ready(output)) => {
+           // The returned value is held here while the future goes: nothing unwinds beside it.
+-          let output = Held::new(output);
+           call.let_go();
+           if cleanup().is_err() {
+             return Poll::Ready(Called::Fenced);

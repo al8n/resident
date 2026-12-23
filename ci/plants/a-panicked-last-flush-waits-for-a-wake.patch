@@ -1,0 +1,13 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index 140b644..7a0ffe8 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -649,7 +649,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+       Err(payload) => {
+         record.faulted();
+         caught.push(Caught::new(CallbackKind::PollFlush, payload));
+-        true
++        false
+       }
+     }
+   } else {

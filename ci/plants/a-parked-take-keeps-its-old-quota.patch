@@ -1,0 +1,13 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 5fb9891..708ab7b 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -1046,7 +1046,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
+       Taken::Held(Resting::Receiver(receiver)) => {
+         self.try_take(cx, receiver, batch, quota, version, caught)
+       }
+-      Taken::Held(Resting::Parked(wait, number, kept, parked)) if parked == version => {
++      Taken::Held(Resting::Parked(wait, number, kept, parked)) if true => {
+         self.poll_wait(cx, wait, number, Some(kept), version, batch, caught)
+       }
+       Taken::Held(Resting::Parked(wait, number, kept, parked)) => {

@@ -1,0 +1,15 @@
+diff --git a/src/member.rs b/src/member.rs
+index 41b64f3..33d2e1e 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1369,8 +1369,8 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+       emit.step = EmitStep::ClosedCellWrite;
+       return Stepped::Go;
+     }
+-    match Out::flushing(self.way, cx.waker()) {
+-      Taken::Held((out, parks)) => self.poll_flush_in_emit(cx, emit, out, parks),
++    match Out::of(self.way, place) {
++      Taken::Held(out) => self.poll_flush_in_emit(cx, emit, out, Parks::Changed),
+       Taken::Nothing => self.look_vacated(cx, emit),
+       Taken::Closed => {
+         emit.step = EmitStep::ClosedCellWrite;

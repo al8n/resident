@@ -1,0 +1,19 @@
+diff --git a/src/stepper.rs b/src/stepper.rs
+index bc8311e..8269d05 100644
+--- a/src/stepper.rs
++++ b/src/stepper.rs
+@@ -382,7 +382,13 @@ impl Stepping for Core {
+     if state.running == Some(resident) {
+       state.running = None;
+     }
+-    state.rows.remove(&key(resident));
++    if state
++      .rows
++      .get(&key(resident))
++      .is_some_and(|entry| entry.started)
++    {
++      state.rows.remove(&key(resident));
++    }
+     self.condvar.notify_all();
+   }
+ }

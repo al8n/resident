@@ -1,0 +1,24 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 0edcf1a..73fcc3b 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -51,12 +51,13 @@ fn wake_parked(waker: Waker, caught: &mut Vec<Caught>) {
+ /// `caught`, as a `Waker`.
+ fn wake_each(first: Option<Waker>, second: Option<Waker>, caught: &mut Vec<Caught>) {
+   let same = matches!((&first, &second), (Some(first), Some(second)) if second.will_wake(first));
+-  let woken = [first.as_ref(), second.as_ref().filter(|_| !same)];
+-  for waker in woken.into_iter().flatten() {
+-    wake_caught(waker, caught);
+-  }
+-  for waker in [first, second].into_iter().flatten() {
+-    let_go(waker, CallbackKind::Waker, caught);
++  for (waker, wake) in [(first, true), (second, !same)] {
++    if let Some(waker) = waker {
++      if wake {
++        wake_caught(&waker, caught);
++      }
++      let_go(waker, CallbackKind::Waker, caught);
++    }
+   }
+ }
+ 

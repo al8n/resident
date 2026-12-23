@@ -1,0 +1,25 @@
+diff --git a/src/downstream.rs b/src/downstream.rs
+index f8ce859..c8aaf71 100644
+--- a/src/downstream.rs
++++ b/src/downstream.rs
+@@ -125,18 +125,8 @@ impl Fate {
+   /// given up.
+   #[allow(dead_code, reason = "driven from step 2")]
+   pub(crate) const fn of(kind: OutcomeKind) -> Self {
+-    match kind {
+-      OutcomeKind::Answered => Self::Whole,
+-      OutcomeKind::Blamed
+-      | OutcomeKind::Quarantined
+-      | OutcomeKind::Displaced
+-      | OutcomeKind::Faulted
+-      | OutcomeKind::Forgotten
+-      | OutcomeKind::Withdrawn
+-      | OutcomeKind::Stranded
+-      | OutcomeKind::Stopped
+-      | OutcomeKind::Dropped => Self::GivenUp(kind),
+-    }
++    let _ = kind;
++    Self::Whole
+   }
+ }
+ 

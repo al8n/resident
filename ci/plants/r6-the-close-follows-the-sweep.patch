@@ -1,0 +1,14 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 853ce64..d04a9d4 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1381,8 +1381,8 @@ impl Supervisor {
+     self.phase = Phase::Aborting;
+     let stopped = self.abort_outcome();
+     actions.push(Action::Refuse(stopped.clone()));
+-    actions.push(Action::Close);
+     actions.push(Action::Sweep(stopped));
++    actions.push(Action::Close);
+     // The words that a death announces are written by now, as at every other death.
+     if let Some(death) = &self.downstream_death {
+       actions.push(Action::Tell(Event::Died(death.clone())));

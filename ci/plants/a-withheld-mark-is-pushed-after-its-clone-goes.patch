@@ -1,0 +1,49 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 0edcf1a..2e2f33f 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -364,10 +364,10 @@ fn end_act<D, Origin>(state: &mut Down<D, Origin>, late: &LateMarks<Origin>) ->
+     return Moved::Nothing;
+   };
+   match mem::replace(in_flight, InFlight::Nothing) {
+-    InFlight::Withheld(owed) => match late.push(owed) {
+-      Ok(()) => Moved::Late,
+-      Err(owed) => Moved::Finished(owed),
+-    },
++    InFlight::Withheld(owed) => {
++      let _ = late;
++      Moved::Finished(owed)
++    }
+     InFlight::Nothing | InFlight::Act(_) => Moved::Nothing,
+   }
+ }
+diff --git a/src/member.rs b/src/member.rs
+index 3c0b660..c957087 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -511,12 +511,23 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
+         mark,
+       }) = self.way.cell.put(clone, parked, self.way.late)
+       {
+-        let origin = ended(self.way, mark, caught);
++        let pushed = match mark {
++          Moved::Finished(owed) => Some(owed),
++          mark => {
++            let_go_origin(ended(self.way, mark, caught), caught);
++            None
++          }
++        };
+         let_go(clone, CallbackKind::Drop, caught);
+         if let Some(parked) = parked {
+           let_go(parked, CallbackKind::Waker, caught);
+         }
+-        let_go_origin(origin, caught);
++        if let Some(owed) = pushed {
++          match self.way.late.push(owed) {
++            Ok(()) => raise_flusher(self.way, caught),
++            Err(owed) => let_go(owed.origin, CallbackKind::Drop, caught),
++          }
++        }
+         return false;
+       }
+     }
