@@ -10,6 +10,9 @@ name: plants
 # It runs on a pull request labelled `plants`, at the moment the label is added, and by hand; not
 # on every push. Label a part's last push, or run it from Actions > plants > Run workflow.
 #
+# The plants do not depend on each other, so the manifest is split over the jobs of a matrix, each
+# with its own `SHARD`. The last job, `plants`, is the one verdict over all of them.
+#
 # No `-Dwarnings`, unlike `ci.yml`: a plant may leave a name unused, and that must not keep its law
 # from running.
 
@@ -19,7 +22,8 @@ on:
   workflow_dispatch:
 
 # Keyed on the label too: another label added to the pull request starts a run that does nothing,
-# and must not cancel this one.
+# and must not cancel this one. The group holds whole runs, so the shards of one run never cancel
+# each other.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event.label.name }}
   cancel-in-progress: true
@@ -32,10 +36,15 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  plants:
-    name: plants
+  shard:
+    name: plants (shard ${{ matrix.shard }})
     if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'plants'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The number of shards is this list's length: `SHARD` below reads it as `job-total`.
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@v7
       - name: Cache cargo build and registry
@@ -51,4 +60,21 @@ jobs:
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
       - name: ci/plants.sh
+        env:
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: bash ci/plants.sh
+
+  plants:
+    name: plants
+    needs: shard
+    # `always()`: a job that is skipped reads as a pass to a required check, so this one must run,
+    # and fail, where a shard failed or was cancelled.
+    if: always() && (github.event_name == 'workflow_dispatch' || github.event.label.name == 'plants')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every shard succeeded
+        env:
+          RESULT: ${{ needs.shard.result }}
+        run: |
+          echo "shards: $RESULT"
+          [ "$RESULT" = success ]
