@@ -11,3 +11,26 @@ fn a_parent_names_its_lane_by_its_index() {
   assert!(parent.is_last());
   assert!(!parent.is_tail());
 }
+
+#[test]
+fn a_fate_names_every_outcome() {
+  assert_eq!(Fate::of(OutcomeKind::Answered), Fate::Whole);
+  assert!(Fate::Whole.is_whole());
+  assert!(!Fate::Whole.is_given_up());
+  for kind in [
+    OutcomeKind::Blamed,
+    OutcomeKind::Quarantined,
+    OutcomeKind::Displaced,
+    OutcomeKind::Faulted,
+    OutcomeKind::Forgotten,
+    OutcomeKind::Withdrawn,
+    OutcomeKind::Stranded,
+    OutcomeKind::Stopped,
+    OutcomeKind::Dropped,
+  ] {
+    let fate = Fate::of(kind);
+    assert_eq!(fate, Fate::GivenUp(kind));
+    assert!(fate.is_given_up());
+    assert!(!fate.is_whole());
+  }
+}

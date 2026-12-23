@@ -6,17 +6,37 @@ use core::{
   task::{Context, Poll},
 };
 
+use crate::OutcomeKind;
+
 /// Where a member's outputs go: one clone for each generation that serves.
 ///
 /// No door blocks, and neither does `clone` or a clone's drop. A clone starts with nothing
 /// pending. An output that [`send`](Self::send) took is never one clone's alone: a clone that is
 /// dropped while another lives loses none of them.
+///
+/// A clone that rested with a member is dropped on the team's supervisor's task, where the team
+/// passes its wait on, takes that member out of service, or finishes: the room that it holds goes
+/// on there, and waits for no other thread. So a clone's drop that blocks holds up every decision
+/// of the team.
+///
+/// The team drops its last clone of a downstream only after every call on any clone has returned.
+/// Three kinds of item are told no [`settled`](Self::settled): one whose member is still inside
+/// this downstream's own code when the team's last flush is made; one whose member held the item's
+/// claim when the team gave that member up, and came back after the team's last flush; and, at an
+/// aborting stop, which makes no last flush, one whose `settled` the team still owed when the stop
+/// finished. At its producer's end, an item that has a mark or an output and no `settled` was given
+/// up, or, at such a stop, had its `settled` owed still.
+///
+/// Every call here, a clone and a clone's drop are [caller code](crate#caller-code).
 pub trait Downstream<Origin, O>: Clone + Send + 'static {
   /// Whether one output filed under `parent` can be sent without waiting.
   ///
   /// `Pending`: what it has taken so far rests in `self`, and `cx`'s waker is woken when it can go
   /// on. The next call goes on from there, with the same `parent`. Dropping `self` lets go of what
   /// it took. It is drivable by any waker, on any thread.
+  ///
+  /// A panic here is caught, and told to the observer: the item it was called for is given up, and
+  /// nobody is blamed; this clone is let go, and the member's next door goes through a fresh one.
   ///
   /// # Errors
   ///
@@ -30,9 +50,10 @@ pub trait Downstream<Origin, O>: Clone + Send + 'static {
   /// Sends `output`, filed under `parent`. It never waits: `poll_ready` answered `Ready` for
   /// `parent` just before, with no call between.
   ///
-  /// A panic here goes on to the body, and the team counts the output as sent: the item reads as
-  /// one that emitted, and is never asked again. So an output that a send took before it panicked
-  /// is sent at most once.
+  /// A panic here is caught, and told to the observer: the output counts as sent, the item it was
+  /// called for is given up, and nobody is blamed; this clone is let go, and the member's next
+  /// door goes through a fresh one. So an output that a send took before it panicked is sent at
+  /// most once.
   ///
   /// # Errors
   ///
@@ -53,11 +74,15 @@ pub trait Downstream<Origin, O>: Clone + Send + 'static {
     let _ = parent;
   }
 
-  /// The item emits nothing more.
+  /// The item emits nothing more, and `fate` says what became of it: [`Fate::Whole`], or
+  /// [`Fate::GivenUp`] with the name of the outcome its claim read.
+  ///
+  /// It is told once for an item, after its claim was settled, and after every output and every
+  /// other mark of that item, except for the three kinds of item named on [`Downstream`].
   ///
   /// A panic here is caught, and told to the observer; the member goes on.
-  fn settled(&mut self, parent: Parent<'_, Origin>) {
-    let _ = parent;
+  fn settled(&mut self, parent: Parent<'_, Origin>, fate: Fate) {
+    let _ = (parent, fate);
   }
 
   /// Moves on whatever is ready to go.
@@ -86,6 +111,47 @@ impl<Origin> Downstream<Origin, Infallible> for () {
     output: Infallible,
   ) -> Result<(), DownstreamClosed<Infallible>> {
     match output {}
+  }
+}
+
+/// What became of an item, as the node below is told it with the item's
+/// [`settled`](Downstream::settled) mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Fate {
+  /// The body answered the item, and every output it made of the item went below.
+  Whole,
+  /// The item was given up. This is the name of the outcome its claim read, which is never
+  /// [`OutcomeKind::Answered`].
+  GivenUp(OutcomeKind),
+}
+
+impl Fate {
+  /// Whether the item is whole.
+  pub const fn is_whole(self) -> bool {
+    matches!(self, Self::Whole)
+  }
+
+  /// Whether the item was given up.
+  pub const fn is_given_up(self) -> bool {
+    matches!(self, Self::GivenUp(_))
+  }
+
+  /// The fate of an item whose claim reads `kind`: `Answered` is whole, and every other name is
+  /// given up.
+  #[allow(dead_code, reason = "driven from step 2")]
+  pub(crate) const fn of(kind: OutcomeKind) -> Self {
+    match kind {
+      OutcomeKind::Answered => Self::Whole,
+      OutcomeKind::Blamed
+      | OutcomeKind::Quarantined
+      | OutcomeKind::Displaced
+      | OutcomeKind::Faulted
+      | OutcomeKind::Forgotten
+      | OutcomeKind::Withdrawn
+      | OutcomeKind::Stranded
+      | OutcomeKind::Stopped
+      | OutcomeKind::Dropped => Self::GivenUp(kind),
+    }
   }
 }
 

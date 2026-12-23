@@ -19,10 +19,16 @@ pub enum Outcome<A, F> {
 #[non_exhaustive]
 pub enum Unanswered<F> {
   /// It was the one item in hand when its member's state was lost, in a turn.
+  ///
+  /// Where the body panicked, no item of that turn had been given up at a door: beside one that
+  /// was, the panic is proved against nobody. Where the member was fenced for its silence, the team
+  /// reads a count of what is in hand alone, and an item given up at a door is out of it: a body
+  /// that hangs after such a door leaves its one other item blamed.
   Blamed(Loss),
   /// Its fingerprint was blamed before: it was refused with no call.
   Quarantined(Loss),
-  /// It was let go with a member's state or a stream's end. Nothing is known against it.
+  /// It was let go with a member's state or a stream's end, or because an output of it did not go
+  /// below. Nothing is known against it.
   Displaced(Displacement),
   /// The body failed the call as a whole, and kept its state.
   Faulted(Arc<F>),
@@ -58,6 +64,9 @@ pub enum Displacement {
   Capped,
   /// Its stream could not be opened: its queue or its state could not be made.
   Unopened,
+  /// An output of it was refused below, or was sent by a call that panicked: the team gave the
+  /// item up at that door.
+  Undelivered,
 }
 
 /// One outcome's name: [`Outcome::Answered`], and each way of [`Unanswered`].

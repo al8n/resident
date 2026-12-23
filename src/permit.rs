@@ -1,8 +1,85 @@
-//! Why a team refused an item.
+//! Why a team refused an item, and the capacity permits through which items are sent.
 
 use core::fmt;
 
-use crate::{Death, Displacement, Loss, Stopping};
+use crate::{
+  Claim, Death, Displacement, Loss, Stopping, TeamLane,
+  policy::TeamPolicy,
+  pooled::{Band, Inlet, InletPermit, Owned},
+};
+
+/// Capacity held in one lane of a team's queue, borrowed from its producer, for one send.
+///
+/// Dropping an unsent permit releases its unit of capacity back to the lane.
+pub struct Permit<'a, I, G: Claim, L: TeamLane> {
+  inlet: &'a Inlet<I, G, L, TeamPolicy<Band<L>>>,
+  permit: InletPermit<'a, I, G, L, TeamPolicy<Band<L>>>,
+}
+
+impl<'a, I, G: Claim, L: TeamLane> Permit<'a, I, G, L> {
+  /// Wraps a borrowed channel permit over `inlet`.
+  pub(crate) const fn new(
+    inlet: &'a Inlet<I, G, L, TeamPolicy<Band<L>>>,
+    permit: InletPermit<'a, I, G, L, TeamPolicy<Band<L>>>,
+  ) -> Self {
+    Self { inlet, permit }
+  }
+
+  /// Commits `item` and its `claim` into the reserved slot. Never waits.
+  ///
+  /// # Errors
+  ///
+  /// [`Returned`], handing back `item` and `claim` unsettled, where the item's fingerprint is
+  /// quarantined or the team refused the send.
+  #[expect(
+    clippy::result_large_err,
+    reason = "a send handed back is the cold path, and its type is the public one"
+  )]
+  pub fn send(self, item: I, claim: G) -> Result<(), Returned<I, G>> {
+    self.inlet.send(self.permit, item, claim)
+  }
+}
+
+impl<I, G: Claim, L: TeamLane> fmt::Debug for Permit<'_, I, G, L> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Permit").finish_non_exhaustive()
+  }
+}
+
+/// Owned capacity held in one lane of a team's queue, for one send.
+///
+/// Keeps the team's input open until the send returns or the permit is dropped. Dropping an unsent
+/// permit releases its unit of capacity back to the lane.
+pub struct OwnedPermit<I, G: Claim, L: TeamLane> {
+  owned: Owned<I, G, L, TeamPolicy<Band<L>>>,
+}
+
+impl<I, G: Claim, L: TeamLane> OwnedPermit<I, G, L> {
+  /// Wraps an owned channel permit.
+  pub(crate) const fn new(owned: Owned<I, G, L, TeamPolicy<Band<L>>>) -> Self {
+    Self { owned }
+  }
+
+  /// Commits `item` and its `claim` into the reserved slot. Never waits.
+  ///
+  /// # Errors
+  ///
+  /// [`Returned`], handing back `item` and `claim` unsettled, where the item's fingerprint is
+  /// quarantined or the team refused the send.
+  #[expect(
+    clippy::result_large_err,
+    reason = "a send handed back is the cold path, and its type is the public one"
+  )]
+  pub fn send(self, item: I, claim: G) -> Result<(), Returned<I, G>> {
+    self.owned.send(item, claim)
+  }
+}
+
+impl<I, G: Claim, L: TeamLane> fmt::Debug for OwnedPermit<I, G, L> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("OwnedPermit").finish_non_exhaustive()
+  }
+}
 
 /// An item and its claim, handed back with the reason the team refused them.
 pub struct Returned<I, G> {
