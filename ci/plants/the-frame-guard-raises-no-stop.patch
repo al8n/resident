@@ -1,0 +1,15 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 86ae82c..ef99861 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -1339,9 +1339,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, E, R: RuntimeLite> FrameGuard
+ 
+   /// Raises every live member's stop signal, collecting any waker panics in `caught`.
+   fn raise_stops(&mut self, caught: &mut Vec<Caught>) {
+-    for words in self.stops.iter().flatten() {
+-      words.stop().raise(caught);
+-    }
++    let _ = caught;
+   }
+ 
+   /// Closes the launch oneshot, marks the team stopped and detached, and answers any pending

@@ -1,0 +1,33 @@
+diff --git a/src/park.rs b/src/park.rs
+index 62f5567..b5a74c0 100644
+--- a/src/park.rs
++++ b/src/park.rs
+@@ -391,7 +391,7 @@ pub(crate) fn in_call<F: Future>(
+     let call = pin!(call.into_inner());
+     let mut call = Pinned::new(call);
+     poll_fn(|cx| {
+-      if begin_call_poll(heartbeat, beat).is_err() || cleanup().is_err() {
++      if begin_call_poll(heartbeat, beat).is_err() {
+         call.let_go();
+         return Poll::Ready(Called::Fenced);
+       }
+@@ -405,18 +405,9 @@ pub(crate) fn in_call<F: Future>(
+           // The returned value is held here while the future goes: nothing unwinds beside it.
+           let output = Held::new(output);
+           call.let_go();
+-          if cleanup().is_err() {
+-            return Poll::Ready(Called::Fenced);
+-          }
+           Poll::Ready(Called::Returned(output))
+         }
+-        Ok(Poll::Pending) => {
+-          if cleanup().is_err() {
+-            call.let_go();
+-            return Poll::Ready(Called::Fenced);
+-          }
+-          Poll::Pending
+-        }
++        Ok(Poll::Pending) => Poll::Pending,
+         Err(payload) => {
+           call.let_go();
+           Poll::Ready(Called::Panicked(Held::new(payload)))

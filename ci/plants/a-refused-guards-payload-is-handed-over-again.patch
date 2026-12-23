@@ -1,0 +1,17 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 6d0f2a9..aab47dc 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -2102,7 +2102,11 @@ where
+       None::<std::sync::Arc<M::Build>>,
+       std::sync::Arc::clone(observer),
+     );
+-    drop_on_the_pool::<R, _>(guard, &**observer);
++    if let Err(payload) = catch_unwind(AssertUnwindSafe(move || {
++      R::spawn_blocking(move || drop(guard)).detach();
++    })) {
++      self.tell_runtime(payload);
++    }
+   }
+ 
+   /// Tells a panic of one of the runtime's doors, or of a wake that a reply made, as a `Waker`'s,

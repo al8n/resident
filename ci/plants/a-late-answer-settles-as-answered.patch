@@ -1,0 +1,13 @@
+diff --git a/src/claim.rs b/src/claim.rs
+index d66b1d7..362b6e0 100644
+--- a/src/claim.rs
++++ b/src/claim.rs
+@@ -528,7 +528,7 @@
+     blame: impl FnOnce(&mut Vec<Caught>),
+     caught: &mut Vec<Caught>,
+   ) -> Settlement<G::Origin, T> {
+-    let closed = self.closed.load(Ordering::SeqCst);
++    let closed = false;
+     let closing = if closed { self.closing_outcome() } else { None };
+     debug_assert!(
+       !closed || closing.is_some(),

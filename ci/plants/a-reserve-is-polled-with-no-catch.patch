@@ -1,0 +1,15 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 04d3ef7..d231c7b 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -1062,9 +1062,7 @@ fn reserved<F: Future>(reserve: F) -> impl Future<Output = Result<F::Output, Box
+     let mut reserve = Pinned::new(reserve);
+     poll_fn(|cx| {
+       // The closure polls the pinned reserve alone: a poll that unwinds leaves it in its place.
+-      let polled = catch_unwind(AssertUnwindSafe(|| {
+-        reserve.future().map(|future| future.poll(cx))
+-      }));
++      let polled = Ok::<_, Box<dyn Any + Send>>(reserve.future().map(|future| future.poll(cx)));
+       match polled {
+         Ok(Some(poll)) => poll.map(Ok),
+         Ok(None) => Poll::Pending,

@@ -1,0 +1,24 @@
+diff --git a/src/member.rs b/src/member.rs
+index 0bbe71c..8a549c4 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -2277,17 +2277,8 @@ pub(crate) fn hand_back<G: Claim, D>(
+   if lends.hand(guards, outcome) {
+     raise_flusher(way, caught);
+   } else {
+-    // Every claim is settled before the first origin is let go.
+-    let origins: Vec<G::Origin> = guards
+-      .drain(..)
+-      .map(|guard| {
+-        guard
+-          .settle_for_mark(Outcome::Unanswered(outcome.cast()), caught)
+-          .0
+-      })
+-      .collect();
+-    for origin in origins {
+-      let_go(origin, CallbackKind::Drop, caught);
++    for guard in guards.drain(..) {
++      guard.settle(Outcome::Unanswered(outcome.cast()), caught);
+     }
+   }
+ }

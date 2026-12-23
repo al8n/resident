@@ -1,0 +1,15 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 2c99321..751d6f8 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -510,6 +510,10 @@ impl<D, Origin> DownstreamCell<D, Origin> {
+     late: &LateMarks<Origin>,
+   ) -> Result<(), Back<D, Origin>> {
+     let mut state = lock(&self.state);
++    if matches!(*state, Down::Closed(_)) {
++      *state = Down::Resting(clone, parked, None);
++      return Ok(());
++    }
+     if let Down::Out(_, waiter) = &mut *state {
+       let waiter = waiter.take();
+       *state = Down::Resting(clone, parked, waiter);

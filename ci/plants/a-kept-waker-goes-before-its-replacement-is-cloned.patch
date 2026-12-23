@@ -1,0 +1,29 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 1a6444c..9476012 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -67,15 +67,15 @@
+   match kept {
+     Some(kept) if kept.will_wake(waker) => Ok(kept),
+     // The closure clones another party's waker alone, and touches nothing of the crate's.
+-    kept => match catch_unwind(AssertUnwindSafe(|| clone_waker(waker))) {
+-      Ok(fresh) => {
+-        if let Some(replaced) = kept {
+-          let_go(replaced, CallbackKind::Waker, caught);
+-        }
+-        Ok(fresh)
+-      }
+-      Err(payload) => Err((kept, payload)),
+-    },
++    kept => {
++      if let Some(replaced) = kept {
++        let_go(replaced, CallbackKind::Waker, caught);
++      }
++      match catch_unwind(AssertUnwindSafe(|| clone_waker(waker))) {
++        Ok(fresh) => Ok(fresh),
++        Err(payload) => Err((None, payload)),
++      }
++    }
+   }
+ }
+ 

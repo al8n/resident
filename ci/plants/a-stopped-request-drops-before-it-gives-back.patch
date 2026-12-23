@@ -1,0 +1,12 @@
+diff --git a/src/member.rs b/src/member.rs
+index 5fa19d5..aa0d13d 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -2081,6 +2081,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+         Stepped::Done(())
+       }
+       RequestStep::StopTake => {
++        request.drop_pending(self.caught.get_mut());
+         match self.request.take() {
+           Taken::Held((ParkedRequest::Reserve(reserve), waker)) => {
+             reserve.release(self.caught.get_mut());

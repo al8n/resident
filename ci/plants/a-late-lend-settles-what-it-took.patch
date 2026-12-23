@@ -1,0 +1,37 @@
+diff --git a/src/member.rs b/src/member.rs
+index 0bbe71c..14d9707 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -2274,20 +2274,18 @@ pub(crate) fn hand_back<G: Claim, D>(
+   outcome: &Unanswered<core::convert::Infallible>,
+   caught: &mut Vec<Caught>,
+ ) {
+-  if lends.hand(guards, outcome) {
+-    raise_flusher(way, caught);
+-  } else {
+-    // Every claim is settled before the first origin is let go.
+-    let origins: Vec<G::Origin> = guards
+-      .drain(..)
+-      .map(|guard| {
+-        guard
+-          .settle_for_mark(Outcome::Unanswered(outcome.cast()), caught)
+-          .0
+-      })
+-      .collect();
+-    for origin in origins {
+-      let_go(origin, CallbackKind::Drop, caught);
++  let _ = lends;
++  let fate = Fate::of(outcome.kind());
++  for guard in guards.drain(..) {
++    let (origin, first) = guard.settle_for_mark(Outcome::Unanswered(outcome.cast()), caught);
++    let owed = Owed {
++      origin,
++      first: first.unwrap_or_default(),
++      fate,
++    };
++    match way.cell.owe(owed, way.late) {
++      Ok(moved) => let_go_origin(ended(way, moved, caught), caught),
++      Err(owed) => let_go(owed.origin, CallbackKind::Drop, caught),
+     }
+   }
+ }

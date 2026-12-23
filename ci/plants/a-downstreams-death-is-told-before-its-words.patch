@@ -1,0 +1,22 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 853ce64..6984e6d 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1379,14 +1379,13 @@ impl Supervisor {
+   /// sweep are done.
+   fn abort(&mut self, now: Moment, grace: Option<Duration>, actions: &mut Vec<Action>) {
+     self.phase = Phase::Aborting;
++    if let Some(death) = &self.downstream_death {
++      actions.push(Action::Tell(Event::Died(death.clone())));
++    }
+     let stopped = self.abort_outcome();
+     actions.push(Action::Refuse(stopped.clone()));
+     actions.push(Action::Close);
+     actions.push(Action::Sweep(stopped));
+-    // The words that a death announces are written by now, as at every other death.
+-    if let Some(death) = &self.downstream_death {
+-      actions.push(Action::Tell(Event::Died(death.clone())));
+-    }
+     self.leave(true, actions);
+     match grace {
+       Some(grace) => {

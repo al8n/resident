@@ -1,0 +1,17 @@
+diff --git a/src/park.rs b/src/park.rs
+index 0aa831b..2bb05d3 100644
+--- a/src/park.rs
++++ b/src/park.rs
+@@ -102,11 +102,11 @@
+ 
+   /// One wake: the woken mark first, then what stands behind it, with no lock held.
+   fn wake_member(&self) {
+-    self.run.wake();
+     match &self.target {
+       Target::Thread(place) => {
+         let thread = lock(place).clone();
+         if let Some(thread) = thread {
++          self.run.wake();
+           thread.unpark();
+         }
+       }

@@ -1,15 +1,15 @@
 diff --git a/src/ledger.rs b/src/ledger.rs
-index 373d27f..cd5d338 100644
+index dd4f34b..9e16566 100644
 --- a/src/ledger.rs
 +++ b/src/ledger.rs
-@@ -279,6 +279,10 @@ impl Ledger {
-     let left = turn.left();
+@@ -319,6 +319,10 @@ impl Ledger {
+     let given_up = turn.lent.iter().any(|lent| lent.given_up);
      let blamed = match (kind, left.as_slice()) {
        (LossKind::Panicked, &[]) => false,
 +      (LossKind::Panicked, &[(at, _)]) if turn.kind == TurnKind::Suspect => {
 +        actions.push(Action::Isolate(at));
 +        false
 +      }
-       (LossKind::Panicked, &[(at, _)]) => {
+       (LossKind::Panicked, &[(at, _)]) if !given_up => {
          actions.push(Action::Quarantine(at));
          actions.push(Action::Settle(at, OutcomeKind::Blamed));

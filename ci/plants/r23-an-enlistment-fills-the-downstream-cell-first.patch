@@ -1,0 +1,20 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index ec6d374..92fc4fa 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -625,12 +625,12 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
+       letting.receivers.push(receiver);
+       return Enlisted::NotYet;
+     }
+-    if let Err(receiver) = self.receiver.fill(receiver) {
+-      letting.receivers.push(receiver);
+-    }
+     if let Err(clone) = self.downstream.fill(clone, caught) {
+       letting.clones.push(clone);
+     }
++    if let Err(receiver) = self.receiver.fill(receiver) {
++      letting.receivers.push(receiver);
++    }
+     Enlisted::Done
+   }
+ 

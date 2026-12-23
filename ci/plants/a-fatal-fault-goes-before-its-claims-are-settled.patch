@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index 0bbe71c..3a8e49e 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -2739,7 +2739,7 @@ where
+         };
+         // It goes after the state's drop, as a panic's payload does: every claim that the call
+         // left is settled by then.
+-        self.fault = Held::new(std::sync::Arc::new(fault));
++        let_go(fault, CallbackKind::Drop, &mut self.caught);
+         Input::CallReturned(Err(Fault::Fatal(())))
+       }
+       Err(payload) => {

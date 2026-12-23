@@ -1,0 +1,20 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index 73c5b0e..54c2816 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -608,6 +608,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+   }
+   let last = flusher.words.last.load(Ordering::SeqCst);
+   flusher.run_before_take();
++  late.drain(&mut lists.told);
+   let mut clone = match flusher.cell.take(generation) {
+     FlusherTaken::Held(clone) => clone,
+     FlusherTaken::Out => return Round::Rest,
+@@ -624,7 +625,6 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+   // while a round runs. Once it reads closed, the round tells nothing more: what it holds untold
+   // goes to the task's guard with the rest, and is the aborting stop's to leave untold.
+   let mut open = true;
+-  late.drain(told);
+   for owed in told.iter() {
+     open = open && !flusher.cell.is_closed();
+     if !open {

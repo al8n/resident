@@ -1,10 +1,10 @@
 diff --git a/src/cell.rs b/src/cell.rs
-index b74b504..0bca744 100644
+index 7890aae..cedef4f 100644
 --- a/src/cell.rs
 +++ b/src/cell.rs
-@@ -367,9 +367,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
-   /// The wait is let go as [`close`](Self::close) lets it go, and its caller receives the same:
-   /// what the receive's drop, or the receiver's, panicked with goes into `caught`, as a `Waker`.
+@@ -732,9 +732,7 @@
+   /// what the receive's drop, the receiver's, the wake or the waker's drop panicked with goes into
+   /// `caught`, as a `Waker`.
    pub(crate) fn pass_on(&self, fresh: Receiver<T, L, Y>, caught: &mut Vec<Caught>) -> bool {
 -    let swapped = self.slot.swap_where(Resting::Receiver(fresh), |resting| {
 -      matches!(resting, Resting::Parked(..))
@@ -12,4 +12,4 @@ index b74b504..0bca744 100644
 +    let swapped = self.slot.swap_where(Resting::Receiver(fresh), |_| false);
      match swapped {
        Ok(wait) => {
-         self.let_go_of(wait, caught);
+         self.let_go_waking(wait, caught);

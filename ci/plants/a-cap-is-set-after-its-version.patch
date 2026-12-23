@@ -1,0 +1,19 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 6b0baeb..e583573 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -365,13 +365,13 @@
+   /// `lane`'s cap is `cap` from now on, which its caller has read against the lane's ceiling. The
+   /// cap is written FIRST, and then the version moves.
+   pub(crate) fn set(&self, lane: L, cap: NonZeroUsize) {
+-    self.caps.get(lane).store(cap.get(), Ordering::SeqCst);
+     // A set is a caller's call: the version never reaches its top.
+     self
+       .version
+       .update(Ordering::SeqCst, Ordering::SeqCst, |version| {
+         version.saturating_add(1)
+       });
++    self.caps.get(lane).store(cap.get(), Ordering::SeqCst);
+   }
+ 
+   /// The version: what a take reads first.

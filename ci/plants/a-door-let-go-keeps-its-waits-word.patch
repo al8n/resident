@@ -1,0 +1,16 @@
+diff --git a/src/member.rs b/src/member.rs
+index 6d365ca..513c39f 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1217,10 +1217,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+   /// bit clear. What the body does in the rest of that poll is the body's own time, and no longer
+   /// a wait of that door's. A write that meets the fence is ignored: the poll's end meets it again.
+   fn write_let_go(&self) {
+-    let stage = self.ledger.stage();
+-    let _ = self
+-      .heartbeat
+-      .set(self.beat, Activity::Working, stage, true, false);
++    let _ = self.ledger.stage();
+   }
+ 
+   /// Takes out what a caller's code panicked with at these doors, each with the name of its call,

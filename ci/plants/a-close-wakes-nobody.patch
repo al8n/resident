@@ -1,0 +1,24 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 5ef12fd..269e3bb 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -835,7 +835,9 @@ impl<D, Origin> DownstreamCell<D, Origin> {
+       Down::Out(place, waiter) => (None, None, waiter, place),
+       Down::Closed(_) => (None, None, None, None),
+     };
+-    wake_each(waiting, waiter, caught);
++    for waker in [waiting, waiter].into_iter().flatten() {
++      let_go(waker, CallbackKind::Waker, caught);
++    }
+     Closing { rested, in_flight }
+   }
+ }
+@@ -1204,7 +1206,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
+   /// drop panicked with, as a `Drop`.
+   pub(crate) fn close(&self, caught: &mut Vec<Caught>) {
+     if let Some(resting) = self.slot.close() {
+-      self.let_go_waking(resting, caught);
++      self.let_go_of(resting, caught);
+     }
+   }
+ 

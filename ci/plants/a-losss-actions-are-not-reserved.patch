@@ -1,0 +1,12 @@
+diff --git a/src/ledger.rs b/src/ledger.rs
+index dd4f34b..d6077ec 100644
+--- a/src/ledger.rs
++++ b/src/ledger.rs
+@@ -313,7 +313,6 @@ impl Ledger {
+     let left = turn.left();
+     // One action for each entry left, one more where a lone one is blamed, and four that end the
+     // loss.
+-    actions.reserve(left.len().saturating_add(5));
+     // An entry that the team gave up was not worked to its end, as an answered one was: what failed
+     // it may be what the body panicked on. So a loss beside one is proved against nobody.
+     let given_up = turn.lent.iter().any(|lent| lent.given_up);

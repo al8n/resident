@@ -1,0 +1,25 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 4a61004..db84368 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -1788,19 +1788,7 @@ where
+   // The closure submits the supervisor task alone; if it panics, `FramedDriver` drops and cancels
+   // `launch_tx`. If `detach()` panics after submission, `launch_guard` stays armed and raises an
+   // aborting stop so the running supervisor shuts down cleanly.
+-  match catch_unwind(AssertUnwindSafe(move || R::spawn(supervisor_future))) {
+-    Ok(handle) => {
+-      if let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.detach())) {
+-        dispose(payload);
+-        return Err(supervisor_dropped_error(&record));
+-      }
+-    }
+-    Err(payload) => {
+-      dispose(payload);
+-      launch_guard.armed = false;
+-      return Err(supervisor_dropped_error(&record));
+-    }
+-  }
++  R::spawn_detach(supervisor_future);
+ 
+   let result = match launch_rx.get_mut() {
+     Some(launch_rx) => launch_rx.await,

@@ -1,0 +1,17 @@
+diff --git a/src/member.rs b/src/member.rs
+index 479fc47..e3d58b2 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -234,11 +234,7 @@
+     let fact = match self.told.take() {
+       Some(Told::Stated(fact)) => Some(fact),
+       Some(Told::Quiet) => None,
+-      Some(Told::Crash) => Some(crashed),
+-      None => match self.kind {
+-        MemberKind::Thread => Some(crashed),
+-        MemberKind::Task => self.words.heartbeat().is_fenced().then_some(crashed),
+-      },
++      Some(Told::Crash) | None => self.words.heartbeat().is_fenced().then_some(crashed),
+     };
+     if let Some(fact) = fact {
+       send_end(&self.facts, fact);

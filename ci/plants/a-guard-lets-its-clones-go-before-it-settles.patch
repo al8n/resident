@@ -1,0 +1,22 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index acd7221..bca56d2 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -1155,14 +1155,14 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Drop for Guard<T, L, Y, G,
+   /// Never unwinds: every claim left is settled; then every downstream clone goes, before any other
+   /// value of a caller's; then the rest, each under a catch of its own; the observer goes last.
+   fn drop(&mut self) {
++    for clone in self.letting.clones.drain(..) {
++      drop_telling(clone, &self.observer);
++    }
+     let mut caught = Vec::new();
+     self.letting.settle(&mut caught);
+     for item in caught {
+       tell_guard_caught(&self.observer, item);
+     }
+-    for clone in self.letting.clones.drain(..) {
+-      drop_telling(clone, &self.observer);
+-    }
+     for receiver in self.letting.receivers.drain(..) {
+       drop_telling(receiver, &self.observer);
+     }

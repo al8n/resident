@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index f0b0b31..f7cedd0 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -4623,7 +4623,7 @@ where
+       flush_outbox(&mut outbox, &facts, &observer);
+       match ask {
+         Ask::Go => {}
+-        Ask::Yield => member_waker.hand_over(),
++        Ask::Yield => {}
+         Ask::Park => park(&member_waker),
+         Ask::Build => {
+           if machine.heartbeat().is_fenced() {

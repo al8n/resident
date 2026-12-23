@@ -1,0 +1,13 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 5fb9891..2796703 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -431,7 +431,7 @@ impl<D, Origin> DownstreamCell<D, Origin> {
+         Down::Empty { .. } => {}
+       }
+     }
+-    let fresh = catch_unwind(AssertUnwindSafe(|| clone_waker(waker))).map_err(Held::new)?;
++    let fresh = clone_waker(waker);
+     let (looked, replaced) = {
+       let mut state = lock(&self.state);
+       match &mut *state {

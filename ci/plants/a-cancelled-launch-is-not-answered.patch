@@ -1,0 +1,13 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 4a61004..c4193d5 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -1826,7 +1826,7 @@ where
+         .into_inner()
+         .unwrap_or_else(|| supervisor_dropped_error(&record)),
+     ),
+-    Err(_) => Err(supervisor_dropped_error(&record)),
++    Err(_) => core::future::pending().await,
+   }
+ }
+ 

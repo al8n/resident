@@ -1,0 +1,34 @@
+diff --git a/src/member.rs b/src/member.rs
+index 0bbe71c..1819b28 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -4464,6 +4464,14 @@ fn flush_outbox(
+   facts: &Held<UnboundedSender<Fact>>,
+   observer: &Held<std::sync::Arc<dyn Observer>>,
+ ) {
++  for caught in outbox.caught.drain(..) {
++    tell_caught(observer, caught);
++  }
++  for defect in outbox.defects.drain(..) {
++    if let Some(observer) = observer.get() {
++      tell(&**observer, &Event::Defect(defect));
++    }
++  }
+   for fact in outbox.facts.drain(..) {
+     if let Some(sender) = facts.get() {
+       // The closure sends the crate's own fact alone; only the runtime's wake may unwind.
+@@ -4476,14 +4484,6 @@ fn flush_outbox(
+       }
+     }
+   }
+-  for caught in outbox.caught.drain(..) {
+-    tell_caught(observer, caught);
+-  }
+-  for defect in outbox.defects.drain(..) {
+-    if let Some(observer) = observer.get() {
+-      tell(&**observer, &Event::Defect(defect));
+-    }
+-  }
+ }
+ 
+ /// Applies the result of one build attempt, storing `body` in `state` or any launch failure in

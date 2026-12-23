@@ -1,0 +1,17 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index fa7c7be..654e025 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -225,11 +225,7 @@
+   /// Raises `stop`: it is merged into what was raised, in one hold of the lock.
+   pub(crate) fn raise(&self, stop: Raised) {
+     let mut raised = lock(&self.raised);
+-    let merged = match *raised {
+-      Some(before) => before.merge(stop),
+-      None => stop,
+-    };
+-    *raised = Some(merged);
++    *raised = Some(stop);
+   }
+ 
+   /// The stop that was raised since the last take, if any: it is answered, and the flag emptied,

@@ -1,0 +1,14 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 04d3ef7..86e289a 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -945,7 +945,8 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
+         return Err(panic);
+       }
+     };
+-    Ok(commit(permit, envelope).map_err(|envelope| self.returned(envelope)))
++    drop(commit(permit, envelope));
++    Ok(Ok(()))
+   }
+ 
+   /// The loss that blamed `item`'s fingerprint, where the quarantine holds one. The quarantine is

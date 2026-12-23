@@ -1,0 +1,41 @@
+diff --git a/src/member.rs b/src/member.rs
+index 3c0b660..8cea02a 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -679,26 +679,23 @@ pub(crate) fn settled_mark<G: Claim, O, D: Downstream<G::Origin, O>>(
+   };
+   #[cfg(all(test, not(loom)))]
+   tests::hook(tests::Hook::AfterTheSettlement);
+-  // At most twice round: only the driver refills the cell, between this member's look and its
+-  // owe, and only this member could vacate it again.
+-  let mut out = loop {
+-    match Out::of(way, Some(first)) {
+-      Taken::Held(out) => break out,
+-      Taken::Nothing | Taken::Closed => {
+-        if let Some(moved) = claims.owe_mark(at, way.cell, way.late) {
+-          let_go_origin(ended(way, moved, caught), caught);
+-          return false;
+-        }
++  let taken = claims.take_mark(at);
++  #[cfg(all(test, not(loom)))]
++  tests::hook(tests::Hook::WithTheCloneOut);
++  let mut out = match Out::of(way, Some(first)) {
++    Taken::Held(out) => out,
++    Taken::Nothing | Taken::Closed => {
++      if let Some(owed) = taken {
++        owe::<G::Origin, O, D>(way, owed, caught);
+       }
++      return false;
+     }
+   };
+-  #[cfg(all(test, not(loom)))]
+-  tests::hook(tests::Hook::WithTheCloneOut);
+   let Some(Owed {
+     origin,
+     first,
+     fate,
+-  }) = claims.take_mark(at)
++  }) = taken
+   else {
+     out.put(caught);
+     return false;

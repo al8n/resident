@@ -7,15 +7,19 @@
 #
 # Each line of the manifest names a patch of `ci/plants`, and the full path of one unit test. For
 # each line the patch is applied to a clean tree, that one test is run with every feature on, and
-# the patch is taken back out. The line passes only where libtest printed `test <path> ... FAILED`:
-# a law that never ran was not seen red. A patch that no longer applies, or that does not compile,
-# fails its line, and any failed line fails the run. Blank lines and lines that start with `#` are
-# skipped.
+# the patch is taken back out. The line passes only where libtest printed `test <path> ... FAILED`
+# (or, for a `loom` model whose planted defect is a deadlock, where loom panicked with a deadlock
+# inside that named test before libtest could summarize). A law that never ran was not seen red. A
+# patch that no longer applies, or that does not compile, fails its line, and any failed line fails
+# the run. Blank lines and lines that start with `#` are skipped.
 #
-# A third word, `loom`, runs a loom model in its place: the test is built with `--cfg loom`, the
-# `loom` feature and `--release`, under a preemption bound of 3. Any other third word, and any
-# fourth, fails its line by name. The `loom` lines come last in the manifest: a change of
-# `RUSTFLAGS` builds everything again.
+# A third word names a runner: `stress` runs the named test in the `stress` integration test binary
+# (`--release --all-features --test stress -- --include-ignored --test-threads=1`); `strict` runs
+# the named test in the `strict` integration test binary (`--release --all-features --test strict
+# -- --include-ignored --test-threads=1`); `loom` runs a loom model in its place (built with
+# `--cfg loom`, the `loom` feature and `--release`, under a preemption bound of 3). Any other third
+# word, and any fourth, fails its line by name. The `stress` lines come before the `strict` lines,
+# and the `loom` lines come last in the manifest: a change of `RUSTFLAGS` builds everything again.
 #
 # No warning is denied here: a plant may leave a name unused, and that must not keep its law from
 # running.
@@ -105,9 +109,9 @@ while read -r patch test runner rest || [ -n "${patch:-}" ]; do
     continue
   fi
   case "${runner:-}" in
-    '' | loom) ;;
+    '' | stress | strict | loom) ;;
     *)
-      echo "::error::$manifest: \`$patch\`: \`$runner\` is no runner; the third word is \`loom\`, or none"
+      echo "::error::$manifest: \`$patch\`: \`$runner\` is no runner; the third word is \`stress\`, \`strict\`, \`loom\`, or none"
       failed=1
       continue
       ;;
@@ -131,6 +135,10 @@ while read -r patch test runner rest || [ -n "${patch:-}" ]; do
   git apply "$file"
   if [ "${runner:-}" = loom ]; then
     output=$(RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 cargo test --lib --release --features loom -- "$test" --exact --color never < /dev/null 2>&1)
+  elif [ "${runner:-}" = stress ]; then
+    output=$(cargo test --release --all-features --test stress -- --include-ignored --test-threads=1 "$test" --exact --color never < /dev/null 2>&1)
+  elif [ "${runner:-}" = strict ]; then
+    output=$(cargo test --release --all-features --test strict -- --include-ignored --test-threads=1 "$test" --exact --color never < /dev/null 2>&1)
   else
     output=$(cargo test --lib --all-features -- "$test" --exact --color never < /dev/null 2>&1)
   fi
@@ -142,6 +150,11 @@ while read -r patch test runner rest || [ -n "${patch:-}" ]; do
   fi
   if grep -qxF "test $test ... FAILED" <<<"$output"; then
     echo "$patch: \`$test\` was seen red"
+  elif [ "${runner:-}" = loom ] \
+    && [ "$status" -ne 0 ] \
+    && grep -qF "thread '$test' " <<<"$output" \
+    && grep -qF "deadlock; threads = " <<<"$output"; then
+    echo "$patch: \`$test\` was seen red (loom deadlock)"
   else
     echo "::error::$patch: libtest did not print \`test $test ... FAILED\` (cargo exited $status)"
     failed=1

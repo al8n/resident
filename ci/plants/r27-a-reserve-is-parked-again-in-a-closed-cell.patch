@@ -1,0 +1,21 @@
+diff --git a/src/requests.rs b/src/requests.rs
+index eca396b..c5e9af8 100644
+--- a/src/requests.rs
++++ b/src/requests.rs
+@@ -255,7 +255,7 @@ impl<Res, Rep> RequestCell<Res, Rep> {
+   ) -> Result<(), ParkError<Res, Rep>> {
+     let mut state = lock(&self.state);
+     match *state {
+-      RequestState::Empty => {
++      RequestState::Empty | RequestState::Closed => {
+         *state = match thing {
+           ParkedRequest::Reserve(reserve) => RequestState::Reserve(reserve, waker),
+           ParkedRequest::Reply(reply) => RequestState::Reply(reply, waker),
+@@ -263,7 +263,6 @@ impl<Res, Rep> RequestCell<Res, Rep> {
+         Ok(())
+       }
+       RequestState::Reserve(..) | RequestState::Reply(..) => Err(ParkError::Occupied(thing, waker)),
+-      RequestState::Closed => Err(ParkError::Closed(thing, waker)),
+     }
+   }
+ 

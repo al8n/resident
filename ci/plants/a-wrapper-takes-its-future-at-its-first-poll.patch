@@ -1,0 +1,15 @@
+diff --git a/src/park.rs b/src/park.rs
+index 62f5567..d7b5f66 100644
+--- a/src/park.rs
++++ b/src/park.rs
+@@ -386,9 +386,8 @@ pub(crate) fn in_call<F: Future>(
+   mut cleanup: impl FnMut() -> Result<(), Fenced>,
+   call: F,
+ ) -> impl Future<Output = Called<F::Output>> {
+-  let call = Held::new(call);
+   async move {
+-    let call = pin!(call.into_inner());
++    let call = pin!(Some(call));
+     let mut call = Pinned::new(call);
+     poll_fn(|cx| {
+       if begin_call_poll(heartbeat, beat).is_err() || cleanup().is_err() {

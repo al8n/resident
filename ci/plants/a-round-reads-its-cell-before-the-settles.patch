@@ -1,0 +1,19 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index 73c5b0e..925bdc7 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -635,12 +635,13 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+   // The late lends, one at a time: a claim is settled, and the cell read after its `settle`; open,
+   // its mark is told before the next settle. Closed, what is left is settled with no mark, as a
+   // finish settles what it finds.
++  let closed = flusher.cell.is_closed();
+   lends.take_into(lent);
+   for unlent in lent.drain(..) {
+     let Some(owed) = unlent.settle(caught) else {
+       continue;
+     };
+-    open = open && !flusher.cell.is_closed();
++    open = open && !closed;
+     if open {
+       tell(&mut clone, &owed, record, caught);
+     }

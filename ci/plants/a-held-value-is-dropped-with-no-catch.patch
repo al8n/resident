@@ -1,0 +1,15 @@
+diff --git a/src/held.rs b/src/held.rs
+index 2779fc7..cc374fe 100644
+--- a/src/held.rs
++++ b/src/held.rs
+@@ -52,9 +52,7 @@
+ impl<T> Drop for Held<T> {
+   /// Never unwinds: the value is let go under a catch.
+   fn drop(&mut self) {
+-    if let Some(value) = self.0.take() {
+-      release(value);
+-    }
++    drop(self.0.take());
+   }
+ }
+ 

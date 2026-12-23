@@ -1,0 +1,20 @@
+diff --git a/src/member.rs b/src/member.rs
+index 7b31a7e..1679872 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1286,13 +1286,9 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+       }
+       out.put(caught);
+       let stage = self.ledger.stage();
+-      if self
++      let _ = self
+         .heartbeat
+-        .set(self.beat, Activity::Working, stage, true, false)
+-        .is_ok()
+-      {
+-        self.give_up::<O>(at, Unanswered::Displaced(Displacement::Undelivered));
+-      }
++        .set(self.beat, Activity::Working, stage, true, false);
+       let_go(output, CallbackKind::Drop, self.caught.get_mut());
+       resume_unwind(panic);
+     }

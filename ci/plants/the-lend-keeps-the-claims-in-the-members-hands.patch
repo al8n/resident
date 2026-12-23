@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index 6cc0c29..6d5c1d5 100644
+index 91397f5..84e6983 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -690,7 +690,8 @@ where
+@@ -1355,7 +1355,8 @@ where
      if self.guards.is_empty() {
        return Lent::Nothing;
      }
@@ -11,4 +11,4 @@ index 6cc0c29..6d5c1d5 100644
 +    let Some(outcome) = None::<Unanswered<core::convert::Infallible>> else {
        return Lent::Turn;
      };
-     for guard in self.guards.drain(..) {
+     hand_back(

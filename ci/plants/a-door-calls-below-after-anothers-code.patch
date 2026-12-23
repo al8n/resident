@@ -1,0 +1,17 @@
+diff --git a/src/member.rs b/src/member.rs
+index 41b64f3..94df1f3 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1272,12 +1272,6 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+     // changed clone above, and the clone of this poll's waker. A reclaim that landed inside it
+     // closed the cell: the door calls the downstream no more, and hands its output back, as a door
+     // that finds its cell closed does.
+-    if out.way.cell.is_closed() {
+-      out.put(caught);
+-      emit.output = Some(output);
+-      emit.step = EmitStep::ClosedCellWrite;
+-      return Stepped::Go;
+-    }
+     // The closure holds the clone, which is vacated on panic, and the door's context.
+     let ready = catch_unwind(AssertUnwindSafe(|| out.downstream().poll_ready(cx, parent)));
+     let ready = match ready {

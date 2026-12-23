@@ -1,0 +1,13 @@
+diff --git a/src/team.rs b/src/team.rs
+index a762919..8d332ef 100644
+--- a/src/team.rs
++++ b/src/team.rs
+@@ -806,7 +806,7 @@ impl Team {
+     self.record.stop.raise(raised);
+     // The receiver stays in its place while it is awaited: dropped there, it lets this caller's
+     // waker go under a catch.
+-    if let Some(rx) = self.shutdown.get_mut()
++    if let Some(rx) = self.shutdown.take()
+       && let Ok(report) = rx.await
+     {
+       return report;

@@ -1,0 +1,18 @@
+diff --git a/src/driver.rs b/src/driver.rs
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -1567,13 +1567,7 @@ where
+     #[cfg(not(all(feature = "test-util", not(loom))))]
+     let member_waker = MemberWaker::thread();
+ 
+-    let name = match thread_name(options.label().as_str(), member.index()) {
+-      Ok(name) => name,
+-      Err(error) => {
+-        member_waker.ended();
+-        return Err(SpawnError::Io(error));
+-      }
+-    };
++    let name = format!("{}/{}", options.label().as_str(), member.index());
+ 
+     let reach = Reach::new(member, std::sync::Arc::clone(&member_waker));
+     let end_facts = facts.clone();

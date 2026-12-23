@@ -1,0 +1,12 @@
+diff --git a/src/member.rs b/src/member.rs
+index 388b8b3..f7ef7c8 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -923,7 +923,6 @@ pub(crate) fn flush_once<Origin, O, D: Downstream<Origin, O>>(
+   caught: &mut Vec<Caught>,
+ ) -> Result<(), Fenced> {
+   let kept = beat.reading();
+-  heartbeat.set(beat, Activity::Emitting, kept.stage, kept.call, false)?;
+   if let Taken::Held(out) = Out::of(way, None) {
+     let _ = flush::<Origin, O, D>(
+       out,

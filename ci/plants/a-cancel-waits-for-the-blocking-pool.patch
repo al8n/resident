@@ -1,0 +1,15 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 641d7a7..297cf13 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -2250,7 +2250,9 @@ where
+   /// at once runs that task's destructors here, on the supervisor's task.
+   fn abort(&mut self, handle: TaskHandle<R>) {
+     // The closure owns the handle alone; the runtime's own code runs inside.
+-    if let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.abort())) {
++    if let Err(payload) = catch_unwind(AssertUnwindSafe(move || {
++      R::spawn_blocking(move || handle.abort()).detach();
++    })) {
+       self.tell_runtime(payload);
+     }
+   }
