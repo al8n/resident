@@ -3,7 +3,13 @@
 # Runs each plant of `ci/plants`: one deliberate defect, applied alone, and the one law it must
 # turn red.
 #
-#   ci/plants.sh [MANIFEST]   MANIFEST defaults to ci/plants/manifest
+#   ci/plants.sh [MANIFEST]             MANIFEST defaults to ci/plants/manifest
+#   SHARD=3/12 ci/plants.sh [MANIFEST]  the third of twelve shards of it alone
+#
+# A shard `K/N` takes the plant lines K, K + N, K + 2N and so on, in the manifest's order, where
+# blank lines and comments are not counted. So the shards 1/N to N/N run every plant once between
+# them, and each takes an even part of every runner's lines, which stay together. A malformed
+# `SHARD`, an empty one, and a shard that holds no plant are errors.
 #
 # Each line of the manifest names a patch of `ci/plants`, and the full path of one unit test. For
 # each line the patch is applied to a clean tree, that one test is run with every feature on, and
@@ -96,13 +102,30 @@ if ! git diff --quiet; then
   exit 1
 fi
 
+shard=0
+shards=1
+if [ -n "${SHARD+set}" ]; then
+  if ! [[ "$SHARD" =~ ^([1-9][0-9]{0,8})/([1-9][0-9]{0,8})$ ]] \
+    || [ "${BASH_REMATCH[1]}" -gt "${BASH_REMATCH[2]}" ]; then
+    echo "::error::SHARD is \`$SHARD\`: it must be \`K/N\`, with K from 1 to N"
+    exit 1
+  fi
+  shard=$((BASH_REMATCH[1] - 1))
+  shards=${BASH_REMATCH[2]}
+fi
+
 lines=0
+taken=0
 failed=0
 while read -r patch test runner rest || [ -n "${patch:-}" ]; do
   case "$patch" in
     '' | '#'*) continue ;;
   esac
   lines=$((lines + 1))
+  if [ $(((lines - 1) % shards)) -ne "$shard" ]; then
+    continue
+  fi
+  taken=$((taken + 1))
   if [ -z "${test:-}" ] || [ -n "${rest:-}" ]; then
     echo "::error::$manifest: \`$patch\` must be followed by one test path, and at most a runner"
     failed=1
@@ -166,7 +189,18 @@ if [ "$lines" -eq 0 ]; then
   echo "::error::$manifest names no plant"
   exit 1
 fi
-if [ "$failed" -ne 0 ]; then
+if [ "$taken" -eq 0 ]; then
+  echo "::error::shard $SHARD holds no plant: $manifest names $lines"
   exit 1
 fi
-echo "every plant turned its law red: $lines of $lines"
+if [ "$failed" -ne 0 ]; then
+  if [ -n "${SHARD+set}" ]; then
+    echo "shard $SHARD failed: it ran $taken plants of $lines"
+  fi
+  exit 1
+fi
+if [ -n "${SHARD+set}" ]; then
+  echo "every plant of shard $SHARD turned its law red: it ran $taken plants of $lines"
+else
+  echo "every plant turned its law red: $lines of $lines"
+fi
