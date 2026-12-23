@@ -1,4 +1,75 @@
 #![doc = include_str!("../README.md")]
+//!
+//! # Caller code
+//!
+//! A team runs code that is not its own inside its own work. This is the contract between the two,
+//! and every type of this crate that takes such code in links here. **Caller code** is:
+//!
+//! - what you implement: [`Build`] and [`AsyncBuild`]; [`Work`] and [`AsyncWork`], a
+//!   [`fingerprint`](Work::fingerprint) included; [`Claim`]; [`Downstream`], and its `clone`;
+//!   [`Observer`]; the `Display` of a build's error and of a fault; and a lane vocabulary's
+//!   methods;
+//! - the drop of every value of yours that a team holds: an item, an output, an answer, a claim, its
+//!   origin, a member's state, an error, a fault, a panic's payload, a request, a response, a clone
+//!   of the downstream, the build and the observer;
+//! - a [`Waker`](core::task::Waker)'s `wake`, `wake_by_ref`, `clone` and `drop`: that of a task
+//!   that waits on a team, and that of a body that polls an awaited door;
+//! - the doors of the [`runtime`] that a team runs on: `spawn`, `spawn_blocking`,
+//!   `abort`, `detach`, and its timers.
+//!
+//! ## What a team guarantees
+//!
+//! **Its own words come first.**
+//!
+//! - The word that a wake, a mark, a reply or an event announces is written before that call is
+//!   made. A claim that is settled reads settled at every door before its
+//!   [`settle`](Claim::settle) runs, and a content that is blamed is quarantined before its caller
+//!   hears so. A [`Snapshot`] is not such a word: one that is read inside
+//!   [`observe`](Observer::observe) may not show that event yet.
+//! - Inside one act, a team makes the wakes, the replies and the marks that it owes before it drops
+//!   a value of yours. An act is one settle with its mark, one step of a door, one reclaim of a
+//!   member, one pass, or a stop's finish; a turn deals with its items one act after another, and an
+//!   `emit` whose downstream panicked drops that clone in one step, and gives its item up in the
+//!   next. There is one exception. A handle on a team's input, which is a [`pooled::Producer`], a [`Requests`],
+//!   a permit or a reserve, gives back what it holds in its drop, and that drop may be the last one
+//!   that keeps the team's observer: a caller team lets such a handle go where its service is owed
+//!   it, and that may come before a wake or a reply of its own.
+//! - A team's clone of a waker is dropped as soon as it was woken, or replaced, and a later reply of
+//!   the same act may come after that drop.
+//! - A piece of caller code that returns, or panics, keeps no later one from running.
+//!
+//! **It holds nothing of its own meanwhile.** No caller code runs while a team holds one of its own
+//! locks, or while its state is half updated: so caller code may call into a team, its own
+//! included. A lane vocabulary's methods are the exception: they run under the channel's lock, and,
+//! where a request starts, under a lock of the team's. They are pure, and call nothing.
+//!
+//! **It catches a panic,** and tells the observer, as [`Event::CallbackPanicked`] or as the loss
+//! that it caused. Where nobody is left to be told, the panic is disposed of. These are not caught:
+//!
+//! - [`Claim::origin`], and the clone of what it answers: they are part of the caller's own `send`,
+//!   and their panic goes on through it once what the send was given is let go;
+//! - a lane vocabulary's methods, whose panic goes on through the call that read the lane, but
+//!   inside a member's take, where the team catches what a take raises;
+//! - a panic of the waker that a future of this crate was polled with, which goes on through that
+//!   poll once what the future held out is let go.
+//!
+//! ## What you must ensure
+//!
+//! **Caller code does not wait for a team's further progress.** It may wait for no item, reply,
+//! stop, room or event of a team that runs it, whose thread or task it holds meanwhile. That
+//! includes the very operation that runs it: another value's drop, or a later wake, that the team
+//! is still to run there. No order that a team could choose makes such a wait safe in general: it
+//! may never end.
+//!
+//! Four kinds of caller code are bound more tightly. A waker calls into no team and no channel, as
+//! [`pooled::Producer`] says. A [`Claim::settle`] and an [`Observer::observe`] do not block.
+//! Neither does the drop of a [`Downstream`]'s clone, since another may wait for the room that it
+//! holds: beside a waker and a handle on a team's input, it is the one value of yours that a team's
+//! supervisor drops on its own task, as the last thing of a pass or of a reclaim, and at a finish
+//! once the report is out. It leaves every other to a thread of the runtime's blocking pool, while
+//! the runtime runs the team. And a runtime whose `abort` drops a parked future at once runs that
+//! member's destructors, a body's locals among them, on the team's supervisor's task: they hold
+//! every decision of the team until they return.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(docsrs, allow(unused_attributes))]
 #![deny(missing_docs)]
@@ -13,7 +84,7 @@ pub use ::fairlane;
 
 pub use build::{AsyncBuild, Build, Unbuilt};
 pub use claim::Claim;
-pub use downstream::{Downstream, DownstreamClosed, Parent};
+pub use downstream::{Downstream, DownstreamClosed, Fate, Parent};
 pub use event::{
   Built, CallbackKind, CallbackPanic, Death, DeathCause, Defect, Event, Loss, LossKind, LossReport,
   Observer, Reassignment, Retirement, RetirementCause, ShutdownReport, Stall, Stopping, Watch,
@@ -26,10 +97,11 @@ pub use options::{
   Width,
 };
 pub use outcome::{Displacement, Outcome, OutcomeKind, Unanswered};
-pub use permit::{Refused, Returned, TryRefused};
-pub use requests::{Calls, RequestError, Service};
+pub use permit::{OwnedPermit, Permit, Refused, Returned, TryRefused};
+pub use requests::{Calls, Reply, RequestError, Requests, Service};
 pub use team::{
-  Activity, BuildFailure, LaunchFailure, MemberFailure, MemberState, Phase, Unstaffed,
+  Activity, BuildFailure, Deadline, Grace, LaneSnapshot, LaunchFailure, LiveOptions, MemberFailure,
+  MemberSnapshot, MemberState, Parts, Phase, Shutdown, Snapshot, Staffed, Team, Unstaffed,
 };
 pub use work::{
   AlreadySettled, AsyncTail, AsyncTurn, AsyncWork, EmitError, Fault, Fingerprint, Tail, Turn, Work,
@@ -46,14 +118,21 @@ mod claim;
 mod downstream;
 mod driver;
 mod event;
+mod flusher;
 mod heartbeat;
+mod held;
 mod ledger;
 mod member;
 mod options;
 mod outcome;
+mod park;
 mod permit;
+mod policy;
 mod quarantine;
 mod requests;
+#[cfg(all(feature = "test-util", not(loom)))]
+mod stepper;
+mod stop;
 mod streams;
 mod supervisor;
 mod sync;
@@ -66,3 +145,5 @@ mod fixtures;
 mod models;
 #[cfg(all(test, not(loom)))]
 mod sim;
+#[cfg(all(test, feature = "test-util", not(loom)))]
+mod wiring;
