@@ -36,6 +36,22 @@ pub(super) enum Act {
   Fail,
   /// It does not go on until its gate is opened.
   Stall(Gate),
+  /// Loops calling `emit` on this item, one try per step.
+  SpinEmit,
+  /// Answers this item once, then loops calling `answer` on it, one try per step.
+  SpinAnswer,
+  /// Arms `below.panic_next_ready()` before the next act.
+  PanicNextReady,
+  /// Arms `below.panic_next_send()` before the next act.
+  PanicNextSend,
+  /// Arms `below.panic_next_clone()` before the next act.
+  PanicNextClone,
+  /// Sends one request to the simulator's declared service, polled to its end.
+  Request,
+  /// Sends one request to an undeclared service, polled to its end.
+  RequestUndeclared,
+  /// Loops asking an undeclared service, one try per step.
+  SpinRequestUndeclared,
 }
 
 /// What a build does.
@@ -103,6 +119,8 @@ pub(super) struct Plan {
   pub(super) capacity: usize,
   /// The node below's room.
   pub(super) room: usize,
+  /// Capacity per lane of the simulated service beside the team, if declared.
+  pub(super) service_capacity: Option<usize>,
   pub(super) stall_timeout: Duration,
   pub(super) sample_period: Duration,
   pub(super) restart_limit: u32,
@@ -128,6 +146,7 @@ impl Plan {
       batch: None,
       capacity: 8,
       room: 8,
+      service_capacity: None,
       stall_timeout: Duration::from_secs(60),
       sample_period: Duration::from_secs(1),
       restart_limit: 5,
@@ -157,6 +176,12 @@ impl Plan {
   /// The node below has `room` units of room.
   pub(super) fn room(mut self, room: usize) -> Self {
     self.room = room;
+    self
+  }
+
+  /// Hands a simulated service with `capacity` units per lane to the team.
+  pub(super) fn with_service(mut self, capacity: usize) -> Self {
+    self.service_capacity = Some(capacity);
     self
   }
 

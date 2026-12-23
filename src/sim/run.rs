@@ -11,13 +11,11 @@ use std::{collections::VecDeque, sync::Arc, task::Waker};
 
 use fairlane::{Moment, ReserveOwned, TryReserveError};
 
-use super::{
-  Message, Plan, Policy, Sim,
-  stand::{MemberWaker, RunWord},
-};
+use super::{Message, Plan, Policy, Sim};
 use crate::{
   MemberIndex, Priority, Stopping,
   fixtures::Ticket,
+  park::MemberWaker,
   pooled::{self, Band, Envelope},
 };
 
@@ -52,7 +50,7 @@ pub(super) struct Producer {
   lane: Priority,
   /// The claim, until it is sent.
   ticket: Option<Ticket>,
-  run: Arc<RunWord>,
+  member: Arc<MemberWaker>,
   waker: Waker,
   reserve: Option<ReserveOwned<Message, Band<Priority>, Policy>>,
   done: bool,
@@ -61,7 +59,7 @@ pub(super) struct Producer {
 impl Producer {
   /// Whether it can make a step: its first door is still to come, or its wait was woken.
   fn can_move(&self) -> bool {
-    !self.done && (self.reserve.is_none() || self.run.read().woken)
+    !self.done && (self.reserve.is_none() || self.member.run().is_woken())
   }
 }
 
@@ -98,6 +96,7 @@ enum Mover {
   Flusher,
   Guard,
   Producer(usize),
+  Service,
 }
 
 /// What a producer's door did.
@@ -122,13 +121,13 @@ impl Sim {
     self.stubs.insert(id, stub);
     // Until it is committed, its claim is in its producer's hands.
     self.unsent.insert(id);
-    let run = Arc::new(RunWord::default());
-    let waker = MemberWaker::waker(&run);
+    let member = MemberWaker::task();
+    let waker = Waker::from(Arc::clone(&member));
     self.producers.push(Producer {
       id,
       lane,
       ticket: Some(ticket),
-      run,
+      member,
       waker,
       reserve: None,
       done: false,
@@ -162,15 +161,15 @@ impl Sim {
           Err(TryReserveError::Full) => {
             producer.reserve = Some(tx.reserve_owned(Band::Work(lane)));
             // Its next step polls the reserve, which joins the lane's line.
-            producer.run.wake();
+            producer.member.run().wake();
             Door::Waits
           }
           Err(TryReserveError::Closed) => Door::HandedBack,
         },
         Some(reserve) => {
-          producer.run.enter();
+          producer.member.run().enter();
           let polled = Pin::new(reserve).poll(&mut Context::from_waker(&producer.waker));
-          producer.run.leave();
+          producer.member.run().leave();
           match polled {
             Poll::Ready(Ok(permit)) => {
               let ticket = producer
@@ -222,7 +221,9 @@ impl Sim {
 
   /// Whether the flusher can make a step: its flag is raised.
   fn flusher_can_move(&self) -> bool {
-    !self.flusher.ended && self.flusher.generation.is_some() && self.flusher.flag.is_raised()
+    !self.flusher_ended
+      && self.flusher.cell().standing().is_some()
+      && self.flusher.words().is_raised()
   }
 
   /// Every actor that can make a step now.
@@ -246,6 +247,13 @@ impl Sim {
       if producer.can_move() {
         movers.push(Mover::Producer(p));
       }
+    }
+    if self
+      .service
+      .as_ref()
+      .is_some_and(super::SimService::can_serve)
+    {
+      movers.push(Mover::Service);
     }
     movers
   }
@@ -272,6 +280,10 @@ impl Sim {
       Mover::Producer(p) => {
         self.producer_step(p);
         self.audit("a producer");
+      }
+      Mover::Service => {
+        self.service_step();
+        self.audit("the service");
       }
     }
   }

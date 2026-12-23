@@ -5,10 +5,13 @@ use std::collections::BTreeMap;
 
 use fairlane::Moment;
 
-use super::{Out, Sim, plan::Act};
+use super::{Sim, plan::Act};
 use crate::{
-  Event, Member, MemberState, Priority, RetirementCause, Unanswered, cell::Taken, fixtures::Below,
-  member::Mark, pooled::Band,
+  Event, Fate, Member, MemberState, OutcomeKind, Priority, RetirementCause, Unanswered,
+  cell::Taken,
+  fixtures::{Entry, Log},
+  member::Mark,
+  pooled::Band,
 };
 
 /// Where a reading was made: after which step, of whom, at which moment, and in which run.
@@ -34,12 +37,15 @@ impl fmt::Display for Here<'_> {
   }
 }
 
-/// What the marks told so far say of one item.
+/// What the log entries read so far say of one item.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Marked {
   /// Told `begun`, and since then neither `requeued` nor `settled`.
   begun: bool,
+  /// Told `settled`.
   settled: bool,
+  /// Outcome kind recorded when the ticket's claim was settled.
+  ticket_outcome: Option<OutcomeKind>,
 }
 
 /// The bands that carry tickets: the suspects', and each of the caller's lanes.
@@ -63,7 +69,7 @@ impl Sim {
     self.every_item_is_in_one_place(&here);
     self.every_clone_is_counted(&here);
     self.no_gauge_passes_its_bound(&here);
-    Self::the_marks_agree(&self.below, &mut self.marked, &mut self.marks_read, &here);
+    Self::the_marks_agree(&self.log, &mut self.marked, &mut self.log_read, &here);
     if let Some(told) = self.told_at_finish {
       assert_eq!(
         self.events.len(),
@@ -91,16 +97,18 @@ impl Sim {
           supervisor.state(index),
           MemberState::Building | MemberState::Serving | MemberState::Leaving
         );
-      let full = match generation.downstream.take() {
+      let full = match generation.downstream().take(None) {
         Taken::Held((clone, parked)) => {
-          let _ = generation.downstream.put(clone, parked);
+          let _ = generation
+            .downstream()
+            .put(clone, parked, &crate::cell::LateMarks::new());
           true
         }
         Taken::Nothing | Taken::Closed => false,
       };
       if !live {
         assert!(
-          generation.closed && !full && generation.claims.in_hand() == 0,
+          generation.closed && !full && generation.claims().in_hand() == 0,
           "the cells of {:?} follow its state, {here}",
           generation.member
         );
@@ -114,8 +122,8 @@ impl Sim {
   }
 
   /// Every ticket that was committed and is not settled is in exactly one place: the channel, a
-  /// member's hands between its take and its lend, or a generation's claims. No ticket is settled
-  /// twice.
+  /// member's hands between its take and its lend, a generation's claims, or the team's late lends.
+  /// No ticket is settled twice.
   fn every_item_is_in_one_place(&self, here: &Here<'_>) {
     let mut unsettled = 0;
     for (id, stub) in &self.stubs {
@@ -137,12 +145,14 @@ impl Sim {
     let in_hand: usize = self
       .gens
       .iter()
-      .map(|generation| generation.claims.in_hand())
+      .map(|generation| generation.claims().in_hand())
       .sum();
+    let lent = self.lends.waiting();
     assert_eq!(
       unsettled,
-      queued + taken + in_hand,
-      "every ticket is in one place, {here}: {queued} queued, {taken} taken, {in_hand} in hand"
+      queued + taken + in_hand + lent,
+      "every ticket is in one place, {here}: {queued} queued, {taken} taken, {in_hand} in hand, \
+       {lent} lent late"
     );
   }
 
@@ -151,18 +161,20 @@ impl Sim {
   /// finish ran.
   fn every_clone_is_counted(&self, here: &Here<'_>) {
     let mut counted =
-      usize::from(self.driver.is_some()) + usize::from(self.flusher.clone.is_some());
+      usize::from(self.driver.is_some()) + usize::from(self.flusher.cell().has_clone());
     for generation in &self.gens {
-      if let Taken::Held((clone, parked)) = generation.downstream.take() {
-        let _ = generation.downstream.put(clone, parked);
+      if let Taken::Held((clone, parked)) = generation.downstream().take(None) {
+        let _ = generation
+          .downstream()
+          .put(clone, parked, &crate::cell::LateMarks::new());
         counted += 1;
       }
     }
-    counted += self.letting.clones.len();
+    counted += self.letting.letting.clones.len();
     counted += self
       .guard
       .iter()
-      .map(|letting| letting.clones.len())
+      .map(|batch| batch.letting.clones.len())
       .sum::<usize>();
     counted += self.clones_out;
     assert_eq!(
@@ -202,7 +214,7 @@ impl Sim {
     }
     for generation in &self.gens {
       assert!(
-        generation.claims.in_hand() + generation.taken() <= cap,
+        generation.claims().in_hand() + generation.taken() <= cap,
         "{:?} holds no more than a batch, {here}",
         generation.member
       );
@@ -213,46 +225,76 @@ impl Sim {
     );
   }
 
-  /// No item is told `settled` twice; an item is told `begun` only while no member has it begun
-  /// and unsettled; `requeued`, only after its `begun`.
+  /// No item is told `settled` twice; no output and no mark follows `settled`; an item is told
+  /// `begun` only while no member has it begun and unsettled; `requeued`, only after its `begun`;
+  /// and every `settled` mark arrives only after its ticket is settled and carries the fate of
+  /// that outcome.
   fn the_marks_agree(
-    below: &Below<Out>,
+    log: &Log,
     marked: &mut BTreeMap<u64, Marked>,
     read: &mut usize,
     here: &Here<'_>,
   ) {
-    let marks = below.marks();
-    for &(mark, filing) in &marks[*read..] {
-      let marked = marked.entry(filing.origin).or_default();
-      match mark {
-        Mark::Begun => {
+    let entries = log.entries();
+    for entry in &entries[*read..] {
+      match *entry {
+        Entry::Settled(id, kind) => {
+          marked.entry(id).or_default().ticket_outcome = Some(kind);
+        }
+        Entry::Sent(filing) => {
+          let item = marked.entry(filing.origin).or_default();
           assert!(
-            !marked.begun && !marked.settled,
-            "item {} is told begun once at a time, {here}",
+            !item.settled,
+            "item {} has an output after its settled mark, {here}",
             filing.origin
           );
-          marked.begun = true;
         }
-        Mark::Requeued => {
-          assert!(
-            marked.begun,
-            "item {} is told requeued after its begun, {here}",
-            filing.origin
-          );
-          marked.begun = false;
+        Entry::Mark(mark, filing) => {
+          let item = marked.entry(filing.origin).or_default();
+          match mark {
+            Mark::Begun => {
+              assert!(
+                !item.begun && !item.settled,
+                "item {} is told begun once at a time, {here}",
+                filing.origin
+              );
+              item.begun = true;
+            }
+            Mark::Requeued => {
+              assert!(
+                item.begun && !item.settled,
+                "item {} is told requeued after its begun and before settled, {here}",
+                filing.origin
+              );
+              item.begun = false;
+            }
+            Mark::Settled(fate) => {
+              assert!(
+                !item.settled,
+                "item {} is told settled once, {here}",
+                filing.origin
+              );
+              let outcome = item.ticket_outcome.unwrap_or_else(|| {
+                panic!(
+                  "item {} is told settled before its ticket is settled, {here}",
+                  filing.origin
+                )
+              });
+              assert_eq!(
+                fate,
+                Fate::of(outcome),
+                "item {}'s settled mark carries the fate of its outcome ({outcome:?}), {here}",
+                filing.origin
+              );
+              item.settled = true;
+              item.begun = false;
+            }
+          }
         }
-        Mark::Settled => {
-          assert!(
-            !marked.settled,
-            "item {} is told settled once, {here}",
-            filing.origin
-          );
-          marked.settled = true;
-          marked.begun = false;
-        }
+        Entry::Flush | Entry::Envelope => {}
       }
     }
-    *read = marks.len();
+    *read = entries.len();
   }
 
   /// The run's last readings, once the team has finished and the guard has run.
@@ -264,6 +306,7 @@ impl Sim {
     self.settle();
     assert!(self.done, "the team has finished");
     self.every_claim_is_settled_once();
+    self.every_settled_item_has_its_mark();
     self.isolation();
     self.every_answered_output_was_sent();
     self.nothing_is_left();
@@ -291,6 +334,27 @@ impl Sim {
         !matches!(outcomes[0], Err(Unanswered::Dropped)),
         "ticket {id} does not read `Dropped`"
       );
+    }
+  }
+
+  /// Every settled ticket was told `settled` once, except those left untold on one of the three
+  /// named untold roads: an aborting stop's finish closing the flusher cell, a member returning
+  /// after the team's last flush, or a downstream whose clone panicked at the team's last flush.
+  fn every_settled_item_has_its_mark(&self) {
+    for id in self.stubs.keys() {
+      if self.unsent.contains(id) || self.left_out.contains(id) {
+        continue;
+      }
+      let told = self.marked.get(id).is_some_and(|item| item.settled);
+      if !told {
+        assert!(
+          self.untold_marks.contains(id),
+          "settled ticket {id} was never told `settled` on any allowed untold road (aborted={}, \
+           last_clone_panicked={})",
+          self.aborted,
+          self.flusher_last_clone_panicked
+        );
+      }
     }
   }
 
@@ -324,7 +388,7 @@ impl Sim {
         .plan
         .acts_of(id)
         .iter()
-        .any(|act| matches!(act, Act::Panic | Act::Stall(_)));
+        .any(|act| matches!(act, Act::Panic | Act::Stall(_) | Act::SpinRequestUndeclared));
       assert!(
         culprit,
         "item {id} reads `Blamed`, and its script neither panics nor stalls"
@@ -347,7 +411,26 @@ impl Sim {
       .iter()
       .any(|(_, event)| matches!(event, Event::Died(_)));
     let stopped_early = self.stop_at.is_some_and(|stop| stop < self.last_settled_at);
-    if self.fenced || died || stopped_early || !frozen.is_empty() {
+    let downstream_panicked = self.events.iter().any(|(_, event)| {
+      matches!(
+        event,
+        Event::CallbackPanicked(panic)
+          if matches!(
+            panic.call(),
+            crate::CallbackKind::PollReady
+              | crate::CallbackKind::Send
+              | crate::CallbackKind::Clone
+          )
+      )
+    });
+    if self.fenced
+      || self.reclaimed_by_hook
+      || died
+      || stopped_early
+      || !frozen.is_empty()
+      || downstream_panicked
+      || self.below.is_closed()
+    {
       return;
     }
     for &id in self.stubs.keys() {
@@ -406,6 +489,13 @@ impl Sim {
         generation.member
       );
     }
+    if let Some(service) = self.service.as_ref() {
+      assert_eq!(
+        service.producers(),
+        0,
+        "every declared service sees its end of input once the team has finished"
+      );
+    }
     assert!(self.armed.is_empty(), "no timer is armed: {:?}", self.armed);
   }
 
@@ -447,19 +537,20 @@ impl Sim {
       .iter()
       .filter(|(_, event)| matches!(event, Event::Detached(_)))
       .count();
-    let reports: Vec<_> = self
-      .events
-      .iter()
-      .filter_map(|(_, event)| match event {
-        Event::Stopped(report) => Some(report),
-        _ => None,
-      })
-      .collect();
-    assert_eq!(reports.len(), 1, "one stop is told");
+    let stopped = self.events.iter().find_map(|(_, event)| match event {
+      Event::Stopped(report) => Some(report),
+      _ => None,
+    });
+    let report = stopped.expect("the finish told `Stopped`");
     assert_eq!(
-      (reports[0].finished(), reports[0].detached()),
-      (self.hooks, detached),
-      "the stop's report reads what the team did"
+      report.finished(),
+      self.hooks,
+      "the stop's report counts the hooks that returned"
+    );
+    assert_eq!(
+      report.detached(),
+      detached,
+      "the stop's report counts the threads told `Detached`"
     );
   }
 }
