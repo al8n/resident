@@ -8,3 +8,37 @@ opens a new, empty `## Unreleased` above it. `ci/changelog.sh` checks this struc
 request, and `release.yml` publishes the released section as the GitHub Release notes.
 
 ## Unreleased
+
+- `pooled::threads`, `Parts`, `Staffed`, `pooled::Producer`, `Permit`, and `OwnedPermit`: build a
+  pooled team of resident OS threads over `fairlane` lanes and send items into it.
+- `pooled::tasks`: build a pooled team of async runtime tasks over `AsyncBuild`, `AsyncWork`, and
+  `AsyncTurn`.
+- `Turn::emit`, `Turn::is_stopping`, and `Turn::is_given_up`: emit outputs during a turn and check
+  whether the team is stopping or gave an item up.
+- `AsyncTurn::emit`, `AsyncTurn::is_stopping`, `AsyncTurn::is_given_up`, and `AsyncTurn::answer`:
+  awaited turn doors that are safe to drop while pending. A door that its body leaves unpolled loses
+  its place in line, and blames nobody; a body that hangs beside its door is fenced as stalled.
+- `EmitError::GivenUp`: the team gave the item up before this output, or at this output where the
+  team took this member's downstream away. An output handed back at a stop, a closed downstream, or
+  a closed cell gives its item up at that door, so a later answer for it is refused.
+- `Displacement::Undelivered`: an output of the item did not go below as its door made it, and the
+  team gave the item up at that door. A panic of the body beside such an item blames nobody.
+- `Downstream::settled` tells the item's `Fate`: `Whole`, or `GivenUp` with the name of the outcome
+  its claim read. It is told once for an item, after its claim was settled, and after every output
+  and every other mark of that item. `Downstream` names the three kinds of item that are told none.
+- `CallbackKind::PollReady`, `CallbackKind::Send`, and `CallbackKind::Clone`: a panic of a
+  downstream's `poll_ready`, `send` or `clone` inside an emit is caught and told to the observer.
+  The item is given up, nobody is blamed, and the member's next door goes through a fresh clone.
+- `DeathCause::Downstream`: a downstream whose calls panic as many times in a row as the restart
+  limit ends the team without passing through `Phase::Dead`.
+- `Team`, `Snapshot`, `MemberSnapshot`, `LaneSnapshot`, `Shutdown`, `Deadline`, `Grace`,
+  `LiveOptions`, and `pooled::LiveOptions`: inspect snapshots, tune live options, and stop a
+  running team gracefully or by abort.
+- `Reply`, `Requests` (`over`, `call`, `call_blocking`), `Parts::with_service`, `Turn::request`,
+  `AsyncTurn::request`, and `RequestError::Undeclared`: send requests between teams. A request is
+  withdrawn on a stop, or once its member is given up; its wait counts as the service's time; and a
+  service sees its end of input when its caller teams finish.
+- A cancelled task's `abort`, and the drop of a downstream's clone that rested with a member, run on
+  the team's supervisor's task: a clone's drop must not block, as `Downstream` says.
+- The crate's documentation states the contract for caller code: what a team guarantees it, which
+  panics are caught and told to the observer, and what it must ensure.

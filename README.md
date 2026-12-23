@@ -20,12 +20,384 @@ One node's workers: a team of resident threads, or of tasks, under one supervisi
 
 `resident` runs one node's workers: a team of resident threads, or of tasks, that serves the items of a bounded queue of several lanes, under one rule for a member whose state is lost. It is built on `fairlane`. Version 0.1 is under construction, and is not published.
 
+## Example
+
+A pooled team of resident threads that is built, sent into, and stopped gracefully:
+
+```rust
+use core::{convert::Infallible, num::NonZeroUsize, time::Duration};
+use std::sync::{Arc, Mutex};
+
+use resident::{
+  Build, Claim, Deadline, Fault, Limit, Machine, Member, Outcome, Parts, Priority, Shutdown,
+  Staffed, TeamOptions, Turn, Unbuilt, Width, Work,
+  fairlane::{self, LaneOptions},
+  pooled,
+  runtime::RuntimeLite,
+};
+
+struct Double;
+
+impl Work for Double {
+  type Item = u64;
+  type Output = Infallible;
+  type Answer = u64;
+  type Fault = &'static str;
+  type Stream = ();
+
+  fn work(
+    &mut self,
+    _: &mut (),
+    turn: &mut Turn<'_, Self>,
+  ) -> Result<(), Fault<&'static str>> {
+    for (at, &item) in turn.items().iter().enumerate() {
+      let _ = turn.answer(at, item * 2);
+    }
+    Ok(())
+  }
+}
+
+struct DoubleBuild;
+
+impl Build for DoubleBuild {
+  type State = Double;
+  type Error = &'static str;
+
+  fn build(&self, _: Member) -> Result<Double, Unbuilt<&'static str>> {
+    Ok(Double)
+  }
+}
+
+struct Reply(Arc<Mutex<Option<Outcome<u64, &'static str>>>>);
+
+impl Claim for Reply {
+  type Answer = u64;
+  type Fault = &'static str;
+  type Origin = ();
+
+  fn origin(&self) {}
+
+  fn is_withdrawn(&self) -> bool {
+    false
+  }
+
+  fn settle(self, outcome: Outcome<u64, &'static str>) {
+    *self.0.lock().unwrap() = Some(outcome);
+  }
+}
+
+async fn run<R: RuntimeLite>(runtime: R) {
+  let team = TeamOptions::new(
+    "double",
+    Width::Fixed(NonZeroUsize::new(2).unwrap()),
+    Limit::After(Duration::from_secs(30)),
+    Limit::After(Duration::from_secs(30)),
+  );
+  let lanes = fairlane::Options::<Priority>::from_fn(|_| {
+    LaneOptions::new(NonZeroUsize::new(16).unwrap())
+  });
+  let resolved = pooled::Options::new(team, lanes)
+    .resolve(&Machine::probe())
+    .unwrap();
+
+  let Staffed { team, producer } =
+    pooled::threads(runtime, resolved, Parts::new(DoubleBuild, (), ()))
+      .await
+      .unwrap();
+
+  let answer = Arc::new(Mutex::new(None));
+  let permit = producer.reserve(Priority::Interactive).await.unwrap();
+  permit.send(21, Reply(Arc::clone(&answer))).unwrap();
+
+  drop(producer);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+  assert!(matches!(&*answer.lock().unwrap(), Some(Outcome::Answered(42))));
+}
+```
+
+### Tasks
+
+For async bodies that await I/O or downstream backpressure, build a pooled team of runtime tasks
+with `pooled::tasks`, `AsyncBuild`, `AsyncWork`, and `AsyncTurn`. A body that computes without
+awaiting holds its runtime worker — and on a single-threaded runtime holds the supervisor too —
+so CPU-bound work belongs on `pooled::threads`.
+
+```rust
+use core::{convert::Infallible, future::Future, num::NonZeroUsize, time::Duration};
+use std::sync::{Arc, Mutex};
+
+use resident::{
+  AsyncBuild, AsyncTurn, AsyncWork, Claim, Deadline, Fault, Limit, Machine, Member, Outcome,
+  Parts, Priority, Shutdown, Staffed, TeamOptions, Unbuilt, Width,
+  fairlane::{self, LaneOptions},
+  pooled,
+  runtime::RuntimeLite,
+};
+
+struct AsyncDouble;
+
+impl AsyncWork for AsyncDouble {
+  type Item = u64;
+  type Output = Infallible;
+  type Answer = u64;
+  type Fault = &'static str;
+  type Stream = ();
+
+  fn work(
+    &mut self,
+    _: &mut (),
+    turn: &mut AsyncTurn<'_, Self>,
+  ) -> impl Future<Output = Result<(), Fault<&'static str>>> + Send {
+    for (at, &item) in turn.items().iter().enumerate() {
+      let _ = turn.answer(at, item * 2);
+    }
+    core::future::ready(Ok(()))
+  }
+}
+
+struct AsyncDoubleBuild;
+
+impl AsyncBuild for AsyncDoubleBuild {
+  type State = AsyncDouble;
+  type Error = &'static str;
+
+  fn build(
+    &self,
+    _: Member,
+  ) -> impl Future<Output = Result<AsyncDouble, Unbuilt<&'static str>>> + Send {
+    core::future::ready(Ok(AsyncDouble))
+  }
+}
+
+struct Reply(Arc<Mutex<Option<Outcome<u64, &'static str>>>>);
+
+impl Claim for Reply {
+  type Answer = u64;
+  type Fault = &'static str;
+  type Origin = ();
+
+  fn origin(&self) {}
+
+  fn is_withdrawn(&self) -> bool {
+    false
+  }
+
+  fn settle(self, outcome: Outcome<u64, &'static str>) {
+    *self.0.lock().unwrap() = Some(outcome);
+  }
+}
+
+async fn run_tasks<R: RuntimeLite>(runtime: R) {
+  let team = TeamOptions::new(
+    "async-double",
+    Width::Fixed(NonZeroUsize::new(2).unwrap()),
+    Limit::After(Duration::from_secs(30)),
+    Limit::After(Duration::from_secs(30)),
+  );
+  let lanes = fairlane::Options::<Priority>::from_fn(|_| {
+    LaneOptions::new(NonZeroUsize::new(16).unwrap())
+  });
+  let resolved = pooled::Options::new(team, lanes)
+    .resolve(&Machine::probe())
+    .unwrap();
+
+  let Staffed { team, producer } =
+    pooled::tasks(runtime, resolved, Parts::new(AsyncDoubleBuild, (), ()))
+      .await
+      .unwrap();
+
+  let answer = Arc::new(Mutex::new(None));
+  let permit = producer.reserve(Priority::Interactive).await.unwrap();
+  permit.send(21, Reply(Arc::clone(&answer))).unwrap();
+
+  drop(producer);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+  assert!(matches!(&*answer.lock().unwrap(), Some(Outcome::Answered(42))));
+}
+```
+
+### Requests
+
+One team can ask another through `Service`, `Calls`, `Reply`, `Requests`, `Parts::with_service`,
+and `Turn::request` (or `AsyncTurn::request` for task members). Wrap a service team's producer
+with `Requests::over` and move it into the caller team's `Parts::with_service` with no spare
+clone kept outside so the service team sees end of input when its callers stop. Teams must not
+form a request cycle.
+
+```rust
+use core::{convert::Infallible, num::NonZeroUsize, time::Duration};
+
+use resident::{
+  Build, Calls, Deadline, Fault, Limit, Machine, Member, Parts, Priority, Reply, Requests,
+  Service, Shutdown, Staffed, TeamOptions, Turn, Unbuilt, Width, Work,
+  fairlane::{self, LaneOptions},
+  pooled,
+  runtime::RuntimeLite,
+};
+
+#[derive(Clone, Copy)]
+struct AddOne;
+
+impl Service for AddOne {
+  type Request = u64;
+  type Response = u64;
+  type Error = &'static str;
+  type Fault = &'static str;
+  type Lane = Priority;
+}
+
+struct AddOneSvc;
+
+impl Work for AddOneSvc {
+  type Item = u64;
+  type Output = Infallible;
+  type Answer = Result<u64, &'static str>;
+  type Fault = &'static str;
+  type Stream = ();
+
+  fn work(
+    &mut self,
+    _: &mut (),
+    turn: &mut Turn<'_, Self>,
+  ) -> Result<(), Fault<&'static str>> {
+    for (at, &item) in turn.items().iter().enumerate() {
+      let _ = turn.answer(at, Ok(item + 1));
+    }
+    Ok(())
+  }
+}
+
+struct AddOneBuild;
+
+impl Build for AddOneBuild {
+  type State = AddOneSvc;
+  type Error = &'static str;
+
+  fn build(&self, _: Member) -> Result<AddOneSvc, Unbuilt<&'static str>> {
+    Ok(AddOneSvc)
+  }
+}
+
+struct Caller;
+
+impl Calls<AddOne> for Caller {}
+
+impl Work for Caller {
+  type Item = u64;
+  type Output = Infallible;
+  type Answer = Result<u64, &'static str>;
+  type Fault = &'static str;
+  type Stream = ();
+
+  fn work(
+    &mut self,
+    _: &mut (),
+    turn: &mut Turn<'_, Self>,
+  ) -> Result<(), Fault<&'static str>> {
+    for (at, &item) in turn.items().iter().enumerate() {
+      let answer = match turn.request(AddOne, Priority::Interactive, item) {
+        Ok(value) => Ok(value),
+        Err(_) => Err("service request did not succeed"),
+      };
+      let _ = turn.answer(at, answer);
+    }
+    Ok(())
+  }
+}
+
+struct CallerBuild;
+
+impl Build for CallerBuild {
+  type State = Caller;
+  type Error = &'static str;
+
+  fn build(&self, _: Member) -> Result<Caller, Unbuilt<&'static str>> {
+    Ok(Caller)
+  }
+}
+
+async fn run_requests<R: RuntimeLite + Clone>(runtime: R) {
+  let lanes = fairlane::Options::<Priority>::from_fn(|_| {
+    LaneOptions::new(NonZeroUsize::new(16).unwrap())
+  });
+  let machine = Machine::probe();
+
+  let svc_opts = pooled::Options::new(
+    TeamOptions::new(
+      "add-one",
+      Width::Fixed(NonZeroUsize::MIN),
+      Limit::After(Duration::from_secs(30)),
+      Limit::After(Duration::from_secs(30)),
+    ),
+    lanes.clone(),
+  )
+  .resolve(&machine)
+  .unwrap();
+  let Staffed {
+    team: svc_team,
+    producer: svc_producer,
+  } = pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
+    runtime.clone(),
+    svc_opts,
+    Parts::new(AddOneBuild, (), ()),
+  )
+  .await
+  .unwrap();
+
+  let caller_opts = pooled::Options::new(
+    TeamOptions::new(
+      "caller",
+      Width::Fixed(NonZeroUsize::MIN),
+      Limit::After(Duration::from_secs(30)),
+      Limit::After(Duration::from_secs(30)),
+    ),
+    lanes,
+  )
+  .resolve(&machine)
+  .unwrap();
+  let Staffed {
+    team: caller_team,
+    producer: caller_producer,
+  } = pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
+    runtime,
+    caller_opts,
+    Parts::new(CallerBuild, (), ()).with_service(AddOne, Requests::over(svc_producer)),
+  )
+  .await
+  .unwrap();
+
+  let requests = Requests::over(caller_producer);
+  let answer = requests.call(Priority::Interactive, 41).await.unwrap();
+  assert_eq!(answer, 42);
+
+  drop(requests);
+  let _ = caller_team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  let _ = svc_team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+}
+```
+
+### Caller code
+
+A team runs your code inside its own work: a body, a claim, a downstream, an observer, a waker, and
+the drop of every value of yours that it holds. It writes its own words first, holds none of its
+locks meanwhile, and catches a panic. In return, that code never waits for the team's further
+progress. The crate's documentation has the whole contract, under *Caller code*.
+
 ## Features
 
 | Feature | Default | What it adds |
 | --- | --- | --- |
 | `tokio` | no | The runtime 0.1 is tested on: `resident::runtime::TokioRuntime` |
-| `tracing` | no | A team's events and spans through `tracing` |
 | `serde` | no | `Serialize` and `Deserialize` for the options, `TeamOptions` and each kind's `Options`, in JSON, YAML or TOML. A `Limit` is its one string: `unlimited`, or a duration in `jiff`'s friendly format |
 | `replay` | no | The `Tape`: a recorded run of one team's supervisor, played again |
 | `test-util` | no | The test tools; a team's `ManualClock`. It turns on `tokio` |
