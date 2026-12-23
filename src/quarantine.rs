@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "driven from step 2")]
 //! The team's blamed fingerprints, each with the loss that blamed it.
 
 use std::collections::{HashMap, VecDeque};

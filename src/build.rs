@@ -5,6 +5,8 @@ use core::fmt;
 use crate::Member;
 
 /// How a member's state is built, on its own thread.
+///
+/// A build, and the drop of what it made, are [caller code](crate#caller-code).
 pub trait Build: Send + Sync + 'static {
   /// What is built: the member's state, which is its body.
   type State;
@@ -23,6 +25,8 @@ pub trait Build: Send + Sync + 'static {
 }
 
 /// How a member's state is built, awaited in the member's own task.
+///
+/// A build, and the drop of what it made, are [caller code](crate#caller-code).
 pub trait AsyncBuild: Send + Sync + 'static {
   /// What is built: the member's state, which is its body.
   type State: Send;

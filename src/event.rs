@@ -11,8 +11,16 @@ use crate::{
 };
 
 /// Who hears a team's own facts, as they happen.
+///
+/// Its call and its drop are [caller code](crate#caller-code).
 pub trait Observer: Send + Sync + 'static {
   /// Hears one fact. It must not block.
+  ///
+  /// A [`Snapshot`](crate::Snapshot) that is read inside this call may not show `event` yet: a
+  /// team's rows are published after the events of the input that changed them.
+  ///
+  /// It is called on a member's thread or task, on the team's supervisor, on its flusher, on a
+  /// blocking thread, and on a sender's own thread inside its `send`.
   fn observe(&self, event: &Event) {
     let _ = event;
   }
@@ -31,6 +39,25 @@ pub(crate) fn tell<V: Observer + ?Sized>(observer: &V, event: &Event) {
     let panicked = Event::CallbackPanicked(CallbackPanic::caught(CallbackKind::Observe, payload));
     if let Err(again) = catch_unwind(AssertUnwindSafe(|| observer.observe(&panicked))) {
       dispose(again);
+    }
+  }
+}
+
+/// Hands `event` to `observer`, under a catch, as [`tell`] does, on a driver's path, where the drop
+/// of a caller's value must not run. What an `observe` panicked with, and what its one follow-up
+/// panicked with, go into `payloads`, for the guard, once the first one's message is read.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) fn tell_keeping<V: Observer + ?Sized>(
+  observer: &V,
+  event: &Event,
+  payloads: &mut Vec<Box<dyn Any + Send>>,
+) {
+  // Each catch wraps the observer's own call alone.
+  if let Err(payload) = catch_unwind(AssertUnwindSafe(|| observer.observe(event))) {
+    let panicked = Event::CallbackPanicked(CallbackPanic::read(CallbackKind::Observe, &*payload));
+    payloads.push(payload);
+    if let Err(again) = catch_unwind(AssertUnwindSafe(|| observer.observe(&panicked))) {
+      payloads.push(again);
     }
   }
 }
@@ -60,7 +87,8 @@ pub enum Event {
   OutOfService(Stall),
   /// A lost member's streams were dealt with: handed off, or displaced.
   Reassigned(Reassignment),
-  /// The team is dead: no member is left to serve it.
+  /// The team is dead: no member is left to serve it, or its downstream panicked as many times in
+  /// a row as the restart limit.
   Died(Death),
   /// A thread was left behind: at a stop, or at its build's timeout.
   Detached(Member),
@@ -534,24 +562,27 @@ pub struct Death {
 }
 
 impl Death {
-  /// The member that left last.
+  /// The member that left last, or, where the team died of its downstream, the team's lowest
+  /// member, since no member left.
   pub const fn member(&self) -> Member {
     self.member
   }
 
-  /// Why that member left: the team had no other.
+  /// Why the team died: why its last member left, or why the team ended with its members still
+  /// standing.
   pub const fn cause(&self) -> &DeathCause {
     &self.cause
   }
 
-  /// The team, dead with `member`, which left for `cause`.
+  /// The team, dead with `member` and `cause`.
   #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
   pub(crate) const fn new(member: Member, cause: DeathCause) -> Self {
     Self { member, cause }
   }
 }
 
-/// Why the team died: how its last member left.
+/// Why the team died: how its last member left, or why the team ended with its members still
+/// standing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DeathCause {
@@ -560,6 +591,10 @@ pub enum DeathCause {
   /// The last member went out of service: a thread silent past its limit, or a task that did not
   /// yield once it was cancelled.
   OutOfService(Stall),
+  /// The downstream's own code panicked as many times in a row as the restart limit, with no
+  /// `send` returned between. [`Death::member`] then names the team's lowest member, since no
+  /// member left.
+  Downstream,
 }
 
 /// One of the caller's own calls that panicked, and the team caught.
@@ -593,6 +628,16 @@ impl CallbackPanic {
     dispose(payload);
     Self { call, reason }
   }
+
+  /// A caught panic of `call`, read: its message as text. The payload stays its caller's, to let go
+  /// where its drop may block.
+  #[allow(dead_code, reason = "driven from step 2")]
+  pub(crate) fn read(call: CallbackKind, payload: &(dyn Any + Send)) -> Self {
+    Self {
+      call,
+      reason: message(payload),
+    }
+  }
 }
 
 /// Which of the caller's own calls panicked: each is named for the call that was caught.
@@ -607,7 +652,9 @@ pub enum CallbackKind {
   Observe,
   /// [`Downstream::poll_flush`](crate::Downstream::poll_flush).
   PollFlush,
-  /// Another party's waker, where the team runs it.
+  /// Another party's waker, where the team runs it; or one of the doors of the
+  /// [`runtime`](crate::runtime) that the team runs on: `spawn`, `spawn_blocking`, `abort` or
+  /// `detach`.
   Waker,
   /// A destructor of a value the team lets go.
   Drop,
@@ -620,6 +667,13 @@ pub enum CallbackKind {
   /// A fault's [`Display`](core::fmt::Display), read where the team writes what a
   /// [`Fatal`](crate::Fault::Fatal) fault said.
   Display,
+  /// [`Downstream::poll_ready`](crate::Downstream::poll_ready), inside a turn's `emit`.
+  PollReady,
+  /// [`Downstream::send`](crate::Downstream::send), inside a turn's `emit`.
+  Send,
+  /// A downstream's [`clone`](core::clone::Clone::clone): where the team makes a clone of its
+  /// downstream, for a member or for its flusher, and where a turn's `emit` makes a fresh one.
+  Clone,
 }
 
 /// A defect of the crate's own, met where the design says that it cannot come.

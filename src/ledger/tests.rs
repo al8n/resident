@@ -366,6 +366,19 @@ fn a_fresh_panic_with_several_left_isolates_what_emitted_nothing() {
 }
 
 #[test]
+fn a_losss_actions_are_reserved_at_once() {
+  // A hundred entries call for more actions than the reserve of a doubling list would stop at.
+  let mut ledger = turn(TurnKind::Fresh, false, 100, []);
+  let actions = handle(&mut ledger, Input::Panicked);
+  assert_eq!(actions.len(), 103);
+  assert!(
+    actions.capacity() < 128,
+    "a loss's list grew {} places by doubling",
+    actions.capacity()
+  );
+}
+
+#[test]
 fn a_suspects_panic_blames_it_and_explains_its_batch() {
   let mut ledger = turn(TurnKind::Suspect, false, 1, []);
   assert_eq!(
@@ -801,4 +814,62 @@ fn p12_an_item_that_emitted_is_never_asked_again() {
       }
     }
   });
+}
+
+#[test]
+fn an_entry_given_up_is_left_by_nobody() {
+  // An entry answered and an entry given up: the call's return leaves the third alone.
+  let mut ledger = turn(
+    TurnKind::Fresh,
+    false,
+    3,
+    [Input::Answered(0), Input::GivenUp(1)],
+  );
+  assert_eq!(
+    handle(&mut ledger, OK),
+    [Settle(2, Forgotten), recovered(Stage::Work)]
+  );
+
+  // At a loss, an entry given up is neither blamed nor asked again.
+  let mut ledger = turn(TurnKind::Fresh, false, 1, [Input::GivenUp(0)]);
+  assert_eq!(
+    handle(&mut ledger, Input::Panicked),
+    [
+      DropState,
+      lost(LossKind::Panicked, TurnKind::Fresh, 0, false),
+      Exit,
+    ]
+  );
+}
+
+#[test]
+fn a_loss_beside_an_entry_given_up_is_blamed_on_nobody() {
+  // The entry left emitted nothing: it is asked again, alone.
+  let mut ledger = turn(TurnKind::Fresh, false, 2, [Input::GivenUp(0)]);
+  assert_eq!(
+    handle(&mut ledger, Input::Panicked),
+    [
+      Isolate(1),
+      DropState,
+      lost(LossKind::Panicked, TurnKind::Fresh, 1, false),
+      Exit,
+    ]
+  );
+
+  // It had emitted: it is displaced.
+  let mut ledger = turn(
+    TurnKind::Fresh,
+    false,
+    2,
+    [Input::Emitted(1), Input::GivenUp(0)],
+  );
+  assert_eq!(
+    handle(&mut ledger, Input::Panicked),
+    [
+      Settle(1, Displaced),
+      DropState,
+      lost(LossKind::Panicked, TurnKind::Fresh, 1, false),
+      Exit,
+    ]
+  );
 }

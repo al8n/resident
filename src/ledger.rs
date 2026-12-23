@@ -81,6 +81,10 @@ pub(crate) enum Input {
   Emitted(usize),
   /// The body answered the entry at this position.
   Answered(usize),
+  /// The team gave the entry at this position up while it was lent: its claim reads the team's
+  /// outcome, and an answer of the body's for it was handed back. It is no longer left, and is
+  /// never asked again.
+  GivenUp(usize),
   /// The call returned, with the body's own words.
   CallReturned(Result<(), Fault<()>>),
   /// The call panicked.
@@ -144,11 +148,19 @@ struct InFlight {
   lent: Vec<Lent>,
 }
 
-/// What the body did with one entry that was lent.
+/// What the body did with one entry that was lent, and whether the team gave it up meanwhile.
 #[derive(Debug, Clone, Copy, Default)]
 struct Lent {
   emitted: bool,
   answered: bool,
+  given_up: bool,
+}
+
+impl Lent {
+  /// Whether the entry is still the turn's to deal with: neither answered nor given up.
+  const fn is_left(self) -> bool {
+    !self.answered && !self.given_up
+  }
 }
 
 impl Ledger {
@@ -160,6 +172,20 @@ impl Ledger {
       turn: None,
       exited: false,
     }
+  }
+
+  /// Whether the body answered the entry at `at` in the turn in flight.
+  pub(crate) fn is_answered(&self, at: usize) -> bool {
+    self
+      .turn
+      .as_ref()
+      .and_then(|turn| turn.lent.get(at))
+      .is_some_and(|lent| lent.answered)
+  }
+
+  /// The stage of the turn in flight, where one is in flight.
+  pub(crate) fn stage(&self) -> Option<Stage> {
+    self.turn.as_ref().map(|turn| turn.kind.stage())
   }
 
   /// Takes `input` in, and appends what it calls for to `actions`, in order. It clears nothing. An
@@ -177,6 +203,7 @@ impl Ledger {
       } => self.began(kind, second, entries, actions),
       Input::Emitted(at) => self.record(at, |lent| lent.emitted = true),
       Input::Answered(at) => self.record(at, |lent| lent.answered = true),
+      Input::GivenUp(at) => self.record(at, |lent| lent.given_up = true),
       Input::CallReturned(Ok(())) => self.returned(true, actions),
       Input::CallReturned(Err(Fault::Recoverable(()))) => self.returned(false, actions),
       Input::CallReturned(Err(Fault::Fatal(()))) => self.lost(LossKind::Declared, actions),
@@ -203,7 +230,11 @@ impl Ledger {
       !entries.is_empty() && (kind == TurnKind::Fresh || entries.len() == 1),
       "a turn works one item, or a fresh batch of them"
     );
-    let mut lent = Vec::new();
+    let mut lent = Vec::with_capacity(entries.len());
+    let refused = entries.iter().filter(|against| against.is_some()).count();
+    let per_refused = if kind.in_a_stream() { 2 } else { 1 };
+    let extra = if refused < entries.len() { 1 } else { 0 };
+    actions.reserve(refused.saturating_mul(per_refused).saturating_add(extra));
     for (at, against) in entries.into_iter().enumerate() {
       match against {
         None => lent.push(Lent::default()),
@@ -225,19 +256,19 @@ impl Ledger {
     }
   }
 
-  /// The body emitted for the entry at `at`, or answered it: the ledger marks it, and calls for
-  /// nothing. A `prepare` is handed no door, and is told of no entry; an entry that was answered
-  /// is told of nothing more.
+  /// The body emitted for the entry at `at`, or answered it, or the team gave it up: the ledger
+  /// marks it, and calls for nothing. A `prepare` is handed no door, and is told of no entry; an
+  /// entry that was answered, or given up, is told of nothing more.
   fn record(&mut self, at: usize, mark: impl FnOnce(&mut Lent)) {
     let entry = self
       .turn
       .as_mut()
       .filter(|turn| turn.kind != TurnKind::Prepare)
       .and_then(|turn| turn.lent.get_mut(at))
-      .filter(|entry| !entry.answered);
+      .filter(|entry| entry.is_left());
     debug_assert!(
       entry.is_some(),
-      "a door names an entry that was lent to the turn in flight, and not yet answered"
+      "a door names an entry that was lent to the turn in flight, and is still left"
     );
     if let Some(entry) = entry {
       mark(entry);
@@ -259,12 +290,13 @@ impl Ledger {
       } else {
         OutcomeKind::Faulted
       };
-      actions.extend(
-        turn
-          .left()
-          .into_iter()
-          .map(|(at, _)| Action::Settle(at, read)),
-      );
+      let left = turn.lent.iter().filter(|lent| lent.is_left()).count();
+      actions.reserve(left);
+      for (at, lent) in turn.lent.iter().enumerate() {
+        if lent.is_left() {
+          actions.push(Action::Settle(at, read));
+        }
+      }
     }
     if ok && let Some(fact) = self.recovered(turn.kind) {
       actions.push(Action::Report(fact));
@@ -279,9 +311,15 @@ impl Ledger {
       return;
     };
     let left = turn.left();
+    // One action for each entry left, one more where a lone one is blamed, and four that end the
+    // loss.
+    actions.reserve(left.len().saturating_add(5));
+    // An entry that the team gave up was not worked to its end, as an answered one was: what failed
+    // it may be what the body panicked on. So a loss beside one is proved against nobody.
+    let given_up = turn.lent.iter().any(|lent| lent.given_up);
     let blamed = match (kind, left.as_slice()) {
       (LossKind::Panicked, &[]) => false,
-      (LossKind::Panicked, &[(at, _)]) => {
+      (LossKind::Panicked, &[(at, _)]) if !given_up => {
         actions.push(Action::Quarantine(at));
         actions.push(Action::Settle(at, OutcomeKind::Blamed));
         true
@@ -335,15 +373,16 @@ impl Ledger {
 }
 
 impl InFlight {
-  /// The entries the body did not answer, at their positions, in order.
+  /// The entries the body did not answer, and the team did not give up, at their positions, in
+  /// order.
   fn left(&self) -> Vec<(usize, Lent)> {
-    self
-      .lent
-      .iter()
-      .copied()
-      .enumerate()
-      .filter(|(_, lent)| !lent.answered)
-      .collect()
+    let mut left = Vec::with_capacity(self.lent.len());
+    for (at, &lent) in self.lent.iter().enumerate() {
+      if lent.is_left() {
+        left.push((at, lent));
+      }
+    }
+    left
   }
 
   /// After a loss, each entry left is asked again where it can be, and reads `Displaced` where it
