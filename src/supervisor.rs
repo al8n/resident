@@ -43,10 +43,12 @@ pub(crate) enum Input {
   Fact(Fact),
   /// The system gave no thread: its error, as text.
   Unspawned { member: Member, reason: Utf8Bytes },
-  /// What one sample read: each member's words; and the flusher's generation, with its run word.
+  /// What one sample read: each member's words; the flusher's generation, with its run word; and
+  /// the count of consecutive panics in the downstream's own code.
   Sampled {
     members: Vec<Sample>,
     flusher: Option<(u64, Run)>,
+    downstream_faults: u32,
   },
   /// The driver's swap of a member's heartbeat won.
   Fenced(Member),
@@ -156,7 +158,10 @@ pub(crate) enum Action {
   Staff,
   /// The launch is refused: the constructor answers `Unstaffed`, naming this member.
   Unstaff(MemberIndex),
-  /// The stop is over: the threads left behind.
+  /// The stop is over: the threads left behind. After an aborting stop it waits for no last flush,
+  /// and for no flusher: a `settled` mark that has not been told when it closes the flusher's cell
+  /// stays untold. [`LateMarks`](crate::cell::LateMarks) says which marks those are, and what the
+  /// node below reads of their items.
   Finish { detached: usize },
 }
 
@@ -183,6 +188,9 @@ pub(crate) struct Supervisor {
   /// One place for each member, where a sample puts the first reading that names it: kept from
   /// one sample to the next, so that a sample allocates nothing once the first has.
   samples: Vec<Option<Sample>>,
+  /// Set when the team aborts because its downstream panicked as many times in a row as the
+  /// restart limit: every abort refusal and settlement then reads `Stranded` with this death.
+  downstream_death: Option<Death>,
 }
 
 /// The team's live numbers, each limit as its tiers wrote it.
@@ -255,6 +263,7 @@ impl Supervisor {
       detached: 0,
       proofs: Vec::new(),
       samples: Vec::new(),
+      downstream_death: None,
     };
     let mut actions = vec![Action::Tell(Event::Watched(supervisor.numbers.watch()))];
     for at in 0..width.get() {
@@ -281,10 +290,16 @@ impl Supervisor {
     match input {
       Input::Fact(fact) => self.fact(now, fact, &mut actions),
       Input::Unspawned { member, reason } => self.unspawned(now, member, reason, &mut actions),
-      Input::Sampled { members, flusher } => {
-        self.sampled(now, &members, &mut actions);
-        if let Some((generation, run)) = flusher {
-          self.flusher_sampled(now, generation, run, &mut actions);
+      Input::Sampled {
+        members,
+        flusher,
+        downstream_faults,
+      } => {
+        if !self.downstream_died(now, downstream_faults, &mut actions) {
+          self.sampled(now, &members, &mut actions);
+          if let Some((generation, run)) = flusher {
+            self.flusher_sampled(now, generation, run, &mut actions);
+          }
         }
       }
       Input::Fenced(member) => self.fenced(now, member, proofs, &mut actions),
@@ -1291,7 +1306,10 @@ impl Supervisor {
       Phase::Launching | Phase::Running | Phase::Dead | Phase::Stopped => return,
     };
     let outcome = match self.members[at].state() {
-      MemberState::Serving | MemberState::Leaving => Some(Unanswered::Stopped(stopping)),
+      MemberState::Serving | MemberState::Leaving => Some(match self.phase {
+        Phase::Aborting => self.abort_outcome(),
+        _ => Unanswered::Stopped(stopping),
+      }),
       MemberState::Building => None,
       MemberState::Backoff
       | MemberState::Cancelling
@@ -1347,12 +1365,24 @@ impl Supervisor {
   /// where there is none, it is over at once. It waits for no fenced member: where nobody leaves or
   /// builds, the grace ends once this input is taken. A grace whose end the clock cannot read arms
   /// no timer, and is not over at once: `after_stop` ends it, once nobody leaves or builds.
+  ///
+  /// It asks for no last flush, and its `Finish` waits for no flusher: a `settled` mark that has
+  /// not been told when the finish closes the flusher's cell stays untold.
+  /// [`LateMarks`](crate::cell::LateMarks) says which marks those are, and what the node below
+  /// reads of their items.
+  ///
+  /// Where the downstream's death asks for it, `Died` is told once the refusal, the close and the
+  /// sweep are done.
   fn abort(&mut self, now: Moment, grace: Option<Duration>, actions: &mut Vec<Action>) {
     self.phase = Phase::Aborting;
-    let stopped = Unanswered::Stopped(Stopping::Aborting);
+    let stopped = self.abort_outcome();
     actions.push(Action::Refuse(stopped.clone()));
     actions.push(Action::Close);
     actions.push(Action::Sweep(stopped));
+    // The words that a death announces are written by now, as at every other death.
+    if let Some(death) = &self.downstream_death {
+      actions.push(Action::Tell(Event::Died(death.clone())));
+    }
     self.leave(true, actions);
     match grace {
       Some(grace) => {
@@ -1423,9 +1453,7 @@ impl Supervisor {
   fn grace_over(&mut self, actions: &mut Vec<Action>) {
     for at in 0..self.members.len() {
       let outcome = match self.members[at].state() {
-        MemberState::Serving | MemberState::Leaving => {
-          Some(Unanswered::Stopped(Stopping::Aborting))
-        }
+        MemberState::Serving | MemberState::Leaving => Some(self.abort_outcome()),
         MemberState::Building => None,
         MemberState::Backoff
         | MemberState::Cancelling
@@ -1489,29 +1517,28 @@ impl Supervisor {
     }
   }
 
-  /// The flusher ended, and stated no end. Where every generation is spent, it is not replaced, and
-  /// the team stops.
+  /// The flusher ended, and stated no end. It is replaced, and the new one is asked for the last
+  /// flush where it was asked: an end is never read as the last flush done, since only a round that
+  /// answers `Flushed` has drained what was owed. A graceful stop waits for that flush up to its
+  /// deadline, as for any. Where every generation is spent, it is not replaced, and the team stops.
   fn flusher_ended(&mut self, now: Moment, generation: u64, actions: &mut Vec<Action>) {
     if self.flusher.generation != Some(generation) {
       return;
     }
     let defect = Action::Tell(Event::Defect(Defect::new(FLUSHER_ENDED)));
     match self.phase {
-      Phase::Running | Phase::Graceful | Phase::Dead if !self.last_flush => {
+      Phase::Running | Phase::Graceful | Phase::Dead => {
         if self.spawn_flusher(actions) {
-          actions.push(Action::Flush { last: false });
+          actions.push(Action::Flush {
+            last: self.last_flush,
+          });
           actions.push(defect);
         } else {
           actions.push(defect);
           self.flushers_spent(now, actions);
         }
       }
-      // That end is read as `Flushed`.
-      Phase::Graceful | Phase::Dead => {
-        actions.push(defect);
-        self.finish(actions);
-      }
-      Phase::Launching | Phase::Running | Phase::Aborting | Phase::Stopped => {}
+      Phase::Launching | Phase::Aborting | Phase::Stopped => {}
     }
   }
 
@@ -2009,7 +2036,10 @@ fn ending(fact: &Fact) -> Option<(Member, End)> {
 /// Whom a fence blames, by the heartbeat it was set on and where the run word stood through the
 /// proof's last period: the loss's kind, the stage it is counted on, and whether a lone item in
 /// hand is blamed.
-const fn blame(heartbeat: Reading, standing: Standing) -> (LossKind, Option<Stage>, bool) {
+pub(crate) const fn blame(
+  heartbeat: Reading,
+  standing: Standing,
+) -> (LossKind, Option<Stage>, bool) {
   match (heartbeat.activity, standing) {
     (_, Standing::Woken) => (LossKind::Starved, None, false),
     (Activity::Working, Standing::InPoll) if heartbeat.call => {
@@ -2164,6 +2194,136 @@ pub(crate) fn delay(consecutive_losses: u32, backoff: Duration, max_backoff: Dur
     doublings -= step;
   }
   wait.min(max_backoff)
+}
+
+impl Supervisor {
+  /// Outcome used for abort refusals and settlements: `Stranded` with the downstream death if the
+  /// team ended on consecutive downstream panics, and `Stopped(Aborting)` otherwise.
+  fn abort_outcome(&self) -> Unanswered<Infallible> {
+    match &self.downstream_death {
+      Some(death) => Unanswered::Stranded(death.clone()),
+      None => Unanswered::Stopped(Stopping::Aborting),
+    }
+  }
+
+  /// Checks whether consecutive downstream panics reached the restart limit in `Running` or
+  /// `Graceful`, ending the team with `DeathCause::Downstream` and an immediate abort.
+  fn downstream_died(
+    &mut self,
+    now: Moment,
+    downstream_faults: u32,
+    actions: &mut Vec<Action>,
+  ) -> bool {
+    if !matches!(self.phase, Phase::Running | Phase::Graceful)
+      || downstream_faults == 0
+      || downstream_faults < self.numbers.restart_limit
+    {
+      return false;
+    }
+    let death = Death::new(self.members[0].member(), DeathCause::Downstream);
+    self.downstream_death = Some(death);
+    self.abort(now, None, actions);
+    true
+  }
+
+  pub(crate) fn width(&self) -> usize {
+    self.members.len()
+  }
+
+  /// Current effective stall timeout and its tier.
+  pub(crate) fn stall_timeout(&self) -> crate::Effective<Limit> {
+    self.numbers.stall_timeout.effective()
+  }
+
+  /// Current effective build timeout and its tier.
+  pub(crate) fn build_timeout(&self) -> crate::Effective<Limit> {
+    self.numbers.build_timeout.effective()
+  }
+
+  /// Number of threads told `Detached`.
+  pub(crate) const fn detached(&self) -> usize {
+    self.detached
+  }
+
+  /// Build timeout in effect when `member`'s current generation was spawned.
+  pub(crate) fn build_limit(&self, member: MemberIndex) -> Duration {
+    self.members[member.get() as usize].build_limit
+  }
+
+  /// Whether `member` has reported its first build standing during launch.
+  pub(crate) fn is_built(&self, member: MemberIndex) -> bool {
+    self.members[member.get() as usize].built.is_some()
+  }
+
+  /// Number of claims `member` held at its last sample.
+  pub(crate) fn in_hand(&self, member: MemberIndex) -> usize {
+    self.members[member.get() as usize].in_hand
+  }
+
+  /// Current activity of `member` as last sampled (`Working` while building).
+  pub(crate) fn activity(&self, member: MemberIndex) -> Activity {
+    let record = &self.members[member.get() as usize];
+    if record.state() == MemberState::Building {
+      return Activity::Working;
+    }
+    match record.watch.seen {
+      Some(seen) if seen.generation == record.generation => seen.heartbeat.activity,
+      _ => Activity::Idle,
+    }
+  }
+
+  /// How long `member` has stood in its current activity (from build start while building).
+  pub(crate) fn since(&self, member: MemberIndex, now: Moment) -> Duration {
+    let record = &self.members[member.get() as usize];
+    if record.state() == MemberState::Building {
+      return now.saturating_since(record.spawned);
+    }
+    match record.watch.seen {
+      Some(seen) if seen.generation == record.generation => now.saturating_since(seen.at),
+      _ => Duration::ZERO,
+    }
+  }
+
+  /// How long `member`'s current turn has worked, as last sampled.
+  pub(crate) fn turn_for(&self, member: MemberIndex) -> Duration {
+    let record = &self.members[member.get() as usize];
+    if record.state() == MemberState::Building {
+      return Duration::ZERO;
+    }
+    match record.watch.seen {
+      Some(seen) if seen.generation == record.generation => record.watch.busy,
+      _ => Duration::ZERO,
+    }
+  }
+
+  /// How long `member` has stood woken and outside a poll, as last sampled.
+  pub(crate) fn woken_for(&self, member: MemberIndex, now: Moment) -> Option<Duration> {
+    let record = &self.members[member.get() as usize];
+    if record.state() == MemberState::Building {
+      return None;
+    }
+    match record.watch.seen {
+      Some(seen) if seen.generation == record.generation => {
+        record.watch.woken.map(|first| now.saturating_since(first))
+      }
+      _ => None,
+    }
+  }
+
+  /// How long `member` has stood inside one poll, as last sampled.
+  pub(crate) fn in_poll_for(&self, member: MemberIndex, now: Moment) -> Option<Duration> {
+    let record = &self.members[member.get() as usize];
+    if record.state() == MemberState::Building {
+      return None;
+    }
+    match record.watch.seen {
+      Some(seen) if seen.generation == record.generation => record
+        .watch
+        .in_poll
+        .map(|first| now.saturating_since(first)),
+      _ => None,
+    }
+  }
 }
 
 mod record;
