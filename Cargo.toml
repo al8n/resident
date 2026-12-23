@@ -35,7 +35,7 @@ smol-bytes = "0.2"
 # `TeamLane::Bands`.
 hybrid-array = "0.4"
 typenum = "1"
-hashbrown = { version = "0.16", default-features = false }
+hashbrown = { version = "0.17", default-features = false }
 # A duration's text: `fmt::friendly`.
 jiff = { version = "1", default-features = false, features = ["std"] }
 # The options' `Serialize` and `Deserialize`, written by hand. `std`, so that a refusal's message
