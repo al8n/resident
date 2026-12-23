@@ -121,7 +121,7 @@ impl Sim {
         && self.now.saturating_since(from) >= silence
       {
         assert_eq!(
-          generation.claims.in_hand(),
+          generation.claims().in_hand(),
           0,
           "what only the frozen {:?} may take is settled by {:?}, in {}",
           generation.member,
