@@ -6471,7 +6471,7 @@ fn p33_a_door_that_is_let_go_leaves_nothing_behind() {
     }),
     launch_error: None,
   };
-  let mut task = Box::pin(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _, _, _>(args));
+  let mut task = pin!(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _, _, _>(args));
   let stub1 = enqueue_hand_item(&tx, 1, &log);
 
   let (_, rt_waker) = Counter::waker();
@@ -6619,7 +6619,7 @@ fn a_fenced_generation_neither_starts_nor_repolls_its_build() {
       }),
       launch_error: None,
     };
-    let mut task = Box::pin(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _, _, _>(args));
+    let mut task = pin!(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _, _, _>(args));
     let (_, rt_waker) = Counter::waker();
     let mut cx = Context::from_waker(&rt_waker);
 
@@ -6687,7 +6687,7 @@ fn a_fenced_generation_neither_starts_nor_repolls_its_build() {
       }),
       launch_error: None,
     };
-    let mut task = Box::pin(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _, _, _>(args));
+    let mut task = pin!(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _, _, _>(args));
     let (_, rt_waker) = Counter::waker();
     let mut cx = Context::from_waker(&rt_waker);
 
@@ -7429,7 +7429,7 @@ fn a_caught_door_unwind_flushes_and_releases_panics_before_pending() {
     build: Arc::new(CatchDoorUnwindBuild),
     launch_error: None,
   };
-  let mut task = Box::pin(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _, _, _>(args));
+  let mut task = pin!(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _, _, _>(args));
   let stub1 = enqueue_hand_item(&tx, 1, &log);
   stub1.panic_in_settle();
 
