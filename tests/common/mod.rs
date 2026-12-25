@@ -23,7 +23,8 @@ use resident::{
   DownstreamClosed, Event, Fate, Fault, Grace, Limit, LossKind, Machine, Member, Observer, Outcome,
   Parent, Parts, Phase, Priority, Reply, Requests, Service, Shutdown, Staffed, TeamOptions, Turn,
   Unanswered, Unbuilt, Width, Work,
-  fairlane::{self, LaneOptions},
+  fairlane::{self, LaneOptions, PerLane},
+  keyed::{self, Address, Movable, Partitioner, Pull},
   pooled,
 };
 
@@ -1614,4 +1615,384 @@ pub async fn services_end_of_input<R: RuntimeLite + Clone>(runtime: R) {
     .shutdown(Shutdown::Graceful(Deadline::unlimited()))
     .await;
   assert_eq!(final_svc_report.detached(), 0);
+}
+
+/// Four resident threads, eight producers, 64 keys, random endings, give-ups, releases, and later
+/// scopes over a body that loses its state occasionally: every committed ticket is settled once
+/// (never `Dropped`), and each stream's outputs arrive in order before its single `ended`.
+#[allow(dead_code, reason = "called from tests/stress.rs, not tests/strict.rs")]
+pub async fn keyed_four_threads_eight_producers_64_keys<R: RuntimeLite>(runtime: R) {
+  #[derive(Clone, Copy, Debug)]
+  struct KeyedOrigin {
+    item_id: u64,
+    /// Present for the 32 exclusive per-producer keys (`(key, stream_tag)`), where the producer
+    /// assigns a unique tag to each logical stream for exact output-before-one-ended verification.
+    tagged_stream: Option<(u64, u64)>,
+  }
+
+  struct StressClaim {
+    origin: KeyedOrigin,
+    stub: Arc<Stub>,
+  }
+
+  impl Claim for StressClaim {
+    type Answer = u64;
+    type Fault = &'static str;
+    type Origin = KeyedOrigin;
+
+    fn origin(&self) -> Self::Origin {
+      self.origin
+    }
+
+    fn is_withdrawn(&self) -> bool {
+      false
+    }
+
+    fn settle(self, outcome: Outcome<Self::Answer, Self::Fault>) {
+      let recorded = match outcome {
+        Outcome::Answered(answer) => Ok(answer),
+        Outcome::Unanswered(reason) => Err(reason),
+      };
+      lock(&self.stub.outcomes).push(recorded);
+    }
+  }
+
+  #[derive(Default)]
+  struct DownstreamLog {
+    /// Highest ordinal emitted per live `stream_seq` (state instance).
+    last_ordinal_by_state: BTreeMap<u64, u64>,
+    /// Per exclusive `(key, stream_tag)`: highest emitted ordinal, whether `ended` was seen,
+    /// count of `ended` calls, and whether any item of the stream had `settled` told.
+    tagged_max_ordinal: BTreeMap<(u64, u64), u64>,
+    tagged_settled: BTreeMap<(u64, u64), usize>,
+    tagged_ended: BTreeMap<(u64, u64), usize>,
+    /// Settled item origins (each item settled at most once).
+    settled_items: BTreeMap<u64, Fate>,
+  }
+
+  #[derive(Clone, Default)]
+  struct StressDownstream {
+    log: Arc<Mutex<DownstreamLog>>,
+  }
+
+  impl Downstream<KeyedOrigin, (u64, u64)> for StressDownstream {
+    fn poll_ready(
+      &mut self,
+      _cx: &mut Context<'_>,
+      _parent: Parent<'_, KeyedOrigin>,
+    ) -> Poll<Result<(), DownstreamClosed<()>>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn send(
+      &mut self,
+      parent: Parent<'_, KeyedOrigin>,
+      output: (u64, u64),
+    ) -> Result<(), DownstreamClosed<(u64, u64)>> {
+      let (state_seq, item_id) = output;
+      let origin = *parent.origin();
+      let ordinal = parent.ordinal();
+      assert_eq!(origin.item_id, item_id);
+
+      let mut log = lock(&self.log);
+      assert!(
+        !log.settled_items.contains_key(&item_id),
+        "output for item {item_id} arrived after its settled mark"
+      );
+      if let Some(&prev) = log.last_ordinal_by_state.get(&state_seq) {
+        assert!(
+          ordinal > prev,
+          "stream state {state_seq} emitted ordinal {ordinal} out of order after {prev}"
+        );
+      }
+      log.last_ordinal_by_state.insert(state_seq, ordinal);
+
+      if let Some(tag) = origin.tagged_stream {
+        assert_eq!(
+          log.tagged_ended.get(&tag).copied().unwrap_or(0),
+          0,
+          "output for tagged stream {tag:?} arrived after its ended mark"
+        );
+        if let Some(&prev) = log.tagged_max_ordinal.get(&tag) {
+          assert!(
+            ordinal > prev,
+            "tagged stream {tag:?} emitted ordinal {ordinal} out of order after {prev}"
+          );
+        }
+        log.tagged_max_ordinal.insert(tag, ordinal);
+      }
+      Ok(())
+    }
+
+    fn settled(&mut self, parent: Parent<'_, KeyedOrigin>, fate: Fate) {
+      let origin = *parent.origin();
+      let mut log = lock(&self.log);
+      let earlier = log.settled_items.insert(origin.item_id, fate);
+      assert!(
+        earlier.is_none(),
+        "item {} told settled more than once",
+        origin.item_id
+      );
+      if let Some(tag) = origin.tagged_stream {
+        assert_eq!(
+          log.tagged_ended.get(&tag).copied().unwrap_or(0),
+          0,
+          "settled mark for tagged stream {tag:?} arrived after its ended mark"
+        );
+        *log.tagged_settled.entry(tag).or_insert(0) += 1;
+      }
+    }
+
+    fn ended(&mut self, parent: Parent<'_, KeyedOrigin>, _fate: Fate) {
+      let origin = *parent.origin();
+      let mut log = lock(&self.log);
+      assert!(
+        log.settled_items.contains_key(&origin.item_id),
+        "ended under item {} arrived before its settled mark",
+        origin.item_id
+      );
+      if let Some(tag) = origin.tagged_stream {
+        let count = log.tagged_ended.entry(tag).or_insert(0);
+        *count += 1;
+        assert_eq!(*count, 1, "tagged stream {tag:?} told ended more than once");
+      }
+    }
+
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
+      Poll::Ready(())
+    }
+  }
+
+  static NEXT_STATE_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+  struct KeyedStreamState {
+    seq: u64,
+  }
+
+  impl Default for KeyedStreamState {
+    fn default() -> Self {
+      let seq = u64::try_from(NEXT_STATE_SEQ.fetch_add(1, Ordering::SeqCst))
+        .expect("state seq fits in u64");
+      Self { seq }
+    }
+  }
+
+  #[derive(Clone, Copy)]
+  struct KeyedStressItem {
+    id: u64,
+    lose_state: bool,
+  }
+
+  struct KeyedStressBuild;
+  struct KeyedStressWork;
+
+  impl Build for KeyedStressBuild {
+    type State = KeyedStressWork;
+    type Error = Infallible;
+
+    fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(KeyedStressWork)
+    }
+  }
+
+  impl Work for KeyedStressWork {
+    type Item = KeyedStressItem;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = KeyedStreamState;
+
+    fn work(
+      &mut self,
+      stream: &mut Self::Stream,
+      turn: &mut Turn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let item = turn.items()[0];
+      if item.lose_state {
+        return Err(Fault::Fatal("occasional stress state loss"));
+      }
+      let _ = turn.emit(0, (stream.seq, item.id));
+      let _ = turn.answer(0, item.id);
+      Ok(())
+    }
+  }
+
+  let downstream = StressDownstream::default();
+  let team_opts = TeamOptions::new(
+    "stress-keyed",
+    Width::Fixed(nz(4)),
+    Limit::After(Duration::from_secs(10)),
+    Limit::Unlimited,
+  )
+  .with_sample_period(Duration::from_millis(50))
+  .with_restart_limit(64)
+  .with_backoff(Duration::from_millis(10))
+  .with_max_backoff(Duration::from_millis(50));
+  let depths = PerLane::from_fn(|_| nz(8));
+  let resolved = keyed::Options::new(team_opts, depths)
+    .resolve(&Machine::with_cores(NonZeroUsize::MIN))
+    .expect("keyed stress options resolve");
+
+  let (observer, _events_rx) = ChannelObserver::new();
+  let Staffed { team, producer } =
+    keyed::threads::<_, _, StressClaim, _, _, _, u64, u64, Movable, Pull>(
+      runtime,
+      resolved,
+      Partitioner::new(),
+      Parts::new(KeyedStressBuild, downstream.clone(), observer),
+    )
+    .await
+    .expect("keyed stress team launches");
+
+  // 8 producers across 64 keys: keys 0..32 are exclusive (4 per producer) so every logical stream
+  // carries a unique `tagged_stream`; keys 32..64 are shared across all 8 producers for contention.
+  let next_item_id = Arc::new(AtomicUsize::new(1));
+  let mut handles = Vec::new();
+  for p in 0..8_u64 {
+    let prod = producer.clone();
+    let next_id = Arc::clone(&next_item_id);
+    handles.push(tokio::spawn(async move {
+      let mut seed =
+        0x9E37_79B9_7F4A_7C15_u64 ^ (p.wrapping_add(1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+      let mut next_u64 = move || {
+        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+      };
+
+      // Per-exclusive-key state: `(current_scope, current_stream_tag, has_open_stream)`.
+      // Each producer uses a disjoint scope band `[base .. base + 1000)` for its exclusive keys
+      // while shared keys (`32..64`) share scopes `1..=4`, so global `release` calls never end
+      // another producer's active exclusive stream behind its back.
+      let scope_base = (p + 1) * 1_000;
+      let mut exclusive: [(u64, u64, bool); 4] = [(scope_base + 1, 0, false); 4];
+      let mut committed: Vec<(u64, Arc<Stub>)> = Vec::new();
+
+      for _ in 0..80 {
+        let r = next_u64();
+        let lane = if r & 1 == 0 {
+          Priority::Batch
+        } else {
+          Priority::Interactive
+        };
+        let use_exclusive = (r >> 1) & 1 == 0;
+        let ends = ((r >> 2) % 3) == 0;
+        let lose_state = ((r >> 5) % 40) == 0;
+        let id = u64::try_from(next_id.fetch_add(1, Ordering::Relaxed)).expect("id fits in u64");
+
+        let (key, scope, tagged_stream) = if use_exclusive {
+          let slot = usize::try_from((r >> 8) % 4).unwrap();
+          let key = p * 4 + u64::try_from(slot).unwrap();
+          let (cur_scope, cur_tag, is_open) = &mut exclusive[slot];
+          // Occasionally bump to a later scope (starting a new logical stream).
+          if ((r >> 12) % 7) == 0 {
+            *cur_scope += 1;
+            if *is_open {
+              *cur_tag += 1;
+              *is_open = false;
+            }
+          }
+          let scope = *cur_scope;
+          let tag = *cur_tag;
+          if ends {
+            *cur_tag += 1;
+            *is_open = false;
+          } else {
+            *is_open = true;
+          }
+          (key, scope, Some((key, tag)))
+        } else {
+          let key = 32 + ((r >> 8) % 32);
+          let scope = 1 + ((r >> 14) % 4);
+          (key, scope, None)
+        };
+
+        let mut addr = Address::new(key).under(scope);
+        if ends {
+          addr = addr.ending();
+        }
+        if let Ok(permit) = prod.reserve(&addr, lane).await {
+          let stub = Arc::new(Stub::default());
+          let claim = StressClaim {
+            origin: KeyedOrigin {
+              item_id: id,
+              tagged_stream,
+            },
+            stub: Arc::clone(&stub),
+          };
+          if permit
+            .send(KeyedStressItem { id, lose_state }, claim)
+            .is_ok()
+          {
+            committed.push((id, stub));
+          }
+        }
+
+        // Occasional give_up or release on exclusive or shared keys.
+        match (r >> 20) % 16 {
+          0 => {
+            let slot = usize::try_from((r >> 24) % 4).unwrap();
+            let key = p * 4 + u64::try_from(slot).unwrap();
+            let (cur_scope, cur_tag, is_open) = &mut exclusive[slot];
+            let _ = prod.give_up(&Address::new(key).under(*cur_scope));
+            if *is_open {
+              // Advance scope so the next item on this exclusive key starts a fresh stream cleanly
+              // past any tombstone left by the give-up.
+              *cur_scope += 1;
+              *cur_tag += 1;
+              *is_open = false;
+            }
+          }
+          1 => {
+            let shared_key = 32 + ((r >> 24) % 32);
+            let _ = prod.give_up(&Address::new(shared_key));
+          }
+          2 => {
+            // Release older scopes within this producer's own band, plus one shared scope.
+            let min_active = exclusive
+              .iter()
+              .map(|&(s, _, _)| s)
+              .min()
+              .unwrap_or(scope_base + 1);
+            let shared_scope = 1 + ((r >> 28) % 4);
+            let _ = prod.release(|&s| s == shared_scope || (s >= scope_base && s < min_active));
+          }
+          _ => {}
+        }
+      }
+      committed
+    }));
+  }
+
+  let mut all_committed = Vec::new();
+  for handle in handles {
+    all_committed.extend(handle.await.expect("producer task joins"));
+  }
+  assert!(
+    !all_committed.is_empty(),
+    "stress run must commit items across 64 keys"
+  );
+
+  // Release any remaining older scopes and shut down cleanly.
+  drop(producer);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+
+  for (id, stub) in &all_committed {
+    stub.assert_settled_once_not_dropped(*id);
+  }
+
+  let log = lock(&downstream.log);
+  for (&tag, &settled_count) in &log.tagged_settled {
+    assert!(settled_count > 0);
+    assert_eq!(
+      log.tagged_ended.get(&tag).copied().unwrap_or(0),
+      1,
+      "tagged stream {tag:?} with {settled_count} settled items must hear Ended once"
+    );
+  }
 }

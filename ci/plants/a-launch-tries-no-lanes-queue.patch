@@ -1,0 +1,20 @@
+diff --git a/src/keyed.rs b/src/keyed.rs
+index 0608b3f..49cbbf0 100644
+--- a/src/keyed.rs
++++ b/src/keyed.rs
+@@ -346,14 +346,7 @@ where
+         let lane = L::from_index(index).expect("resolved lane vocabulary covers every index");
+         options.depth(lane)
+       });
+-      // Probe every lane's queue once for the real item type so a ring that cannot be laid out or
+-      // allocated refuses the launch before any member starts.
+-      for &depth in &depths {
+-        let Some(queue) = Queue::<I, G>::new(depth) else {
+-          return Err(LaunchFailure::Queue);
+-        };
+-        drop(queue);
+-      }
++      // Plant: skip probing each lane's queue for the real item type.
+       let express: Array<bool, L::N> = Array::from_fn(|index| {
+         let lane = L::from_index(index).expect("resolved lane vocabulary covers every index");
+         lane.is_express()

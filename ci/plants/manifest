@@ -715,6 +715,9 @@ r10-a-late-check-in-reads-no-close.patch sim::keyed::tests::a_late_check_in_afte
 k14-a-pinned-streams-end-waits-for-nobody.patch sim::keyed::tests::a_pinned_streams_end_waits_for_its_members_turn
 a-state-goes-under-idle.patch sim::keyed::tests::a_streams_state_that_hangs_in_its_drop_is_fenced
 lookup-calls-its-opener-at-the-cap.patch sim::keyed::tests::a_keyed_team_bounds_what_it_queues
+a-lines-key-goes-under-the-tables-lock.patch wiring::tests::keyed_a_keys_drop_runs_outside_the_tables_lock
+a-launch-tries-no-lanes-queue.patch wiring::tests::keyed_an_unbuildable_queue_refuses_launch
+k12-a-give-up-seals-and-drains.patch wiring::tests::keyed_a_doom_crosses_two_teams_in_order
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress

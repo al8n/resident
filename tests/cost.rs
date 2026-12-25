@@ -26,7 +26,8 @@ mod run {
     Build, Claim, Deadline, Downstream, DownstreamClosed, Event, Fault, Fingerprint, Limit,
     Machine, Member, Observer, Outcome, Parent, Parts, Priority, Shutdown, Staffed, TeamOptions,
     Turn, Unanswered, Unbuilt, Width, Work,
-    fairlane::{self, LaneOptions},
+    fairlane::{self, LaneOptions, PerLane},
+    keyed::{self, Address, Movable, Partitioner, Pull},
     pooled,
   };
 
@@ -309,6 +310,92 @@ mod run {
     assert_eq!(report.detached(), 0);
   }
 
+  async fn measure_keyed(width: usize, streams: usize) {
+    let team = TeamOptions::new(
+      "cost-keyed",
+      Width::Fixed(nz(width)),
+      Limit::Unlimited,
+      Limit::Unlimited,
+    )
+    .with_sample_period(Duration::from_millis(50));
+    let depths = PerLane::from_fn(|_| nz(128));
+    let resolved = keyed::Options::new(team, depths)
+      .resolve(&Machine::with_cores(NonZeroUsize::MIN))
+      .expect("keyed options resolve");
+
+    let Staffed { team, producer } =
+      keyed::threads::<_, _, CostClaim, _, _, _, usize, u64, Movable, Pull>(
+        TokioRuntime,
+        resolved,
+        Partitioner::new(),
+        Parts::new(CostBuild, (), NoopObserver),
+      )
+      .await
+      .expect("keyed launch succeeds");
+
+    let tracker = Tracker::new();
+
+    tracker.reset(WARMUP);
+    for id in 0..WARMUP {
+      let addr = Address::new(id % streams);
+      let permit = producer
+        .reserve(&addr, Priority::Batch)
+        .await
+        .expect("keyed warmup reserve");
+      permit
+        .send(
+          CostItem {
+            id: id as u64,
+            poison: false,
+            fingerprint: None,
+          },
+          CostClaim {
+            id: id as u64,
+            tracker: Arc::clone(&tracker),
+          },
+        )
+        .expect("keyed warmup send");
+    }
+    tracker.wait();
+
+    tracker.reset(ITEMS);
+    let start = Instant::now();
+    for id in 0..ITEMS {
+      let addr = Address::new(id % streams);
+      let permit = producer
+        .reserve(&addr, Priority::Batch)
+        .await
+        .expect("keyed reserve");
+      permit
+        .send(
+          CostItem {
+            id: id as u64,
+            poison: false,
+            fingerprint: None,
+          },
+          CostClaim {
+            id: id as u64,
+            tracker: Arc::clone(&tracker),
+          },
+        )
+        .expect("keyed send");
+    }
+    tracker.wait();
+    let elapsed = start.elapsed();
+    assert_eq!(tracker.answered.load(Ordering::SeqCst), ITEMS);
+    let ns_per_item = elapsed.as_nanos() / (ITEMS as u128);
+    println!(
+      "cost [keyed width={width} streams={streams}]: {ns_per_item} ns/item ({ITEMS} items in \
+       {elapsed:?})"
+    );
+
+    drop(producer);
+    let report = team
+      .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+      .await;
+    assert_eq!(report.detached(), 0);
+  }
+
   pub fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread()
       .worker_threads(2)
@@ -319,6 +406,10 @@ mod run {
       measure_case("D=()", (), false).await;
       measure_case("D=256B", WideDownstream::new(), false).await;
       measure_case("D=()+1-blamed", (), true).await;
+      for width in [1_usize, 8, 32] {
+        measure_keyed(width, width).await;
+        measure_keyed(width, 64).await;
+      }
     });
   }
 }

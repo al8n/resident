@@ -71,3 +71,12 @@ fn a_services_end_of_input() {
     common::services_end_of_input(TokioRuntime)
   });
 }
+
+#[test]
+#[ignore = "the stress lane's"]
+#[cfg_attr(miri, ignore)]
+fn keyed_four_threads_eight_producers_64_keys() {
+  common::run_bounded("keyed_four_threads_eight_producers_64_keys", || {
+    common::keyed_four_threads_eight_producers_64_keys(TokioRuntime)
+  });
+}
