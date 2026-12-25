@@ -1,0 +1,16 @@
+diff --git a/src/pipelined/window.rs b/src/pipelined/window.rs
+index 5e506d3..213303b 100644
+--- a/src/pipelined/window.rs
++++ b/src/pipelined/window.rs
+@@ -369,10 +369,7 @@ impl<T, R> Window<T, R> {
+             match cell {
+               Cell::Waiting(rest) => actions.push(Action::Discard(Discarded::Waiting(rest))),
+               Cell::Prepared(rest) => actions.push(Action::Discard(Discarded::Prepared(rest))),
+-              Cell::Preparing(by) => {
+-                actions.push(Action::Discard(Discarded::Preparing { by, ordinal }));
+-              }
+-              Cell::Advancing => {}
++              Cell::Preparing(_) | Cell::Advancing => {}
+             }
+           }
+         }

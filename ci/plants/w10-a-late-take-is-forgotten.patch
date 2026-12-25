@@ -1,0 +1,15 @@
+diff --git a/src/pipelined/window.rs b/src/pipelined/window.rs
+index 5e506d3..d8e06a3 100644
+--- a/src/pipelined/window.rs
++++ b/src/pipelined/window.rs
+@@ -208,9 +208,7 @@ impl<T, R> Window<T, R> {
+   pub(crate) fn handle(&mut self, input: Input<T, R>, actions: &mut Vec<Action<T, R>>) {
+     if self.cause.is_some() {
+       match input {
+-        Input::Taken { by, ordinal, .. } => {
+-          actions.push(Action::Discard(Discarded::Preparing { by, ordinal }));
+-        }
++        Input::Taken { .. } => {}
+         Input::Prepared { rest, .. } => {
+           actions.push(Action::Discard(Discarded::Prepared(rest)));
+         }

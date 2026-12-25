@@ -1,0 +1,12 @@
+diff --git a/src/pipelined/window.rs b/src/pipelined/window.rs
+index 5e506d3..a75d5e6 100644
+--- a/src/pipelined/window.rs
++++ b/src/pipelined/window.rs
+@@ -421,7 +421,6 @@ impl<T, R> Window<T, R> {
+       .any(|cell| matches!(cell, Cell::Waiting(_)));
+     self.open
+       && self.cause.is_none()
+-      && !self.listed
+       && self.take.is_none()
+       && (waiting || (self.cells.len() < self.capacity.get() && !self.ended && !self.dry))
+   }

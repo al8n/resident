@@ -174,5 +174,7 @@ impl<L: TeamLane> Resolved<L> {
   }
 }
 
+mod window;
+
 #[cfg(feature = "serde")]
 mod serde_impls;
