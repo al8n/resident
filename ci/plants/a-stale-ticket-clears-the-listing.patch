@@ -1,0 +1,12 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 1daf1fc..28c189a 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -644,6 +644,7 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
+     let mut wakes = Wakes::none();
+     let mut words = lock(&self.words);
+     if !matches!(words.listing, Some((listed, _)) if listed == ticket) {
++      words.listing = None;
+       return (Checked::Stale, wakes);
+     }
+     words.listing = None;

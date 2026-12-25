@@ -1,0 +1,13 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 71e0926..9817818 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -427,7 +427,7 @@ impl<O, S> Words<O, S> {
+     self.first
+       && !matches!(self.room, Room::Out(_))
+       && if self.closed {
+-        self.swept && self.owes == Owes::Owed
++        false
+       } else {
+         self.queued > 0
+       }

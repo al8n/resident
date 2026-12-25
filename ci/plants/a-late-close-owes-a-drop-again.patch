@@ -1,0 +1,15 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 5b04bec..161c880 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -791,9 +791,7 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
+     }
+     let rests = match state {
+       Dropper::Member(_) | Dropper::Anyone => {
+-        if words.owes == Owes::Unasked {
+-          words.owes = Owes::Owed;
+-        }
++        words.owes = Owes::Owed;
+         None
+       }
+       Dropper::Nobody | Dropper::Sweep => {

@@ -1,0 +1,13 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 71e0926..76b8cab 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -134,7 +134,7 @@ pub(crate) struct One<T>(pub(crate) T);
+ impl<T: Send> Goes for One<T> {
+   fn go(self: Box<Self>, caught: &mut Vec<Caught>) {
+     let Self(value) = *self;
+-    let_go(value, CallbackKind::Drop, caught);
++    drop(value);
+   }
+ }
+ 

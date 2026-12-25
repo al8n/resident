@@ -1,0 +1,15 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 5b04bec..680f97f 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -801,7 +801,9 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
+         words.clear()
+       }
+     };
+-    self.count(&mut words, &mut wakes);
++    if words.in_turn || !matches!(words.room, Room::Out(_)) {
++      self.count(&mut words, &mut wakes);
++    }
+     (rests, wakes)
+   }
+ 

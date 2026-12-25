@@ -1,0 +1,13 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 1daf1fc..2c53441 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -451,7 +451,7 @@ impl<O, S> Words<O, S> {
+       return None;
+     }
+     let (origin, at, _) = self.last.take()?;
+-    let fate = if self.whole && self.unanswered.is_none() {
++    let fate = if self.whole {
+       Fate::Whole
+     } else {
+       let kind = self

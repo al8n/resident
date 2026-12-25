@@ -1,0 +1,15 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 1daf1fc..226807d 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -702,8 +702,9 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
+         ending,
+       };
+     }
+-    words.room = state.map_or(Room::Empty, Room::Resting);
+     self.publish(&mut words, &mut wakes);
++    drop(words);
++    lock(&self.words).room = state.map_or(Room::Empty, Room::Resting);
+     CheckedIn::Open(wakes)
+   }
+ 

@@ -1,0 +1,18 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 71e0926..60d7916 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -306,12 +306,7 @@ impl<I, G: Claim> Queue<I, G> {
+   pub(crate) fn pop(&self, into: &mut Batch<I, G>, caught: &mut Vec<Caught>) {
+     // The closure takes into a list that keeps what it took, and the receiver stays whole. Nothing
+     // to take, for now or for good, is no error here: `into` says so.
+-    let taken = catch_unwind(AssertUnwindSafe(|| {
+-      self.rx().try_recv_many(into, Quota::up_to(1))
+-    }));
+-    if let Err(payload) = taken {
+-      caught.push(Caught::new(CallbackKind::Waker, payload));
+-    }
++    let _ = self.rx().try_recv_many(into, Quota::up_to(1));
+   }
+ 
+   /// Closes the queue: nothing is committed to it once this returns, and what it holds can still be

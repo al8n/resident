@@ -503,6 +503,41 @@ a-pass-keeps-its-members-count.patch streams::tests::a_places_count_is_its_membe
 an-enlistment-keeps-the-count-before-it.patch streams::tests::a_places_count_is_its_members_open_streams
 a-sweep-keeps-each-members-count.patch streams::tests::a_places_count_is_its_members_open_streams
 removed-drops-a-handle-outside-its-catch.patch streams::tests::removed_lets_each_value_go_into_a_list
+a-listing-for-a-member-passes-no-wake-on.patch lists::tests::a_woken_member_that_takes_its_own_passes_its_wake_on
+one-wake-for-a-list-whatever-it-holds.patch lists::tests::two_listings_wake_two_members
+a-woken-owner-counts-as-free.patch lists::tests::a_place_woken_for_its_own_stream_stands_for_no_other
+a-look-answers-waiting-and-does-not-join.patch lists::tests::a_look_that_finds_nothing_has_joined_the_line
+a-close-lets-each-holding-go.patch lists::tests::a_seat_keeps_what_it_holds_through_a_close
+a-member-takes-its-own-first.patch lists::tests::a_member_takes_a_more_urgent_unassigned_stream_before_its_own
+the-lists-serve-by-index-alone.patch lists::tests::the_lanes_are_served_as_the_channel_serves_them
+a-taken-back-listing-stays-in-its-row.patch lists::tests::a_closed_streams_listing_leaves_its_row
+a-close-is-not-counted.patch lists::tests::the_lists_do_not_end_before_a_closed_stream_is_swept
+a-stale-ticket-clears-the-listing.patch entry::tests::a_stale_ticket_takes_nothing_and_writes_nothing
+a-late-close-owes-a-drop-again.patch entry::tests::a_drop_that_came_to_nothing_is_never_owed_again
+r36-the-fate-counts-no-marks.patch entry::tests::two_runs_of_one_close_tell_one_fate_after_every_mark
+the-fate-reads-the-ending-item-alone.patch entry::tests::a_stream_is_whole_only_where_nothing_of_a_turn_went_unanswered
+a-drained-item-names-the-fate.patch entry::tests::a_drained_item_names_no_fate
+a-fate-goes-out-in-mid-turn.patch entry::tests::a_turn_holds_its_streams_fate
+a-departure-leaves-its-turn-open.patch entry::tests::a_departure_ends_the_turn_it_holds
+r10-a-late-check-in-reads-no-close.patch entry::tests::a_checked_in_state_comes_back_from_a_closed_entry
+an-entry-lets-its-state-go-with-no-catch.patch entry::tests::an_entry_that_goes_lets_its_state_go_under_a_catch
+a-passed-over-member-sleeps.patch lists::tests::a_member_that_waits_is_woken_as_it_is_passed_over
+a-reclaimed-member-sleeps.patch lists::tests::a_member_that_waits_is_woken_as_it_leaves
+a-second-close-leaves-its-count-owed.patch entry::tests::a_sweep_in_a_closed_streams_turn_wakes_the_member_that_waits
+a-second-close-leaves-its-count-to-a-drop-turn.patch entry::tests::a_sweep_in_a_drop_turn_wakes_the_member_that_waits
+a-seat-is-opened-over-in-silence.patch lists::tests::a_seat_that_stands_is_not_opened_over
+a-closed-stream-wants-nobody.patch entry::tests::a_state_at_rest_is_dropped_by_whoever_is_free
+a-swept-stream-is-not-listed.patch lists::tests::the_lists_hold_over_random_doors
+a-taken-back-entry-goes-under-the-lock.patch lists::tests::no_door_drops_an_entry_under_the_lock
+a-look-lets-its-last-pick-go-under-the-lock.patch lists::tests::no_door_drops_an_entry_under_the_lock
+a-close-lets-the-unassigned-go-under-the-lock.patch lists::tests::no_door_drops_an_entry_under_the_lock
+a-seat-is-found-by-its-index-alone.patch lists::tests::a_generation_that_left_reaches_nothing_of_the_next_one
+a-wake-is-made-with-no-catch.patch entry::tests::each_wake_and_each_wakers_drop_is_made_under_a_catch
+a-woken-waker-goes-with-no-catch.patch entry::tests::each_wake_and_each_wakers_drop_is_made_under_a_catch
+what-goes-last-goes-with-no-catch.patch entry::tests::what_an_act_lets_go_last_goes_each_under_a_catch
+an-untold-origin-goes-with-no-catch.patch entry::tests::an_after_that_goes_untold_lets_each_origin_go_under_a_catch
+a-pop-runs-a-waker-with-no-catch.patch entry::tests::a_queue_wakes_its_producers_under_a_catch
+a-queues-close-runs-a-waker-with-no-catch.patch entry::tests::a_queue_wakes_its_producers_under_a_catch
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress
@@ -560,3 +595,19 @@ a-door-whose-output-left-takes-nothing.patch models::cell::r22_a_door_at_a_close
 r27-a-reserve-is-parked-again-in-a-closed-cell.patch models::requests::r27_a_requests_reserve_against_a_reclaim loom
 r28-a-door-starts-its-reserve-from-a-clone-of-the-handle.patch models::requests::r28_the_service_cells_close_against_a_door loom
 a-pass-leaves-the-request-cell.patch models::requests::r26_a_grant_that_a_starved_member_keeps loom
+r2-a-handoff-keeps-the-listing.patch models::entry::r2_a_commit_against_the_handing_off_of_a_ready_stream loom
+k21-the-readiness-is-read-before-the-member-is-cleared.patch models::entry::r2_a_commit_against_the_handing_off_of_an_idle_stream loom
+r2-a-departure-keeps-the-listing.patch models::entry::r2_a_commit_against_the_departure_of_the_streams_member loom
+r3-a-check-in-lists-before-it-rests.patch models::entry::r3_a_commit_against_the_check_in_of_its_stream loom
+r9-a-promotion-lists-before-it-is-first.patch models::entry::r9_a_commit_against_the_promotion_of_its_stream loom
+r10-a-late-check-in-reads-no-close.patch models::entry::r10_a_check_in_against_the_reclaim_of_its_member loom
+r10-a-close-leaves-what-rests.patch models::entry::r10_a_check_in_against_the_reclaim_of_its_member loom
+r13-a-settle-reads-the-seal-apart.patch models::entry::r13_a_settle_against_a_dropped_ending_reserve loom
+r30-a-check-out-takes-in-a-second-hold.patch models::entry::r30_two_members_against_one_item loom
+r37-a-look-writes-its-hold-apart.patch models::entry::r37_a_look_that_goes_no_further_against_its_members_reclaim loom
+r36-the-fate-counts-no-marks.patch models::table::r36_a_take_against_the_close_of_its_stream loom
+r36-the-total-is-read-before-the-close.patch models::table::r36_a_send_against_the_close_of_its_stream loom
+r38-a-graceful-close-counts-nothing.patch models::table::r38_a_send_against_a_graceful_stop loom
+r38-a-late-commit-counts-again.patch models::table::r38_a_send_against_a_graceful_stop loom
+a-passed-over-member-sleeps.patch models::entry::a_pass_against_a_member_that_joins_the_line loom
+a-reclaimed-member-sleeps.patch models::entry::a_reclaim_against_a_member_that_joins_the_line loom
