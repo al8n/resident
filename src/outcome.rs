@@ -60,6 +60,8 @@ pub enum Displacement {
   Ended,
   /// A later scope of its key had opened.
   Superseded,
+  /// Its stream was given up: by its producer, by its body, or by the team.
+  GivenUp,
   /// Its stream was refused at `max_streams`.
   Capped,
   /// Its stream could not be opened: its queue or its state could not be made.

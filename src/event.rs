@@ -674,6 +674,8 @@ pub enum CallbackKind {
   /// A downstream's [`clone`](core::clone::Clone::clone): where the team makes a clone of its
   /// downstream, for a member or for its flusher, and where a turn's `emit` makes a fresh one.
   Clone,
+  /// The [`Default`] that makes a stream's first state.
+  StreamDefault,
 }
 
 /// A defect of the crate's own, met where the design says that it cannot come.
