@@ -1,0 +1,12 @@
+diff --git a/src/reorder/ordinals.rs b/src/reorder/ordinals.rs
+index 7662cec..9e57d3d 100644
+--- a/src/reorder/ordinals.rs
++++ b/src/reorder/ordinals.rs
+@@ -456,7 +456,6 @@ impl<Origin, O> Ordinals<Origin, O> {
+     self.again = None;
+     for item in self.items.values_mut() {
+       if !item.outputs.is_empty() {
+-        item.spoiled = true;
+         spent.extend(item.outputs.drain(..).map(Spent::Output));
+       }
+     }

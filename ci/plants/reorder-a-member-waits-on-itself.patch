@@ -1,0 +1,19 @@
+diff --git a/src/reorder/ordinals.rs b/src/reorder/ordinals.rs
+index 7662cec..dc1db3e 100644
+--- a/src/reorder/ordinals.rs
++++ b/src/reorder/ordinals.rs
+@@ -192,8 +192,12 @@ impl<Origin, O> Ordinals<Origin, O> {
+     if ordinal.saturating_sub(self.open) < u64::try_from(self.window.get()).unwrap_or(u64::MAX) {
+       return Gate::Open;
+     }
+-    if let Some(holder) = self.items.get(&self.open).and_then(|item| item.holder)
+-      && me != Some(holder)
++    let _ = me;
++    if self
++      .items
++      .get(&self.open)
++      .and_then(|item| item.holder)
++      .is_some()
+     {
+       return Gate::Wait;
+     }

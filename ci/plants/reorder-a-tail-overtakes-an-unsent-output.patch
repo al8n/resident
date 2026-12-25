@@ -1,0 +1,36 @@
+diff --git a/src/reorder/ordinals.rs b/src/reorder/ordinals.rs
+index 7662cec..7165799 100644
+--- a/src/reorder/ordinals.rs
++++ b/src/reorder/ordinals.rs
+@@ -294,30 +294,7 @@ impl<Origin, O> Ordinals<Origin, O> {
+   /// Takes out the next step that may leave in order, if any.
+   pub(crate) fn leave(&mut self) -> Option<(Leaving<Origin>, Step<O>)> {
+     debug_assert!(!self.out, "a step is still out");
+-    if let Some((ordinal, tail)) = self.again.take() {
+-      let step = if tail {
+-        self
+-          .tails
+-          .get_mut(&ordinal)
+-          .and_then(|entry| take_output(&mut entry.origin, &mut entry.outputs))
+-      } else {
+-        self
+-          .items
+-          .get_mut(&ordinal)
+-          .and_then(|entry| take_output(&mut entry.origin, &mut entry.outputs))
+-      };
+-      if let Some((origin, output)) = step {
+-        self.out = true;
+-        return Some((
+-          Leaving {
+-            ordinal,
+-            origin,
+-            tail,
+-          },
+-          Step::Output(output),
+-        ));
+-      }
+-    }
++    self.again = None;
+     loop {
+       if let Some(mut first) = self.tails.first_entry()
+         && *first.key() < self.next

@@ -1,0 +1,13 @@
+diff --git a/src/reorder/ordinals.rs b/src/reorder/ordinals.rs
+index 7662cec..ad970b8 100644
+--- a/src/reorder/ordinals.rs
++++ b/src/reorder/ordinals.rs
+@@ -406,7 +406,7 @@ impl<Origin, O> Ordinals<Origin, O> {
+             None
+           }
+         } else if let Some(item) = self.items.get_mut(&leaving.ordinal) {
+-          item.outputs.push_front(output);
++          item.outputs.push_back(output);
+           item.origin.replace(leaving.origin)
+         } else {
+           let mut outputs = VecDeque::new();

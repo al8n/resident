@@ -1,0 +1,12 @@
+diff --git a/src/reorder/ordinals.rs b/src/reorder/ordinals.rs
+index 7662cec..ba5c9fa 100644
+--- a/src/reorder/ordinals.rs
++++ b/src/reorder/ordinals.rs
+@@ -338,6 +338,7 @@ impl<Origin, O> Ordinals<Origin, O> {
+       }
+       let next = self.next;
+       if let Some(item) = self.items.get_mut(&next)
++        && item.end.is_some()
+         && let Some((origin, output)) = take_output(&mut item.origin, &mut item.outputs)
+       {
+         self.out = true;
