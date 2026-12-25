@@ -1,0 +1,13 @@
+diff --git a/src/entry/ahead.rs b/src/entry/ahead.rs
+index 30d909f..ef0ebcf 100644
+--- a/src/entry/ahead.rs
++++ b/src/entry/ahead.rs
+@@ -213,7 +213,7 @@ where
+       ordinal: at.ordinal,
+       last: at.last,
+     });
+-    self.publish(&mut words, &mut wakes);
++    let _ = &mut wakes;
+     (told.placed, wakes)
+   }
+ 

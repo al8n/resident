@@ -1,0 +1,15 @@
+diff --git a/src/lists.rs b/src/lists.rs
+index b07bff2..e676594 100644
+--- a/src/lists.rs
++++ b/src/lists.rs
+@@ -611,7 +611,9 @@ impl<E: Clone, N: ArraySize> Lists<E, N> {
+     let own = board.change(at, |seat| seat.own.first()).flatten();
+     let below = own.unwrap_or(N::USIZE);
+     let look =
+-      if let Some((entry, ticket)) = board.unassigned.pick(below, &self.policy, &self.express) {
++      if let Some((entry, ticket)) = board.to_prepare.pick(N::USIZE, &self.policy, &self.express) {
++        Look::Prepare(entry, ticket)
++      } else if let Some((entry, ticket)) = board.unassigned.pick(below, &self.policy, &self.express) {
+         Look::Unassigned(entry, ticket)
+       } else if let Some((entry, ticket)) = board
+         .change(at, |seat| {

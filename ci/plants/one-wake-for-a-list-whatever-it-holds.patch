@@ -1,13 +1,13 @@
 diff --git a/src/lists.rs b/src/lists.rs
-index d0d1187..9a67380 100644
+index b07bff2..54b7e31 100644
 --- a/src/lists.rs
 +++ b/src/lists.rs
-@@ -300,7 +300,7 @@ impl<E, N: ArraySize> Board<E, N> {
-   /// The last line of every door but `take_back`: wakes places from the front of the line until the
-   /// free ones are as many as the unassigned listings; and every place once the lists have ended.
+@@ -321,7 +321,7 @@ impl<E, N: ArraySize> Board<E, N> {
+   /// line until the free ones are as many as the listings that anyone may take; and every place once
+   /// the lists have ended.
    fn wake_free(&mut self, wakes: &mut Wakes) {
--    while (self.ended || self.free < self.unassigned.len)
-+    while (self.ended || self.free < self.unassigned.len.min(1))
+-    while (self.ended || self.free < self.unassigned.len + self.to_prepare.len)
++    while (self.ended || self.free < (self.unassigned.len + self.to_prepare.len).min(1))
        && let Some((_, at)) = self.line.pop_first()
      {
        self.change(at, |seat| {

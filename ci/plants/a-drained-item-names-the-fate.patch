@@ -1,10 +1,9 @@
 diff --git a/src/entry.rs b/src/entry.rs
-index 1daf1fc..42a2ef1 100644
 --- a/src/entry.rs
 +++ b/src/entry.rs
-@@ -743,7 +743,7 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
+@@ -857,7 +857,7 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
      counts: bool,
-   ) -> Option<Option<Member>> {
+   ) -> Option<(bool, Option<Member>)> {
      let mut words = lock(&self.words);
 -    if counts {
 +    {

@@ -1,0 +1,21 @@
+diff --git a/src/entry/ahead.rs b/src/entry/ahead.rs
+index 30d909f..b58ce86 100644
+--- a/src/entry/ahead.rs
++++ b/src/entry/ahead.rs
+@@ -244,6 +244,7 @@ where
+     made: Option<Made<G, P>>,
+   ) -> (Option<Left<I, G, P>>, Wakes) {
+     let mut wakes = Wakes::none();
++    let refused = lock(&self.words).closed;
+     let mut words = lock(&self.words);
+     let mut told = words.between.tell(match made {
+       Some(made) => Input::Prepared {
+@@ -258,7 +259,7 @@ where
+       },
+     });
+     self.publish(&mut words, &mut wakes);
+-    (told.left.pop(), wakes)
++    (told.left.pop().filter(|_| refused), wakes)
+   }
+ 
+   /// `me` takes what the listing `ticket`, which it picked, was made for, as

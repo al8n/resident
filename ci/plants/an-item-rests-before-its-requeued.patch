@@ -1,0 +1,20 @@
+diff --git a/src/member.rs b/src/member.rs
+index cb0d3ef..7652a8c 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -2823,6 +2823,7 @@ where
+     if !self.shares.claims.holds(0) {
+       return None;
+     }
++    let claim = self.shares.claims.take(0)?;
+     let marked = mark::<G::Origin, O, D>(
+       self.shares.way(self.member),
+       Mark::Requeued,
+@@ -2833,7 +2834,6 @@ where
+     if matches!(marked, Marked::Closed) {
+       return None;
+     }
+-    let claim = self.shares.claims.take(0)?;
+     let Place { item, filed } = self.places.first_mut().and_then(Option::take)?;
+     Some((item, claim, filed.origin))
+   }

@@ -30,9 +30,12 @@ use hybrid_array::{Array, ArraySize};
 use crate::{
   Claim, Displacement, Member, MemberIndex, Unanswered,
   acts::OnCaller,
+  between::{Between, Lifts, Straight},
   cell::LateMarks,
-  claim::{Guarded, LateLends, Unlent, discard, dispose, wake_caught},
-  entry::{After, Each, Entry, Goes, Handle, Hears, One, Position, Queue, Streamed, Wakes},
+  claim::{LateLends, Unlent, discard, dispose, wake_caught},
+  entry::{
+    After, Each, Entry, Goes, Handle, Hears, Kept, One, Position, Queue, Spent, Streamed, Wakes,
+  },
   lists::{Lists, Row},
   member::Caught,
   policy::TeamPolicy,
@@ -43,14 +46,16 @@ use crate::{
   sync::{Arc, Mutex, lock},
 };
 
-/// An open stream of a keyed team: `S` is what its entry keeps of its state between two items.
-pub(crate) type Stream<I, G, S, N> = Handle<Queue<I, G>, <G as Claim>::Origin, S, N>;
+/// An open stream of a keyed team: `S` is what its entry keeps of its state between two items, and
+/// `B` what stands between its queue and its turns.
+pub(crate) type Stream<I, G, S, N, B = Straight> =
+  Handle<Queue<I, G>, <G as Claim>::Origin, S, N, B>;
 
 /// The table's machine, over the team's shared keys and scopes.
-type Machine<K, C, I, G, S, N> = Streams<StdArc<K>, StdArc<C>, Stream<I, G, S, N>>;
+type Machine<K, C, I, G, S, N, B> = Streams<StdArc<K>, StdArc<C>, Stream<I, G, S, N, B>>;
 
 /// What a door of the machine's leaves for its driver.
-type Leaves<K, C, I, G, S, N> = Deferred<StdArc<K>, StdArc<C>, Stream<I, G, S, N>>;
+type Leaves<K, C, I, G, S, N, B> = Deferred<StdArc<K>, StdArc<C>, Stream<I, G, S, N, B>>;
 
 /// Where a stream's fate goes, where a hold of this run completed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,8 +68,9 @@ pub(crate) enum Fates {
   Late,
 }
 
-/// What a keyed team is made with.
-pub(crate) struct Shape<N: ArraySize> {
+/// What a keyed team is made with. `P` is what each of its streams is given, to make what stands
+/// between its queue and its turns.
+pub(crate) struct Shape<N: ArraySize, P = ()> {
   /// Where its streams keep their state between two items.
   pub(crate) mobility: MobilityKind,
   /// How many members' places it has.
@@ -77,6 +83,8 @@ pub(crate) struct Shape<N: ArraySize> {
   pub(crate) policy: TeamPolicy<Row<N>>,
   /// Which lanes are served before the policy is asked.
   pub(crate) express: Array<bool, N>,
+  /// What each of its streams is given, to make what stands between its queue and its turns.
+  pub(crate) plan: P,
 }
 
 /// A keyed team's stream table, its lists, and what a run of the table's answers reaches of the
@@ -88,15 +96,17 @@ pub(crate) struct Shape<N: ArraySize> {
 /// Its drop is a backstop, as the machine's own is, and no way out for a team: a producer may hold
 /// it for long, and a seat's waker may hold its member's task, and that the table. Every end of a
 /// team lets its lists' entries go before: a reclaim takes a member's, and a teardown empties them.
-pub(crate) struct StreamTable<K, C, I, G: Claim, S, N: ArraySize> {
+pub(crate) struct StreamTable<K, C, I, G: Claim, S, N: ArraySize, B: Between = Straight> {
   /// What a key's hash is made with, before the table's lock is taken.
   hasher: RandomState,
   /// The machine, under the first of the team's locks.
-  pub(crate) streams: Mutex<Machine<K, C, I, G, S, N>>,
+  pub(crate) streams: Mutex<Machine<K, C, I, G, S, N, B>>,
   /// Which streams are ready, for whom, and which member is woken for them.
-  pub(crate) lists: StdArc<Lists<Stream<I, G, S, N>, N>>,
+  pub(crate) lists: StdArc<Lists<Stream<I, G, S, N, B>, N>>,
   /// How many items a stream of each lane holds.
   depth: Array<NonZeroUsize, N>,
+  /// What each stream is given as it opens.
+  plan: B::Plan,
   late: Arc<LateMarks<G::Origin>>,
   lends: Arc<LateLends<G>>,
   flusher: Waker,
@@ -104,7 +114,7 @@ pub(crate) struct StreamTable<K, C, I, G: Claim, S, N: ArraySize> {
   me: Weak<Self>,
 }
 
-impl<K, C, I, G, S, N> StreamTable<K, C, I, G, S, N>
+impl<K, C, I, G, S, N, B> StreamTable<K, C, I, G, S, N, B>
 where
   K: Eq + Send + Sync + 'static,
   C: Ord + Send + Sync + 'static,
@@ -112,11 +122,12 @@ where
   G: Claim,
   S: Send + 'static,
   N: ArraySize,
+  B: Lifts<I, G> + 'static,
 {
   /// The table of a team of `shape`, where nobody stands yet, whose runs owe `late` and `lends`,
   /// and wake `flusher`.
   pub(crate) fn new(
-    shape: Shape<N>,
+    shape: Shape<N, B::Plan>,
     late: Arc<LateMarks<G::Origin>>,
     lends: Arc<LateLends<G>>,
     flusher: Waker,
@@ -128,6 +139,7 @@ where
       depth,
       policy,
       express,
+      plan,
     } = shape;
     let streams = Streams::new(mobility, width, max_streams);
     StdArc::new_cyclic(|me| Self {
@@ -135,6 +147,7 @@ where
       streams: Mutex::new(streams),
       lists: StdArc::new(Lists::new(width.get(), policy, express)),
       depth,
+      plan,
       late,
       lends,
       flusher,
@@ -150,7 +163,7 @@ where
   /// a caller's that panics goes on through this door, and the table is as it was.
   pub(crate) fn act<R>(
     &self,
-    door: impl FnOnce(&mut Machine<K, C, I, G, S, N>) -> (R, Leaves<K, C, I, G, S, N>),
+    door: impl FnOnce(&mut Machine<K, C, I, G, S, N, B>) -> (R, Leaves<K, C, I, G, S, N, B>),
     fates: Fates,
     caught: &mut Vec<Caught>,
   ) -> (R, After<G::Origin>) {
@@ -188,7 +201,9 @@ where
             after.spent.push(One(rests));
           }
           stream.queue().close(caught);
-          let drained = drain(&stream, &outcome, caught);
+          // What rests in front of the stream's turns comes before what is still queued: its order.
+          let mut drained = lifted(&stream, &outcome, &mut after.spent);
+          drained.append(&mut drain(&stream, &outcome, caught));
           let (owed, woken) = stream.counted_in(stream.queue().total(), late, &mut after);
           owes |= owed;
           wakes.join(woken);
@@ -221,14 +236,7 @@ where
       wake_caught(&self.flusher, caught);
     }
     wakes.wake(caught);
-    // The team has finished: nobody else settles these, and nobody tells their marks.
-    for unlent in refused {
-      if let Some((owed, left, rest)) = unlent.settle(caught) {
-        after.join(left);
-        after.spent.push(owed);
-        after.spent.join(rest);
-      }
-    }
+    settle_here(refused, &mut after, caught);
     if !handles.is_empty() {
       after.spent.push(Each(handles));
     }
@@ -238,11 +246,44 @@ where
     (answer, after)
   }
 
+  /// `stream` was closed while an item of it was in a member's hands: that member hands the item to
+  /// the team, to read what closed the stream. As an item that the close drained, it counts for no
+  /// turn; and through the team's late lends no mark of the node below that never returns keeps it.
+  ///
+  /// `wakes`: what the door that refused the item owes. They are made here, behind the hand-over: by
+  /// the first of them nothing of the item is in the caller's frame. Where the team has finished,
+  /// the item is settled here, behind the wakes, and nobody tells its mark. `after` has the rest.
+  pub(crate) fn hand_over(
+    &self,
+    stream: &Stream<I, G, S, N, B>,
+    (item, claim, origin): Kept<I, G>,
+    wakes: Wakes,
+    after: &mut After<G::Origin>,
+    caught: &mut Vec<Caught>,
+  ) {
+    let why = stream.refusal();
+    debug_assert!(
+      why.is_some(),
+      "a stream refuses an item behind its cause alone"
+    );
+    let unlent = Unlent::drained(item, claim, origin, why.unwrap_or(Unanswered::Dropped));
+    let refused = match self.lends.hand_drained(vec![unlent]) {
+      Ok(handed) => {
+        after.handed += handed;
+        wake_caught(&self.flusher, caught);
+        Vec::new()
+      }
+      Err(refused) => refused,
+    };
+    wakes.wake(caught);
+    settle_here(refused, after, caught);
+  }
+
   /// Runs `door` on a caller's thread, which may be inside another team's mark: it settles, tells
   /// and drops nothing while the team runs, and leaves all of that to the flusher.
   fn act_as_caller<R>(
     &self,
-    door: impl FnOnce(&mut Machine<K, C, I, G, S, N>) -> (R, Leaves<K, C, I, G, S, N>),
+    door: impl FnOnce(&mut Machine<K, C, I, G, S, N, B>) -> (R, Leaves<K, C, I, G, S, N, B>),
     caught: &mut Vec<Caught>,
   ) -> R {
     let (answer, after) = self.act(door, Fates::Late, caught);
@@ -276,7 +317,7 @@ where
     ends: bool,
     placed: Option<MemberIndex>,
     caught: &mut Vec<Caught>,
-  ) -> Result<Stream<I, G, S, N>, Unanswered<Infallible>>
+  ) -> Result<Stream<I, G, S, N, B>, Unanswered<Infallible>>
   where
     K: Hash,
   {
@@ -295,6 +336,7 @@ where
         opening,
         lane,
         queue,
+        self.plan,
         StdArc::clone(&self.lists),
         team,
       ))
@@ -335,7 +377,7 @@ where
   }
 }
 
-impl<K, C, I, G, S, N> Hears<G::Origin> for StreamTable<K, C, I, G, S, N>
+impl<K, C, I, G, S, N, B> Hears<G::Origin> for StreamTable<K, C, I, G, S, N, B>
 where
   K: Eq + Send + Sync + 'static,
   C: Ord + Send + Sync + 'static,
@@ -343,6 +385,7 @@ where
   G: Claim,
   S: Send + 'static,
   N: ArraySize,
+  B: Lifts<I, G> + 'static,
 {
   fn settled(
     &self,
@@ -368,7 +411,7 @@ where
   }
 }
 
-impl<K, C, I, G: Claim, S, N: ArraySize> Drop for StreamTable<K, C, I, G, S, N> {
+impl<K, C, I, G: Claim, S, N: ArraySize, B: Between> Drop for StreamTable<K, C, I, G, S, N, B> {
   /// Never unwinds, and tells nobody: the lists end, and every entry that they still hold goes,
   /// each under a catch. The lists' entries hold the lists: without this none of them would go.
   fn drop(&mut self) {
@@ -382,6 +425,22 @@ impl<K, C, I, G: Claim, S, N: ArraySize> Drop for StreamTable<K, C, I, G, S, N> 
   }
 }
 
+/// The team has finished, and its late lends handed `refused` back: nobody else settles these, and
+/// nobody tells their marks. What each leaves joins `after`.
+fn settle_here<G: Claim>(
+  refused: Vec<Unlent<G>>,
+  after: &mut After<G::Origin>,
+  caught: &mut Vec<Caught>,
+) {
+  for unlent in refused {
+    if let Some((owed, left, rest)) = unlent.settle(caught) {
+      after.join(left);
+      after.spent.push(owed);
+      after.spent.join(rest);
+    }
+  }
+}
+
 /// What a door of the table's took out of it goes, each under a catch of its own.
 impl<K: Send, C: Send, E: Send> Goes for Removed<K, C, E> {
   fn go(self: Box<Self>, caught: &mut Vec<Caught>) {
@@ -390,21 +449,18 @@ impl<K: Send, C: Send, E: Send> Goes for Removed<K, C, E> {
   }
 }
 
-/// What an item that came out of its stream's queue is: its payload, its claim's guard, and the
-/// member's copy of its origin.
-pub(crate) type Opened<I, G> = (I, Guarded<G>, <G as Claim>::Origin);
-
 /// Opens an item that came out of `stream`'s queue: its guard learns its place, whose lane is the
 /// stream's, since a stream's queue has one lane of its own; and whom to tell of it.
-pub(crate) fn open_from<I, G, S, N>(
-  stream: &Stream<I, G, S, N>,
+pub(crate) fn open_from<I, G, S, N, B>(
+  stream: &Stream<I, G, S, N, B>,
   received: Received<Envelope<I, G>, Single>,
-) -> Opened<I, G>
+) -> Kept<I, G>
 where
   I: Send + 'static,
   G: Claim,
   S: Send + 'static,
   N: ArraySize,
+  B: Between + 'static,
 {
   let ordinal = received.ordinal();
   let envelope = received.into_item();
@@ -421,8 +477,8 @@ where
 }
 
 /// Everything that `stream`'s closed queue holds, each to be settled with `outcome`.
-fn drain<I, G, S, N>(
-  stream: &Stream<I, G, S, N>,
+fn drain<I, G, S, N, B>(
+  stream: &Stream<I, G, S, N, B>,
   outcome: &Unanswered<Infallible>,
   caught: &mut Vec<Caught>,
 ) -> Vec<Unlent<G>>
@@ -431,6 +487,7 @@ where
   G: Claim,
   S: Send + 'static,
   N: ArraySize,
+  B: Between + 'static,
 {
   let mut batch = Vec::new();
   stream.queue().drain(&mut batch, caught);
@@ -443,8 +500,31 @@ where
     .collect()
 }
 
+/// What rests between `stream`'s closed queue and its turns, in the stream's order, each to be
+/// settled with `outcome`. What was made of each goes into `spent`. It runs the crate's own lines
+/// alone.
+fn lifted<I, G, S, N, B>(
+  stream: &Stream<I, G, S, N, B>,
+  outcome: &Unanswered<Infallible>,
+  spent: &mut Spent,
+) -> Vec<Unlent<G>>
+where
+  I: Send + 'static,
+  G: Claim,
+  S: Send + 'static,
+  N: ArraySize,
+  B: Lifts<I, G>,
+{
+  let mut held = Vec::new();
+  stream.lift(&mut held, spent);
+  held
+    .into_iter()
+    .map(|(item, claim, origin)| Unlent::drained(item, claim, origin, outcome.clone()))
+    .collect()
+}
+
 #[cfg(test)]
-impl<K, C, I, G: Claim, S, N: ArraySize> StreamTable<K, C, I, G, S, N>
+impl<K, C, I, G: Claim, S, N: ArraySize, B: Between> StreamTable<K, C, I, G, S, N, B>
 where
   K: Hash + Eq,
   C: Ord,

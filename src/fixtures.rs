@@ -444,6 +444,10 @@ struct Hold {
   reserve: Reserve,
 }
 
+/// What a body panics with where a law says so: a keyed member's runner catches it, as the crate's
+/// own does. Any other panic in a call is an assertion of the law's, and goes on through it.
+pub(crate) struct Crash;
+
 /// What a law runs inside one poll of an edge's, as another party would while that poll is still
 /// running: once, with the node's lock let go.
 type Hook = Box<dyn FnOnce() + Send>;
@@ -509,6 +513,8 @@ struct Node<O> {
   on_send: Option<Hook>,
   /// Run by the `settled` mark of the item it names, once the mark is recorded.
   on_settled: Option<(u64, Hook)>,
+  /// Run by the `requeued` mark of the item it names, once the mark is recorded.
+  on_requeued: Option<(u64, Hook)>,
 }
 
 impl<O> Node<O> {
@@ -586,6 +592,7 @@ impl<O> Below<O> {
       on_edge_drop: None,
       on_send: None,
       on_settled: None,
+      on_requeued: None,
     };
     Self {
       node: Arc::new(Mutex::new(node)),
@@ -744,6 +751,12 @@ impl<O> Below<O> {
     lock(&self.node).on_settled = Some((origin, Box::new(hook)));
   }
 
+  /// The `requeued` mark of the item `origin` runs `hook` before it returns, as
+  /// [`on_settled`](Self::on_settled) says.
+  pub(crate) fn on_requeued(&self, origin: u64, hook: impl FnOnce() + Send + 'static) {
+    lock(&self.node).on_requeued = Some((origin, Box::new(hook)));
+  }
+
   /// From now on an edge's drop panics, once it has given back what it holds; but never in a drop
   /// that an unwind runs.
   pub(crate) fn shatter_edges(&self) {
@@ -871,10 +884,14 @@ impl<O> Edge<O> {
         node.marks.push((mark, filing));
         node.standings.push(Standing::of(parent));
       }
-      let runs = !panics && matches!(mark, Mark::Settled(_));
-      let hook = node
-        .on_settled
-        .take_if(|(origin, _)| runs && *origin == filing.origin);
+      let place = match mark {
+        Mark::Settled(_) => Some(&mut node.on_settled),
+        Mark::Requeued => Some(&mut node.on_requeued),
+        Mark::Begun => None,
+      };
+      let hook = place
+        .filter(|_| !panics)
+        .and_then(|hook| hook.take_if(|(origin, _)| *origin == filing.origin));
       (panics, hook)
     };
     if panics {

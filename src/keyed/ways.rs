@@ -2,7 +2,7 @@
 //! What a keyed team's supervisor's driver does of its team's streams: over the stream table, and
 //! its lists.
 
-use core::{any::Any, convert::Infallible, task::Waker};
+use core::{any::Any, convert::Infallible, marker::PhantomData, task::Waker};
 use std::sync::Arc as StdArc;
 
 use hybrid_array::ArraySize;
@@ -10,8 +10,10 @@ use hybrid_array::ArraySize;
 use crate::{
   Claim, Member, Reassignment, Stopping, Unanswered,
   acts::Acts,
+  between::{Between, Lifts, Straight},
   driver::Record,
   entry::{After, Each, One, Spent, Wakes},
+  intake::Intake,
   keyed::{
     Mobility,
     intake::{KeyedIntake, KeyedSeed, Table},
@@ -24,21 +26,42 @@ use crate::{
   ways::{Doing, Ends, Ways},
 };
 
-/// A keyed team's ways: its stream table. `S` is a stream's state, and `M` whether it moves.
-pub(crate) struct Keyed<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize> {
-  table: StdArc<Table<K, C, I, G, S, M, N>>,
+/// A keyed team's ways: its stream table. `S` is a stream's state, and `M` whether it moves; `B`
+/// stands between a stream's queue and its turns, and `J` is how its members take their turns.
+pub(crate) struct Keyed<
+  K,
+  C,
+  I,
+  G: Claim,
+  S,
+  M: Mobility<S>,
+  N: ArraySize,
+  B: Between = Straight,
+  J = KeyedIntake<K, C, I, G, S, M, N>,
+> {
+  table: StdArc<Table<K, C, I, G, S, M, N, B>>,
   /// The team's record, which holds the outcome that its producers are refused with.
   record: Arc<Record>,
+  intake: PhantomData<fn() -> J>,
 }
 
-impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize> Keyed<K, C, I, G, S, M, N> {
+impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize, B: Between, J>
+  Keyed<K, C, I, G, S, M, N, B, J>
+{
   /// The ways of the team whose streams are `table`'s, and whose refusals `record` keeps.
-  pub(crate) const fn new(table: StdArc<Table<K, C, I, G, S, M, N>>, record: Arc<Record>) -> Self {
-    Self { table, record }
+  pub(crate) const fn new(
+    table: StdArc<Table<K, C, I, G, S, M, N, B>>,
+    record: Arc<Record>,
+  ) -> Self {
+    Self {
+      table,
+      record,
+      intake: PhantomData,
+    }
   }
 }
 
-impl<K, C, I, G, S, M, N> Ways for Keyed<K, C, I, G, S, M, N>
+impl<K, C, I, G, S, M, N, B, J> Ways for Keyed<K, C, I, G, S, M, N, B, J>
 where
   K: Eq + Send + Sync + 'static,
   C: Ord + Send + Sync + 'static,
@@ -47,16 +70,18 @@ where
   S: Default + 'static,
   M: Mobility<S>,
   N: ArraySize,
+  B: Lifts<I, G> + 'static,
+  J: Intake<Item = I, Claim = G, Seed = KeyedSeed<K, C, I, G, S, M, N, B>>,
 {
   type Item = I;
   type Claim = G;
   /// None: a member's place is its seat in the lists.
   type Cells = ();
-  type Intake = KeyedIntake<K, C, I, G, S, M, N>;
+  type Intake = J;
 
   fn cells(&self) {}
 
-  fn seed(&self, _cells: &Arc<()>, member: Member) -> KeyedSeed<K, C, I, G, S, M, N> {
+  fn seed(&self, _cells: &Arc<()>, member: Member) -> KeyedSeed<K, C, I, G, S, M, N, B> {
     KeyedSeed {
       me: member,
       table: StdArc::clone(&self.table),

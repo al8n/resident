@@ -1,0 +1,14 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 3cbb9c1..fce6a21 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -1068,6 +1068,9 @@ impl<Q, O, S, N: ArraySize, B: Between> Cells for Handle<Q, O, S, N, B> {
+       return false;
+     }
+     self.unlist(&mut words);
++    if let Some(ticket) = words.asked.take() {
++      self.lists.take_back_ask(self.lane, ticket);
++    }
+     words.member = None;
+     true
+   }

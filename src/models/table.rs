@@ -21,8 +21,9 @@ use typenum::U1;
 
 use super::model_with_branches;
 use crate::{
-  Claim, Displacement, Downstream, DownstreamClosed, Fate, Member, Outcome, Parent,
+  Claim, Displacement, Downstream, DownstreamClosed, Fate, Member, Outcome, OutcomeKind, Parent,
   acts::{Acts, work_off},
+  between::{Lifts, Straight},
   cell::{Back, LateMarks, Moved, Owed, Taken},
   claim::{Guarded, LateLends},
   driver::{Letting, OnDriver, Reach, Record, TeamWords},
@@ -45,12 +46,14 @@ use crate::{
 const K: u8 = 1;
 
 /// How many branches one execution may have: a channel takes more steps than loom's default allows.
-const BRANCHES: usize = 10_000;
+pub(super) const BRANCHES: usize = 10_000;
 
-/// A claim that counts its settlement, filed under its item's ordinal.
-struct Tally {
+/// A claim that counts its settlement, and notes what it read, filed under its item's ordinal.
+pub(super) struct Tally {
   origin: u8,
   settled: StdArc<AtomicUsize>,
+  /// The log's lock is std's, held for one push: no part of what loom explores.
+  reads: StdArc<StdMutex<Vec<OutcomeKind>>>,
 }
 
 impl Claim for Tally {
@@ -62,26 +65,28 @@ impl Claim for Tally {
     self.origin
   }
 
-  fn settle(self, _: Outcome<(), ()>) {
+  fn settle(self, outcome: Outcome<(), ()>) {
     self.settled.fetch_add(1, Ordering::SeqCst);
+    self.reads.lock().unwrap().push(outcome.kind());
   }
 }
 
 /// The table of every model, and its driver's ways over it.
-type OneLane = Table<u8, u8, (), Tally, Marble, Movable, U1>;
+type OneLane<B = Straight> = Table<u8, u8, (), Tally, Marble, Movable, U1, B>;
 type Way = Keyed<u8, u8, (), Tally, Marble, Movable, U1>;
-type Open = Stream<(), Tally, Marble, U1>;
+pub(super) type Open<B = Straight> = Stream<(), Tally, Marble, U1, B>;
 type Permit = OwnedPermit<Envelope<(), Tally>, Single, DefaultPolicy<Single>>;
 
 /// One model's team, whose member A is enlisted and seated, and what became of its items. The
 /// counts are std's: they are no part of what loom explores.
-struct Play {
-  table: StdArc<OneLane>,
+pub(super) struct Play<B: Lifts<(), Tally> + 'static = Straight> {
+  pub(super) table: StdArc<OneLane<B>>,
   late: Arc<LateMarks<u8>>,
-  lends: Arc<LateLends<Tally>>,
+  pub(super) lends: Arc<LateLends<Tally>>,
   /// How many items the model sends.
   items: usize,
   settled: StdArc<AtomicUsize>,
+  reads: StdArc<StdMutex<Vec<OutcomeKind>>>,
   /// How many sends handed their item back.
   refused: AtomicUsize,
   /// How many marks were told, each counted before it is told.
@@ -99,78 +104,14 @@ impl Play {
 
   /// The team, whose flusher `flusher` wakes. A stream's queue holds the model's items.
   fn waking(items: usize, flusher: Waker) -> Self {
-    let (late, lends) = (Arc::new(LateMarks::new()), Arc::new(LateLends::new()));
-    let shape = Shape {
-      mobility: MobilityKind::Movable,
-      width: NonZeroUsize::MIN,
-      max_streams: None,
-      depth: Array([NonZeroUsize::new(items).expect("a model of at least one item")]),
-      policy: TeamPolicy::new(TeamClock::monotonic(), |_| None, |_| None),
-      express: Array([false]),
-    };
-    let table = StreamTable::new(shape, Arc::clone(&late), Arc::clone(&lends), flusher);
-    wake(table.lists.open(A, Waker::noop().clone()));
-    lock(&table.streams).enlisted(A);
-    Self {
-      table,
-      late,
-      lends,
-      items,
-      settled: StdArc::new(AtomicUsize::new(0)),
-      refused: AtomicUsize::new(0),
-      marks: AtomicUsize::new(0),
-      endings: AtomicUsize::new(0),
-      early: AtomicUsize::new(0),
-    }
-  }
-
-  /// A reserve of the key's stream, with its permit. `placed`: whose stream it is, where it opens as
-  /// a member's.
-  fn reserve(&self, placed: Option<Member>) -> (Open, Permit) {
-    let placed = placed.map(|member| member.index());
-    let stream = self
-      .table
-      .lookup(&StdArc::new(K), None, 0, false, placed, &mut Vec::new())
-      .expect("the key's stream takes the item");
-    let permit = {
-      let mut reserve = pin!(stream.queue().reserve());
-      let mut cx = Context::from_waker(Waker::noop());
-      match reserve.as_mut().poll(&mut cx) {
-        Poll::Ready(Ok(permit)) => permit,
-        Poll::Ready(Err(_)) | Poll::Pending => panic!("the queue has room for every item"),
-      }
-    };
-    (stream, permit)
-  }
-
-  /// Sends the item `origin` of `stream`, and counts it there. Whether its queue took it.
-  fn send(&self, stream: &Open, permit: Permit, origin: u8) -> bool {
-    let claim = Tally {
-      origin,
-      settled: StdArc::clone(&self.settled),
-    };
-    match permit.send(Envelope::new((), claim)) {
-      Ok(()) => {
-        wake(stream.committed());
-        true
-      }
-      Err(SendError(envelope)) => {
-        let ((), claim, _) = envelope.open();
-        drop(claim.into_claim(&mut Vec::new()));
-        self.refused.fetch_add(1, Ordering::SeqCst);
-        false
-      }
-    }
+    Self::planned(items, (), flusher)
   }
 
   /// A's look: the stream of its own that it picks, with its ticket.
   fn look(&self) -> (Open, Ticket) {
-    let looked = self.table.lists.look(A);
-    wake(looked.wakes);
-    drop(looked.let_go);
-    match looked.look {
+    match self.picks() {
       Look::Own(stream, ticket) => (stream, ticket),
-      Look::Unassigned(..) | Look::Waiting | Look::Ended | Look::Closed => {
+      Look::Unassigned(..) | Look::Prepare(..) | Look::Waiting | Look::Ended | Look::Closed => {
         panic!("A's stream is listed with it")
       }
     }
@@ -211,9 +152,89 @@ impl Play {
     }
     assert!(acts.caught.is_empty());
   }
+}
+
+impl<B: Lifts<(), Tally> + 'static> Play<B> {
+  /// The team, each of whose streams is given `plan`, for what stands between its queue and its
+  /// turns, and whose flusher `flusher` wakes.
+  pub(super) fn planned(items: usize, plan: B::Plan, flusher: Waker) -> Self {
+    let (late, lends) = (Arc::new(LateMarks::new()), Arc::new(LateLends::new()));
+    let shape = Shape {
+      mobility: MobilityKind::Movable,
+      width: NonZeroUsize::MIN,
+      max_streams: None,
+      depth: Array([NonZeroUsize::new(items).expect("a model of at least one item")]),
+      policy: TeamPolicy::new(TeamClock::monotonic(), |_| None, |_| None),
+      express: Array([false]),
+      plan,
+    };
+    let table = StreamTable::new(shape, Arc::clone(&late), Arc::clone(&lends), flusher);
+    wake(table.lists.open(A, Waker::noop().clone()));
+    lock(&table.streams).enlisted(A);
+    Self {
+      table,
+      late,
+      lends,
+      items,
+      settled: StdArc::new(AtomicUsize::new(0)),
+      reads: StdArc::new(StdMutex::new(Vec::new())),
+      refused: AtomicUsize::new(0),
+      marks: AtomicUsize::new(0),
+      endings: AtomicUsize::new(0),
+      early: AtomicUsize::new(0),
+    }
+  }
+
+  /// A reserve of the key's stream, with its permit. `placed`: whose stream it is, where it opens as
+  /// a member's.
+  pub(super) fn reserve(&self, placed: Option<Member>) -> (Open<B>, Permit) {
+    let placed = placed.map(|member| member.index());
+    let stream = self
+      .table
+      .lookup(&StdArc::new(K), None, 0, false, placed, &mut Vec::new())
+      .expect("the key's stream takes the item");
+    let permit = {
+      let mut reserve = pin!(stream.queue().reserve());
+      let mut cx = Context::from_waker(Waker::noop());
+      match reserve.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(permit)) => permit,
+        Poll::Ready(Err(_)) | Poll::Pending => panic!("the queue has room for every item"),
+      }
+    };
+    (stream, permit)
+  }
+
+  /// Sends the item `origin` of `stream`, and counts it there. Whether its queue took it.
+  pub(super) fn send(&self, stream: &Open<B>, permit: Permit, origin: u8) -> bool {
+    let claim = Tally {
+      origin,
+      settled: StdArc::clone(&self.settled),
+      reads: StdArc::clone(&self.reads),
+    };
+    match permit.send(Envelope::new((), claim)) {
+      Ok(()) => {
+        wake(stream.committed());
+        true
+      }
+      Err(SendError(envelope)) => {
+        let ((), claim, _) = envelope.open();
+        drop(claim.into_claim(&mut Vec::new()));
+        self.refused.fetch_add(1, Ordering::SeqCst);
+        false
+      }
+    }
+  }
+
+  /// What A's look picks.
+  pub(super) fn picks(&self) -> Look<Open<B>> {
+    let looked = self.table.lists.look(A);
+    wake(looked.wakes);
+    drop(looked.let_go);
+    looked.look
+  }
 
   /// `stream` is given up by a runner that finishes what the act leaves.
-  fn give_up(&self, stream: &Open) {
+  pub(super) fn give_up(&self, stream: &Open<B>) {
     let mut acts = Finishes::new(self);
     let ((), after) = self.table.act(
       |streams| {
@@ -227,6 +248,18 @@ impl Play {
     assert!(acts.caught.is_empty());
   }
 
+  /// What waits in the late lends is worked off, as a round of the flusher does it.
+  pub(super) fn works_off(&self) {
+    let mut acts = Finishes::new(self);
+    work_off(&mut acts, &self.lends, usize::MAX);
+    assert!(acts.caught.is_empty());
+  }
+
+  /// What the items' claims read so far, in order.
+  pub(super) fn reads(&self) -> Vec<OutcomeKind> {
+    self.reads.lock().unwrap().clone()
+  }
+
   /// The stream's fate came.
   fn hear(&self, _: &Ending<u8>) {
     self.endings.fetch_add(1, Ordering::SeqCst);
@@ -237,7 +270,7 @@ impl Play {
 
   /// Every item was settled once, or handed back to its sender; and the stream's fate came once,
   /// after every mark, where any item was settled.
-  fn ends_well(&self) {
+  pub(super) fn ends_well(&self) {
     let settled = self.settled.load(Ordering::SeqCst);
     assert_eq!(settled + self.refused.load(Ordering::SeqCst), self.items);
     assert_eq!(
@@ -258,13 +291,13 @@ enum Taking {
 
 /// How a runner of a model's finishes an act of the table's: it counts each mark, and each fate, in
 /// place of telling it.
-struct Finishes<'a> {
-  play: &'a Play,
-  caught: Vec<Caught>,
+pub(super) struct Finishes<'a, B: Lifts<(), Tally> + 'static = Straight> {
+  play: &'a Play<B>,
+  pub(super) caught: Vec<Caught>,
 }
 
-impl<'a> Finishes<'a> {
-  const fn new(play: &'a Play) -> Self {
+impl<'a, B: Lifts<(), Tally> + 'static> Finishes<'a, B> {
+  pub(super) const fn new(play: &'a Play<B>) -> Self {
     Self {
       play,
       caught: Vec::new(),
@@ -272,7 +305,7 @@ impl<'a> Finishes<'a> {
   }
 }
 
-impl Acts<Tally> for Finishes<'_> {
+impl<B: Lifts<(), Tally> + 'static> Acts<Tally> for Finishes<'_, B> {
   fn tell(&mut self, owed: Owed<u8>) {
     match owed {
       Owed::Settled {
@@ -397,8 +430,8 @@ fn r38_a_send_against_a_graceful_stop() {
 
 /// A clone of the node below, which logs each `settled` and each `ended`. The log's lock is std's,
 /// held for one push: no part of what loom explores.
-#[derive(Clone)]
-struct Logs(StdArc<StdMutex<Vec<&'static str>>>);
+#[derive(Clone, Default)]
+pub(super) struct Logs(StdArc<StdMutex<Vec<&'static str>>>);
 
 impl Logs {
   fn push(&self, entry: &'static str) {

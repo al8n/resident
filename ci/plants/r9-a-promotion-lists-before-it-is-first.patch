@@ -1,12 +1,13 @@
 diff --git a/src/entry.rs b/src/entry.rs
-index 1daf1fc..ed57b7f 100644
+index 9f636f6..820f884 100644
 --- a/src/entry.rs
 +++ b/src/entry.rs
-@@ -609,8 +609,9 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
+@@ -705,9 +705,10 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
    pub(crate) fn promote(self: &Arc<Self>) -> Wakes {
      let mut wakes = Wakes::none();
      let mut words = lock(&self.words);
 -    words.first = true;
+     words.between.promoted();
      self.publish(&mut words, &mut wakes);
 +    drop(words);
 +    lock(&self.words).first = true;

@@ -216,7 +216,10 @@ fn fate_of(kinds: [OutcomeKind; 2]) -> Option<(u8, Fate)> {
   let (_, ticket, _) = team.look(A).expect("the second item is listed with A");
   assert!(team.works(&stream, A, ticket).is_none());
   // The table hears of a stream's last item, in the turn of the member that works it.
-  assert_eq!(stream.settles(at(1, true), kinds[1], true), Some(Some(A)));
+  assert_eq!(
+    stream.settles(at(1, true), kinds[1], true),
+    Some((true, Some(A)))
+  );
   assert!(team.settled(&stream, true, Some(A)).endings.is_empty());
   assert!(tell(&stream, at(1, true), true).is_none());
   let (closed, rests, ending) = checked_in(stream.check_in(A, None, false));

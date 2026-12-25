@@ -1,0 +1,15 @@
+diff --git a/src/pipelined/intake.rs b/src/pipelined/intake.rs
+index 9cc8baa..0b07530 100644
+--- a/src/pipelined/intake.rs
++++ b/src/pipelined/intake.rs
+@@ -255,9 +255,7 @@ where
+     }
+     match &self.preparing {
+       Some(preparing) => {
+-        if preparing.again {
+-          into.again();
+-        }
++        let _ = preparing.again;
+         TurnKind::Prepare
+       }
+       None => TurnKind::Advance,

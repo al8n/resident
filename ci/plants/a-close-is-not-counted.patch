@@ -1,9 +1,8 @@
 diff --git a/src/entry.rs b/src/entry.rs
-index 1daf1fc..0040e20 100644
 --- a/src/entry.rs
 +++ b/src/entry.rs
-@@ -854,7 +854,6 @@ impl<Q, O, S, N: ArraySize> Cells for Handle<Q, O, S, N> {
-     self.unlist(&mut words);
+@@ -1046,7 +1046,6 @@ impl<Q, O, S, N: ArraySize, B: Between> Cells for Handle<Q, O, S, N, B> {
+     }
      // It counts from now on until its close has run: a count that rises, and a listing that leaves,
      // wake nobody.
 -    self.count(&mut words, &mut wakes);

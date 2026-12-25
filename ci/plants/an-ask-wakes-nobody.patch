@@ -1,0 +1,13 @@
+diff --git a/src/lists.rs b/src/lists.rs
+index b07bff2..d977466 100644
+--- a/src/lists.rs
++++ b/src/lists.rs
+@@ -321,7 +321,7 @@ impl<E, N: ArraySize> Board<E, N> {
+   /// line until the free ones are as many as the listings that anyone may take; and every place once
+   /// the lists have ended.
+   fn wake_free(&mut self, wakes: &mut Wakes) {
+-    while (self.ended || self.free < self.unassigned.len + self.to_prepare.len)
++    while (self.ended || self.free < self.unassigned.len)
+       && let Some((_, at)) = self.line.pop_first()
+     {
+       self.change(at, |seat| {

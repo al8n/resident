@@ -1,0 +1,13 @@
+diff --git a/src/entry/ahead.rs b/src/entry/ahead.rs
+index 30d909f..63cd1f9 100644
+--- a/src/entry/ahead.rs
++++ b/src/entry/ahead.rs
+@@ -121,7 +121,7 @@ impl<I: Send, G: Claim<Fault: Send>, P: Send> Between for Ahead<I, G, P> {
+   }
+ 
+   fn ends(&self, at: Position) -> bool {
+-    at.last && self.window.advancing() == Some(at.ordinal)
++    at.last
+   }
+ 
+   fn prepared(&self) -> usize {

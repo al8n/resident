@@ -15,7 +15,7 @@ use typenum::U1;
 use crate::{
   Displacement, Generation, Loss, LossKind, Member, MemberIndex, OutcomeKind, Unanswered,
   entry::{After, CheckedIn, Ending, Entry, Handle, Hears, Position, Wakes},
-  lists::{Lists, Ticket},
+  lists::{Lists, Look, Ticket},
   member::Caught,
   policy::{TeamClock, TeamPolicy},
   streams::{Action, Cells, Deferred, Lookup, MobilityKind, Opening, StreamId, Streams},
@@ -219,7 +219,14 @@ impl<Q> Team<Q> {
         placed.map(|member| member.index()),
         |opening| {
           let lists = std::sync::Arc::clone(&self.lists);
-          Some(Entry::new(opening, 0, queue(), lists, self.table.clone()))
+          Some(Entry::new(
+            opening,
+            0,
+            queue(),
+            (),
+            lists,
+            self.table.clone(),
+          ))
         },
       )
     };
@@ -242,17 +249,21 @@ impl<Q> Team<Q> {
     stream.expect("the key's stream takes the item")
   }
 
-  /// `me` looks, and picks a stream that no member has, or one of its own: with its ticket, and
-  /// whether it is its own.
-  pub(crate) fn look(&self, me: Member) -> Option<(Stream<Q>, Ticket, bool)> {
-    use crate::lists::Look;
-
+  /// What one look of `me`'s picks, with the wakes that it owes made.
+  pub(crate) fn picks(&self, me: Member) -> Look<Stream<Q>> {
     let looked = self.lists.look(me);
     wake(looked.wakes);
     drop(looked.let_go);
-    match looked.look {
+    looked.look
+  }
+
+  /// `me` looks, and picks a stream that no member has, or one of its own: with its ticket, and
+  /// whether it is its own.
+  pub(crate) fn look(&self, me: Member) -> Option<(Stream<Q>, Ticket, bool)> {
+    match self.picks(me) {
       Look::Own(stream, ticket) => Some((stream, ticket, true)),
       Look::Unassigned(stream, ticket) => Some((stream, ticket, false)),
+      Look::Prepare(..) => unreachable!("a stream with no window asks for nobody"),
       Look::Waiting | Look::Ended | Look::Closed => None,
     }
   }

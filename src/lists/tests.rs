@@ -22,7 +22,7 @@ use crate::{
     },
   },
   policy::TeamClock,
-  streams::Hold,
+  streams::{Hold, StreamId},
 };
 
 /// The lists of a team of two places, whose entries are numbers, with a seat for each member and a
@@ -53,6 +53,14 @@ impl<N: ArraySize> Stand<N> {
     ticket.expect("the lists are open, and the member has its seat")
   }
 
+  /// `entry` asks for a member in `lane`, and the wakes that it owes are made.
+  fn ask(&self, lane: usize, entry: u32) -> Option<Ticket> {
+    let mut wakes = Wakes::none();
+    let ticket = self.lists.ask(lane, &entry, &mut wakes);
+    wake(wakes);
+    ticket
+  }
+
   /// One look of `me`'s, with the wakes that it owes made.
   fn look(&self, me: Member) -> Look<u32> {
     let looked = self.lists.look(me);
@@ -75,6 +83,7 @@ impl<N: ArraySize> Stand<N> {
     match self.look(me) {
       Look::Own(entry, _) => entry,
       Look::Unassigned(entry, _) => panic!("{entry} is no stream of its own"),
+      Look::Prepare(entry, _) => panic!("{entry} asks for a member"),
       Look::Waiting | Look::Ended | Look::Closed => panic!("it finds nothing"),
     }
   }
@@ -84,6 +93,7 @@ impl<N: ArraySize> Stand<N> {
     match self.look(me) {
       Look::Unassigned(entry, _) => entry,
       Look::Own(entry, _) => panic!("{entry} is a stream of its own"),
+      Look::Prepare(entry, _) => panic!("{entry} asks for a member"),
       Look::Waiting | Look::Ended | Look::Closed => panic!("it finds nothing"),
     }
   }
@@ -108,6 +118,50 @@ fn a_woken_member_that_takes_its_own_passes_its_wake_on() {
   assert_eq!(stand.wakes(), (1, 1));
   assert_eq!(stand.own(A), 2);
   assert_eq!(stand.unassigned(B), 1);
+}
+
+#[test]
+fn a_stream_that_asks_wakes_a_member_as_an_unassigned_one_does() {
+  let stand = Stand::<U1>::new(9, Array([false]));
+  stand.waits(A);
+  stand.waits(B);
+  assert!(stand.ask(0, 7).is_some());
+  assert_eq!(stand.wakes(), (1, 0));
+  stand.push(0, 8, None);
+  assert_eq!(stand.wakes(), (1, 1));
+  assert_eq!(stand.unassigned(A), 8);
+  assert!(matches!(stand.look(B), Look::Prepare(7, _)));
+}
+
+#[test]
+fn what_is_prepared_already_goes_first() {
+  let stand = Stand::<U1>::new(9, Array([false]));
+  assert!(stand.ask(0, 3).is_some());
+  stand.push(0, 2, None);
+  stand.push(0, 1, Some(A));
+  assert_eq!(stand.own(A), 1);
+  assert_eq!(stand.unassigned(A), 2);
+  assert!(matches!(stand.look(A), Look::Prepare(3, _)));
+}
+
+#[test]
+fn a_seat_keeps_what_it_was_asked_for() {
+  let stand = Stand::<U1>::new(9, Array([false]));
+  let ticket = stand.ask(0, 7).expect("the lists are open");
+  assert!(matches!(stand.look(A), Look::Prepare(7, _)));
+  let left = stand.lists.leave(A);
+  wake(left.wakes);
+  assert_eq!(left.holding, Some((7, ticket)));
+}
+
+#[test]
+fn closed_lists_take_no_ask() {
+  let stand = Stand::<U1>::new(9, Array([false]));
+  assert!(stand.ask(0, 7).is_some());
+  let (rows, woken) = stand.lists.close();
+  wake(woken);
+  assert_eq!(rows, [7]);
+  assert!(stand.ask(0, 8).is_none());
 }
 
 #[test]
@@ -392,6 +446,8 @@ struct Play {
   streams: Vec<Played>,
   /// The reserves that are out: each one's stream, and whether its item ends it.
   reserves: Vec<(Stream<()>, bool)>,
+  /// The asks that the lists hold: each one's stream, and its ticket.
+  asks: Vec<(StreamId, Ticket)>,
   members: [(Member, Doing); 2],
   counters: Vec<Arc<Counter>>,
   stopping: bool,
@@ -404,6 +460,7 @@ impl Play {
       team: Team::new(),
       streams: Vec::new(),
       reserves: Vec::new(),
+      asks: Vec::new(),
       members: [(A, Doing::Idle), (B, Doing::Idle)],
       counters: Vec::new(),
       stopping: false,
@@ -507,13 +564,24 @@ impl Play {
     let me = self.members[place].0;
     let doing = mem::replace(&mut self.members[place].1, Doing::Idle);
     self.members[place].1 = match doing {
-      Doing::Idle => match self.team.look(me) {
-        Some((stream, ticket, own)) => Doing::Picked {
+      Doing::Idle => match self.team.picks(me) {
+        Look::Own(stream, ticket) => Doing::Picked {
           stream,
           ticket,
-          own,
+          own: true,
         },
-        None => Doing::Idle,
+        Look::Unassigned(stream, ticket) => Doing::Picked {
+          stream,
+          ticket,
+          own: false,
+        },
+        Look::Prepare(stream, ticket) => {
+          let asked = self.asks.len();
+          self.asks.retain(|ask| *ask != (stream.id(), ticket));
+          assert_eq!(self.asks.len() + 1, asked, "an ask is picked once");
+          Doing::Idle
+        }
+        Look::Waiting | Look::Ended | Look::Closed => Doing::Idle,
       },
       Doing::Picked {
         stream,
@@ -556,8 +624,8 @@ impl Play {
         state,
         item: Some(item),
       } => {
-        if let Some(by) = stream.settles(item, OutcomeKind::Answered, true) {
-          let ran = self.team.settled(&stream, item.last, by);
+        if let Some((last, by)) = stream.settles(item, OutcomeKind::Answered, true) {
+          let ran = self.team.settled(&stream, last, by);
           self.ran(&stream, &ran);
         }
         self.mark(&stream, item, true);
@@ -622,6 +690,26 @@ impl Play {
     self.members[place].0 = next;
   }
 
+  /// One of the streams asks for a member. No window stands behind it: the lists are asked alone.
+  fn ask(&mut self, at_stream: usize) {
+    let Some(played) = self.streams.get(at_stream % self.streams.len().max(1)) else {
+      return;
+    };
+    let mut wakes = Wakes::none();
+    let ticket = self.team.lists.ask(0, &played.stream, &mut wakes);
+    wake(wakes);
+    let ticket = ticket.expect("the lists are open until the end");
+    self.asks.push((played.stream.id(), ticket));
+  }
+
+  /// One of the asks is taken back.
+  fn take_back_ask(&mut self, at_ask: usize) {
+    if !self.asks.is_empty() {
+      let (_, ticket) = self.asks.swap_remove(at_ask % self.asks.len());
+      self.team.lists.take_back_ask(0, ticket);
+    }
+  }
+
   /// A graceful stop: every open stream's queue closes, and is counted in; and then the lists.
   fn stop(&mut self) {
     if mem::replace(&mut self.stopping, true) {
@@ -646,7 +734,7 @@ impl Play {
       let free = seats().filter(|seat| seat.is_free()).count();
       assert_eq!(board.free, free, "the count of the free places");
       assert!(
-        board.free >= board.unassigned.len || board.line.is_empty(),
+        board.free >= board.unassigned.len + board.to_prepare.len || board.line.is_empty(),
         "a place waits beside a listing that no place was woken for"
       );
       let queued = seats().filter(|seat| matches!(seat.place, Place::Queued(_)));
@@ -664,6 +752,16 @@ impl Play {
         listed.extend(entries.map(|(&ticket, (stream, _))| (stream.id(), ticket, whose)));
         assert_eq!(rows.len, listed.len() - before, "the count of the listings");
       }
+      let asks = board.to_prepare.rows.iter().flatten();
+      let asks: Vec<_> = asks
+        .map(|(&ticket, (stream, _))| (stream.id(), ticket))
+        .collect();
+      assert_eq!(asks.len(), board.to_prepare.len, "the count of the asks");
+      assert_eq!(asks.len(), self.asks.len());
+      assert!(
+        self.asks.iter().all(|ask| asks.contains(ask)),
+        "an ask rests until it is picked, or taken back"
+      );
       // Busy at the instant that they ended; an idle stream may be closed later.
       if board.ended {
         assert!(board.line.is_empty(), "a place waits past the end");
@@ -751,6 +849,8 @@ fn play(draws: &[(u8, u8)]) {
           play.ran(&stream, &ran);
         }
       }
+      26 => play.ask(usize::from(draw)),
+      27 => play.take_back_ask(usize::from(draw)),
       _ => {
         if draw < 64 {
           play.stop();
@@ -765,12 +865,12 @@ fn play(draws: &[(u8, u8)]) {
 
 proptest! {
   /// Whatever the producers, two members and the driver do, in whatever order: a woken place stands
-  /// for each unassigned listing, a stream is listed once, the lists count what keeps the team, and
+  /// for each listing that anyone may take, a stream is listed once, the lists count what keeps the team, and
   /// they do not end while a stream does.
   #[test]
   #[cfg_attr(miri, ignore)]
   fn the_lists_hold_over_random_doors(
-    draws in proptest::collection::vec((0_u8..27, any::<u8>()), 160),
+    draws in proptest::collection::vec((0_u8..29, any::<u8>()), 160),
   ) {
     play(&draws);
   }

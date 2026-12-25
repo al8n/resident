@@ -1,0 +1,13 @@
+diff --git a/src/pipelined/window.rs b/src/pipelined/window.rs
+index 3b805b3..a6921e9 100644
+--- a/src/pipelined/window.rs
++++ b/src/pipelined/window.rs
+@@ -419,7 +419,7 @@ impl<T, R> Window<T, R> {
+   /// Whether `member` has an item of the stream in its hands, to prepare it, or is on its way to
+   /// one.
+   pub(crate) fn is_with(&self, member: Member) -> bool {
+-    self.take.is_some_and(|take| take.by == member)
++    false
+       || self
+         .cells
+         .iter()

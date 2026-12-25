@@ -1,0 +1,12 @@
+diff --git a/src/pipelined/intake.rs b/src/pipelined/intake.rs
+index 9cc8baa..53578e2 100644
+--- a/src/pipelined/intake.rs
++++ b/src/pipelined/intake.rs
+@@ -279,6 +279,7 @@ where
+   }
+ 
+   fn rest(&mut self, kept: Kept<I, G>, prepared: bool, acts: &mut dyn Acts<G>) {
++    let prepared = prepared && matches!(self.made, Some(Ok(_)));
+     let made = if prepared { self.made.take() } else { None };
+     debug_assert!(
+       made.is_some() == prepared,

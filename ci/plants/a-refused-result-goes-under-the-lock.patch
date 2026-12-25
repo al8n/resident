@@ -1,0 +1,17 @@
+diff --git a/src/entry/ahead.rs b/src/entry/ahead.rs
+index 30d909f..586fc84 100644
+--- a/src/entry/ahead.rs
++++ b/src/entry/ahead.rs
+@@ -258,7 +258,11 @@ where
+       },
+     });
+     self.publish(&mut words, &mut wakes);
+-    (told.left.pop(), wakes)
++    let left = told.left.pop().map(|(kept, made)| {
++      drop(made);
++      (kept, None)
++    });
++    (left, wakes)
+   }
+ 
+   /// `me` takes what the listing `ticket`, which it picked, was made for, as

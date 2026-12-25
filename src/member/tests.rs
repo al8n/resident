@@ -1007,6 +1007,7 @@ where
         return (ran, fact);
       }
       Ran::Call => panic!("no second call comes in one turn"),
+      Ran::Rest { .. } => panic!("no item of these turns rests"),
       Ran::Fenced => panic!("a non-fenced turn does not meet the fence"),
     }
   }

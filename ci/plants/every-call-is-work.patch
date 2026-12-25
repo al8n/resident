@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index cb0d3ef..f6023f6 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -4484,7 +4484,7 @@ where
+ 
+   /// The stage of the turn in hand, as its heartbeat names it.
+   fn stage(&self) -> Option<Stage> {
+-    self.hands.as_ref().map(Hands::stage)
++    self.hands.as_ref().map(|_| Stage::Work)
+   }
+ 
+   /// Writes the heartbeat before moving to `then`; a write that meets the fence moves to letting

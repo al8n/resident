@@ -1,5 +1,6 @@
 //! A keyed team on one thread, over the crate's own parts: its stream table, its driver's acts, its
-//! flusher's rounds, and its members' loops, each of which a law steps itself.
+//! flusher's rounds, and its members' loops, each of which a law steps itself. And a pipelined
+//! team, which has a window in front of each stream.
 
 use core::{
   cell::{Cell, RefCell},
@@ -9,27 +10,38 @@ use core::{
   pin::pin,
   task::{Context, Poll, Waker},
 };
-use std::{rc::Rc, sync::Arc as StdArc};
+use std::{
+  panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+  rc::Rc,
+  sync::Arc as StdArc,
+};
 
 use fairlane::{DefaultPolicy, OwnedPermit, Single};
 use hybrid_array::Array;
 use smol_bytes::Utf8Bytes;
 use typenum::U2;
 
-use super::{Below, Edge, Entry, Filing, LABEL, Log, Stub, Ticket, table::wake};
+use super::{Below, Crash, Edge, Entry, Filing, LABEL, Log, Stub, Ticket, table::wake};
 use crate::{
   Claim, Fate, Fault, Member, OutcomeKind, Stopping, Unanswered,
+  between::{Between, Lifts, Straight},
   cell::LateMarks,
   claim::LateLends,
   driver::{Counted, Enlisted, Letting, OnDriver, Reach, Record, TeamWords},
+  entry::{Ahead, Made},
   flusher::{Flusher, Round, RoundLists, round},
+  intake::Intake,
   keyed::{
     Mobility,
-    intake::{KeyedIntake, Table},
+    intake::{KeyedIntake, KeyedSeed, Table},
     ways::Keyed,
   },
-  member::{Ask, BuildEnd, CallEnd, Caught, End, Ended, Hands, Loop, Mark, Outbox, Shares},
+  ledger::Stage,
+  member::{
+    Ask, BuildEnd, CallEnd, Caught, End, Ended, Hands, Lending, Loop, Mark, Outbox, Shares,
+  },
   park::MemberWaker,
+  pipelined::intake::PipelinedIntake,
   policy::{TeamClock, TeamPolicy},
   pooled::Envelope,
   quarantine::Quarantine,
@@ -139,11 +151,19 @@ pub(crate) fn forget() {
 
 /// The table of the tests' keyed teams: keys and scopes of `u8`, two lanes, and a state that rests
 /// as `M` says.
-pub(crate) type KeyedTable<M, G = Ticket> = Table<u8, u8, Parcel, G, Kept, M, U2>;
+pub(crate) type KeyedTable<M, G = Ticket, B = Straight> = Table<u8, u8, Parcel, G, Kept, M, U2, B>;
 /// Its ways.
-pub(crate) type KeyedWay<M, G = Ticket> = Keyed<u8, u8, Parcel, G, Kept, M, U2>;
+pub(crate) type KeyedWay<M, G = Ticket, B = Straight, J = TakesOf<M, G>> =
+  Keyed<u8, u8, Parcel, G, Kept, M, U2, B, J>;
+/// How its members take their turns.
+pub(crate) type TakesOf<M, G = Ticket> = KeyedIntake<u8, u8, Parcel, G, Kept, M, U2>;
 /// An open stream of it.
-pub(crate) type KeyedStream<M> = Stream<Parcel, Ticket, <M as Mobility<Kept>>::Rests, U2>;
+pub(crate) type KeyedStream<M, B = Straight> =
+  Stream<Parcel, Ticket, <M as Mobility<Kept>>::Rests, U2, B>;
+/// A stream's window, over what `prepare` makes of an item here: a value whose drop runs a hook.
+pub(crate) type Window = Ahead<Parcel, Ticket, super::DropsWith>;
+/// How a pipelined member takes its turns.
+pub(crate) type Takes<M> = PipelinedIntake<u8, u8, Parcel, Ticket, Kept, M, U2, super::DropsWith>;
 /// Room for one item of a stream.
 pub(crate) type Room = OwnedPermit<Envelope<Parcel, Ticket>, Single, DefaultPolicy<Single>>;
 /// A generation of a member's, as the driver reaches it.
@@ -164,6 +184,19 @@ pub(crate) fn table_of<G: Claim, M: Mobility<Kept>>(
   lends: &Arc<LateLends<G>>,
   flusher: Waker,
 ) -> StdArc<KeyedTable<M, G>> {
+  planned_table::<G, M, _>(width, max_streams, (), late, lends, flusher)
+}
+
+/// The same table, each of whose streams is given `plan`, for what stands between its queue and its
+/// turns.
+fn planned_table<G: Claim, M: Mobility<Kept>, B: Lifts<Parcel, G> + 'static>(
+  width: usize,
+  max_streams: Option<usize>,
+  plan: B::Plan,
+  late: &Arc<LateMarks<G::Origin>>,
+  lends: &Arc<LateLends<G>>,
+  flusher: Waker,
+) -> StdArc<KeyedTable<M, G, B>> {
   let shape = Shape {
     mobility: if M::PINS {
       MobilityKind::Pinned
@@ -175,6 +208,7 @@ pub(crate) fn table_of<G: Claim, M: Mobility<Kept>>(
     depth: Array([at_least_one(DEPTH); 2]),
     policy: TeamPolicy::new(TeamClock::monotonic(), |_| None, |_| None),
     express: Array([false; 2]),
+    plan,
   };
   StreamTable::new(shape, Arc::clone(late), Arc::clone(lends), flusher)
 }
@@ -226,10 +260,10 @@ impl Asks {
 }
 
 /// The table's answer to one reserve, on a caller's thread.
-pub(crate) fn lookup<M: Mobility<Kept>>(
-  table: &KeyedTable<M>,
+pub(crate) fn lookup<M: Mobility<Kept>, B: Lifts<Parcel, Ticket> + 'static>(
+  table: &KeyedTable<M, Ticket, B>,
   asks: Asks,
-) -> Result<KeyedStream<M>, Unanswered<Infallible>> {
+) -> Result<KeyedStream<M, B>, Unanswered<Infallible>> {
   let mut caught = Vec::new();
   let found = table.lookup(
     &StdArc::new(asks.key),
@@ -244,7 +278,7 @@ pub(crate) fn lookup<M: Mobility<Kept>>(
 }
 
 /// One poll of a reserve of `stream`: its room, where there is some.
-pub(crate) fn room<M: Mobility<Kept>>(stream: &KeyedStream<M>) -> Option<Room> {
+pub(crate) fn room<M: Mobility<Kept>, B: Between>(stream: &KeyedStream<M, B>) -> Option<Room> {
   let mut reserve = pin!(stream.queue().reserve());
   match reserve
     .as_mut()
@@ -257,8 +291,8 @@ pub(crate) fn room<M: Mobility<Kept>>(stream: &KeyedStream<M>) -> Option<Room> {
 
 /// Sends the item `id` of a reserve that `asks` made into `stream`, and counts it there. The item's
 /// own [`lookup`] answered `stream`, and admitted that one item: each item that is sent has one.
-pub(crate) fn send<M: Mobility<Kept>>(
-  stream: &KeyedStream<M>,
+pub(crate) fn send<M: Mobility<Kept>, B: Between>(
+  stream: &KeyedStream<M, B>,
   asks: Asks,
   id: u64,
   log: &Log,
@@ -270,7 +304,7 @@ pub(crate) fn send<M: Mobility<Kept>>(
   } else {
     envelope
   };
-  let room = room::<M>(stream).expect("the stream's queue has room");
+  let room = room::<M, B>(stream).expect("the stream's queue has room");
   assert!(room.send(envelope).is_ok(), "the stream's queue is open");
   wake(stream.committed());
   stub
@@ -309,7 +343,10 @@ pub(crate) fn told(items: &[(u64, u64, OutcomeKind)]) -> Vec<Entry> {
 }
 
 /// A keyed team of two places, on one thread. Its flusher has its clone, and rests.
-pub(crate) struct Rig<M: Mobility<Kept>> {
+pub(crate) struct Rig<M: Mobility<Kept>, B = Straight, J = TakesOf<M>>
+where
+  B: Lifts<Parcel, Ticket> + 'static,
+{
   pub(crate) log: Log,
   pub(crate) below: Below<u64>,
   pub(crate) record: Arc<Record>,
@@ -318,14 +355,17 @@ pub(crate) struct Rig<M: Mobility<Kept>> {
   pub(crate) late: Arc<LateMarks<u64>>,
   pub(crate) lends: Arc<LateLends<Ticket>>,
   pub(crate) quarantine: Arc<Quarantine>,
-  pub(crate) table: StdArc<KeyedTable<M>>,
-  way: KeyedWay<M>,
+  pub(crate) table: StdArc<KeyedTable<M, Ticket, B>>,
+  way: KeyedWay<M, Ticket, B, J>,
   /// The driver's own clone, and its lists.
   driver: Edge<u64>,
   pub(crate) letting: Letting<Ticket, Edge<u64>>,
   pub(crate) caught: Vec<Caught>,
   _input: Counted,
 }
+
+/// A pipelined team of two places, on one thread.
+pub(crate) type PipelinedRig<M> = Rig<M, Window, Takes<M>>;
 
 impl<M: Mobility<Kept>> Rig<M> {
   /// The team, whose node below has room for eight outputs.
@@ -335,6 +375,27 @@ impl<M: Mobility<Kept>> Rig<M> {
 
   /// The team, of which `max_streams` streams may hold a queue at once, whose node below has `room`.
   pub(crate) fn with(max_streams: Option<usize>, room: usize) -> Self {
+    Self::planned((), max_streams, room)
+  }
+}
+
+impl<M: Mobility<Kept>> PipelinedRig<M> {
+  /// The pipelined team, whose streams have a window of `ahead` items each, and whose node below
+  /// has room for eight outputs.
+  pub(crate) fn ahead(ahead: usize) -> Self {
+    Self::planned(at_least_one(ahead), None, 8)
+  }
+}
+
+impl<M, B, J> Rig<M, B, J>
+where
+  M: Mobility<Kept>,
+  B: Lifts<Parcel, Ticket> + 'static,
+  J:
+    Intake<Item = Parcel, Claim = Ticket, Seed = KeyedSeed<u8, u8, Parcel, Ticket, Kept, M, U2, B>>,
+{
+  /// The team, each of whose streams is given `plan`.
+  fn planned(plan: B::Plan, max_streams: Option<usize>, room: usize) -> Self {
     forget();
     let log = Log::default();
     let below = Below::new(room, &log);
@@ -347,7 +408,8 @@ impl<M: Mobility<Kept>> Rig<M> {
       .expect("a flusher has a first generation");
     let late = Arc::new(LateMarks::new());
     let lends = Arc::new(LateLends::new());
-    let table = table_of::<Ticket, M>(2, max_streams, &late, &lends, flusher.waker().clone());
+    let wakes = flusher.waker().clone();
+    let table = planned_table::<_, M, B>(2, max_streams, plan, &late, &lends, wakes);
     let mut rig = Self {
       way: Keyed::new(StdArc::clone(&table), Arc::clone(&record)),
       driver: below.edge(),
@@ -369,14 +431,17 @@ impl<M: Mobility<Kept>> Rig<M> {
   }
 
   /// The item `id` that `asks` names is sent: its stream, and what its test reads of it.
-  pub(crate) fn item(&self, asks: Asks, id: u64) -> (KeyedStream<M>, StdArc<Stub>) {
-    let stream = lookup::<M>(&self.table, asks).expect("the item has a stream");
-    let stub = send::<M>(&stream, asks, id, &self.log);
+  pub(crate) fn item(&self, asks: Asks, id: u64) -> (KeyedStream<M, B>, StdArc<Stub>) {
+    let stream = lookup::<M, B>(&self.table, asks).expect("the item has a stream");
+    let stub = send::<M, B>(&stream, asks, id, &self.log);
     (stream, stub)
   }
 
   /// Runs one act of the driver's.
-  pub(crate) fn drive<R>(&mut self, act: impl FnOnce(&KeyedWay<M>, &mut Driving<'_>) -> R) -> R {
+  pub(crate) fn drive<R>(
+    &mut self,
+    act: impl FnOnce(&KeyedWay<M, Ticket, B, J>, &mut Driving<'_>) -> R,
+  ) -> R {
     let team = TeamWords {
       flusher: self.flusher.waker(),
       record: &self.record,
@@ -392,7 +457,7 @@ impl<M: Mobility<Kept>> Rig<M> {
   }
 
   /// A generation of `me`'s, spawned and enlisted: as the driver reaches it, and its loop.
-  pub(crate) fn member(&mut self, me: Member) -> (Arc<Place>, Runner<M>) {
+  pub(crate) fn member(&mut self, me: Member) -> (Arc<Place>, Runner<J>) {
     let place = Arc::new(Place::new(me, MemberWaker::task(), Arc::new(())));
     let shares = Shares {
       claims: Arc::clone(place.claims()),
@@ -433,9 +498,10 @@ impl<M: Mobility<Kept>> Rig<M> {
     &self,
     place: &Arc<Place>,
     outcome: Unanswered<Infallible>,
-  ) -> impl FnOnce() + Send + 'static + use<M> {
+  ) -> impl FnOnce() + Send + 'static + use<M, B, J> {
     let place = Arc::clone(place);
-    let way = KeyedWay::<M>::new(StdArc::clone(&self.table), Arc::clone(&self.record));
+    let way =
+      KeyedWay::<M, Ticket, B, J>::new(StdArc::clone(&self.table), Arc::clone(&self.record));
     let mut driver = self.driver.clone();
     let (flusher, record) = (Arc::clone(&self.flusher), Arc::clone(&self.record));
     let lends = Arc::clone(&self.lends);
@@ -496,35 +562,85 @@ pub(crate) fn answers(call: Call<'_>) -> Worked {
   Ok(())
 }
 
+/// What a call of `prepare` answers.
+pub(crate) type Prepared = Result<super::DropsWith, Fault<&'static str>>;
+
 /// A member's loop, whose runner a law is.
-pub(crate) struct Runner<M: Mobility<Kept>> {
-  machine: Loop<KeyedIntake<u8, u8, Parcel, Ticket, Kept, M, U2>, Edge<u64>, u64>,
+pub(crate) struct Runner<N: Intake<Item = Parcel, Claim = Ticket>> {
+  machine: Loop<N, Edge<u64>, u64>,
   /// What the loop told so far.
   pub(crate) out: Outbox,
   /// What the member's body keeps, where a law gave it something: it goes with the body's state.
   pub(crate) body: Option<super::DropsWith>,
 }
 
-impl<M: Mobility<Kept>> Runner<M> {
+impl<M: Mobility<Kept>> Runner<TakesOf<M>> {
   /// Steps the loop until it parks, or ends: `work` is its body's call.
   pub(crate) fn run(&mut self, mut work: impl FnMut(Call<'_>) -> Worked) -> Option<End> {
+    self.runs(|machine| {
+      let mut lent = machine.lend().expect("a call has its turn");
+      let worked = work(call(&mut lent));
+      drop(lent);
+      CallEnd::Ended(Ended::returned(worked))
+    })
+  }
+}
+
+impl<M: Mobility<Kept>> Runner<Takes<M>> {
+  /// Steps the loop until it parks, or ends: `prepare` and `advance` are its body's calls.
+  pub(crate) fn run(
+    &mut self,
+    mut prepare: impl FnMut(Call<'_>) -> Prepared,
+    mut advance: impl FnMut(Call<'_>, Made<Ticket, super::DropsWith>) -> Worked,
+  ) -> Option<End> {
+    self.runs(|machine| {
+      let mut lent = machine.lend().expect("a call has its turn");
+      if lent.stage() == Stage::Prepare {
+        return match prepare(call(&mut lent)) {
+          Err(Fault::Fatal(fault)) => CallEnd::Ended(Ended::returned(Err(Fault::Fatal(fault)))),
+          Err(Fault::Recoverable(fault)) => CallEnd::Made(Err(fault)),
+          Ok(made) => CallEnd::Made(Ok(made)),
+        };
+      }
+      let made = lent.made().expect("an `advance` is given what was made");
+      let worked = advance(call(&mut lent), made);
+      CallEnd::Ended(Ended::returned(worked))
+    })
+  }
+}
+
+/// The one call that `lent` is for.
+fn call<'c, N: Intake<Item = Parcel, Claim = Ticket>>(
+  lent: &'c mut Lending<'_, N, Edge<u64>>,
+) -> Call<'c> {
+  let last = lent.is_last();
+  let (items, _, doors) = lent.split();
+  Call {
+    id: items[0].id,
+    last,
+    doors,
+  }
+}
+
+impl<N: Intake<Item = Parcel, Claim = Ticket>> Runner<N> {
+  /// Steps the loop until it parks, or ends: `calls` makes its body's call. A call that panics with
+  /// [`Crash`] ends as one whose body panicked.
+  fn runs(
+    &mut self,
+    mut calls: impl FnMut(&mut Loop<N, Edge<u64>, u64>) -> CallEnd<&'static str, N::Made>,
+  ) -> Option<End> {
     loop {
       match self.machine.step(&mut self.out) {
         Ask::Go | Ask::Yield => {}
         Ask::Park => return None,
         Ask::Build => self.machine.built(BuildEnd::Built),
         Ask::Call => {
-          let worked = {
-            let mut lent = self.machine.lend().expect("a call has its turn");
-            let last = lent.is_last();
-            let (items, _, doors) = lent.split();
-            work(Call {
-              id: items[0].id,
-              last,
-              doors,
-            })
+          let end = match catch_unwind(AssertUnwindSafe(|| calls(&mut self.machine))) {
+            Ok(end) => end,
+            Err(payload) if payload.is::<Crash>() => CallEnd::Ended(Ended::panicked(payload)),
+            Err(payload) => resume_unwind(payload),
           };
-          self.machine.called(CallEnd::Ended(Ended::returned(worked)));
+          self.machine.called(end);
         }
         Ask::DropState => {
           drop(self.body.take());

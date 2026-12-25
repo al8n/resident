@@ -1,0 +1,13 @@
+diff --git a/src/entry/ahead.rs b/src/entry/ahead.rs
+index 30d909f..fa4b554 100644
+--- a/src/entry/ahead.rs
++++ b/src/entry/ahead.rs
+@@ -214,7 +214,7 @@ where
+       last: at.last,
+     });
+     self.publish(&mut words, &mut wakes);
+-    (told.placed, wakes)
++    (told.left.is_empty(), wakes)
+   }
+ 
+   /// `me` found nothing to pop: the stream was closed since, and its close has drained the queue.

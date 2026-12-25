@@ -1,10 +1,9 @@
 diff --git a/src/lists.rs b/src/lists.rs
-index d0d1187..ff8e2f4 100644
 --- a/src/lists.rs
 +++ b/src/lists.rs
-@@ -457,7 +457,10 @@ impl<E, N: ArraySize> Lists<E, N> {
-     board.closed = true;
+@@ -507,7 +507,10 @@ impl<E, N: ArraySize> Lists<E, N> {
      board.unassigned.empty_into(&mut rows);
+     board.to_prepare.empty_into(&mut rows);
      for at in 0..board.seats.len() {
 -      board.change(at, |seat| seat.own.empty_into(&mut rows));
 +      board.change(at, |seat| {

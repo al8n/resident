@@ -1,12 +1,12 @@
 diff --git a/src/member.rs b/src/member.rs
-index 5abc251..1c4a71d 100644
+index cb0d3ef..286cb92 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -4296,6 +4296,7 @@ where
+@@ -4398,6 +4398,7 @@ where
    /// Lends the turn's items and doors for one call into the body, after [`Ask::Call`].
-   pub(crate) fn lend(&mut self) -> Option<Lending<'_, N::Item, N::Claim, D, N::Stream>> {
+   pub(crate) fn lend(&mut self) -> Option<Lending<'_, N, D>> {
      let hands = self.hands.as_mut()?;
 +    self.closed = Array::default();
-     // Made before the call began: this makes none.
-     let stream = self.intake.stream(&mut hands.caught)?;
-     let last = hands.is_last();
+     let (stage, last) = (hands.stage(), hands.is_last());
+     let state = DoorState {
+       heartbeat: self.words.heartbeat(),

@@ -1,0 +1,12 @@
+diff --git a/src/lists.rs b/src/lists.rs
+index b07bff2..131ad43 100644
+--- a/src/lists.rs
++++ b/src/lists.rs
+@@ -505,7 +505,6 @@ impl<E, N: ArraySize> Lists<E, N> {
+     board.ended = true;
+     board.closed = true;
+     board.unassigned.empty_into(&mut rows);
+-    board.to_prepare.empty_into(&mut rows);
+     for at in 0..board.seats.len() {
+       board.change(at, |seat| seat.own.empty_into(&mut rows));
+     }

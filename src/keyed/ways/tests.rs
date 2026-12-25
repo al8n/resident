@@ -242,14 +242,14 @@ fn the_table_hears_a_last_item_before_its_claim_is_settled() {
   let (_place, mut a) = rig.member(A);
   let (_, last) = rig.item(of(K).on(A).ending(), 10);
   assert!(
-    lookup::<Movable>(&rig.table, of(3)).is_err(),
+    lookup::<Movable, _>(&rig.table, of(3)).is_err(),
     "one stream holds the only queue"
   );
   let opens = StdArc::new(AtomicBool::new(false));
   last.in_settle({
     let (table, opens) = (StdArc::clone(&rig.table), StdArc::clone(&opens));
     move || {
-      let found = lookup::<Movable>(&table, of(J));
+      let found = lookup::<Movable, _>(&table, of(J));
       opens.store(found.is_ok(), Ordering::SeqCst);
     }
   });
@@ -286,11 +286,11 @@ fn a_reclaim_closes_its_claims_before_its_streams() {
   let end = a.run(|_| {
     // The turn's item left its queue: the queue is full again, and one reserve waits for room.
     for id in (11..).take(DEPTH) {
-      let found = lookup::<Movable>(&table, of(K)).expect("the item has a stream");
+      let found = lookup::<Movable, _>(&table, of(K)).expect("the item has a stream");
       assert_eq!(found.id(), stream.id());
-      send::<Movable>(&found, of(K), id, &log);
+      send::<Movable, _>(&found, of(K), id, &log);
     }
-    assert!(room::<Movable>(&stream).is_none());
+    assert!(room::<Movable, _>(&stream).is_none());
     let polled = waits.as_mut().poll(&mut Context::from_waker(&waker));
     assert!(polled.is_pending());
     reclaim.take().expect("the body is called once")();
@@ -348,8 +348,8 @@ fn a_reclaim_withholds_the_mark_of_its_own_turn_alone() {
   let end = a.run(|call| {
     assert_eq!(call.id, 10);
     // An item of another of the member's streams stands at the same place of its own.
-    let other = lookup::<Pinned>(&table, of(J).on(A)).expect("the item has a stream");
-    send::<Pinned>(&other, of(J).on(A), 20, &log);
+    let other = lookup::<Pinned, _>(&table, of(J).on(A)).expect("the item has a stream");
+    send::<Pinned, _>(&other, of(J).on(A), 20, &log);
     // The clone is out for an act that names the turn's item, as it is inside a mark of it.
     match place.downstream().take(Some(at(0, false))) {
       Taken::Held(held) => out = Some(held),
