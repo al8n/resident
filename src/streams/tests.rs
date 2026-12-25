@@ -617,9 +617,9 @@ impl Hash for Brittle {
   }
 }
 
-/// A key, or a scope, whose comparison panics where either side is the number that a switch names: it
-/// is disarmed while the switch names none. Its `Hash` writes nothing, so all keys have one hash,
-/// and a search compares its key with each line until it finds it.
+/// A key, or a scope, whose comparison panics where either side is the number that a switch names:
+/// it is disarmed while the switch names none. Its `Hash` writes nothing, so all keys have one
+/// hash, and a search compares its key with each line until it finds it.
 #[derive(Clone)]
 struct Fussy {
   number: u64,
@@ -735,7 +735,7 @@ impl Armed {
     format!("{numbers:?}")
   }
 
-  /// What each of a series of later doors answers. Each but the last three is followed by the audit.
+  /// What each of a series of later doors answers.
   fn later(&mut self) -> Vec<String> {
     let mut answers = Vec::new();
     for (key, scope, ends) in [
@@ -1832,10 +1832,13 @@ fn a_scope_seen_again_is_neither_cloned_nor_dropped_in_its_door() {
   assert_eq!(drops.get(), before);
 }
 
+/// One door of an armed table: it arms the table, and calls it.
+type Door = fn(&mut Armed);
+
 #[test]
 fn a_comparison_that_panics_leaves_the_table_as_it_was() {
   // Each door, armed against one number for its own call alone.
-  let doors: [(&str, fn(&mut Armed)); 9] = [
+  let doors: [(&str, Door); 9] = [
     ("a lookup of a new key", |table| {
       table.keys.set(Some(K));
       table.lookup(U, None, false);
@@ -1899,7 +1902,7 @@ fn a_lookup_hashes_nothing() {
   streams.enlisted(M0);
   let mut open = |opening: Opening| Some(Probe::new(opening));
 
-  // Each key is given its number as its hash: whatever hash its driver makes, the line rests under.
+  // A line rests under the hash that its door is given: here, the key's number.
   let mut queues = Vec::new();
   for number in 0..KEYS {
     let (lookup, step) = streams.lookup(&key(number), number, Some(&B2), false, None, &mut open);

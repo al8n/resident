@@ -31,6 +31,9 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   The item is given up, nobody is blamed, and the member's next door goes through a fresh clone.
 - `Displacement::GivenUp`: an item's stream was given up by its producer, by its body, or by the
   team. `CallbackKind::StreamDefault`: the `Default` that makes a stream's first state panicked.
+- `keyed::Address`, `keyed::Partitioner`, `Placer`, `Pull`, `Members`, `Mobility`, `Movable`, and
+  `Pinned`: name an item's key, scope and stream's end, choose who places a new stream, and choose
+  whether a stream's state may move between members.
 - `DeathCause::Downstream`: a downstream whose calls panic as many times in a row as the restart
   limit ends the team without passing through `Phase::Dead`.
 - `Team`, `Snapshot`, `MemberSnapshot`, `LaneSnapshot`, `Shutdown`, `Deadline`, `Grace`,

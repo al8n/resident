@@ -9,6 +9,12 @@ use fairlane::{Lane, LaneOptions, Malformed, PerLane};
 
 use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions};
 
+pub use address::Address;
+pub use partitioner::{Members, Mobility, Movable, Partitioner, Pinned, Placer, Pull};
+
+mod address;
+mod partitioner;
+
 /// A keyed team's options: what every team has, how many items one stream may hold in each lane,
 /// how many streams may hold a queue at once, and each lane's pass limit and longest wait.
 ///
