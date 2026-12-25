@@ -1,0 +1,18 @@
+diff --git a/src/test_util/script.rs b/src/test_util/script.rs
+index 0bfd636..d91c44f 100644
+--- a/src/test_util/script.rs
++++ b/src/test_util/script.rs
+@@ -140,11 +140,8 @@ impl<C: Ord> Script<C> {
+     };
+     let mut acts = Vec::new();
+     for entry in entries {
+-      if entry.once {
+-        if entry.done {
+-          continue;
+-        }
+-        entry.done = true;
++      if entry.once && entry.done {
++        continue;
+       }
+       acts.push(entry.act.clone());
+     }

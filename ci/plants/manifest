@@ -582,6 +582,12 @@ what-goes-last-goes-with-no-catch.patch entry::tests::what_an_act_lets_go_last_g
 an-untold-origin-goes-with-no-catch.patch entry::tests::an_after_that_goes_untold_lets_each_origin_go_under_a_catch
 a-pop-runs-a-waker-with-no-catch.patch entry::tests::a_queue_wakes_its_producers_under_a_catch
 a-queues-close-runs-a-waker-with-no-catch.patch entry::tests::a_queue_wakes_its_producers_under_a_catch
+an-open-gate-forgets-its-tasks.patch test_util::tests::a_gate_opens_for_a_thread_and_a_task
+a-stepper-forgets-its-seed.patch test_util::tests::one_seed_is_one_schedule
+a-script-runs-behind-the-body.patch test_util::tests::a_scripted_panic_blames_its_item_alone
+a-once-act-is-done-again.patch test_util::tests::an_act_done_once_lets_the_item_pass_again
+a-forgotten-answer-is-handed-on.patch test_util::tests::a_forgotten_item_reads_forgotten
+a-record-is-written-behind-its-call.patch test_util::tests::a_recorder_writes_one_order
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress

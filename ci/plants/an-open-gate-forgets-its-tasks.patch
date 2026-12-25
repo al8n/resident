@@ -1,0 +1,15 @@
+diff --git a/src/test_util.rs b/src/test_util.rs
+index e9c8c25..a5e4beb 100644
+--- a/src/test_util.rs
++++ b/src/test_util.rs
+@@ -92,9 +92,7 @@ impl Gate {
+     if let Some(stepped) = &self.stepped {
+       stepped.open();
+     }
+-    for waker in wakers {
+-      waker.wake();
+-    }
++    drop(wakers);
+   }
+ 
+   /// Whether the gate has been opened.

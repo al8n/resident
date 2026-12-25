@@ -1,0 +1,40 @@
+diff --git a/src/test_util/script.rs b/src/test_util/script.rs
+index 0bfd636..0270baf 100644
+--- a/src/test_util/script.rs
++++ b/src/test_util/script.rs
+@@ -288,23 +288,28 @@ where
+     turn: &mut Turn<'_, Self>,
+   ) -> Result<(), Fault<Self::Fault>> {
+     let planned = self.script.collect(turn.items());
+-    let mut forgotten = Vec::new();
+-    for (at, acts) in planned.into_iter().enumerate() {
++    let outcome = {
++      let (items, last, doors, member, waker) = turn.split();
++      let mut forgetting = Forgetting {
++        doors,
++        forgotten: Vec::new(),
++      };
++      let mut inner = Turn::new(items, last, &mut forgetting, member, waker);
++      self.work.work(stream, &mut inner)
++    };
++    for acts in planned {
+       for act in acts {
+         match act {
+           Act::Signal(gate) => gate.open(),
+           Act::Stall(gate) => gate.wait(),
+-          Act::Forget => forgotten.push(at),
++          Act::Forget => {}
+           Act::Panic => panic!("the script panicked"),
+           Act::Lose => return Err(Fault::Fatal("the script lost its state".into())),
+           Act::Fail => return Err(Fault::Recoverable("the script failed".into())),
+         }
+       }
+     }
+-    let (items, last, doors, member, waker) = turn.split();
+-    let mut forgetting = Forgetting { doors, forgotten };
+-    let mut inner = Turn::new(items, last, &mut forgetting, member, waker);
+-    self.work.work(stream, &mut inner)
++    outcome
+   }
+ 
+   fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
