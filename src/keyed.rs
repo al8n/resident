@@ -436,7 +436,7 @@ where
       } else {
         MobilityKind::Movable
       };
-      let table = StreamTable::<K, C, I, G, M::Rests, L::N>::new(
+      let table = StreamTable::<K, C, I, G, intake::RestedAs<G, S, M>, L::N>::new(
         Shape {
           mobility,
           width: options.width(),
@@ -459,7 +459,7 @@ where
         std::sync::Arc::clone(&observer),
       ));
       let snapshot: std::sync::Arc<dyn ChannelSnapshot> = std::sync::Arc::new(
-        producer::KeyedChannelView::<K, C, I, G, M::Rests, L>::new(std::sync::Arc::clone(&table)),
+        producer::KeyedChannelView::<K, C, I, G, _, L>::new(std::sync::Arc::clone(&table)),
       );
       let way = ways::Keyed::<K, C, I, G, S, M, L::N>::new(
         std::sync::Arc::clone(&table),

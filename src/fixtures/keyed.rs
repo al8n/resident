@@ -30,10 +30,11 @@ use crate::{
   driver::{Counted, Enlisted, Letting, OnDriver, Reach, Record, TeamWords},
   entry::{Ahead, Made},
   flusher::{Flusher, Round, RoundLists, round},
+  held::Held,
   intake::Intake,
   keyed::{
     Mobility,
-    intake::{KeyedIntake, KeyedSeed, Table},
+    intake::{KeyedIntake, KeyedSeed, Rested, RestedAs, Table},
     ways::Keyed,
   },
   ledger::Stage,
@@ -126,6 +127,14 @@ impl Drop for Kept {
   }
 }
 
+/// A state at rest, with nothing that its stream's `finish` would be filed under.
+pub(crate) fn at_rest<O>() -> Rested<Kept, O> {
+  Rested {
+    rests: Kept::default(),
+    tail: Held::empty(),
+  }
+}
+
 /// The next `Default` of a state, on this thread, panics.
 pub(crate) fn the_next_default_panics() {
   THE_NEXT_DEFAULT_PANICS.with(|panics| panics.set(true));
@@ -159,7 +168,7 @@ pub(crate) type KeyedWay<M, G = Ticket, B = Straight, J = TakesOf<M, G>> =
 pub(crate) type TakesOf<M, G = Ticket> = KeyedIntake<u8, u8, Parcel, G, Kept, M, U2>;
 /// An open stream of it.
 pub(crate) type KeyedStream<M, B = Straight> =
-  Stream<Parcel, Ticket, <M as Mobility<Kept>>::Rests, U2, B>;
+  Stream<Parcel, Ticket, RestedAs<Ticket, Kept, M>, U2, B>;
 /// A stream's window, over what `prepare` makes of an item here: a value whose drop runs a hook.
 pub(crate) type Window = Ahead<Parcel, Ticket, super::DropsWith>;
 /// How a pipelined member takes its turns.
@@ -649,6 +658,11 @@ impl<N: Intake<Item = Parcel, Claim = Ticket>> Runner<N> {
         Ask::End(end) => return Some(end),
       }
     }
+  }
+
+  /// The member's intake.
+  pub(crate) const fn intake(&self) -> &N {
+    self.machine.intake()
   }
 
   /// Makes `steps` steps, none of which asks anything of its runner.

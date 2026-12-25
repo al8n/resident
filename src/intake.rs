@@ -18,8 +18,9 @@ use crate::{
   cell::{ReceiverCell, Took},
   claim::let_go,
   entry::Kept,
+  held::Held,
   ledger::TurnKind,
-  member::{Caught, Opened},
+  member::{Caught, Filed, Opened},
   pooled::{Band, Banded, Batch, Caps, LiveQuota},
   sync::Arc,
 };
@@ -93,11 +94,16 @@ pub(crate) trait Intake: 'static {
     let_go(origin, CallbackKind::Drop, acts.caught());
   }
 
+  /// The turn that ended worked an item, which was filed under `filed`: so is what its stream's
+  /// `finish` sends, until the next one is worked. What it replaces is let go under a catch.
+  fn worked(&mut self, filed: Filed<<Self::Claim as Claim>::Origin>, caught: &mut Vec<Caught>);
+
   /// The turn has ended: the stream in hand is interrupted where the turn gave a `cause`, and then
   /// checked in.
   fn boundary(&mut self, cause: Option<Displacement>, acts: &mut dyn Acts<Self::Claim>);
 
-  /// The member lets go of every stream's state that it keeps, each under a catch, and tells nobody.
+  /// The member lets go of every stream's state that it keeps, and of what a `finish` would have
+  /// been filed under, each under a catch, and tells nobody.
   fn let_go(&mut self, caught: &mut Vec<Caught>);
 }
 
@@ -118,6 +124,8 @@ pub(crate) struct PooledIntake<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
   caps: Arc<Caps<L>>,
   quota: LiveQuota<L>,
   batch: Batch<I, G, L>,
+  /// What the last item that this member worked was filed under. Held: its drop is a caller's.
+  last: Held<Filed<G::Origin>>,
   /// What a pooled body is lent in the place of a stream's state.
   stream: (),
 }
@@ -141,6 +149,7 @@ impl<I: Send + 'static, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Intake
       caps,
       quota,
       batch: Vec::new(),
+      last: Held::empty(),
       stream: (),
     }
   }
@@ -164,13 +173,29 @@ impl<I: Send + 'static, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Intake
     Some(&mut self.stream)
   }
 
+  fn worked(&mut self, filed: Filed<G::Origin>, caught: &mut Vec<Caught>) {
+    if let Some(before) = self.last.replace(filed) {
+      before.let_go(caught);
+    }
+  }
+
   fn boundary(&mut self, _cause: Option<Displacement>, _acts: &mut dyn Acts<G>) {}
 
-  fn let_go(&mut self, _caught: &mut Vec<Caught>) {}
+  fn let_go(&mut self, caught: &mut Vec<Caught>) {
+    if let Some(filed) = self.last.take() {
+      filed.let_go(caught);
+    }
+  }
 }
 
 #[cfg(test)]
 impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> PooledIntake<I, G, L, Y> {
+  /// What the last item that this member worked was filed under.
+  #[cfg(not(loom))]
+  pub(crate) const fn last(&self) -> Option<&Filed<G::Origin>> {
+    self.last.get()
+  }
+
   /// How many items and suspects of the take that rests here are not lent yet.
   pub(crate) fn taken(&self) -> usize {
     self

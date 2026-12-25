@@ -436,9 +436,7 @@ pub(crate) fn tell<Q: Send + Sync>(
 
 /// What a check-in answers, taken apart: whether the stream was closed, the state that came back,
 /// and the stream's fate. The wakes are made.
-pub(crate) fn checked_in(
-  answer: CheckedIn<u8, Marble>,
-) -> (bool, Option<Marble>, Option<Ending<u8>>) {
+pub(crate) fn checked_in<R>(answer: CheckedIn<u8, R>) -> (bool, Option<R>, Option<Ending<u8>>) {
   match answer {
     CheckedIn::Open(wakes) => {
       wake(wakes);

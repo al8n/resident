@@ -1,0 +1,14 @@
+diff --git a/src/pipelined/intake.rs b/src/pipelined/intake.rs
+--- a/src/pipelined/intake.rs
++++ b/src/pipelined/intake.rs
+@@ -314,10 +314,6 @@ where
+   /// or the member's clone of the downstream, were closed before it could rest: a member that
+   /// prepares has no stream in hand, so that item's origin goes at once.
+   fn worked(&mut self, filed: Filed<G::Origin>, caught: &mut Vec<Caught>) {
+-    if self.preparing.is_some() {
+-      filed.let_go(caught);
+-      return;
+-    }
+     self.own.files(filed, caught);
+   }
+ 

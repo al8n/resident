@@ -674,6 +674,7 @@ an-item-rests-before-its-requeued.patch pipelined::intake::tests::an_item_is_req
 a-refused-rest-lets-its-claim-go.patch pipelined::intake::tests::no_mark_comes_behind_a_settled
 an-advance-reads-its-caller-again.patch pipelined::intake::tests::an_advance_reads_nothing_against_its_item
 a-second-prepare-begins-as-a-first.patch pipelined::intake::tests::a_prepare_that_is_lost_twice_is_made_no_third_time
+a-prepares-item-is-filed-as-a-tail.patch pipelined::intake::tests::a_prepare_that_cannot_rest_leaves_no_tail
 a-prepares-fault-prepares-again.patch pipelined::intake::tests::a_fault_of_a_prepare_reaches_its_advance
 an-uncalled-advance-keeps-its-value.patch pipelined::intake::tests::a_front_that_is_never_advanced_lets_its_value_go
 a-refused-prepare-tells-no-table.patch pipelined::intake::tests::an_item_refused_before_its_prepare_interrupts_its_stream
@@ -739,6 +740,9 @@ a-count-follows-its-settle.patch claim::tests::a_count_stands_before_its_settle
 a-settle-is-not-counted.patch sim::tests::a_graceful_stop_serves_what_is_queued
 a-settle-is-not-counted.patch wiring::tests::a_stops_report_counts_each_outcome
 a-settle-is-not-counted.patch wiring::tests::task_a_stops_report_counts_each_outcome
+a-tail-is-filed-under-the-first-item.patch member::tests::a_tail_is_filed_under_the_last_item_worked
+a-replaced-origin-goes-uncaught.patch member::tests::a_replaced_origin_goes_after_the_marks
+a-state-rests-without-its-tail.patch keyed::intake::tests::a_state_rests_with_its_tail
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress

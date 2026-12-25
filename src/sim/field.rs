@@ -28,7 +28,7 @@ use crate::{
   intake::Intake,
   keyed::{
     Address, Mobility, Pull,
-    intake::KeyedIntake,
+    intake::{KeyedIntake, RestedAs},
     producer::{Checks, Producer},
     ways::Keyed,
   },
@@ -503,7 +503,7 @@ impl Field for PoolField {
 
 /// Type alias for the keyed simulator's shipped stream table.
 pub(super) type KeyedSimTable<M> =
-  StreamTable<u64, u64, Item, Ticket, <M as Mobility<Trace>>::Rests, U2>;
+  StreamTable<u64, u64, Item, Ticket, RestedAs<Ticket, Trace, M>, U2>;
 
 /// Type alias for the keyed simulator's shipped ways.
 pub(super) type KeyedSimWay<M> = Keyed<u64, u64, Item, Ticket, Trace, M, U2>;
@@ -561,7 +561,7 @@ impl<M: Mobility<Trace>> KeyedField<M> {
     } else {
       MobilityKind::Movable
     };
-    let table = StreamTable::<u64, u64, Item, Ticket, M::Rests, U2>::new(
+    let table = StreamTable::<u64, u64, Item, Ticket, RestedAs<Ticket, Trace, M>, U2>::new(
       Shape {
         mobility,
         width,
@@ -774,7 +774,7 @@ impl<M: Mobility<Trace>> Field for KeyedField<M> {
     plan: &Plan,
     here: &Here<'_>,
   ) {
-    let extra: Vec<Stream<Item, Ticket, M::Rests, U2>> = gens
+    let extra: Vec<Stream<Item, Ticket, RestedAs<Ticket, Trace, M>, U2>> = gens
       .iter()
       .filter_map(|generation| generation.intake().current_handle())
       .collect();

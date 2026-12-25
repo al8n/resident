@@ -31,7 +31,7 @@ use crate::{
   entry::Spent,
   intake::Intake,
   ledger::TurnKind,
-  member::{Caught, Opened},
+  member::{Caught, Filed, Opened},
   pooled::Suspects,
   ways::{Doing, Ends, Ways},
 };
@@ -126,6 +126,10 @@ impl<G: Claim> Intake for Bare<G> {
 
   fn stream(&mut self, _caught: &mut Vec<Caught>) -> Option<&mut ()> {
     None
+  }
+
+  fn worked(&mut self, filed: Filed<G::Origin>, caught: &mut Vec<Caught>) {
+    filed.let_go(caught);
   }
 
   fn boundary(&mut self, _cause: Option<Displacement>, _acts: &mut dyn Acts<G>) {}

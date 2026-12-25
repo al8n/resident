@@ -30,7 +30,11 @@ use crate::{
   entry::{Checked, Ending, Spent},
   fixtures::table::{A, Marble, at, checked_in, lost, wake},
   flusher::{Flusher, RoundLists, round},
-  keyed::{Movable, intake::Table, ways::Keyed},
+  keyed::{
+    Movable,
+    intake::{RestedAs, Table},
+    ways::Keyed,
+  },
   lists::{Look, Ticket},
   member::Caught,
   park::MemberWaker,
@@ -74,7 +78,7 @@ impl Claim for Tally {
 /// The table of every model, and its driver's ways over it.
 type OneLane<B = Straight> = Table<u8, u8, (), Tally, Marble, Movable, U1, B>;
 type Way = Keyed<u8, u8, (), Tally, Marble, Movable, U1>;
-pub(super) type Open<B = Straight> = Stream<(), Tally, Marble, U1, B>;
+pub(super) type Open<B = Straight> = Stream<(), Tally, RestedAs<Tally, Marble, Movable>, U1, B>;
 type Permit = OwnedPermit<Envelope<(), Tally>, Single, DefaultPolicy<Single>>;
 
 /// One model's team, whose member A is enlisted and seated, and what became of its items. The

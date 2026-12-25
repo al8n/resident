@@ -35,6 +35,10 @@ pub trait Claim: Send + 'static {
   /// or in that clone, unwinds through the sender's own call, and the claim is dropped unsettled:
   /// the item, the claim and what `origin` answered are each dropped under a catch first, and the
   /// send's unit of room is given back after them.
+  ///
+  /// One copy is kept past its item's `settled`: that of the last item that a member worked, or, in
+  /// a keyed team, that each open stream's member worked, until the next one is worked or the team
+  /// stops. What a [`finish`](crate::Work::finish) sends is filed under it.
   fn origin(&self) -> Self::Origin;
 
   /// Whether the caller let go of the item. A withdrawn item that has not been worked yet reads

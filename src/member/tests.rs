@@ -12,7 +12,7 @@ use std::{
   task::Wake,
 };
 
-use fairlane::{Lane, Moment};
+use fairlane::{DefaultPolicy, Lane, Moment, Sender};
 
 use super::*;
 use crate::{
@@ -4406,6 +4406,220 @@ fn member_loop_steps_build_enlist_turn_and_graceful_exit() {
   assert_eq!(stubs[0].outcome(), Some(Ok(7)));
   assert!(out.caught.is_empty());
   assert!(out.defects.is_empty());
+}
+
+/// The loop of a pooled member whose claims are `G`s, over the node below `D`.
+type Stepping<G, D> = Loop<PooledIntake<Item, G, Priority, DefaultPolicy<Band<Priority>>>, D, u64>;
+
+/// The loop of the member that holds `hands`, whose state is built, over a channel of its own; and
+/// the end that sends into that.
+fn stepping<G, D>(
+  resolved: &Resolved<Priority>,
+  hands: Hands<Item, G, D, u64>,
+) -> (
+  Stepping<G, D>,
+  Sender<Banded<Item, G, Priority>, Band<Priority>>,
+)
+where
+  G: Claim<Fault = &'static str>,
+  D: Downstream<G::Origin, u64>,
+{
+  let (tx, rx) = fairlane::channel(resolved.bands().clone()).expect("a team's channel is made");
+  let receiver = Arc::new(ReceiverCell::new());
+  assert!(receiver.fill(rx).is_ok());
+  let mut machine = Loop::new(
+    member(),
+    MemberKind::Task,
+    Arc::new(crate::driver::Words::new(Waker::noop().clone())),
+    Waker::noop().clone(),
+    PooledSeed {
+      receiver,
+      caps: Arc::new(Caps::new(resolved)),
+    },
+    hands,
+  );
+  assert_eq!(machine.step(&mut Outbox::default()), Ask::Build);
+  machine.built(BuildEnd::Built);
+  (machine, tx)
+}
+
+/// Steps `machine` until it parks. Its body answers each item that it is lent, with the item's id.
+fn answers_until_it_parks<G, D>(machine: &mut Stepping<G, D>, out: &mut Outbox)
+where
+  G: Claim<Answer = u64, Fault = &'static str>,
+  D: Downstream<G::Origin, u64>,
+{
+  loop {
+    match machine.step(out) {
+      Ask::Go | Ask::Yield => {}
+      Ask::Park => return,
+      Ask::Call => {
+        let mut lent = machine.lend().expect("a call has its turn");
+        for (at, item) in lent.items().iter().enumerate() {
+          assert!(Doors::<u64, u64>::answer(lent.doors(), at, item.id).is_ok());
+        }
+        drop(lent);
+        machine.called(CallEnd::Ended(Ended::returned(Ok(()))));
+      }
+      other => panic!("a member that goes on asks for nothing else: {other:?}"),
+    }
+  }
+}
+
+#[test]
+fn a_tail_is_filed_under_the_last_item_worked() {
+  // Of the second turn's three items, the last is withdrawn before the call.
+  for (withdrawn, last) in [(None, 3), (Some(2), 2)] {
+    let bench = Bench::new(None);
+    let (mut machine, tx) = stepping(&bench.resolved, bench.hands());
+    let mut stubs = Vec::new();
+    for id in 1..=3 {
+      let (ticket, stub) = Ticket::new(id, &bench.log);
+      let room = tx
+        .try_reserve(Band::Work(Priority::Batch))
+        .expect("the batch lane has room");
+      assert!(pooled::send(room, Envelope::new(Item::new(id), ticket)).is_ok());
+      stubs.push(stub);
+    }
+    if let Some(at) = withdrawn {
+      stubs[at].let_go();
+    }
+    answers_until_it_parks(&mut machine, &mut Outbox::default());
+
+    let filed = machine.intake.last().expect("the turn worked an item");
+    let parent = filed.parent();
+    assert_eq!((*parent.origin(), parent.ordinal()), (last, last - 1));
+  }
+}
+
+/// What the parties of a law did, by name, each to one item, in order.
+type Did = Arc<Mutex<Vec<(&'static str, u64)>>>;
+
+/// An origin that notes its drop, which panics where the law says so.
+#[derive(Clone)]
+struct Leaves {
+  id: u64,
+  did: Did,
+  panics: Arc<AtomicBool>,
+}
+
+impl Drop for Leaves {
+  fn drop(&mut self) {
+    lock(&self.did).push(("gone", self.id));
+    if self.panics.load(Ordering::SeqCst) {
+      panic!("an origin whose drop panics");
+    }
+  }
+}
+
+/// A claim whose origin is a [`Leaves`].
+struct Leaving {
+  id: u64,
+  did: Did,
+  panics: Arc<AtomicBool>,
+}
+
+impl Claim for Leaving {
+  type Answer = u64;
+  type Fault = &'static str;
+  type Origin = Leaves;
+
+  fn origin(&self) -> Leaves {
+    Leaves {
+      id: self.id,
+      did: Arc::clone(&self.did),
+      panics: Arc::clone(&self.panics),
+    }
+  }
+
+  fn settle(self, _: Outcome<u64, &'static str>) {}
+}
+
+/// A node below that notes each `settled` mark.
+#[derive(Clone)]
+struct Marked(Did);
+
+impl Downstream<Leaves, u64> for Marked {
+  fn poll_ready(
+    &mut self,
+    _: &mut Context<'_>,
+    _: Parent<'_, Leaves>,
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn send(&mut self, _: Parent<'_, Leaves>, _: u64) -> Result<(), DownstreamClosed<u64>> {
+    Ok(())
+  }
+
+  fn settled(&mut self, parent: Parent<'_, Leaves>, _: Fate) {
+    lock(&self.0).push(("settled", parent.origin().id));
+  }
+}
+
+#[test]
+fn a_replaced_origin_goes_after_the_marks() {
+  let (did, panics) = (Did::default(), Arc::new(AtomicBool::new(false)));
+  let resolved = fixtures::resolved(1, 1);
+  let cell = Arc::new(DownstreamCell::new());
+  assert!(cell.fill(Marked(Arc::clone(&did)), &mut Vec::new()).is_ok());
+  let shares = Shares {
+    claims: Arc::new(Claims::new()),
+    downstream: cell,
+    request: Arc::new(crate::requests::GenRequestCell::new()),
+    services: Arc::new(crate::requests::ServiceCell::empty()),
+    quarantine: Arc::new(Quarantine::new(8)),
+    suspects: Box::new(Nowhere),
+    flusher: Waker::noop().clone(),
+    late: Arc::new(LateMarks::new()),
+    lends: Arc::new(LateLends::new()),
+    record: record(),
+    fingerprint,
+  };
+  let (mut machine, tx) = stepping(
+    &resolved,
+    Hands::new(member(), Utf8Bytes::from(LABEL), shares),
+  );
+  let mut turn = |id| {
+    let claim = Leaving {
+      id,
+      did: Arc::clone(&did),
+      panics: if id == 1 {
+        Arc::clone(&panics)
+      } else {
+        Arc::default()
+      },
+    };
+    let room = tx
+      .try_reserve(Band::Work(Priority::Batch))
+      .expect("the batch lane has room");
+    assert!(pooled::send(room, Envelope::new(Item::new(id), claim)).is_ok());
+    let mut out = Outbox::default();
+    let stepped = catch_unwind(AssertUnwindSafe(|| {
+      answers_until_it_parks(&mut machine, &mut out);
+    }));
+    let caught: Vec<_> = out.caught.iter().map(|caught| caught.call).collect();
+    (stepped.is_ok(), caught)
+  };
+
+  assert_eq!(turn(1), (true, Vec::new()));
+  let one = lock(&did).len();
+  // From here the member has the one copy of the first item's origin that is left.
+  panics.store(true, Ordering::SeqCst);
+  assert_eq!(
+    turn(2),
+    (true, vec![CallbackKind::Drop]),
+    "its panic is caught where the second item's origin takes its place"
+  );
+  let did_then = lock(&did)[one..].to_vec();
+  let at = |what| did_then.iter().position(|&did| did == what);
+  assert!(at(("settled", 2)).is_some());
+  assert!(
+    at(("settled", 2)) < at(("gone", 1)),
+    "it goes behind the turn's marks: {did_then:?}"
+  );
+  // The member goes on.
+  assert_eq!(turn(3), (true, Vec::new()));
 }
 
 #[test]

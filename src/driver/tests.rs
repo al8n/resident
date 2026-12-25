@@ -15,7 +15,7 @@ use crate::{
     table::{A, lost, member, wake},
   },
   heartbeat::{Beat, Reading},
-  keyed::Movable,
+  keyed::{Movable, intake::RestedAs},
   lists::Look,
   pooled::{Band, Envelope, Inlet},
   supervisor::Change,
@@ -2814,7 +2814,7 @@ impl Downstream<std::sync::Arc<()>, u64> for TakesAll {
 }
 
 /// An open stream of a [`KeyedRig`]'s.
-type TracedStream = Stream<Parcel, Traced, Kept, typenum::U2>;
+type TracedStream = Stream<Parcel, Traced, RestedAs<Traced, Kept, Movable>, typenum::U2>;
 
 /// A keyed team's driver and its frame, and a producer's handle on its table. The member A is
 /// enlisted, and never started: a law makes its acts.
@@ -2922,7 +2922,7 @@ fn a_dropped_frame_sweeps_its_table() {
   answer_and_tell(rig.take(&stream));
   // The stream's state rests with it, and an item is queued behind it.
   assert!(matches!(
-    stream.check_in(A, Some(Kept::default()), false),
+    stream.check_in(A, Some(harness::at_rest()), false),
     CheckedIn::Open(_)
   ));
   let (_, (_, read)) = rig.item(2);
@@ -2970,7 +2970,7 @@ fn a_dropped_frame_lets_every_entry_go() {
   drop(framed);
   // The member comes back, and goes.
   assert!(matches!(
-    stream.check_in(A, Some(Kept::default()), false),
+    stream.check_in(A, Some(harness::at_rest()), false),
     CheckedIn::Closed { ending: None, .. }
   ));
   drop((second, stream));

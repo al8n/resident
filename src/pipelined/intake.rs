@@ -18,11 +18,11 @@ use crate::{
   intake::Intake,
   keyed::{
     Mobility,
-    intake::{KeyedIntake, KeyedSeed},
+    intake::{KeyedIntake, KeyedSeed, RestedAs},
   },
   ledger::TurnKind,
   lists::{Look, Looked, Ticket},
-  member::{Caught, Opened},
+  member::{Caught, Filed, Opened},
   sync::lock,
   table::{Fates, Stream, open_from},
 };
@@ -50,7 +50,7 @@ where
   /// The stream that is out with this member, as a keyed member holds it.
   own: KeyedIntake<K, C, I, G, S, M, N, Ahead<I, G, P>>,
   /// The item that this member prepares: none in an `advance`.
-  preparing: Option<Preparing<I, G, M::Rests, N, P>>,
+  preparing: Option<Preparing<I, G, RestedAs<G, S, M>, N, P>>,
   /// What a take brought, until it is lent.
   hand: Option<Kept<I, G>>,
   /// What a `prepare` made: the front's, until its `advance` is called; or this member's own, from
@@ -97,7 +97,7 @@ where
   /// `false`: there was none for it, and it looks again.
   pub(crate) fn claim(
     &mut self,
-    stream: Piped<I, G, M::Rests, N, P>,
+    stream: Piped<I, G, RestedAs<G, S, M>, N, P>,
     ticket: Ticket,
     caught: &mut Vec<Caught>,
   ) -> bool {
@@ -308,6 +308,17 @@ where
       }
     }
     after.finish(acts);
+  }
+
+  /// An `advance`'s item is what the stream keeps. A `prepare`'s comes here only where its claims,
+  /// or the member's clone of the downstream, were closed before it could rest: a member that
+  /// prepares has no stream in hand, so that item's origin goes at once.
+  fn worked(&mut self, filed: Filed<G::Origin>, caught: &mut Vec<Caught>) {
+    if self.preparing.is_some() {
+      filed.let_go(caught);
+      return;
+    }
+    self.own.files(filed, caught);
   }
 
   /// A turn that prepared has no stream's state to check in: its item rests by now, or is settled.

@@ -22,23 +22,38 @@ use crate::{
   cell::{Owed, Took},
   claim::{dispose, let_go},
   entry::{Checked, CheckedIn},
+  held::Held,
   intake::Intake,
   keyed::Mobility,
   ledger::TurnKind,
   lists::{Look, Looked},
-  member::{Caught, Opened},
+  member::{Caught, Filed, Opened},
   pooled::Envelope,
   sync::lock,
   table::{Fates, Stream, StreamTable, open_from},
 };
 
+/// What a stream's entry keeps between two of its items: its state, as `R` of its team's mobility,
+/// and what its last worked item was filed under, which is what its `finish` files under. The two
+/// rest, go out and go together.
+pub(crate) struct Rested<R, O> {
+  pub(crate) rests: R,
+  /// Held: a state whose drop unwinds takes this one with it, and a second panic there would end the
+  /// process.
+  pub(crate) tail: Held<Filed<O>>,
+}
+
+/// What rests with a stream whose state is an `S`, and whose items are claimed by `G`s, where the
+/// state rests as `M` says.
+pub(crate) type RestedAs<G, S, M> = Rested<<M as Mobility<S>>::Rests, <G as Claim>::Origin>;
+
 /// The table of a team whose streams keep an `S`, which rests between two items as `M` says. `B`
 /// stands between a stream's queue and its turns.
 pub(crate) type Table<K, C, I, G, S, M, N, B = Straight> =
-  StreamTable<K, C, I, G, <M as Mobility<S>>::Rests, N, B>;
+  StreamTable<K, C, I, G, RestedAs<G, S, M>, N, B>;
 
 /// The stream that a member has in hand, with its state.
-type InHand<I, G, S, M, N, B> = (Stream<I, G, <M as Mobility<S>>::Rests, N, B>, Option<S>);
+type InHand<I, G, S, M, N, B> = (Stream<I, G, RestedAs<G, S, M>, N, B>, Option<S>);
 
 /// What a keyed member's intake is made from.
 pub(crate) struct KeyedSeed<
@@ -81,6 +96,8 @@ pub(crate) struct KeyedIntake<
   /// The stream in hand, from its check-out to its check-in, with its state: none where it has none
   /// yet.
   current: Option<InHand<I, G, S, M, N, B>>,
+  /// What the stream in hand's last worked item was filed under: it goes with the state.
+  tail: Held<Filed<G::Origin>>,
 }
 
 impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize, B: Between>
@@ -95,22 +112,42 @@ impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize, B: Between>
       shelf: BTreeMap::new(),
       popped: Vec::new(),
       current: None,
+      tail: Held::empty(),
     }
   }
 
-  /// Takes the state of `stream`, which was checked out with what `rests`, and holds both.
-  pub(crate) fn hold(&mut self, stream: Stream<I, G, M::Rests, N, B>, rests: Option<M::Rests>) {
+  /// Takes the state of `stream`, which was checked out with what `rested`, and holds both, with
+  /// what the stream's last worked item was filed under.
+  pub(crate) fn hold(
+    &mut self,
+    stream: Stream<I, G, RestedAs<G, S, M>, N, B>,
+    rested: Option<RestedAs<G, S, M>>,
+  ) {
     debug_assert!(self.current.is_none(), "a turn has one stream");
-    let state = rests.and_then(|rests| M::take(stream.id().get(), rests, &mut self.shelf));
+    let state = rested.and_then(|Rested { rests, tail }| {
+      self.tail = tail;
+      M::take(stream.id().get(), rests, &mut self.shelf)
+    });
     self.current = Some((stream, state));
   }
 
-  /// Lets go of every state it keeps, each under a catch: the one in hand first, then the shelf's
-  /// in their streams' order.
+  /// The turn over the stream in hand worked an item, which was filed under `filed`. What it
+  /// replaces is let go under a catch.
+  pub(crate) fn files(&mut self, filed: Filed<G::Origin>, caught: &mut Vec<Caught>) {
+    if let Some(before) = self.tail.replace(filed) {
+      before.let_go(caught);
+    }
+  }
+
+  /// Lets go of every state it keeps, each under a catch: the one in hand first, with what its
+  /// stream's `finish` would have been filed under, then the shelf's in their streams' order.
   pub(crate) fn empty(&mut self, caught: &mut Vec<Caught>) {
     if let Some((stream, state)) = self.current.take() {
       if let Some(state) = state {
         let_go(state, CallbackKind::Drop, caught);
+      }
+      if let Some(filed) = self.tail.take() {
+        filed.let_go(caught);
       }
       let_go(stream, CallbackKind::Drop, caught);
     }
@@ -164,18 +201,28 @@ where
       );
       after.finish(acts);
     }
+    let mut tail = mem::replace(&mut self.tail, Held::empty());
     // The shelf has no state of this stream here: an id is never given twice, so only this member
     // ever put one there, and the check-out took it from there before the turn. Where the check-out
     // found none, the state in hand is the first that this stream has.
-    let rests = state.map(|state| M::rest(id.get(), state, &mut self.shelf));
-    match stream.check_in(me, rests, gave_up) {
+    let rested = state.map(|state| Rested {
+      rests: M::rest(id.get(), state, &mut self.shelf),
+      tail: mem::replace(&mut tail, Held::empty()),
+    });
+    match stream.check_in(me, rested, gave_up) {
       CheckedIn::Open(wakes) => wakes.wake(acts.caught()),
       CheckedIn::Closed { rests, ending } => {
         if let Some(ending) = ending {
           acts.tell(Owed::Ended(ending));
         }
-        if let Some(state) = rests.and_then(|rests| M::take(id.get(), rests, &mut self.shelf)) {
-          let_go(state, CallbackKind::Drop, acts.caught());
+        if let Some(rested) = rests {
+          tail = rested.tail;
+          if let Some(state) = M::take(id.get(), rested.rests, &mut self.shelf) {
+            let_go(state, CallbackKind::Drop, acts.caught());
+          }
+        }
+        if let Some(filed) = tail.take() {
+          filed.let_go(acts.caught());
         }
         // The table hears of the drop whether there was a state or not: the key's next stream waits
         // for it.
@@ -285,6 +332,10 @@ where
     self.state(caught)
   }
 
+  fn worked(&mut self, filed: Filed<G::Origin>, caught: &mut Vec<Caught>) {
+    self.files(filed, caught);
+  }
+
   fn boundary(&mut self, cause: Option<Displacement>, acts: &mut dyn Acts<G>) {
     self.check_in(cause, acts);
   }
@@ -308,6 +359,16 @@ impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize, B: Between> Drop
 }
 
 #[cfg(test)]
+impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize, B: Between>
+  KeyedIntake<K, C, I, G, S, M, N, B>
+{
+  /// What the last item worked over the stream in hand was filed under.
+  pub(crate) const fn tail(&self) -> Option<&Filed<G::Origin>> {
+    self.tail.get()
+  }
+}
+
+#[cfg(test)]
 impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize> KeyedIntake<K, C, I, G, S, M, N> {
   /// How many popped items rest here, not yet lent.
   pub(crate) fn taken(&self) -> usize {
@@ -320,7 +381,7 @@ impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize> KeyedIntake<K, C, I, G,
   }
 
   /// Clones the currently checked-out stream handle, if any.
-  pub(crate) fn current_handle(&self) -> Option<Stream<I, G, M::Rests, N>> {
+  pub(crate) fn current_handle(&self) -> Option<Stream<I, G, RestedAs<G, S, M>, N>> {
     self.current.as_ref().map(|(stream, _)| Arc::clone(stream))
   }
 
@@ -342,3 +403,6 @@ impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize> KeyedIntake<K, C, I, G,
     ids
   }
 }
+
+#[cfg(all(test, not(loom)))]
+mod tests;

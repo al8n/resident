@@ -1180,6 +1180,14 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
     matches!(lock(&self.words).room, Room::Resting(_))
   }
 
+  /// What `read` makes of the state that rests in it, where one does. It runs under the words' lock.
+  pub(crate) fn reads_its_state<R>(&self, read: impl FnOnce(Option<&S>) -> R) -> R {
+    match &lock(&self.words).room {
+      Room::Resting(state) => read(Some(state)),
+      Room::Empty | Room::Out(_) => read(None),
+    }
+  }
+
   /// Whether a member is to look at it, for an item or for the drop of its state.
   pub(crate) fn wants_a_member(&self) -> bool {
     lock(&self.words).wants()

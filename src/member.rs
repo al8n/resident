@@ -307,8 +307,13 @@ impl<Origin> Filed<Origin> {
   }
 
   /// The parent the item's outputs, and its marks, are filed under.
-  fn parent(&self) -> Parent<'_, Origin> {
+  pub(crate) fn parent(&self) -> Parent<'_, Origin> {
     Parent::filed(&self.origin, self.first, self.by)
+  }
+
+  /// Lets the origin go, under a catch.
+  pub(crate) fn let_go(self, caught: &mut Vec<Caught>) {
+    let_go(self.origin, CallbackKind::Drop, caught);
   }
 }
 
@@ -2444,6 +2449,9 @@ pub(crate) struct Hands<I, G: Claim, D, O> {
   /// The turn's payloads, each with what it is filed under: by their places in the batch until
   /// the lend, and by their places in the call once it has ended.
   places: Vec<Option<Place<I, G::Origin>>>,
+  /// What the last item that a turn worked was filed under, from the turn's end until the loop hands
+  /// it to its intake.
+  worked: Held<Filed<G::Origin>>,
   /// What the call is lent: its items, and what each is filed under.
   items: Vec<I>,
   filed: Vec<Filed<G::Origin>>,
@@ -2660,6 +2668,7 @@ where
       actions: Vec::new(),
       guards: Vec::new(),
       places: Vec::new(),
+      worked: Held::empty(),
       items: Vec::new(),
       filed: Vec::new(),
       quarantined: VecDeque::new(),
@@ -2717,7 +2726,7 @@ where
       &outcome,
       &mut self.caught,
     );
-    self.let_go_of_places();
+    self.let_go_of_places(None);
     Lent::Closed
   }
 
@@ -3374,7 +3383,7 @@ where
   /// The fact to report: every payload that is left is let go first, and a `Lost` fact is given
   /// what was said, and whether this member blamed its item.
   fn report(&mut self, mut fact: Fact) -> Unsealed {
-    self.let_go_of_places();
+    self.let_go_of_places(None);
     if let Fact::Lost { reason, blamed, .. } = &mut fact {
       *reason = self.reason.clone();
       // The ledger names a blame wherever it settles one item `Blamed`: it is this member's only
@@ -3390,7 +3399,10 @@ where
   }
 
   /// Nothing is left of the turn: where every entry was refused, the flush their marks called for
-  /// is polled now; every payload left is let go, and so is a fault that no claim took.
+  /// is polled now; every payload left is let go, and so is a fault that no claim took. What the
+  /// last item that was worked is filed under is kept, for the loop to hand to its intake: an item
+  /// that was refused has left its place, and each one that is left was lent to a call that
+  /// returned.
   fn done(&mut self, heartbeat: &Heartbeat, beat: &Beat) -> Ran {
     let fenced = mem::take(&mut self.marked)
       && flush_once::<G::Origin, O, D>(
@@ -3400,7 +3412,11 @@ where
         &mut self.caught,
       )
       .is_err();
-    self.let_go_of_places();
+    let last = self.places.iter().rposition(Option::is_some);
+    if let Some(filed) = self.let_go_of_places(last) {
+      let before = self.worked.replace(filed);
+      debug_assert!(before.is_none(), "the loop takes it at each turn's end");
+    }
     if let Some(fault) = self.fault.take() {
       let_go(fault, CallbackKind::Drop, &mut self.caught);
     }
@@ -3420,15 +3436,25 @@ where
   fn let_go_of(&mut self, place: Place<I, G::Origin>) {
     let Place { item, filed } = place;
     let_go(item, CallbackKind::Drop, &mut self.caught);
-    let_go(filed.origin, CallbackKind::Drop, &mut self.caught);
+    filed.let_go(&mut self.caught);
   }
 
-  /// Lets every payload that is left go, each under a catch of its own.
-  fn let_go_of_places(&mut self) {
-    for Place { item, filed } in self.places.drain(..).flatten() {
+  /// Lets every payload that is left go, and the member's copy of its origin, each under a catch of
+  /// its own; but what the item at `keep` was filed under is answered.
+  fn let_go_of_places(&mut self, keep: Option<usize>) -> Option<Filed<G::Origin>> {
+    let mut kept = None;
+    for (at, place) in self.places.drain(..).enumerate() {
+      let Some(Place { item, filed }) = place else {
+        continue;
+      };
       let_go(item, CallbackKind::Drop, &mut self.caught);
-      let_go(filed.origin, CallbackKind::Drop, &mut self.caught);
+      if keep == Some(at) {
+        kept = Some(filed);
+      } else {
+        filed.let_go(&mut self.caught);
+      }
     }
+    kept
   }
 }
 
@@ -4588,6 +4614,11 @@ where
         }
       }
       Ran::Done => {
+        if let Some(hands) = self.hands.as_mut()
+          && let Some(filed) = hands.worked.take()
+        {
+          self.intake.worked(filed, &mut out.caught);
+        }
         self.phase = if N::STREAMS {
           Phase::Boundary { flush: true }
         } else {
