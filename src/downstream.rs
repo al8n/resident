@@ -6,7 +6,7 @@ use core::{
   task::{Context, Poll},
 };
 
-use crate::OutcomeKind;
+use crate::{Member, OutcomeKind, entry::Position};
 
 /// Where a member's outputs go: one clone for each generation that serves.
 ///
@@ -20,12 +20,23 @@ use crate::OutcomeKind;
 /// of the team.
 ///
 /// The team drops its last clone of a downstream only after every call on any clone has returned.
-/// Three kinds of item are told no [`settled`](Self::settled): one whose member is still inside
-/// this downstream's own code when the team's last flush is made; one whose member held the item's
-/// claim when the team gave that member up, and came back after the team's last flush; and, at an
-/// aborting stop, which makes no last flush, one whose `settled` the team still owed when the stop
-/// finished. At its producer's end, an item that has a mark or an output and no `settled` was given
-/// up, or, at such a stop, had its `settled` owed still.
+/// These kinds of item, and no other, are told no [`settled`](Self::settled):
+///
+/// - one whose member is still inside this downstream's own code when the team's last flush is
+///   made;
+/// - one whose member held the item's claim when the team gave that member up, and came back after
+///   the team's last flush;
+/// - at an aborting stop, which makes no last flush, one whose `settled` the team still owed when
+///   the stop finished;
+/// - one whose `settled` the team's flusher owed, where every `clone` made for the flusher
+///   panicked, the one for the last flush too;
+/// - one of a stream that a producer's call was still closing as a stop that waits for no stream
+///   made its last flush, or finished with none: an aborting stop, or a graceful one whose team
+///   lost its last member, or had none. The item is settled all the same, by the finish, or by
+///   that call on its own thread.
+///
+/// At its producer's end, an item that has a mark or an output and no `settled` was given up, or,
+/// at such a stop, had its `settled` owed still.
 ///
 /// Every call here, a clone and a clone's drop are [caller code](crate#caller-code).
 pub trait Downstream<Origin, O>: Clone + Send + 'static {
@@ -86,10 +97,27 @@ pub trait Downstream<Origin, O>: Clone + Send + 'static {
   /// [`Fate::GivenUp`] with the name of the outcome its claim read.
   ///
   /// It is told once for an item, after its claim was settled, and after every output and every
-  /// other mark of that item, except for the three kinds of item named on [`Downstream`].
+  /// other mark of that item, except for the kinds of item named on [`Downstream`].
   ///
   /// A panic here is caught, and told to the observer; the member goes on.
   fn settled(&mut self, parent: Parent<'_, Origin>, fate: Fate) {
+    let _ = (parent, fate);
+  }
+
+  /// A stream emits nothing more, and `fate` says what became of it: [`Fate::Whole`], where its
+  /// last item was answered and none of its items went unanswered, or [`Fate::GivenUp`].
+  ///
+  /// It is told once for a stream, after the last [`settled`](Self::settled) of the stream's
+  /// items. `parent` is the stream's last item that was in a turn; where none was, it is one of the
+  /// stream's items, and which one is not fixed.
+  ///
+  /// A stream of which no item was settled is told nothing here, and neither is one of which an
+  /// item is told no `settled`. At its producer's end, a stream that has a mark and no `ended`
+  /// reads as given up.
+  ///
+  /// A panic here is caught, and told to the observer as a [`Mark`](crate::CallbackKind::Mark); the
+  /// member goes on.
+  fn ended(&mut self, parent: Parent<'_, Origin>, fate: Fate) {
     let _ = (parent, fate);
   }
 
@@ -123,7 +151,7 @@ impl<Origin> Downstream<Origin, Infallible> for () {
 }
 
 /// What became of an item, as the node below is told it with the item's
-/// [`settled`](Downstream::settled) mark.
+/// [`settled`](Downstream::settled) mark; or of a stream, with its [`ended`](Downstream::ended).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Fate {
   /// The body answered the item, and every output it made of the item went below.
@@ -172,6 +200,18 @@ pub struct Parent<'a, Origin> {
   ordinal: u64,
   last: bool,
   tail: bool,
+  /// The member in whose turn it is told, where it is told in one.
+  #[allow(
+    dead_code,
+    reason = "read where a team sends into another team's streams"
+  )]
+  by: Option<Member>,
+  /// Whether the item has a stream.
+  #[allow(
+    dead_code,
+    reason = "read where a team sends into another team's streams"
+  )]
+  streamed: bool,
 }
 
 impl<'a, Origin> Parent<'a, Origin> {
@@ -185,7 +225,8 @@ impl<'a, Origin> Parent<'a, Origin> {
     self.lane
   }
 
-  /// The item's ordinal in its lane: the order it was committed in.
+  /// The item's ordinal in its lane: the order it was committed in. In a keyed team, its place in
+  /// its stream.
   pub const fn ordinal(&self) -> u64 {
     self.ordinal
   }
@@ -217,22 +258,34 @@ impl<'a, Origin> Parent<'a, Origin> {
       ordinal,
       last,
       tail,
+      by: None,
+      streamed: false,
     }
   }
 
   /// The parent an item's claim files its outputs under: `first` is where the item was first
-  /// received, its lane's index in the caller's vocabulary and its ordinal there. It is no item's
-  /// last, and no tail.
+  /// received, and `by` the member in whose turn it is told, where it is told in one. It is no
+  /// tail.
   #[allow(dead_code, reason = "driven from step 2")]
-  pub(crate) const fn filed(origin: &'a Origin, first: (usize, u64)) -> Self {
-    let (lane, ordinal) = first;
+  pub(crate) const fn filed(origin: &'a Origin, first: Position, by: Option<Member>) -> Self {
     Self {
       origin,
-      lane,
-      ordinal,
-      last: false,
+      lane: first.lane,
+      ordinal: first.ordinal,
+      last: first.last,
       tail: false,
+      by,
+      streamed: first.streamed,
     }
+  }
+}
+
+#[cfg(test)]
+impl<Origin> Parent<'_, Origin> {
+  /// The member in whose turn it is told, where it is told in one; and whether the item has a
+  /// stream.
+  pub(crate) const fn turn(&self) -> (Option<Member>, bool) {
+    (self.by, self.streamed)
   }
 }
 

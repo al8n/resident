@@ -2008,7 +2008,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   ///   `SLACK` times its lines does: lines leave only where `compact_lines` follows, and the table
   ///   grows past what it holds only to the size class above the one it has, which is below what
   ///   `SLACK` times its lines asks for.
-  fn audit(&self) {
+  pub(crate) fn audit(&self) {
     assert!(
       self.lines_allocation() <= self.lines_allowance(),
       "a table of {} lines allocates {} bytes, and its bound is {}",
