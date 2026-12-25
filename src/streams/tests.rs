@@ -295,8 +295,10 @@ impl Table {
       probes.insert(opening.id, probe.clone());
       Some(probe)
     };
+    let hash = self.streams.hasher().hash_one(key);
     let answer = self.streams.lookup(
       &key,
+      hash,
       scope.as_ref(),
       ends,
       placed.map(MemberIndex::new),
@@ -349,7 +351,8 @@ impl Table {
   }
 
   fn end(&mut self, key: u64, scope: Option<u64>) -> (bool, Deferred<u64, u64, Probe>) {
-    let answer = self.streams.end(&key, scope.as_ref());
+    let hash = self.streams.hasher().hash_one(key);
+    let answer = self.streams.end(&key, hash, scope.as_ref());
     self.streams.audit();
     answer
   }
@@ -422,6 +425,15 @@ impl Table {
       .get(&id)
       .unwrap_or_else(|| panic!("no stream was opened as {id:?}"))
   }
+}
+
+/// `key`'s hash, as `streams`' driver makes it before a door.
+fn hash_of<Key, Scope>(streams: &Streams<Key, Scope, Probe>, key: &Key) -> u64
+where
+  Key: Hash + Eq + Clone,
+  Scope: Ord + Clone,
+{
+  streams.hasher().hash_one(key)
 }
 
 /// Asserts that a step leaves its driver no action, and lets it go.
@@ -513,6 +525,28 @@ impl Hash for Tracked {
 impl Drop for Tracked {
   fn drop(&mut self) {
     self.drops.set(self.drops.get() + 1);
+  }
+}
+
+/// A key that counts the calls of its `Hash`: a number, and a count that each call raises.
+#[derive(Debug, Clone)]
+struct Hashed {
+  number: u64,
+  hashes: Rc<Cell<usize>>,
+}
+
+impl PartialEq for Hashed {
+  fn eq(&self, other: &Self) -> bool {
+    self.number == other.number
+  }
+}
+
+impl Eq for Hashed {}
+
+impl Hash for Hashed {
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    self.hashes.set(self.hashes.get() + 1);
+    self.number.hash(state);
   }
 }
 
@@ -1276,9 +1310,14 @@ fn k19_a_row_hands_back_what_it_lets_go() {
     Streams::new(MobilityKind::Movable, width(2), None);
 
   // A line that leaves hands back its key, and drops it only with the step.
-  let (lookup, step) = streams.lookup(&k, None, false, None, &mut |opening: Opening| {
-    Some(Probe::new(opening))
-  });
+  let (lookup, step) = streams.lookup(
+    &k,
+    hash_of(&streams, &k),
+    None,
+    false,
+    None,
+    &mut |opening: Opening| Some(Probe::new(opening)),
+  );
   streams.audit();
   quiet(step);
   let Lookup::Opened { id, queue } = lookup else {
@@ -1294,16 +1333,26 @@ fn k19_a_row_hands_back_what_it_lets_go() {
   assert_eq!(drops.get(), before + 1);
 
   // So does a line's latest scope, where a later one replaces it.
-  let (lookup, step) = streams.lookup(&q, Some(&b1), false, None, &mut |opening: Opening| {
-    Some(Probe::new(opening))
-  });
+  let (lookup, step) = streams.lookup(
+    &q,
+    hash_of(&streams, &q),
+    Some(&b1),
+    false,
+    None,
+    &mut |opening: Opening| Some(Probe::new(opening)),
+  );
   streams.audit();
   quiet(step);
   assert!(matches!(lookup, Lookup::Opened { .. }));
   let before = drops.get();
-  let (lookup, step) = streams.lookup(&q, Some(&b2), false, None, &mut |opening: Opening| {
-    Some(Probe::new(opening))
-  });
+  let (lookup, step) = streams.lookup(
+    &q,
+    hash_of(&streams, &q),
+    Some(&b2),
+    false,
+    None,
+    &mut |opening: Opening| Some(Probe::new(opening)),
+  );
   streams.audit();
   assert!(matches!(lookup, Lookup::Opened { .. }));
   assert_eq!(drops.get(), before);
@@ -1514,11 +1563,11 @@ fn a_scope_seen_again_is_neither_cloned_nor_dropped_in_its_door() {
 
   // A stream opens under B2, and B1 comes after it: B1 is refused as superseded, and the line
   // remembers it.
-  let (lookup, step) = streams.lookup(&k, Some(&b2), false, None, &mut open);
+  let (lookup, step) = streams.lookup(&k, hash_of(&streams, &k), Some(&b2), false, None, &mut open);
   streams.audit();
   assert!(matches!(lookup, Lookup::Opened { .. }));
   quiet(step);
-  let (lookup, step) = streams.lookup(&k, Some(&b1), false, None, &mut open);
+  let (lookup, step) = streams.lookup(&k, hash_of(&streams, &k), Some(&b1), false, None, &mut open);
   streams.audit();
   assert_eq!(lookup, refused(Superseded));
   quiet(step);
@@ -1526,13 +1575,70 @@ fn a_scope_seen_again_is_neither_cloned_nor_dropped_in_its_door() {
   // B1 again: refused as before. The line holds it already, so its door clones none of it, drops
   // none, and hands none back.
   let before = drops.get();
-  let (lookup, step) = streams.lookup(&k, Some(&b1), false, None, &mut open);
+  let (lookup, step) = streams.lookup(&k, hash_of(&streams, &k), Some(&b1), false, None, &mut open);
   streams.audit();
   assert_eq!(lookup, refused(Superseded));
   assert_eq!(drops.get(), before);
   assert_eq!(step.removed.scopes(), 0);
   quiet(step);
   assert_eq!(drops.get(), before);
+}
+
+#[test]
+fn a_lookup_hashes_nothing() {
+  // Enough keys that the table of lines grows, and is compacted, as they come and go.
+  const KEYS: u64 = 32;
+  let hashes = Rc::new(Cell::new(0));
+  let key = |number| Hashed {
+    number,
+    hashes: Rc::clone(&hashes),
+  };
+  let read = |door: &str| assert_eq!(hashes.get(), 0, "{door} hashed a key");
+  let mut streams: Streams<Hashed, u64, Probe> =
+    Streams::new(MobilityKind::Movable, width(2), None);
+  streams.enlisted(M0);
+  let mut open = |opening: Opening| Some(Probe::new(opening));
+
+  // Each key is given its number as its hash: whatever hash its driver makes, the line rests under.
+  let mut queues = Vec::new();
+  for number in 0..KEYS {
+    let (lookup, step) = streams.lookup(&key(number), number, Some(&B2), false, None, &mut open);
+    quiet(step);
+    read("an opening");
+    let Lookup::Opened { id, queue } = lookup else {
+      panic!("a key's first item opens its stream");
+    };
+    queues.push((id, queue));
+  }
+  let (k, q) = (key(0), key(1));
+  let (lookup, step) = streams.lookup(&k, 0, Some(&B2), false, None, &mut open);
+  assert_eq!(lookup, existing(S0));
+  quiet(step);
+  let (lookup, step) = streams.lookup(&k, 0, Some(&B1), false, None, &mut open);
+  assert_eq!(lookup, refused(Superseded));
+  quiet(step);
+  let (lookup, _) = streams.lookup(&q, 1, Some(&B3), true, None, &mut open);
+  assert!(matches!(lookup, Lookup::Opened { .. }));
+  read("a lookup");
+  let (found, _) = streams.end(&k, 0, Some(&B2));
+  assert!(found);
+  read("`end`");
+
+  assert!(streams.assign(S2, M0));
+  drop(streams.settled(S2, true, Some(M0)));
+  drop(streams.ended(S2, M0));
+  drop(streams.interrupt(S3, Withdrawn, None));
+  drop(streams.passed_over(M0, None));
+  drop(streams.left(M0, None, &lost()));
+  read("a door that names a stream or a member");
+  for (id, queue) in &queues {
+    queue.lower();
+    drop(streams.dropped(*id, false));
+  }
+  drop(streams.release(&streams.scopes().covered(|_| true)));
+  read("a door that takes lines out");
+  drop(streams.swept(Unanswered::Stopped(Stopping::Aborting)));
+  read("a sweep");
 }
 
 #[test]
@@ -3568,21 +3674,21 @@ fn lookup_calls_its_opener_only_to_open_and_drops_none_of_it() {
     Streams::new(MobilityKind::Movable, width(2), NonZeroUsize::new(1));
 
   // Called: a stream opens.
-  let (lookup, step) = streams.lookup(&K, None, false, None, &mut open);
+  let (lookup, step) = streams.lookup(&K, hash_of(&streams, &K), None, false, None, &mut open);
   streams.audit();
   assert_eq!(lookup, opened(S0));
   quiet(step);
   assert_eq!((calls.get(), drops.get()), (1, 0));
 
   // Not called: the item joins its stream.
-  let (lookup, step) = streams.lookup(&K, None, false, None, &mut open);
+  let (lookup, step) = streams.lookup(&K, hash_of(&streams, &K), None, false, None, &mut open);
   streams.audit();
   assert_eq!(lookup, existing(S0));
   quiet(step);
   assert_eq!((calls.get(), drops.get()), (1, 0));
 
   // Not called: as many streams as the most hold a queue.
-  let (lookup, step) = streams.lookup(&Q, None, false, None, &mut open);
+  let (lookup, step) = streams.lookup(&Q, hash_of(&streams, &Q), None, false, None, &mut open);
   streams.audit();
   assert_eq!(lookup, refused(Capped));
   quiet(step);
@@ -3591,7 +3697,7 @@ fn lookup_calls_its_opener_only_to_open_and_drops_none_of_it() {
   // Called, and it cannot make a queue: the opening is refused.
   streams.set_max_streams(None);
   refuse.set(true);
-  let (lookup, step) = streams.lookup(&R, None, false, None, &mut open);
+  let (lookup, step) = streams.lookup(&R, hash_of(&streams, &R), None, false, None, &mut open);
   streams.audit();
   assert_eq!(lookup, refused(Unopened));
   quiet(step);
