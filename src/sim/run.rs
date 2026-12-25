@@ -14,7 +14,7 @@ use fairlane::{Lane as _, Moment, ReserveOwned, TryReserveError};
 
 use super::{
   Message, Plan, Policy, Sim,
-  field::{Field, KeyedField, KeyedSimProducer, PoolField, Trace},
+  field::{Field, KeyedField, KeyedSimProducer, PoolField, Trace, WindowField},
 };
 use crate::{
   MemberIndex, OwnedPermit, Priority, Refused, Stopping, TryRefused,
@@ -540,6 +540,20 @@ impl<M: Mobility<Trace>> Sim<KeyedField<M>> {
   /// A seeded run of keyed `plan`, over `KeyedField<M>` with `script`'s own acts.
   pub(super) fn run_keyed(plan: Plan, script: Script, seed: u64, label: &str) -> Self {
     let mut sim = Self::keyed(plan);
+    if let Some((index, count)) = script.freeze {
+      sim.freeze_after(index, count);
+      sim.watch_clauses(label.to_owned());
+    } else {
+      sim.label = label.to_owned();
+    }
+    Self::run_with(sim, script, seed)
+  }
+}
+
+impl<M: Mobility<Trace>> Sim<WindowField<M>> {
+  /// A seeded run of pipelined `plan`, over `WindowField<M>` with `script`'s own acts.
+  pub(super) fn run_pipelined(plan: Plan, script: Script, seed: u64, label: &str) -> Self {
+    let mut sim = Self::pipelined(plan);
     if let Some((index, count)) = script.freeze {
       sim.freeze_after(index, count);
       sim.watch_clauses(label.to_owned());

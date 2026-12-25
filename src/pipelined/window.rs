@@ -456,6 +456,20 @@ impl<T, R> Window<T, R> {
 }
 
 #[cfg(test)]
+/// Snapshot of a window's internal state for test audits.
+#[derive(Debug, Clone)]
+pub(crate) struct WindowAudit {
+  pub(crate) capacity: usize,
+  pub(crate) interrupted: bool,
+  pub(crate) take_by: Option<Member>,
+  pub(crate) ended: bool,
+  pub(crate) cells_len: usize,
+  pub(crate) waiting: usize,
+  pub(crate) prepared: usize,
+  pub(crate) preparing_by: Vec<Member>,
+}
+
+#[cfg(test)]
 impl<T, R> Window<T, R> {
   /// What interrupted the stream.
   pub(crate) const fn cause(&self) -> Option<&Unanswered<Infallible>> {
@@ -466,6 +480,31 @@ impl<T, R> Window<T, R> {
   /// flight; and whether the stream's last item was taken.
   pub(crate) fn words(&self) -> (bool, usize, bool, bool) {
     (self.open, self.cells.len(), self.take.is_some(), self.ended)
+  }
+
+  /// Full read-only snapshot of the window's cells and take for simulator audits.
+  pub(crate) fn audit_view(&self) -> WindowAudit {
+    let mut waiting = 0;
+    let mut prepared = 0;
+    let mut preparing_by = Vec::new();
+    for cell in &self.cells {
+      match cell {
+        Cell::Waiting(_) => waiting += 1,
+        Cell::Prepared(_) => prepared += 1,
+        Cell::Preparing(by) => preparing_by.push(*by),
+        Cell::Advancing => {}
+      }
+    }
+    WindowAudit {
+      capacity: self.capacity.get(),
+      interrupted: self.cause.is_some(),
+      take_by: self.take.map(|take| take.by),
+      ended: self.ended,
+      cells_len: self.cells.len(),
+      waiting,
+      prepared,
+      preparing_by,
+    }
   }
 }
 

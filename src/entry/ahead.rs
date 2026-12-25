@@ -274,6 +274,28 @@ where
     });
     (checked, front, wakes)
   }
+
+  /// Read-only snapshot of the stream's entry words and window under one lock hold, for simulator
+  /// audits.
+  #[cfg(test)]
+  pub(crate) fn window_audit(
+    &self,
+  ) -> (
+    bool,
+    bool,
+    usize,
+    Option<Ticket>,
+    crate::pipelined::window::WindowAudit,
+  ) {
+    let words = lock(&self.words);
+    (
+      words.closed,
+      words.first,
+      words.queued,
+      words.asked,
+      words.between.window.audit_view(),
+    )
+  }
 }
 
 #[cfg(all(test, not(loom)))]

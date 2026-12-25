@@ -123,6 +123,9 @@ pub(super) struct Plan {
   pub(super) capacity: usize,
   /// Each lane's per-stream queue depth (keyed teams).
   pub(super) depth: usize,
+  /// Maximum items taken to be prepared and not yet advanced per stream (pipelined teams);
+  /// defaults to `width`.
+  pub(super) window: Option<usize>,
   /// Maximum concurrent open streams (keyed teams); `None` sets no cap.
   pub(super) max_streams: Option<usize>,
   /// The node below's room.
@@ -135,6 +138,8 @@ pub(super) struct Plan {
   pub(super) backoff: Duration,
   pub(super) max_backoff: Duration,
   acts: BTreeMap<u64, Vec<Act>>,
+  prepare_acts: BTreeMap<u64, Vec<Act>>,
+  prepare_acts_again: BTreeMap<u64, Vec<Act>>,
   fingerprints: BTreeMap<u64, u8>,
   withdrawn: BTreeSet<u64>,
   builds: BTreeMap<(u32, u64), BuildAct>,
@@ -158,6 +163,7 @@ impl Plan {
       batch: None,
       capacity: 8,
       depth: 8,
+      window: None,
       max_streams: None,
       room: 8,
       service_capacity: None,
@@ -167,6 +173,8 @@ impl Plan {
       backoff: Duration::from_secs(1),
       max_backoff: Duration::from_secs(60),
       acts: BTreeMap::new(),
+      prepare_acts: BTreeMap::new(),
+      prepare_acts_again: BTreeMap::new(),
       fingerprints: BTreeMap::new(),
       withdrawn: BTreeSet::new(),
       builds: BTreeMap::new(),
@@ -195,6 +203,17 @@ impl Plan {
   pub(super) fn depth(mut self, depth: usize) -> Self {
     self.depth = depth;
     self
+  }
+
+  /// Each stream's pipelined window is `window` (defaults to the team's width).
+  pub(super) fn window(mut self, window: usize) -> Self {
+    self.window = Some(window);
+    self
+  }
+
+  /// Effective pipelined window size: `window` if set, otherwise `width`.
+  pub(super) fn window_size(&self) -> usize {
+    self.window.unwrap_or(self.width)
   }
 
   /// At most `max` streams may hold an open queue at once (`None` removes the cap).
@@ -273,10 +292,43 @@ impl Plan {
     self
   }
 
-  /// The item `id`'s acts, in order.
+  /// The item `id`'s acts, in order (for `work` or `advance`).
   pub(super) fn acts(mut self, id: u64, acts: &[Act]) -> Self {
     self.acts.insert(id, acts.to_vec());
     self
+  }
+
+  /// The item `id`'s first `prepare` acts, in order. Panics if any act needs a door.
+  pub(super) fn prepare_acts(mut self, id: u64, acts: &[Act]) -> Self {
+    check_prepare_acts(acts);
+    self.prepare_acts.insert(id, acts.to_vec());
+    self
+  }
+
+  /// The item `id`'s second `prepare` acts (when its first `prepare` was lost with `Lose`).
+  /// Panics if any act needs a door.
+  pub(super) fn prepare_acts_again(mut self, id: u64, acts: &[Act]) -> Self {
+    check_prepare_acts(acts);
+    self.prepare_acts_again.insert(id, acts.to_vec());
+    self
+  }
+
+  /// The item `id`'s `prepare` acts for its first (`second == false`) or second (`second == true`)
+  /// call.
+  pub(super) fn prepare_acts_of(&self, id: u64, second: bool) -> &[Act] {
+    if second {
+      self
+        .prepare_acts_again
+        .get(&id)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    } else {
+      self
+        .prepare_acts
+        .get(&id)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    }
   }
 
   /// The item `id`'s fingerprint is `byte`, thirty-two times.
@@ -374,5 +426,18 @@ impl Plan {
     options
       .resolve(&Machine::with_cores(NonZeroUsize::MIN))
       .expect("the plan's team resolves")
+  }
+}
+
+/// Ensures `prepare` scripts contain only acts that need no turn door.
+fn check_prepare_acts(acts: &[Act]) {
+  for act in acts {
+    assert!(
+      matches!(
+        act,
+        Act::Stall(_) | Act::Await(_) | Act::Panic | Act::Lose | Act::Fail
+      ),
+      "a `prepare` has no door, so `{act:?}` is not allowed in `prepare_acts`"
+    );
   }
 }

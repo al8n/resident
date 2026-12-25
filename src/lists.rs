@@ -676,12 +676,14 @@ impl<E, N: ArraySize> Lists<E, N> {
 }
 
 #[cfg(all(test, not(loom)))]
-impl<Q, O, S, N: ArraySize> Lists<crate::entry::Handle<Q, O, S, N>, N> {
+impl<Q, O, S, N: ArraySize, B: crate::between::Between>
+  Lists<crate::entry::Handle<Q, O, S, N, B>, N>
+{
   /// Asserts all four lists invariants against `known` stream handles without ever holding L2
   /// across an entry's L1 lock.
   pub(crate) fn audit(
     &self,
-    known: &[crate::entry::Handle<Q, O, S, N>],
+    known: &[crate::entry::Handle<Q, O, S, N, B>],
     was_ended: &mut bool,
     context: &str,
   ) {

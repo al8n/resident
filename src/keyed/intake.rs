@@ -387,10 +387,7 @@ impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize, B: Between>
   pub(crate) const fn tail(&self) -> Option<&Filed<G::Origin>> {
     self.tail.get()
   }
-}
 
-#[cfg(test)]
-impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize> KeyedIntake<K, C, I, G, S, M, N> {
   /// How many popped items rest here, not yet lent.
   pub(crate) fn taken(&self) -> usize {
     self.popped.len()
@@ -402,7 +399,7 @@ impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize> KeyedIntake<K, C, I, G,
   }
 
   /// Clones the currently checked-out stream handle, if any.
-  pub(crate) fn current_handle(&self) -> Option<Stream<I, G, RestedAs<G, S, M>, N>> {
+  pub(crate) fn current_handle(&self) -> Option<Stream<I, G, RestedAs<G, S, M>, N, B>> {
     self.current.as_ref().map(|(stream, _)| Arc::clone(stream))
   }
 

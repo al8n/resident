@@ -691,7 +691,7 @@ where
 }
 
 #[cfg(all(test, not(loom)))]
-impl<K, C, I, G, S, N> StreamTable<K, C, I, G, S, N>
+impl<K, C, I, G, S, N, B> StreamTable<K, C, I, G, S, N, B>
 where
   K: Eq + Send + Sync + 'static,
   C: Ord + Send + Sync + 'static,
@@ -699,6 +699,7 @@ where
   G: Claim,
   S: Send + 'static,
   N: ArraySize,
+  B: Between + 'static,
 {
   /// Configures the test opener hook to return `None` for keys matching `pred`.
   pub(crate) fn refuse_open_when(&self, pred: impl Fn(&K) -> bool + Send + Sync + 'static) {
@@ -721,10 +722,15 @@ where
     total
   }
 
+  /// Clones every stream handle tracked by the table (open and draining), outside L0 for auditing.
+  pub(crate) fn all_handles(&self) -> Vec<Stream<I, G, S, N, B>> {
+    lock(&self.streams).all_cells()
+  }
+
   /// Audits the lists' four invariants against all handles held by the table plus `extra`.
   pub(crate) fn lists_audit(
     &self,
-    extra: &[Stream<I, G, S, N>],
+    extra: &[Stream<I, G, S, N, B>],
     was_ended: &mut bool,
     context: &str,
   ) {

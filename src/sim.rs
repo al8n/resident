@@ -17,6 +17,7 @@ mod field;
 mod freeze;
 mod keyed;
 mod member;
+mod pipelined;
 mod plan;
 mod run;
 mod service;
@@ -33,7 +34,10 @@ use fairlane::{Elapsed, FirstOf, Lane, Moment, PassLimit, Receiver, Sender};
 use smol_bytes::Utf8Bytes;
 
 use self::{
-  field::{Field, HeldPermit, KeyedField, KeyedSimTable, PoolField, Trace, TraceDrop},
+  field::{
+    Field, HeldPermit, KeyedField, KeyedSimTable, PoolField, PrepEvent, SimBetween, Trace,
+    TraceDrop, WindowField,
+  },
   freeze::{Clauses, Note},
   member::{At, Ctx, Gen},
   plan::{BuildAct, DropAct, Gate, HookAct, Plan},
@@ -51,7 +55,8 @@ use crate::{
   fixtures::{Below, Edge, Filing, Item, Log, Stub, Ticket},
   flusher::{self, Flusher, Round, RoundLists},
   heartbeat::{Reading, Standing},
-  keyed::Mobility,
+  intake::Intake,
+  keyed::{Mobility, intake::KeyedSeed},
   member::Caught,
   pooled::{Band, Banded, Resolved},
   quarantine::Quarantine,
@@ -164,6 +169,9 @@ struct Sim<F: Field = PoolField> {
   answer_replies: BTreeMap<u64, Vec<Result<(), u64>>>,
   request_replies: BTreeMap<u64, Vec<SimRequestReply>>,
   given_up_reads: BTreeMap<u64, Vec<bool>>,
+  withdrawn_reads: BTreeMap<u64, Vec<bool>>,
+  prepare_calls: BTreeMap<u64, usize>,
+  advance_made: BTreeMap<u64, Result<u64, &'static str>>,
   // The tickets.
   stubs: BTreeMap<u64, Arc<Stub>>,
   lanes: BTreeMap<u64, usize>,
@@ -312,7 +320,56 @@ impl<M: Mobility<Trace>> Sim<KeyedField<M>> {
       plan, resolved, clock, quarantine, record, input, flusher, late, lends, heard, field,
     )
   }
+}
 
+impl<M: Mobility<Trace>> Sim<WindowField<M>> {
+  /// A pipelined team of `plan`'s, not launched yet.
+  fn pipelined(plan: Plan) -> Self {
+    let clock = SimClock::default();
+    let resolved = plan.resolved();
+    let quarantine = Arc::new(Quarantine::new(resolved.team().quarantine()));
+    let (record, input) = Record::new();
+    let flusher = Flusher::new();
+    let late = Arc::new(LateMarks::new());
+    let lends = Arc::new(LateLends::new());
+    let heard = Heard::default();
+    let field = WindowField::<M>::new(
+      &plan,
+      &clock,
+      Arc::clone(&record),
+      Arc::clone(&quarantine),
+      Arc::clone(&late),
+      Arc::clone(&lends),
+      flusher.waker().clone(),
+      heard.clone(),
+    );
+    Self::with_field(
+      plan, resolved, clock, quarantine, record, input, flusher, late, lends, heard, field,
+    )
+  }
+
+  /// Recorded `Prepared` lifecycle events (`Made`, `Advanced`, `LetGo`) in order.
+  fn prep_events(&self) -> Vec<PrepEvent> {
+    self
+      .field
+      .prep_log
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clone()
+  }
+}
+
+impl<M, B, J> Sim<KeyedField<M, B, J>>
+where
+  M: Mobility<Trace>,
+  B: SimBetween<M, J>,
+  J: Intake<
+      Item = Item,
+      Claim = Ticket,
+      Stream = Trace,
+      Seed = KeyedSeed<u64, u64, Item, Ticket, Trace, M, typenum::U2, B>,
+    >,
+{
   /// Reserves capacity for item `id` on `lane` without sending it yet.
   #[expect(
     clippy::result_large_err,
@@ -332,7 +389,7 @@ impl<M: Mobility<Trace>> Sim<KeyedField<M>> {
     self.lanes.insert(id, lane.index());
     self.unsent.insert(id);
     let (key, _, _) = self.plan.address_of(id);
-    let address = KeyedField::<M>::address_for(&self.plan, id);
+    let address = KeyedField::<M, B, J>::address_for(&self.plan, id);
     let res = self.field.producer.try_reserve(&address, lane);
     self.drain_heard();
     match res {
@@ -430,7 +487,7 @@ impl<M: Mobility<Trace>> Sim<KeyedField<M>> {
   }
 
   /// The shipped stream table.
-  const fn table(&self) -> &Arc<KeyedSimTable<M>> {
+  const fn table(&self) -> &Arc<KeyedSimTable<M, B>> {
     &self.field.table
   }
 
@@ -556,6 +613,9 @@ impl<F: Field> Sim<F> {
       answer_replies: BTreeMap::new(),
       request_replies: BTreeMap::new(),
       given_up_reads: BTreeMap::new(),
+      withdrawn_reads: BTreeMap::new(),
+      prepare_calls: BTreeMap::new(),
+      advance_made: BTreeMap::new(),
       stubs: BTreeMap::new(),
       lanes: BTreeMap::new(),
       unsent: BTreeSet::new(),
@@ -1561,6 +1621,25 @@ impl<F: Field> Sim<F> {
     generation.can_move(&self.gates)
   }
 
+  /// How many times `prepare` was entered for item `id`.
+  fn prepare_calls(&self, id: u64) -> usize {
+    self.prepare_calls.get(&id).copied().unwrap_or(0)
+  }
+
+  /// What `advance` was handed (`Ok(id)` or `Err(fault)`) for item `id`, if advanced.
+  fn advance_made(&self, id: u64) -> Option<Result<u64, &'static str>> {
+    self.advance_made.get(&id).copied()
+  }
+
+  /// Readings of `is_withdrawn` recorded for item `id`, in order.
+  fn withdrawn_reads(&self, id: u64) -> &[bool] {
+    self
+      .withdrawn_reads
+      .get(&id)
+      .map(Vec::as_slice)
+      .unwrap_or_default()
+  }
+
   /// One step of generation `g`.
   fn member_step(&mut self, g: usize) {
     let ended = self.gens[g].ended;
@@ -1568,12 +1647,13 @@ impl<F: Field> Sim<F> {
     let before_after = self.gens[g].after_handed();
     let was_closed = self.gens[g].claims().is_closed();
     let mut told = Vec::new();
+    let trace_log = self.field.trace_log().cloned();
     {
       let mut ctx = Ctx {
         plan: &self.plan,
         gates: &self.gates,
         below: &self.below,
-        trace_log: self.field.trace_log(),
+        trace_log: trace_log.as_ref(),
         facts: &mut self.facts,
         told: &mut told,
         finished: &self.record.finished,
@@ -1583,8 +1663,11 @@ impl<F: Field> Sim<F> {
         answer_replies: &mut self.answer_replies,
         request_replies: &mut self.request_replies,
         given_up_reads: &mut self.given_up_reads,
+        withdrawn_reads: &mut self.withdrawn_reads,
+        prepare_calls: &mut self.prepare_calls,
+        advance_made: &mut self.advance_made,
       };
-      self.gens[g].step(&mut ctx);
+      self.gens[g].step(&mut self.field, &mut ctx);
     }
     let after_lends = self.lends.claims_waiting();
     let added_after = self.gens[g].after_handed().saturating_sub(before_after);
@@ -1747,6 +1830,9 @@ impl<F: Field> Sim<F> {
           answer_replies: &mut self.answer_replies,
           request_replies: &mut self.request_replies,
           given_up_reads: &mut self.given_up_reads,
+          withdrawn_reads: &mut self.withdrawn_reads,
+          prepare_calls: &mut self.prepare_calls,
+          advance_made: &mut self.advance_made,
         };
         let generation = &mut self.gens[g];
         // A task that a poll reached since its cancel was dropped at that poll's end.
