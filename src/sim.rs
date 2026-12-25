@@ -15,6 +15,7 @@
 mod audit;
 mod field;
 mod freeze;
+mod keyed;
 mod member;
 mod plan;
 mod run;

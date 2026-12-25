@@ -678,6 +678,29 @@ a-prepares-fault-prepares-again.patch pipelined::intake::tests::a_fault_of_a_pre
 an-uncalled-advance-keeps-its-value.patch pipelined::intake::tests::a_front_that_is_never_advanced_lets_its_value_go
 a-refused-prepare-tells-no-table.patch pipelined::intake::tests::an_item_refused_before_its_prepare_interrupts_its_stream
 every-call-is-work.patch pipelined::intake::tests::a_call_is_told_of_its_stage
+k15-a-refusal-leaves-its-stream-open.patch sim::keyed::tests::road_a_refusal_interrupts_the_stream
+k8-the-next-stream-opens-ready.patch sim::keyed::tests::road_c_next_stream_waits_behind_ending_stream
+k16-a-released-stream-stays-in-its-line.patch sim::keyed::tests::road_h_next_stream_waits_behind_released_stream
+k9-a-dropped-ending-reserve-keeps-its-seal.patch sim::keyed::tests::road_c_prime_dropped_ending_reserve_behind_later_stream
+k9-a-dropped-ending-reserve-keeps-its-seal.patch sim::keyed::tests::road_c_double_prime_dropped_ending_reserve_alone
+k16-a-release-ends-no-stream.patch sim::keyed::tests::road_d_release_over_queued_item
+k8-a-refused-opening-leaves-no-tombstone.patch sim::keyed::tests::road_e_capped_opening_leaves_tombstone
+k8-a-refused-opening-leaves-no-tombstone.patch sim::keyed::tests::road_i_unopened_queue_leaves_tombstone
+k4-an-earlier-scope-joins-the-newest-stream.patch sim::keyed::tests::road_f_earlier_scope_is_superseded
+k19-a-line-goes-with-its-last-entry.patch sim::keyed::tests::road_f_prime_earlier_scope_is_superseded_after_later_leaves
+k16-a-line-is-forgotten-at-the-release-of-its-latest-scope.patch sim::keyed::tests::road_f_double_prime_out_of_order_release
+k4-a-refused-scope-is-not-remembered.patch sim::keyed::tests::road_f_triple_prime_refused_scope_is_remembered
+k1-a-released-latest-scope-opens-a-stream.patch sim::keyed::tests::road_f_quad_prime_released_latest_scope_opens_nothing
+k11-a-stream-ends-only-when-nothing-is-pending.patch sim::keyed::tests::road_g_permit_sent_after_last_item_reads_ended
+k13-a-stream-that-never-started-skips-the-way-out.patch sim::keyed::tests::road_j_next_stream_runs_when_earlier_leaves
+k17-an-ended-stream-waits-for-the-member-that-left.patch sim::keyed::tests::road_k_ended_stream_lent_to_hung_member_promotes_at_fence
+k17-an-ended-stream-waits-for-the-member-that-left.patch sim::keyed::tests::road_k_prime_pinned_stream_of_lost_member_promotes_at_fence
+k14-an-ended-stream-waits-for-its-own-member.patch sim::keyed::tests::road_k_double_prime_movable_released_stream_dropped_by_free_member
+k21-a-pass-leaves-a-members-own-streams.patch sim::keyed::tests::road_l_starved_members_ready_stream_is_handed_off
+k21-a-pass-hands-off-the-ready-streams-alone.patch sim::keyed::tests::road_l_triple_prime_starved_members_idle_stream_is_handed_off
+k21-a-pass-hands-a-pinned-stream-off.patch sim::keyed::tests::road_l_double_prime_pinned_stream_stays_with_its_member
+one-wake-for-a-list-whatever-it-holds.patch sim::keyed::tests::road_m_two_streams_wake_two_idle_members
+k21-a-pass-stops-at-its-first-stream.patch sim::keyed::tests::road_m_prime_starved_members_three_streams_go_to_three
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress
