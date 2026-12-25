@@ -1419,6 +1419,12 @@ struct MemberTotals {
 
 /// How [`Driver`] builds and starts one generation of a member: OS threads ([`ThreadMode`]) or
 /// runtime tasks ([`TaskMode`]).
+// On the trait: clippy 1.101 reads no `allow` on `spawn` itself where its parameter behind a `cfg`
+// is in the build.
+#[allow(
+  clippy::too_many_arguments,
+  reason = "`spawn` is one handoff, which bundles the generation's shares"
+)]
 pub(crate) trait DriverMode {
   type Build: Send + Sync + 'static;
   type Item: Send + 'static;
@@ -1432,10 +1438,6 @@ pub(crate) trait DriverMode {
   fn fingerprint(item: &Self::Item) -> Option<Fingerprint>;
 
   /// Starts one generation of `member`, returning its [`Reach`] and, for tasks, its join handle.
-  #[allow(
-    clippy::too_many_arguments,
-    reason = "internal spawn handoff bundling the generation's shares"
-  )]
   fn spawn<R, G, D, L, Y>(
     member: Member,
     options: &TeamOptions,
