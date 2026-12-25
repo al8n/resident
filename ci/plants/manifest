@@ -749,6 +749,7 @@ a-frame-guard-drops-its-member-handles.patch no_handle_is_dropped_plainly strict
 a-blocking-handle-is-dropped-at-finish.patch no_handle_is_dropped_plainly strict
 p35-an-envelope-drops-its-payload-with-no-catch.patch a_teardown_with_an_item_whose_drop_panics strict
 r7-an-exit-guard-reads-every-drop-by-the-mark.patch a_crash_on_a_task_team strict
+a-body-goes-before-its-streams.patch a_cancelled_keyed_task_dropped_inside_its_abort_leaves_nothing strict
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom
