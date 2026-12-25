@@ -45,7 +45,9 @@ use std::{
 use hashbrown::HashTable;
 
 use crate::{
-  Displacement, Generation, Member, MemberIndex, Reassignment, Unanswered, claim::discard,
+  CallbackKind, Displacement, Generation, Member, MemberIndex, Reassignment, Unanswered,
+  claim::{discard, let_go},
+  member::Caught,
 };
 
 /// One stream's name: a count, never used again.
@@ -293,6 +295,26 @@ impl<K, C, E> Removed<K, C, E> {
   /// Whether it holds nothing.
   pub(crate) fn is_empty(&self) -> bool {
     self.keys.is_empty() && self.scopes.is_empty() && self.queues.is_empty()
+  }
+
+  /// Takes the handles out: whoever takes them lets them go. The keys and the scopes stay.
+  pub(crate) fn take_queues(&mut self) -> Vec<E> {
+    mem::take(&mut self.queues)
+  }
+
+  /// Lets everything it holds go, the handles, the keys and the scopes, each under a catch of its
+  /// own: what a drop panicked with goes into `caught`, under [`CallbackKind::Drop`], and the next
+  /// value is let go all the same.
+  pub(crate) fn let_go(mut self, caught: &mut Vec<Caught>) {
+    for queue in self.queues.drain(..) {
+      let_go(queue, CallbackKind::Drop, caught);
+    }
+    for key in self.keys.drain(..) {
+      let_go(key, CallbackKind::Drop, caught);
+    }
+    for scope in self.scopes.drain(..) {
+      let_go(scope, CallbackKind::Drop, caught);
+    }
   }
 
   /// Hands back a line that left the table: its key, its latest scope, and the scopes it had seen.
