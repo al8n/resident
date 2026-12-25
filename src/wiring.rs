@@ -26,7 +26,7 @@ use crate::{
   Team, TeamOptions, Turn, Unbuilt, Width, Work,
   fixtures::{Item, LABEL, Log, Stub, Ticket, fingerprint},
   pooled::{self, Producer, Resolved},
-  stepper::Gate,
+  test_util::Gate,
 };
 
 mod tests;

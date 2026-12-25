@@ -1,0 +1,13 @@
+diff --git a/src/stepper.rs b/src/stepper.rs
+index 6a3bea8..97e5c72 100644
+--- a/src/stepper.rs
++++ b/src/stepper.rs
+@@ -706,7 +706,7 @@ impl Stepper {
+     let release_guard = ReleaseOnDrop(Arc::clone(&core));
+     let task_core = Arc::clone(&core);
+     let task_clock = clock.clone();
+-    let mut prng = Seeded::new(seed);
++    let mut prng = Seeded::new(0);
+     let task = handle.spawn(poll_fn(move |cx| {
+       let _ = &release_guard;
+       let sync_clock = || {

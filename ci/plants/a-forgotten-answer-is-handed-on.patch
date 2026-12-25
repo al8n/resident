@@ -1,0 +1,15 @@
+diff --git a/src/test_util/script.rs b/src/test_util/script.rs
+index 0bfd636..057f491 100644
+--- a/src/test_util/script.rs
++++ b/src/test_util/script.rs
+@@ -205,10 +205,6 @@ impl<O, A> Doors<O, A> for Forgetting<'_, O, A> {
+   }
+ 
+   fn answer(&mut self, at: usize, answer: A) -> Result<(), AlreadySettled<A>> {
+-    if self.forgotten.contains(&at) {
+-      discard(answer);
+-      return Ok(());
+-    }
+     self.doors.answer(at, answer)
+   }
+ 

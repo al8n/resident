@@ -1,0 +1,16 @@
+diff --git a/src/test_util/recorder.rs b/src/test_util/recorder.rs
+index 21d2b85..cb755e9 100644
+--- a/src/test_util/recorder.rs
++++ b/src/test_util/recorder.rs
+@@ -231,10 +231,10 @@ impl<G: Claim> Claim for Recorded<G, G::Origin> {
+   fn settle(mut self, outcome: Outcome<Self::Answer, Self::Fault>) {
+     let origin = self.origin.take().unwrap_or_else(|| self.inner.origin());
+     let kind = outcome.kind();
++    self.inner.settle(outcome);
+     self
+       .log
+       .push(Record::Settled(Settlement::new(origin, kind)));
+-    self.inner.settle(outcome);
+   }
+ }
+ 

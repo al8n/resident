@@ -535,6 +535,28 @@ impl<'t, W: Work + ?Sized> Turn<'t, W> {
     }
   }
 
+  /// What the turn is made of, for a turn of the same types over the same doors.
+  #[cfg(all(feature = "test-util", not(loom)))]
+  #[allow(clippy::type_complexity, reason = "the parts of one turn")]
+  pub(crate) fn split(
+    &mut self,
+  ) -> (
+    &'t [W::Item],
+    bool,
+    &mut (dyn Doors<W::Output, W::Answer> + Send),
+    &'t MemberWaker,
+    &'t Waker,
+  ) {
+    let doors: &mut (dyn Doors<W::Output, W::Answer> + Send) = &mut *self.inner.doors;
+    (
+      self.inner.items,
+      self.inner.last,
+      doors,
+      self.member,
+      self.waker,
+    )
+  }
+
   /// The items the turn lends, in the order they left the team's queue. The slice outlives a
   /// borrow of the turn.
   pub fn items(&self) -> &'t [W::Item] {
@@ -736,6 +758,21 @@ impl<'t, W: AsyncWork + ?Sized> AsyncTurn<'t, W> {
       inner: TurnDoors::new(items, last, doors),
       ends,
     }
+  }
+
+  /// What the turn is made of, for a turn of the same types over the same doors.
+  #[cfg(all(feature = "test-util", not(loom)))]
+  #[allow(clippy::type_complexity, reason = "the parts of one turn")]
+  pub(crate) fn split(
+    &mut self,
+  ) -> (
+    &'t [W::Item],
+    bool,
+    &mut (dyn Doors<W::Output, W::Answer> + Send),
+    Ends<'t>,
+  ) {
+    let doors: &mut (dyn Doors<W::Output, W::Answer> + Send) = &mut *self.inner.doors;
+    (self.inner.items, self.inner.last, doors, self.ends)
   }
 
   /// The items the turn lends, in the order they left the team's queue. The slice outlives a

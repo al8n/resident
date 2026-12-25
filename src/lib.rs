@@ -113,6 +113,9 @@ pub mod keyed;
 pub mod pipelined;
 pub mod pooled;
 pub mod runtime;
+#[cfg(all(feature = "test-util", not(loom)))]
+#[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
+pub mod test_util;
 
 mod build;
 mod cell;

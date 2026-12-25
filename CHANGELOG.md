@@ -51,3 +51,7 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - A downstream that answers closed closes the lane of the item it was asked for, and not every
   lane: a member goes on sending in its other lanes. A downstream that is wholly closed is asked
   once for each lane.
+- `test_util` (behind `test-util`): `Gate`, `Stepper`, `member`, `Script`, `Act`, `Scripted`,
+  `BuildAct`, `ScriptedBuild`, `Recorder`, `Recorded`, `Record`, `Settlement`, `Passage`,
+  `Parts::with_clock`, and `Parts::with_stepper` for deterministic tests over resident threads and
+  tasks.

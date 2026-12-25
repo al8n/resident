@@ -101,7 +101,7 @@ fn public_futures_are_send() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_thread_is_started_named_and_enlisted() {
-  let stepper = Stepper::new(1);
+  let stepper = Stepper::install(1);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -127,9 +127,7 @@ async fn a_thread_is_started_named_and_enlisted() {
   });
 
   let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -162,7 +160,7 @@ async fn a_thread_is_started_named_and_enlisted() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_build_that_says_no_is_reported() {
-  let stepper = Stepper::new(2);
+  let stepper = Stepper::install(2);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -179,9 +177,7 @@ async fn a_build_that_says_no_is_reported() {
     .with_backoff(Duration::from_secs(1))
     .with_restart_limit(5);
   let resolved = resolve_opts(team, 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -216,7 +212,7 @@ async fn a_build_that_says_no_is_reported() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_loss_is_reported_after_its_claims() {
-  let stepper = Stepper::new(3);
+  let stepper = Stepper::install(3);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -228,9 +224,7 @@ async fn a_loss_is_reported_after_its_claims() {
   });
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -267,7 +261,7 @@ async fn a_loss_is_reported_after_its_claims() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_timer_is_fired_at_its_moment_or_later() {
-  let stepper = Stepper::new(4);
+  let stepper = Stepper::install(4);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -291,9 +285,7 @@ async fn a_timer_is_fired_at_its_moment_or_later() {
     .with_stall_notice(Some(Duration::from_secs(3)))
     .with_restart_limit(5);
   let resolved = resolve_opts(team, 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -351,7 +343,7 @@ async fn a_timer_is_fired_at_its_moment_or_later() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_sweep_settles_what_is_queued() {
-  let stepper = Stepper::new(5);
+  let stepper = Stepper::install(5);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -370,9 +362,7 @@ async fn a_sweep_settles_what_is_queued() {
   });
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -411,15 +401,13 @@ async fn a_sweep_settles_what_is_queued() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_stop_signal_ends_a_wait() {
-  let stepper = Stepper::new(6);
+  let stepper = Stepper::install(6);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(answer_build(), below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(answer_build(), below.edge(), observer.clone()).with_stepper(&stepper);
   let Staffed { team, producer } =
     pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
       .await
@@ -442,7 +430,7 @@ async fn a_stop_signal_ends_a_wait() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_thread_is_left_behind_at_the_grace() {
-  let stepper = Stepper::new(7);
+  let stepper = Stepper::install(7);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -458,9 +446,7 @@ async fn a_thread_is_left_behind_at_the_grace() {
   });
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -487,7 +473,7 @@ async fn a_thread_is_left_behind_at_the_grace() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_label_with_a_nul_starts_no_thread() {
-  let stepper = Stepper::new(8);
+  let stepper = Stepper::install(8);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -506,9 +492,7 @@ async fn a_label_with_a_nul_starts_no_thread() {
     Limit::Unlimited,
   );
   let resolved = resolve_opts(team, 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), observer)
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
 
   let Err(unstaffed) =
     pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts).await
@@ -532,7 +516,7 @@ async fn a_label_with_a_nul_starts_no_thread() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn the_launch_names_the_lowest_member_whose_build_failed() {
-  let stepper = Stepper::new(9);
+  let stepper = Stepper::install(9);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -553,9 +537,7 @@ async fn the_launch_names_the_lowest_member_whose_build_failed() {
   });
 
   let resolved = resolve_opts(team_opts(4, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
 
   let Err(unstaffed) =
     pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts).await
@@ -583,7 +565,7 @@ async fn the_launch_names_the_lowest_member_whose_build_failed() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_constructor_that_is_dropped_stops_its_launch() {
-  let stepper = Stepper::new(10);
+  let stepper = Stepper::install(10);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -610,9 +592,7 @@ async fn a_constructor_that_is_dropped_stops_its_launch() {
   });
 
   let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
 
   {
     let mut launch = Box::pin(pooled::threads::<_, _, Ticket, _, _, _>(
@@ -665,9 +645,7 @@ fn a_launch_whose_supervisor_is_dropped_is_refused() {
   });
 
   let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), observer)
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
 
   let mut launch = Box::pin(pooled::threads::<_, _, Ticket, _, _, _>(
     TokioRuntime,
@@ -706,7 +684,7 @@ fn a_launch_whose_supervisor_is_dropped_is_refused() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn p25_a_spin_on_a_closed_downstream_is_stalled() {
-  let stepper = Stepper::new(12);
+  let stepper = Stepper::install(12);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -749,9 +727,7 @@ async fn p25_a_spin_on_a_closed_downstream_is_stalled() {
 
   let team = team_opts(1, Limit::After(Duration::from_secs(3)), Limit::Unlimited);
   let resolved = resolve_opts(team, 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -795,7 +771,7 @@ async fn p25_a_spin_on_a_closed_downstream_is_stalled() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_woken_waiter_that_never_runs_is_passed_over() {
-  let stepper = Stepper::new(13);
+  let stepper = Stepper::install(13);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -822,9 +798,7 @@ async fn a_woken_waiter_that_never_runs_is_passed_over() {
 
   let team = team_opts(3, Limit::After(Duration::from_secs(5)), Limit::Unlimited);
   let resolved = resolve_opts(team, 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -887,15 +861,13 @@ async fn a_woken_waiter_that_never_runs_is_passed_over() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_waker_that_panics_inside_a_take_costs_no_item() {
-  let stepper = Stepper::new(14);
+  let stepper = Stepper::install(14);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 4, 4, 4);
-  let parts = Parts::new(answer_build(), below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(answer_build(), below.edge(), observer.clone()).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -936,15 +908,13 @@ async fn a_waker_that_panics_inside_a_take_costs_no_item() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_flusher_whose_last_flush_panics_still_ends_the_stop() {
-  let stepper = Stepper::new(15);
+  let stepper = Stepper::install(15);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(answer_build(), below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(answer_build(), below.edge(), observer.clone()).with_stepper(&stepper);
   let Staffed { team, producer } =
     pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
       .await
@@ -979,7 +949,7 @@ async fn a_stop_that_ends_a_wait_for_room_hands_the_output_back() {
     }
   }
 
-  let stepper = Stepper::new(16);
+  let stepper = Stepper::install(16);
   let log = Log::default();
   let below = Below::<TrackedOut>::new(0, &log);
   let observer = EventLog::new();
@@ -1021,9 +991,7 @@ async fn a_stop_that_ends_a_wait_for_room_hands_the_output_back() {
   });
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), observer)
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -1054,7 +1022,7 @@ async fn a_downstream_that_panics_in_emit_gives_its_item_up() {
     (17u64, CallbackKind::PollReady),
     (18u64, CallbackKind::Send),
   ] {
-    let stepper = Stepper::new(seed);
+    let stepper = Stepper::install(seed);
     let log = Log::default();
     let below = Below::<(u64, u64)>::new(8, &log);
     let observer = EventLog::new();
@@ -1093,9 +1061,7 @@ async fn a_downstream_that_panics_in_emit_gives_its_item_up() {
     });
 
     let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-    let parts = Parts::new(build, below.edge(), observer.clone())
-      .with_clock(stepper.clock())
-      .with_stepper(stepper.core());
+    let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
     let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
       .await
       .expect("launch succeeds");
@@ -1131,7 +1097,7 @@ async fn a_downstream_that_panics_in_emit_gives_its_item_up() {
   // Case 3 (`clone` panics inside `emit`): item 0 leaves a parked readiness wait on `Stopping`,
   // then item 1's first `emit` clones the parked downstream and panics.
   {
-    let stepper = Stepper::new(19);
+    let stepper = Stepper::install(19);
     let log = Log::default();
     let below = Below::<(u64, u64)>::new(0, &log);
     let observer = EventLog::new();
@@ -1177,9 +1143,7 @@ async fn a_downstream_that_panics_in_emit_gives_its_item_up() {
     });
 
     let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 2, 2, 8);
-    let parts = Parts::new(build, below.edge(), observer.clone())
-      .with_clock(stepper.clock())
-      .with_stepper(stepper.core());
+    let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
     let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
       .await
       .expect("launch succeeds");
@@ -1214,7 +1178,7 @@ async fn a_downstream_that_panics_in_emit_gives_its_item_up() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_downstream_that_cannot_be_cloned_costs_a_rebuild() {
-  let stepper = Stepper::new(20);
+  let stepper = Stepper::install(20);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -1245,9 +1209,7 @@ async fn a_downstream_that_cannot_be_cloned_costs_a_rebuild() {
   // enlistment (panics once).
   let downstream = ControlledDownstream::panic_on_clone(below.edge(), 3);
   let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(build, downstream, observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, downstream, observer.clone()).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -1291,15 +1253,13 @@ async fn a_downstream_that_cannot_be_cloned_costs_a_rebuild() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn two_stops_in_one_sample_period_abort() {
-  let stepper = Stepper::new(21);
+  let stepper = Stepper::install(21);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(answer_build(), below.edge(), observer)
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(answer_build(), below.edge(), observer).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -1329,15 +1289,13 @@ async fn two_stops_in_one_sample_period_abort() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn the_end_of_input_stops_a_team_gracefully() {
-  let stepper = Stepper::new(22);
+  let stepper = Stepper::install(22);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(answer_build(), below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(answer_build(), below.edge(), observer.clone()).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -1360,7 +1318,7 @@ async fn the_end_of_input_stops_a_team_gracefully() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_graceful_stop_becomes_an_abort_at_its_deadline() {
-  let stepper = Stepper::new(23);
+  let stepper = Stepper::install(23);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -1382,9 +1340,7 @@ async fn a_graceful_stop_becomes_an_abort_at_its_deadline() {
   });
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), observer)
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -1422,15 +1378,13 @@ async fn a_graceful_stop_becomes_an_abort_at_its_deadline() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_dropped_team_is_detached() {
-  let stepper = Stepper::new(24);
+  let stepper = Stepper::install(24);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(answer_build(), below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(answer_build(), below.edge(), observer.clone()).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -1452,7 +1406,7 @@ async fn a_dropped_team_is_detached() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_live_batch_cap_is_read_at_the_next_take() {
-  let stepper = Stepper::new(25);
+  let stepper = Stepper::install(25);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(16, &log);
   let observer = EventLog::new();
@@ -1482,9 +1436,7 @@ async fn a_live_batch_cap_is_read_at_the_next_take() {
   });
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 4, 4, 16);
-  let parts = Parts::new(build, below.edge(), observer)
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -1520,15 +1472,13 @@ async fn a_live_batch_cap_is_read_at_the_next_take() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_cap_above_its_ceiling_is_refused() {
-  let stepper = Stepper::new(26);
+  let stepper = Stepper::install(26);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 2, 4, 8);
-  let parts = Parts::new(answer_build(), below.edge(), observer)
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(answer_build(), below.edge(), observer).with_stepper(&stepper);
   let Staffed { team, producer } =
     pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
       .await
@@ -1565,15 +1515,13 @@ async fn a_cap_above_its_ceiling_is_refused() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_snapshot_reads_the_members_as_last_sampled() {
-  let stepper = Stepper::new(27);
+  let stepper = Stepper::install(27);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
 
   let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(answer_build(), below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(answer_build(), below.edge(), observer.clone()).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -1798,9 +1746,7 @@ fn a_supervisor_dropped_by_its_runtime_aborts_the_team() {
   });
 
   let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), observer)
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
 
   let (team, producer, stub2) = rt.block_on(async {
     let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
@@ -1864,7 +1810,7 @@ fn a_supervisor_dropped_by_its_runtime_aborts_the_team() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_flush_after_a_mark_that_hangs_blames_nobody() {
-  let stepper = Stepper::new(29);
+  let stepper = Stepper::install(29);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -1885,9 +1831,7 @@ async fn a_flush_after_a_mark_that_hangs_blames_nobody() {
 
   let team = team_opts(1, Limit::After(Duration::from_secs(3)), Limit::Unlimited);
   let resolved = resolve_opts(team, 2, 2, 8);
-  let parts = Parts::new(build, below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -1924,7 +1868,7 @@ async fn a_flush_after_a_mark_that_hangs_blames_nobody() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn is_given_up_reads_what_the_team_settled() {
-  let stepper = Stepper::new(30);
+  let stepper = Stepper::install(30);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(0, &log);
   let observer = EventLog::new();
@@ -1960,9 +1904,7 @@ async fn is_given_up_reads_what_the_team_settled() {
   });
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 3, 3, 8);
-  let parts = Parts::new(build, below.edge(), observer)
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -1989,7 +1931,7 @@ async fn is_given_up_reads_what_the_team_settled() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_dead_downstream_is_named() {
-  let stepper = Stepper::new(31);
+  let stepper = Stepper::install(31);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -2007,9 +1949,7 @@ async fn a_dead_downstream_is_named() {
   let team = team_opts(1, Limit::Unlimited, Limit::Unlimited).with_restart_limit(3);
   let resolved = resolve_opts(team, 1, 1, 8);
   let downstream = ControlledDownstream::panic_every_send(below.edge());
-  let parts = Parts::new(build, downstream, observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, downstream, observer.clone()).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -2057,7 +1997,7 @@ async fn a_dead_downstream_is_named() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn the_node_below_sees_the_end_after_every_act() {
-  let stepper = Stepper::new(32);
+  let stepper = Stepper::install(32);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(4, &log);
   let observer = EventLog::new();
@@ -2076,9 +2016,7 @@ async fn the_node_below_sees_the_end_after_every_act() {
   });
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), observer)
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -2141,7 +2079,7 @@ async fn the_node_below_sees_the_end_after_every_act() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_member_whose_downstream_panicked_serves_on_through_a_fresh_clone() {
-  let stepper = Stepper::new(33);
+  let stepper = Stepper::install(33);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -2160,9 +2098,7 @@ async fn a_member_whose_downstream_panicked_serves_on_through_a_fresh_clone() {
   });
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), observer)
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
   let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
     .await
     .expect("launch succeeds");
@@ -2399,7 +2335,7 @@ async fn cancelled_launch_keeps_panicking_build_error_out_of_supervisor_unwind()
     }
   }
 
-  let stepper = Stepper::new(34);
+  let stepper = Stepper::install(34);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -2414,9 +2350,7 @@ async fn cancelled_launch_keeps_panicking_build_error_out_of_supervisor_unwind()
   });
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
   let mut launch = Box::pin(pooled::threads::<_, _, Ticket, _, _, _>(
     TokioRuntime,
     resolved,
@@ -2445,15 +2379,13 @@ async fn cancelled_launch_keeps_panicking_build_error_out_of_supervisor_unwind()
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn panicking_waker_on_launch_and_shutdown_oneshots_is_caught() {
-  let stepper = Stepper::new(35);
+  let stepper = Stepper::install(35);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(answer_build(), below.edge(), observer.clone())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(answer_build(), below.edge(), observer.clone()).with_stepper(&stepper);
   let mut launch = Box::pin(pooled::threads::<_, _, Ticket, _, _, _>(
     TokioRuntime,
     resolved,
@@ -2585,7 +2517,7 @@ fn parts_that_no_team_took_are_let_go_in_order_and_unwind_nothing() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_refusal_that_no_launch_took_is_let_go_under_a_catch() {
-  let stepper = Stepper::new(37);
+  let stepper = Stepper::install(37);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let order = Arc::new(Mutex::new(Vec::new()));
@@ -2596,9 +2528,7 @@ async fn a_refusal_that_no_launch_took_is_let_go_under_a_catch() {
     }
   });
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(build, below.edge(), EventLog::new())
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(build, below.edge(), EventLog::new()).with_stepper(&stepper);
   let mut launch = Box::pin(pooled::threads::<_, _, Ticket, _, _, _>(
     TokioRuntime,
     resolved,
@@ -2638,14 +2568,12 @@ async fn a_launch_and_a_shutdown_let_their_wakers_go_under_a_catch() {
     Box::pin(pooled::threads::<_, _, Ticket, _, _, _>(
       TokioRuntime,
       resolved,
-      Parts::new(answer_build(), below.edge(), EventLog::new())
-        .with_clock(stepper.clock())
-        .with_stepper(stepper.core()),
+      Parts::new(answer_build(), below.edge(), EventLog::new()).with_stepper(stepper),
     ))
   };
 
   // The waker's last clone rests in the reply's receiver, and goes with the future.
-  let stepper = Stepper::new(38);
+  let stepper = Stepper::install(38);
   let mut pending = launch(&stepper);
   {
     let waker = waker("the launch's waker");
@@ -2657,7 +2585,7 @@ async fn a_launch_and_a_shutdown_let_their_wakers_go_under_a_catch() {
   assert_eq!(core::mem::take(&mut *lock(&order)), ["the launch's waker"]);
   advance_secs(2).await;
 
-  let stepper = Stepper::new(39);
+  let stepper = Stepper::install(39);
   let Staffed { team, producer } = launch(&stepper).await.expect("launch succeeds");
   let mut stop = Box::pin(team.shutdown(Shutdown::Graceful(Deadline::unlimited())));
   {
@@ -2682,7 +2610,7 @@ async fn a_busy_resident_gives_its_step_back_at_its_budget() {
   let below = Below::<(u64, u64)>::new(8, &log);
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 128);
   let parts =
-    Parts::new(answer_build(), below.edge(), EventLog::new()).with_stepper(Arc::clone(&core));
+    Parts::new(answer_build(), below.edge(), EventLog::new()).with_stepper_core(Arc::clone(&core));
   let mut launch = Box::pin(pooled::threads::<_, _, Ticket, _, _, _>(
     TokioRuntime,
     resolved,
@@ -2729,15 +2657,13 @@ async fn a_busy_resident_gives_its_step_back_at_its_budget() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn immediate_snapshot_after_launch_reports_running_and_in_service() {
-  let stepper = Stepper::new(36);
+  let stepper = Stepper::install(36);
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
 
   let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
-  let parts = Parts::new(answer_build(), below.edge(), observer)
-    .with_clock(stepper.clock())
-    .with_stepper(stepper.core());
+  let parts = Parts::new(answer_build(), below.edge(), observer).with_stepper(&stepper);
   let Staffed { team, producer } =
     pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
       .await
