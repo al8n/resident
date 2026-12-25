@@ -1854,7 +1854,7 @@ fn a_supervisor_dropped_by_its_runtime_aborts_the_team() {
   assert_eq!(stub2.outcome(), Some(Err(Unanswered::Dropped)));
 
   // `Team::shutdown` resolves immediately without hanging.
-  let mut stop = Box::pin(team.shutdown(Shutdown::Abort(Grace::after(Duration::ZERO))));
+  let mut stop = pin!(team.shutdown(Shutdown::Abort(Grace::after(Duration::ZERO))));
   let mut cx = Context::from_waker(Waker::noop());
   assert!(stop.as_mut().poll(&mut cx).is_ready());
   drop(producer);
@@ -5284,7 +5284,7 @@ fn task_a_supervisor_dropped_by_its_runtime_aborts_the_team() {
   assert_eq!(batch_calls.load(Ordering::SeqCst), 0);
   assert_eq!(stub.outcome(), Some(Err(Unanswered::Dropped)));
 
-  let mut stop = Box::pin(team.shutdown(Shutdown::Abort(Grace::after(Duration::ZERO))));
+  let mut stop = pin!(team.shutdown(Shutdown::Abort(Grace::after(Duration::ZERO))));
   let mut cx = Context::from_waker(Waker::noop());
   assert!(stop.as_mut().poll(&mut cx).is_ready());
   drop(producer);
