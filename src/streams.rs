@@ -2180,4 +2180,29 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
 }
 
 #[cfg(test)]
+impl<K, C, E> Streams<K, C, E> {
+  /// Every handle currently kept in the table (open streams, ended entries, and tombstones waiting
+  /// for a state drop).
+  pub(crate) fn all_cells(&self) -> Vec<E>
+  where
+    E: Clone,
+  {
+    self
+      .entries
+      .values()
+      .filter_map(|record| match &record.kind {
+        Kind::Stream { queue, .. } => Some(queue.clone()),
+        Kind::Ended { cells, .. } => Some(cells.clone()),
+        Kind::Tombstone { awaits, .. } => awaits.as_ref().map(|(_, cells)| cells.clone()),
+      })
+      .collect()
+  }
+
+  /// The current `max_streams` cap, if any.
+  pub(crate) const fn max_streams(&self) -> Option<NonZeroUsize> {
+    self.max_streams
+  }
+}
+
+#[cfg(test)]
 mod tests;

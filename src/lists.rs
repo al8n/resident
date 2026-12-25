@@ -681,6 +681,108 @@ impl<E, N: ArraySize> Lists<E, N> {
   }
 }
 
+#[cfg(all(test, not(loom)))]
+impl<Q, O, S, N: ArraySize> Lists<crate::entry::Handle<Q, O, S, N>, N> {
+  /// Asserts all four lists invariants against `known` stream handles without ever holding L2
+  /// across an entry's L1 lock.
+  pub(crate) fn audit(
+    &self,
+    known: &[crate::entry::Handle<Q, O, S, N>],
+    was_ended: &mut bool,
+    context: &str,
+  ) {
+    let mut listed = Vec::new();
+    let mut picked = Vec::new();
+    let mut handles = BTreeMap::new();
+    for handle in known {
+      handles.insert(handle.id(), std::sync::Arc::clone(handle));
+    }
+    let (board_busy, board_closed) = {
+      let board = lock(&self.board);
+      let seats = || board.seats.iter().flatten();
+      let free = seats().filter(|seat| seat.is_free()).count();
+      assert_eq!(board.free, free, "free count mismatch, {context}");
+      assert!(
+        board.free >= board.unassigned.len + board.to_prepare.len || board.line.is_empty(),
+        "a place waits beside an unassigned listing without a free place, {context}"
+      );
+      let queued = seats().filter(|seat| matches!(seat.place, Place::Queued(_)));
+      assert_eq!(
+        board.line.len(),
+        queued.count(),
+        "line length does not match queued seats, {context}"
+      );
+      for seat in seats() {
+        if let Some((stream, ticket)) = &seat.holding {
+          picked.push((stream.id(), *ticket));
+          handles
+            .entry(stream.id())
+            .or_insert_with(|| std::sync::Arc::clone(stream));
+        }
+      }
+      let rows = seats()
+        .map(|seat| (Some(seat.member), &seat.own))
+        .chain([(None, &board.unassigned)]);
+      for (whose, rows) in rows {
+        let entries = rows.rows.iter().flatten();
+        let before = listed.len();
+        for (&ticket, (stream, _)) in entries {
+          listed.push((stream.id(), ticket, whose));
+          handles
+            .entry(stream.id())
+            .or_insert_with(|| std::sync::Arc::clone(stream));
+        }
+        assert_eq!(
+          rows.len,
+          listed.len() - before,
+          "row length mismatch, {context}"
+        );
+      }
+      if board.ended {
+        assert!(
+          board.line.is_empty(),
+          "a place waits past the lists' end, {context}"
+        );
+        assert!(
+          *was_ended || board.busy == 0,
+          "the lists ended while busy={}, {context}",
+          board.busy
+        );
+        *was_ended = true;
+      } else {
+        assert!(
+          !board.closing || board.busy > 0,
+          "closing lists with busy=0 did not end, {context}"
+        );
+      }
+      (board.busy, board.closed)
+    };
+    if !board_closed {
+      for (&id, stream) in &handles {
+        let rows: Vec<_> = listed.iter().filter(|listed| listed.0 == id).collect();
+        match stream.listing() {
+          Some((ticket, to)) => assert!(
+            rows == [&(id, ticket, to)] || (rows.is_empty() && picked.contains(&(id, ticket))),
+            "listing of {id:?} must be in one row or picked: {rows:?}, {context}"
+          ),
+          None => {
+            assert!(
+              rows.is_empty(),
+              "stale listing in row for {id:?}: {rows:?}, {context}"
+            );
+            assert!(
+              !stream.wants_a_member(),
+              "{id:?} wants a member and is listed nowhere, {context}"
+            );
+          }
+        }
+      }
+      let busy = handles.values().filter(|stream| stream.is_busy()).count();
+      assert_eq!(board_busy, busy, "lists busy count mismatch, {context}");
+    }
+  }
+}
+
 #[cfg(test)]
 impl<E, N: ArraySize> Rows<E, N> {
   /// The tickets of its listings: by the lanes, and in their order.

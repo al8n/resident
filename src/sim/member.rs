@@ -7,14 +7,15 @@ use core::{
 };
 use std::{
   collections::{BTreeMap, BTreeSet, VecDeque},
-  sync::Arc,
+  sync::{Arc, Mutex},
 };
 
 use fairlane::Moment;
 use smol_bytes::Utf8Bytes;
 
 use super::{
-  Out, SimHands, SimLoop, SimReach, SimReceiver, SimWay,
+  Out, SimReceiver,
+  field::{Field, PoolField, TraceLog},
   plan::{Act, BuildAct, DropAct, FAIL, Gate, HookAct, LOSE, PANIC, Plan, UNBUILT},
   service::{SimSvc, UndeclaredSvc},
 };
@@ -32,7 +33,7 @@ use crate::{
   requests::{Request, RequestDrive, ServiceCell},
   supervisor::MemberKind,
   team::Finished,
-  ways::Ways as _,
+  ways::Ways,
   work::{Doors, Emit},
 };
 
@@ -41,6 +42,7 @@ pub(super) struct Ctx<'a> {
   pub(super) plan: &'a Plan,
   pub(super) gates: &'a BTreeSet<Gate>,
   pub(super) below: &'a Below<Out>,
+  pub(super) trace_log: Option<&'a Arc<Mutex<TraceLog>>>,
   /// The facts channel.
   pub(super) facts: &'a mut VecDeque<Fact>,
   /// What the step tells the observer.
@@ -127,6 +129,8 @@ enum Script {
   /// Drop the body's state (`Ask::DropState`).
   DropState,
   DropStall(Gate),
+  /// A closed stream's state drop at `Phase::Boundary` stalled on a gate.
+  StreamDropStall(Gate),
   /// The generation has ended.
   Ended,
 }
@@ -213,14 +217,14 @@ impl Drop for Brittle {
 }
 
 /// One generation of one member.
-pub(super) struct Gen {
+pub(super) struct Gen<F: Field = PoolField> {
   pub(super) member: Member,
   kind: MemberKind,
-  pub(super) reach: SimReach,
+  pub(super) reach: Reach<<F::Way as Ways>::Cells, Ticket, Edge<Out>>,
   waker: Waker,
   wakes: Arc<Counter>,
   counting_waker: Waker,
-  machine: SimLoop,
+  machine: Loop<<F::Way as Ways>::Intake, Edge<Out>, Out>,
   /// Whether the driver closed its cells.
   pub(super) closed: bool,
   pub(super) enlisted: bool,
@@ -248,7 +252,13 @@ pub(super) struct Gen {
   pub(super) cleared: bool,
 }
 
-impl Gen {
+impl Gen<PoolField> {
+  pub(super) fn receiver(&self) -> &SimReceiver {
+    self.reach.cells()
+  }
+}
+
+impl<F: Field> Gen<F> {
   /// A generation that was just spawned, over its real [`Reach`] and [`Loop`].
   #[allow(
     clippy::too_many_arguments,
@@ -257,7 +267,7 @@ impl Gen {
   pub(super) fn new(
     member: Member,
     kind: MemberKind,
-    way: &SimWay,
+    way: &F::Way,
     flusher: Waker,
     quarantine: &Arc<Quarantine>,
     late: &Arc<LateMarks<u64>>,
@@ -287,8 +297,9 @@ impl Gen {
       record: Arc::clone(record),
       fingerprint,
     };
-    let hands: SimHands = Hands::new(member, Utf8Bytes::from_static(LABEL), shares);
-    let machine: SimLoop = Loop::new(
+    let hands: Hands<Item, Ticket, Edge<Out>, Out> =
+      Hands::new(member, Utf8Bytes::from_static(LABEL), shares);
+    let machine: Loop<<F::Way as Ways>::Intake, Edge<Out>, Out> = Loop::new(
       member,
       kind,
       Arc::clone(reach.words()),
@@ -333,8 +344,12 @@ impl Gen {
     self.reach.downstream()
   }
 
-  pub(super) fn receiver(&self) -> &SimReceiver {
-    self.reach.cells()
+  pub(super) const fn intake(&self) -> &<F::Way as Ways>::Intake {
+    self.machine.intake()
+  }
+
+  pub(super) fn after_handed(&self) -> usize {
+    self.machine.after_handed()
   }
 
   pub(super) fn heartbeat(&self) -> Reading {
@@ -389,6 +404,7 @@ impl Gen {
       Script::BuildStall(gate)
       | Script::ActStall(gate)
       | Script::DropStall(gate)
+      | Script::StreamDropStall(gate)
       | Script::HookStall(gate) => gates.contains(&gate),
       _ => true,
     }
@@ -416,7 +432,8 @@ impl Gen {
       | Script::Hook
       | Script::HookStall(_)
       | Script::DropState
-      | Script::DropStall(_) => true,
+      | Script::DropStall(_)
+      | Script::StreamDropStall(_) => true,
       Script::DoorStep => match &self.call {
         Some(call) => match &call.door {
           Some(emit) => emit.is_at_poll(),
@@ -477,7 +494,7 @@ impl Gen {
 
   /// The tickets a take brought it, and that it did not lend yet.
   pub(super) fn taken(&self) -> usize {
-    self.machine.intake().taken()
+    F::taken(self.machine.intake())
   }
 
   /// One step.
@@ -549,7 +566,14 @@ impl Gen {
         }
         BuildAct::Die => {
           let mut out = Outbox::default();
+          let _trace_guard = F::enter_step_ctx(
+            self.member,
+            self.machine.intake(),
+            self.machine.first_item(),
+            ctx,
+          );
           self.machine.let_go(&mut out);
+          drop(_trace_guard);
           forward_outbox(out, ctx);
           ctx.facts.push_back(Fact::Crashed(self.member));
           self.ended = true;
@@ -615,26 +639,51 @@ impl Gen {
         self.machine.state_dropped();
         Script::Machine
       }
+      Script::StreamDropStall(_) => self.step_machine_now(ctx),
       Script::Ended => Script::Ended,
     };
   }
 
-  /// Steps [`Loop`] once and maps its [`Ask`] to the runner's next script state.
+  /// Steps [`Loop`] once, stalling before `Phase::Boundary` if a closed stream's state drop is
+  /// scripted to stall on an unopened gate.
   fn step_machine(&mut self, ctx: &mut Ctx<'_>) -> Script {
+    if self.machine.is_at_boundary()
+      && let Some(gate) = F::stream_drop_stall(self.machine.intake(), ctx)
+      && !ctx.gates.contains(&gate)
+    {
+      return Script::StreamDropStall(gate);
+    }
+    self.step_machine_now(ctx)
+  }
+
+  /// Steps [`Loop`] once and maps its [`Ask`] to the runner's next script state.
+  fn step_machine_now(&mut self, ctx: &mut Ctx<'_>) -> Script {
     let mut out = Outbox::default();
+    let _trace_guard = F::enter_step_ctx(
+      self.member,
+      self.machine.intake(),
+      self.machine.first_item(),
+      ctx,
+    );
     let ask = self.machine.step(&mut out);
+    drop(_trace_guard);
     forward_outbox(out, ctx);
     match ask {
       Ask::Go | Ask::Yield => Script::Machine,
       Ask::Park => self.park(Wait::Machine, Script::Machine),
       Ask::Build => Script::Build,
       Ask::Call => {
-        let items = self
-          .machine
-          .lend()
-          .expect("a call lends its turn's items")
-          .items()
-          .to_vec();
+        let mut lent = self.machine.lend().expect("a call lends its turn's items");
+        let last = lent.is_last();
+        let (items, stream, _) = lent.split();
+        let items = items.to_vec();
+        F::record_call(
+          self.member,
+          stream.expect("a work call lends its stream state"),
+          &items,
+          last,
+          ctx,
+        );
         self.call = Some(Call::new(items));
         Script::Act
       }
@@ -664,7 +713,14 @@ impl Gen {
     self.task_write = false;
     self.call = None;
     let mut out = Outbox::default();
+    let _trace_guard = F::enter_step_ctx(
+      self.member,
+      self.machine.intake(),
+      self.machine.first_item(),
+      ctx,
+    );
     let end = self.machine.cancel_task(&mut out);
+    drop(_trace_guard);
     forward_outbox(out, ctx);
     if self.has_state {
       let act = match ctx.plan.drop_of(self.member) {
@@ -842,6 +898,32 @@ impl Gen {
       Act::SpinRequestUndeclared => {
         call.spin_request = true;
         Script::SpinRequestUndeclared
+      }
+      Act::GiveUpStream => {
+        {
+          let mut lent = self
+            .machine
+            .lend()
+            .expect("a body gives up its stream through its doors");
+          Doors::<Out, u64>::give_up_stream(lent.doors());
+        }
+        self.drain_machine(ctx);
+        Script::Act
+      }
+      Act::AnswerNow => {
+        let reply = {
+          let mut lent = self
+            .machine
+            .lend()
+            .expect("a body answers through its doors");
+          Doors::<Out, u64>::answer(lent.doors(), at, item.id).map_err(AlreadySettled::into_inner)
+        };
+        self.drain_machine(ctx);
+        ctx.answer_replies.entry(item.id).or_default().push(reply);
+        if let Some(call) = self.call.as_mut() {
+          call.forget = true;
+        }
+        Script::Act
       }
     }
   }

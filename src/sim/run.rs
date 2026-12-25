@@ -11,7 +11,10 @@ use std::{collections::VecDeque, sync::Arc, task::Waker};
 
 use fairlane::{Moment, ReserveOwned, TryReserveError};
 
-use super::{Message, Plan, Policy, Sim};
+use super::{
+  Message, Plan, Policy, Sim,
+  field::{Field, PoolField},
+};
 use crate::{
   MemberIndex, Priority, Stopping,
   fixtures::Ticket,
@@ -58,7 +61,7 @@ pub(super) struct Producer {
 
 impl Producer {
   /// Whether it can make a step: its first door is still to come, or its wait was woken.
-  fn can_move(&self) -> bool {
+  pub(super) fn can_move(&self) -> bool {
     !self.done && (self.reserve.is_none() || self.member.run().is_woken())
   }
 }
@@ -100,7 +103,7 @@ enum Mover {
 }
 
 /// What a producer's door did.
-enum Door {
+pub(super) enum Door {
   /// The item was committed.
   Sent,
   /// The claim went back to its producer.
@@ -109,7 +112,87 @@ enum Door {
   Waits,
 }
 
-impl Sim {
+impl Producer {
+  pub(super) fn step_pooled(&mut self, tx: Option<&super::SimSender>, plan: &Plan) -> Door {
+    let (id, lane) = (self.id, self.lane);
+    match tx {
+      None => Door::HandedBack,
+      Some(tx) => match self.reserve.as_mut() {
+        None => match tx.try_reserve(Band::Work(lane)) {
+          Ok(permit) => {
+            let ticket = self.ticket.take().expect("a producer sends its claim once");
+            let envelope = Envelope::new(plan.item(id), ticket);
+            assert!(
+              pooled::send(permit, envelope).is_ok(),
+              "a permit of a caller's lane sends"
+            );
+            Door::Sent
+          }
+          Err(TryReserveError::Full) => {
+            self.reserve = Some(tx.reserve_owned(Band::Work(lane)));
+            self.member.run().wake();
+            Door::Waits
+          }
+          Err(TryReserveError::Closed) => Door::HandedBack,
+        },
+        Some(reserve) => {
+          self.member.run().enter();
+          let polled = Pin::new(reserve).poll(&mut Context::from_waker(&self.waker));
+          self.member.run().leave();
+          match polled {
+            Poll::Ready(Ok(permit)) => {
+              let ticket = self.ticket.take().expect("a producer sends its claim once");
+              let envelope = Envelope::new(plan.item(id), ticket);
+              assert!(
+                pooled::send_owned(permit, envelope).is_ok(),
+                "a permit of a caller's lane sends"
+              );
+              Door::Sent
+            }
+            Poll::Ready(Err(_)) => Door::HandedBack,
+            Poll::Pending => Door::Waits,
+          }
+        }
+      },
+    }
+  }
+}
+
+impl<F: Field> Sim<F> {
+  /// One step of waiting producer `p`, dispatched through `self.field`.
+  pub(super) fn step_any_producer(&mut self, p: usize) -> bool {
+    if !self.producers[p].can_move() {
+      return false;
+    }
+    let id = self.producers[p].id;
+    let Some(door) =
+      self
+        .field
+        .step_pooled_producer(&mut self.producers[p], &self.plan, self.refused)
+    else {
+      return false;
+    };
+    match door {
+      Door::Sent => {
+        self.producers[p].done = true;
+        self.unsent.remove(&id);
+        self.unsettled.insert(id);
+        self.note_commits();
+      }
+      Door::HandedBack => {
+        let producer = &mut self.producers[p];
+        producer.done = true;
+        producer.reserve = None;
+        producer.ticket = None;
+      }
+      Door::Waits => {}
+    }
+    self.steps += 1;
+    true
+  }
+}
+
+impl Sim<PoolField> {
   /// A producer that sends the item `id` to `lane`: its claim is made now, and its item is
   /// committed by its first door where its lane has room, or once room is made.
   pub(super) fn produce(&mut self, lane: Priority, id: u64) {
@@ -140,55 +223,9 @@ impl Sim {
     if !self.producers[p].can_move() {
       return false;
     }
-    let producer = &mut self.producers[p];
-    let (id, lane) = (producer.id, producer.lane);
-    let door = match self.tx.as_ref().filter(|_| !self.refused) {
-      None => Door::HandedBack,
-      Some(tx) => match producer.reserve.as_mut() {
-        None => match tx.try_reserve(Band::Work(lane)) {
-          Ok(permit) => {
-            let ticket = producer
-              .ticket
-              .take()
-              .expect("a producer sends its claim once");
-            let envelope = Envelope::new(self.plan.item(id), ticket);
-            assert!(
-              pooled::send(permit, envelope).is_ok(),
-              "a permit of a caller's lane sends"
-            );
-            Door::Sent
-          }
-          Err(TryReserveError::Full) => {
-            producer.reserve = Some(tx.reserve_owned(Band::Work(lane)));
-            // Its next step polls the reserve, which joins the lane's line.
-            producer.member.run().wake();
-            Door::Waits
-          }
-          Err(TryReserveError::Closed) => Door::HandedBack,
-        },
-        Some(reserve) => {
-          producer.member.run().enter();
-          let polled = Pin::new(reserve).poll(&mut Context::from_waker(&producer.waker));
-          producer.member.run().leave();
-          match polled {
-            Poll::Ready(Ok(permit)) => {
-              let ticket = producer
-                .ticket
-                .take()
-                .expect("a producer sends its claim once");
-              let envelope = Envelope::new(self.plan.item(id), ticket);
-              assert!(
-                pooled::send_owned(permit, envelope).is_ok(),
-                "a permit of a caller's lane sends"
-              );
-              Door::Sent
-            }
-            Poll::Ready(Err(_)) => Door::HandedBack,
-            Poll::Pending => Door::Waits,
-          }
-        }
-      },
-    };
+    let id = self.producers[p].id;
+    let tx = self.field.tx.as_ref().filter(|_| !self.refused);
+    let door = self.producers[p].step_pooled(tx, &self.plan);
     match door {
       Door::Sent => {
         self.producers[p].done = true;
@@ -333,7 +370,7 @@ impl Sim {
     } = script;
     if let Some((index, count)) = freeze {
       sim.freeze_after(index, count);
-      sim.watch_clauses(label.to_owned());
+      sim.watch_pooled_clauses(label.to_owned());
     } else {
       sim.label = label.to_owned();
     }

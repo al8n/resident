@@ -119,6 +119,9 @@ pub(crate) struct StreamTable<K, C, I, G: Claim, S, N: ArraySize, B: Between = S
   flusher: Waker,
   /// What each stream reaches the table by.
   me: Weak<Self>,
+  /// Optional test hook that makes the opener return `None` for matching keys.
+  #[cfg(all(test, not(loom)))]
+  refuse_open: std::sync::Mutex<Option<Box<dyn Fn(&K) -> bool + Send + Sync>>>,
 }
 
 impl<K, C, I, G, S, N, B> StreamTable<K, C, I, G, S, N, B>
@@ -159,6 +162,8 @@ where
       lends,
       flusher,
       me: Weak::clone(me),
+      #[cfg(all(test, not(loom)))]
+      refuse_open: std::sync::Mutex::new(None),
     })
   }
 
@@ -336,7 +341,18 @@ where
     );
     let depth = self.depth[lane];
     let hash = self.hasher.hash_one(key);
+    #[cfg(all(test, not(loom)))]
+    let refuse = self
+      .refuse_open
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .as_ref()
+      .is_some_and(|pred| pred(key));
     let mut open = |opening: Opening| {
+      #[cfg(all(test, not(loom)))]
+      if refuse {
+        return None;
+      }
       let queue = Queue::new(depth)?;
       let team: Weak<dyn Hears<G::Origin>> = self.me.clone();
       Some(Entry::new(
@@ -653,6 +669,58 @@ where
   /// Asserts what holds of the machine after every door, by its own reading.
   pub(crate) fn audit(&self) {
     lock(&self.streams).audit();
+  }
+}
+
+#[cfg(all(test, not(loom)))]
+impl<K, C, I, G, S, N> StreamTable<K, C, I, G, S, N>
+where
+  K: Eq + Send + Sync + 'static,
+  C: Ord + Send + Sync + 'static,
+  I: Send + 'static,
+  G: Claim,
+  S: Send + 'static,
+  N: ArraySize,
+{
+  /// Configures the test opener hook to return `None` for keys matching `pred`.
+  pub(crate) fn refuse_open_when(&self, pred: impl Fn(&K) -> bool + Send + Sync + 'static) {
+    *self
+      .refuse_open
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(pred));
+  }
+
+  /// Total items currently queued across all open streams (read outside L0).
+  pub(crate) fn queued_items(&self) -> usize {
+    let handles = lock(&self.streams).queues();
+    let total = handles
+      .iter()
+      .map(|stream| stream.queue().snapshot().queued(Single))
+      .sum();
+    for handle in handles {
+      discard(handle);
+    }
+    total
+  }
+
+  /// Audits the lists' four invariants against all handles held by the table plus `extra`.
+  pub(crate) fn lists_audit(
+    &self,
+    extra: &[Stream<I, G, S, N>],
+    was_ended: &mut bool,
+    context: &str,
+  ) {
+    let mut handles = lock(&self.streams).all_cells();
+    handles.extend(extra.iter().cloned());
+    self.lists.audit(&handles, was_ended, context);
+    for handle in handles {
+      discard(handle);
+    }
+  }
+
+  /// Current `max_streams` cap, if any.
+  pub(crate) fn max_streams(&self) -> Option<NonZeroUsize> {
+    lock(&self.streams).max_streams()
   }
 }
 

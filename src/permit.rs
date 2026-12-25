@@ -76,6 +76,15 @@ impl<I, G: Claim, L: TeamLane> OwnedPermit<I, G, L> {
     }
   }
 
+  /// The keyed stream id this permit joined (`None` for a pooled permit).
+  #[cfg(test)]
+  pub(crate) fn stream_id(&self) -> Option<crate::streams::StreamId> {
+    match &self.kind {
+      OwnedKind::Pooled(_) => None,
+      OwnedKind::Keyed(joined) => joined.stream_id(),
+    }
+  }
+
   /// Commits `item` and its `claim` into the reserved slot. Never waits.
   ///
   /// # Errors

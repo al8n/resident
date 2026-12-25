@@ -5,22 +5,25 @@ use std::collections::BTreeMap;
 
 use fairlane::Moment;
 
-use super::{Sim, plan::Act};
+use super::{
+  Sim,
+  field::{Field, stream_items_map},
+  plan::Act,
+};
 use crate::{
-  Displacement, Event, Fate, Member, MemberState, OutcomeKind, Priority, RetirementCause,
-  Unanswered,
+  Displacement, Event, Fate, Member, MemberState, OutcomeKind, RetirementCause, Unanswered,
   cell::Taken,
-  fixtures::{Entry, Log},
+  fixtures::{Entry, Filing, Log},
   member::Mark,
-  pooled::Band,
+  streams::StreamId,
 };
 
 /// Where a reading was made: after which step, of whom, at which moment, and in which run.
-struct Here<'a> {
-  step: u64,
-  actor: &'a str,
-  now: Moment,
-  label: &'a str,
+pub(super) struct Here<'a> {
+  pub(super) step: u64,
+  pub(super) actor: &'a str,
+  pub(super) now: Moment,
+  pub(super) label: &'a str,
 }
 
 impl fmt::Display for Here<'_> {
@@ -42,21 +45,14 @@ impl fmt::Display for Here<'_> {
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Marked {
   /// Told `begun`, and since then neither `requeued` nor `settled`.
-  begun: bool,
+  pub(super) begun: bool,
   /// Told `settled`.
-  settled: bool,
+  pub(super) settled: bool,
   /// Outcome kind recorded when the ticket's claim was settled.
   ticket_outcome: Option<OutcomeKind>,
 }
 
-/// The bands that carry tickets: the suspects', and each of the caller's lanes.
-const TICKETS: [Band<Priority>; 3] = [
-  Band::Suspect,
-  Band::Work(Priority::Interactive),
-  Band::Work(Priority::Batch),
-];
-
-impl Sim {
+impl<F: Field> Sim<F> {
   /// The readings after every step. `actor` names who made it.
   pub(super) fn audit(&mut self, actor: &str) {
     self.after_step();
@@ -66,11 +62,26 @@ impl Sim {
       now: self.now,
       label: &self.label,
     };
+    self.field.audit(&here);
+    self.field.audit_with_sim(
+      &self.gens,
+      self.supervisor.as_ref(),
+      self.answer.is_empty(),
+      &self.plan,
+      &here,
+    );
     self.cells_follow_the_state(&here);
     self.every_item_is_in_one_place(&here);
     self.every_clone_is_counted(&here);
     self.no_gauge_passes_its_bound(&here);
-    Self::the_marks_agree(&self.log, &mut self.marked, &mut self.log_read, &here);
+    Self::the_marks_agree(
+      &self.log,
+      &self.field,
+      &mut self.marked,
+      &mut self.ended_streams,
+      &mut self.log_read,
+      &here,
+    );
     if let Some(told) = self.told_at_finish {
       assert_eq!(
         self.events.len(),
@@ -137,11 +148,10 @@ impl Sim {
         unsettled += 1;
       }
     }
-    let Some(rx) = self.rx.as_ref() else {
+    if self.done {
       return;
-    };
-    let snapshot = rx.snapshot();
-    let queued: usize = TICKETS.iter().map(|&band| snapshot.queued(band)).sum();
+    }
+    let queued = self.field.queued();
     let taken: usize = self.gens.iter().map(super::Gen::taken).sum();
     let in_hand: usize = self
       .gens
@@ -185,41 +195,11 @@ impl Sim {
     );
   }
 
-  /// Each lane's queue is within its capacity; the suspects', within the width times the largest
-  /// batch ceiling; what a member holds, within the largest batch cap; the quarantine, within its
-  /// capacity.
+  /// Field-specific gauges and quarantine capacity stay within their bounds.
   fn no_gauge_passes_its_bound(&self, here: &Here<'_>) {
-    let lanes = [Priority::Interactive, Priority::Batch];
-    let cap = lanes
-      .iter()
-      .map(|&lane| self.resolved.batch(lane).get())
-      .max()
-      .unwrap_or(1);
-    let ceiling = lanes
-      .iter()
-      .map(|&lane| self.resolved.batch_ceiling(lane).get())
-      .max()
-      .unwrap_or(1);
-    if let Some(rx) = self.rx.as_ref() {
-      let snapshot = rx.snapshot();
-      for lane in lanes {
-        assert!(
-          snapshot.queued(Band::Work(lane)) <= self.plan.capacity,
-          "the lane {lane:?} is within its capacity, {here}"
-        );
-      }
-      assert!(
-        snapshot.queued(Band::Suspect) <= self.plan.width * ceiling,
-        "the suspects are within their bound, {here}"
-      );
-    }
-    for generation in &self.gens {
-      assert!(
-        generation.claims().in_hand() + generation.taken() <= cap,
-        "{:?} holds no more than a batch, {here}",
-        generation.member
-      );
-    }
+    self
+      .field
+      .audit_gauges(&self.plan, &self.resolved, &self.gens, here);
     assert!(
       self.quarantine.len() <= self.resolved.team().quarantine(),
       "the quarantine is within its capacity, {here}"
@@ -228,11 +208,13 @@ impl Sim {
 
   /// No item is told `settled` twice; no output and no mark follows `settled`; an item is told
   /// `begun` only while no member has it begun and unsettled; `requeued`, only after its `begun`;
-  /// and every `settled` mark arrives only after its ticket is settled and carries the fate of
-  /// that outcome.
+  /// every `settled` mark arrives only after its ticket is settled and carries the fate of that
+  /// outcome; and in a keyed team no mark or output of a stream follows its one `ended`.
   fn the_marks_agree(
     log: &Log,
+    field: &F,
     marked: &mut BTreeMap<u64, Marked>,
+    ended_streams: &mut BTreeMap<StreamId, (Fate, Filing)>,
     read: &mut usize,
     here: &Here<'_>,
   ) {
@@ -249,8 +231,22 @@ impl Sim {
             "item {} has an output after its settled mark, {here}",
             filing.origin
           );
+          if let Some(stream) = field.item_stream(filing.origin) {
+            assert!(
+              !ended_streams.contains_key(&stream),
+              "stream {stream:?} has an output under item {} after its ended mark, {here}",
+              filing.origin
+            );
+          }
         }
         Entry::Mark(mark, filing) => {
+          if let Some(stream) = field.item_stream(filing.origin) {
+            assert!(
+              !ended_streams.contains_key(&stream),
+              "stream {stream:?} has mark {mark:?} under item {} after its ended mark, {here}",
+              filing.origin
+            );
+          }
           let item = marked.entry(filing.origin).or_default();
           match mark {
             Mark::Begun => {
@@ -292,10 +288,30 @@ impl Sim {
             }
           }
         }
-        Entry::Ended(_, filing) => panic!(
-          "a pooled team told the end of a stream, under item {}, {here}",
-          filing.origin
-        ),
+        Entry::Ended(fate, filing) => {
+          assert!(
+            F::STREAMS,
+            "a pooled team told the end of a stream, under item {}, {here}",
+            filing.origin
+          );
+          let stream = field.item_stream(filing.origin).unwrap_or_else(|| {
+            panic!(
+              "ended told under item {} with no recorded stream, {here}",
+              filing.origin
+            )
+          });
+          assert!(
+            marked.get(&filing.origin).is_some_and(|m| m.settled),
+            "stream {stream:?} told ended under item {} before its settled mark, {here}",
+            filing.origin
+          );
+          let earlier = ended_streams.insert(stream, (fate, filing));
+          assert!(
+            earlier.is_none(),
+            "stream {stream:?} told ended more than once (under item {}), {here}",
+            filing.origin
+          );
+        }
         Entry::Flush | Entry::Envelope => {}
       }
     }
@@ -312,10 +328,55 @@ impl Sim {
     assert!(self.done, "the team has finished");
     self.every_claim_is_settled_once();
     self.every_settled_item_has_its_mark();
+    self.every_marked_stream_heard_ended();
     self.isolation();
     self.every_answered_output_was_sent();
     self.nothing_is_left();
     self.the_counts_hold();
+  }
+
+  /// In a keyed run, every stream that had any item told `settled` heard one `ended` after its
+  /// last mark, unless an item of it is in `untold_marks` or `left_out`, or its `Ended` was left
+  /// in `untold_fates` under `aborted || flusher_last_clone_panicked`.
+  fn every_marked_stream_heard_ended(&self) {
+    if !F::STREAMS {
+      return;
+    }
+    let Some(trace_log) = self.field.trace_log() else {
+      return;
+    };
+    let by_stream = {
+      let log = trace_log
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      stream_items_map(&log)
+    };
+    for (stream, items) in by_stream {
+      let any_marked = items
+        .iter()
+        .any(|id| self.marked.get(id).is_some_and(|item| item.settled));
+      if !any_marked {
+        assert!(
+          !self.ended_streams.contains_key(&stream),
+          "stream {stream:?} heard `ended` without any `settled` mark"
+        );
+        continue;
+      }
+      let excused = items.iter().any(|id| {
+        self.untold_marks.contains(id)
+          || self.left_out.contains(id)
+          || self.untold_fates.contains(id)
+      });
+      if !excused {
+        assert!(
+          self.ended_streams.contains_key(&stream),
+          "stream {stream:?} (items {items:?}) had a `settled` mark and never heard `ended` \
+           (aborted={}, last_clone_panicked={})",
+          self.aborted,
+          self.flusher_last_clone_panicked
+        );
+      }
+    }
   }
 
   /// Every claim is settled exactly once, or was handed back to its producer unsent, or is one
@@ -429,7 +490,8 @@ impl Sim {
           )
       )
     });
-    if self.fenced
+    if F::STREAMS
+      || self.fenced
       || self.reclaimed_by_hook
       || died
       || stopped_early

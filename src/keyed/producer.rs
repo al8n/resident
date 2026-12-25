@@ -44,6 +44,10 @@ use crate::{
 
 /// The open stream a keyed reserve or permit has joined, with its state and lane count erased.
 pub(crate) trait OpenStream: Send + Sync {
+  /// The stream's id, for simulator bookkeeping.
+  #[cfg(test)]
+  fn id(&self) -> crate::streams::StreamId;
+
   /// Notes that an item was committed to this stream's queue and returns any owed member wakes.
   fn committed(self: StdArc<Self>) -> Wakes;
 
@@ -65,6 +69,11 @@ where
   N: ArraySize,
   B: crate::between::Between + 'static,
 {
+  #[cfg(test)]
+  fn id(&self) -> crate::streams::StreamId {
+    Entry::id(self)
+  }
+
   fn committed(self: StdArc<Self>) -> Wakes {
     Entry::committed(&self)
   }
@@ -260,6 +269,12 @@ impl<I, G: Claim> Joined<I, G> {
       checks,
       token: Some(token),
     }
+  }
+
+  /// The stream id this permit joined, for simulator bookkeeping.
+  #[cfg(test)]
+  pub(crate) fn stream_id(&self) -> Option<crate::streams::StreamId> {
+    self.stream.as_ref().map(|stream| stream.id())
   }
 
   /// Commits `item` and `claim` into the stream's queue, or hands them back with the refusal.

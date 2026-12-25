@@ -1,20 +1,15 @@
 //! The freeze law's readings: what a team with a frozen member still does, read at every rest,
 //! and once its stop has finished.
 
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use fairlane::Moment;
 
-use super::Sim;
-use crate::{Generation, Priority, pooled::Band};
-
-/// The bands that carry tickets, in the order the readings keep their commits.
-const BANDS: [Band<Priority>; 3] = [
-  Band::Suspect,
-  Band::Work(Priority::Interactive),
-  Band::Work(Priority::Batch),
-];
+use super::{
+  Sim,
+  field::{Field, PoolField},
+};
+use crate::Generation;
 
 /// One step of a member's place, as a run made it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,13 +48,19 @@ pub(super) fn landings(notes: &[Note]) -> Vec<u64> {
 /// What the readings keep of a run.
 #[derive(Debug, Default)]
 pub(super) struct Clauses {
-  /// The moment each item of each ticket band was committed at, by its ordinal there.
-  commits: [Vec<Moment>; 3],
   /// The moment each grant of the node below was first seen at.
   grants: BTreeMap<u64, Moment>,
 }
 
-impl Sim {
+impl Sim<PoolField> {
+  /// Enables pooled band commit tracking alongside the freeze clauses.
+  pub(super) fn watch_pooled_clauses(&mut self, label: String) {
+    self.field.enable_commit_tracking();
+    self.watch_clauses(label);
+  }
+}
+
+impl<F: Field> Sim<F> {
   /// The freeze law's clauses are read in this run, at every rest; `label` names the run in what
   /// a failing reading says.
   pub(super) fn watch_clauses(&mut self, label: String) {
@@ -69,14 +70,8 @@ impl Sim {
 
   /// Notes the moment of each commit since the last look: the moment `now`.
   pub(super) fn note_commits(&mut self) {
-    let (Some(clauses), Some(rx)) = (self.clauses.as_mut(), self.rx.as_ref()) else {
-      return;
-    };
-    let snapshot = rx.snapshot();
-    for (commits, band) in clauses.commits.iter_mut().zip(BANDS) {
-      let committed =
-        usize::try_from(snapshot.committed(band)).expect("a count of commits fits in memory");
-      commits.resize(committed.max(commits.len()), self.now);
+    if self.clauses.is_some() {
+      self.field.note_commits(self.now);
     }
   }
 
@@ -104,7 +99,15 @@ impl Sim {
       .filter(|generation| generation.frozen)
       .count();
     let bound = self.plan.sample_period * 2 * u32::try_from(frozen).expect("a count of members");
-    self.read_items(&clauses, bound);
+    let free = self.gens.iter().any(|generation| {
+      generation.enlisted
+        && !generation.closed
+        && !generation.ended
+        && !generation.frozen
+        && !generation.held
+        && generation.waits_for_work()
+    });
+    self.field.read_items(self.now, free, bound, &self.label);
     for grant in self.below.idle_grants() {
       let first = *clauses.grants.entry(grant).or_insert(self.now);
       assert!(
@@ -132,37 +135,6 @@ impl Sim {
       }
     }
     self.clauses = Some(clauses);
-  }
-
-  /// Where a free member waits for work, no item has been queued longer than `bound`.
-  fn read_items(&self, clauses: &Clauses, bound: Duration) {
-    let free = self.gens.iter().any(|generation| {
-      generation.enlisted
-        && !generation.closed
-        && !generation.ended
-        && !generation.frozen
-        && !generation.held
-        && generation.waits_for_work()
-    });
-    let Some(rx) = self.rx.as_ref().filter(|_| free) else {
-      return;
-    };
-    let snapshot = rx.snapshot();
-    for (commits, band) in clauses.commits.iter().zip(BANDS) {
-      if snapshot.queued(band) == 0 {
-        continue;
-      }
-      let oldest =
-        usize::try_from(snapshot.received(band)).expect("a count of receives fits in memory");
-      if let Some(&at) = commits.get(oldest) {
-        assert!(
-          self.now.saturating_since(at) <= bound,
-          "an item queued at {at:?} still waits beside a free member at {:?}, in {}",
-          self.now,
-          self.label
-        );
-      }
-    }
   }
 
   /// The stop that read the input's end finished by the stall timeout and two sample periods for
