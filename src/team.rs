@@ -270,6 +270,8 @@ pub(crate) struct StreamReadings {
   pub(crate) unassigned: usize,
   pub(crate) tombstones: usize,
   pub(crate) tracked_keys: usize,
+  pub(crate) preparable: usize,
+  pub(crate) prepared: usize,
 }
 
 /// One lane's readings taken from the team's channel snapshot.
@@ -591,12 +593,14 @@ impl MemberSnapshot {
     self.generation
   }
 
-  /// Cumulative number of turns this member has begun.
+  /// Cumulative number of turns this member has begun; in a pipelined team each stage of an item
+  /// is a turn.
   pub const fn turns(&self) -> u64 {
     self.turns
   }
 
-  /// Cumulative number of items this member has taken into its turns.
+  /// Cumulative number of items this member has taken into its turns; in a pipelined team each
+  /// stage of an item is a turn.
   pub const fn items(&self) -> u64 {
     self.items
   }
@@ -690,6 +694,8 @@ pub struct Snapshot {
   unassigned: usize,
   tombstones: usize,
   tracked_keys: usize,
+  preparable: usize,
+  prepared: usize,
   quarantined: usize,
   suspects: usize,
 }
@@ -743,6 +749,19 @@ impl Snapshot {
   /// Number of tracked stream keys (`0` in a pooled team).
   pub const fn tracked_keys(&self) -> usize {
     self.tracked_keys
+  }
+
+  /// How many streams ask for a member to prepare an item of theirs (`0` but in a pipelined team).
+  /// A stream counts once, however many of its items wait; and it does not while its window is
+  /// full.
+  pub const fn preparable(&self) -> usize {
+    self.preparable
+  }
+
+  /// How many items are prepared, and wait for their [`advance`](crate::Pipelined::advance) (`0`
+  /// but in a pipelined team). Each stream's part of it is exact at its own instant.
+  pub const fn prepared(&self) -> usize {
+    self.prepared
   }
 
   /// Number of quarantined item fingerprints currently remembered by the team.
@@ -902,6 +921,8 @@ impl Team {
       unassigned: streams.unassigned,
       tombstones: streams.tombstones,
       tracked_keys: streams.tracked_keys,
+      preparable: streams.preparable,
+      prepared: streams.prepared,
       quarantined,
       suspects,
     }

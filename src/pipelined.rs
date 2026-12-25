@@ -2,13 +2,23 @@
 //! runs on the stream's owner, in the stream's order.
 
 use core::{
+  fmt,
+  hash::Hash,
   num::{NonZeroU32, NonZeroUsize},
   time::Duration,
 };
 
-use fairlane::PerLane;
+use agnostic_lite::RuntimeLite;
+use fairlane::{Lane, PerLane};
 
-use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions, keyed};
+use crate::{
+  Build, Claim, Downstream, Effective, Limit, Machine, Observer, Parts, Pipelined, ResolveError,
+  Staffed, TeamLane, TeamOptions, Unstaffed,
+  body::Stages,
+  driver::ThreadMode,
+  entry::Ahead,
+  keyed::{self, Mobility, Partitioner, Placer},
+};
 
 pub use turn::Turn;
 
@@ -93,6 +103,9 @@ impl<L: TeamLane> Options<L> {
   }
 
   /// The same options, with `window`; `None` is the width, read at `resolve`.
+  ///
+  /// The window bounds how many prepared values a stream holds at once, and how many earlier
+  /// prepared items are given up with one that is refused or lost before its `prepare`.
   #[must_use]
   pub fn with_window(mut self, window: Option<NonZeroUsize>) -> Self {
     self.window = window;
@@ -169,17 +182,100 @@ impl<L: TeamLane> Resolved<L> {
   }
 
   /// What a keyed team of these options reads.
-  #[allow(dead_code, reason = "used from step 4")]
   pub(crate) const fn keyed(&self) -> &keyed::Resolved<L> {
     &self.keyed
   }
 
   /// How many items of one stream may be taken to be prepared and not yet advanced.
-  #[allow(dead_code, reason = "used from step 4")]
   pub(crate) const fn window(&self) -> NonZeroUsize {
     self.window
   }
 }
 
+/// Launches a pipelined team of resident OS threads: a keyed team whose body works each item in two
+/// stages.
+///
+/// Any free member [prepares](Pipelined::prepare) a stream's next item, and the stream's owner
+/// [advances](Pipelined::advance) what is prepared, in the stream's order. A free member advances
+/// before it prepares. A stream has at most [`window`](Options::with_window) items that were taken
+/// to be prepared and are not advanced yet. So a slow `advance` fills its window, then its queue,
+/// and then its producer waits. A stream that waits for its key's earlier one is not prepared
+/// ahead.
+///
+/// The way in is a keyed team's [`Producer`](keyed::Producer), and a stream opens, ends and is
+/// given up as a keyed team's does. Each stage of an item is a turn of its own in a member's
+/// [`turns`](crate::MemberSnapshot::turns), and the node below hears `begun`, `requeued` and
+/// `begun` again.
+///
+/// An item and a fault go from the member that prepares to the one that advances, so both are
+/// `Send`. The state of a pinned stream stays on its owner's thread, and need not be.
+///
+/// [`keyed::threads`] says when this future resolves, and what dropping it lets go of.
+///
+/// # Errors
+///
+/// As [`keyed::threads`]'.
+pub async fn threads<R, B, G, D, Obs, L, K, C, M, U>(
+  runtime: R,
+  options: Resolved<L>,
+  partitioner: Partitioner<K, C, M, U>,
+  parts: Parts<B, D, Obs>,
+) -> Result<
+  Staffed<keyed::Producer<K, C, <B::State as Pipelined>::Item, G, L, U>>,
+  Unstaffed<B::Error>,
+>
+where
+  R: RuntimeLite,
+  B: Build,
+  B::State: Pipelined,
+  G: Claim<Answer = <B::State as Pipelined>::Answer, Fault = <B::State as Pipelined>::Fault>,
+  D: Downstream<G::Origin, <B::State as Pipelined>::Output>,
+  Obs: Observer,
+  L: TeamLane,
+  K: Eq + Hash + Send + Sync + 'static,
+  C: Ord + Send + Sync + 'static,
+  M: Mobility<<B::State as Pipelined>::Stream>,
+  U: Placer<K> + Send + Sync + 'static,
+  <B::State as Pipelined>::Item: Send + 'static,
+  <B::State as Pipelined>::Fault: fmt::Display + Send,
+  B::Error: fmt::Display + Send + 'static,
+{
+  keyed::launch::<
+    R,
+    ThreadMode<B, Stages<B::State>>,
+    <B::State as Pipelined>::Item,
+    G,
+    D,
+    Obs,
+    L,
+    K,
+    C,
+    <B::State as Pipelined>::Stream,
+    M,
+    U,
+    Ahead<<B::State as Pipelined>::Item, G, <B::State as Pipelined>::Prepared>,
+    intake::PipelinedIntake<
+      K,
+      C,
+      <B::State as Pipelined>::Item,
+      G,
+      <B::State as Pipelined>::Stream,
+      M,
+      <L as Lane>::N,
+      <B::State as Pipelined>::Prepared,
+    >,
+  >(
+    runtime,
+    options.keyed(),
+    partitioner,
+    parts,
+    options.window(),
+  )
+  .await
+}
+
 #[cfg(feature = "serde")]
 mod serde_impls;
+
+#[cfg(all(test, not(loom)))]
+mod tests;

@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "driven from the pipelined team's driver")]
 //! How a pipelined member takes its turns: an `advance`, or a closed stream's state to drop, as a
 //! keyed member takes its own; or, where there is neither, one item of any stream, to prepare it.
 //!
@@ -380,7 +379,7 @@ fn drop_kept<I, G: Claim>((item, claim, origin): Kept<I, G>, caught: &mut Vec<Ca
   let_go(origin, CallbackKind::Drop, caught);
 }
 
-#[cfg(test)]
+#[cfg(all(test, loom))]
 impl<K, C, I, G, S, M, N, P> PipelinedIntake<K, C, I, G, S, M, N, P>
 where
   I: Send,

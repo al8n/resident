@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "driven from the pipelined team's driver")]
 //! One stream's pipelined window: the pure machine that is told what happened to the stream's
 //! items between `prepare` and `advance`, and answers when the stream is listed for a free member,
 //! when an item is taken or lent, when the front is ready to be advanced, and what an interruption
@@ -221,9 +220,11 @@ impl<T, R> Window<T, R> {
         | Input::Offered
         | Input::Claimed(_)
         | Input::Dry(_)
-        | Input::Advancing(_)
         | Input::Advanced
         | Input::Interrupted(_) => {}
+        Input::Advancing(member) => {
+          let _ = member;
+        }
       }
     } else {
       match input {
@@ -431,11 +432,6 @@ impl<T, R> Window<T, R> {
     matches!(self.cells.front(), Some(Cell::Advancing)).then_some(self.front)
   }
 
-  /// What interrupted the stream.
-  pub(crate) const fn cause(&self) -> Option<&Unanswered<Infallible>> {
-    self.cause.as_ref()
-  }
-
   /// Whether a member is wanted, to prepare an item of the stream.
   fn wants(&self) -> bool {
     let waiting = self
@@ -461,6 +457,11 @@ impl<T, R> Window<T, R> {
 
 #[cfg(test)]
 impl<T, R> Window<T, R> {
+  /// What interrupted the stream.
+  pub(crate) const fn cause(&self) -> Option<&Unanswered<Infallible>> {
+    self.cause.as_ref()
+  }
+
   /// Whether its stream is first in its key's line; how many cells it has; whether a take is in
   /// flight; and whether the stream's last item was taken.
   pub(crate) fn words(&self) -> (bool, usize, bool, bool) {

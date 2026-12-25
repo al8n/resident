@@ -1,8 +1,8 @@
 diff --git a/src/table.rs b/src/table.rs
-index a8e1d9d..1f90dc6 100644
+index 718a55d..a758642 100644
 --- a/src/table.rs
 +++ b/src/table.rs
-@@ -365,7 +365,14 @@ where
+@@ -406,7 +406,14 @@ where
    /// Ends every stream under a scope that `covered` holds, and forgets each such scope. How many
    /// streams it ended. It is a caller's door.
    pub(crate) fn release(&self, covered: &Covered<StdArc<C>>, caught: &mut Vec<Caught>) -> usize {
@@ -17,4 +17,4 @@ index a8e1d9d..1f90dc6 100644
 +    ended
    }
  
-   /// Current stream-table readings under one short lock hold.
+   /// Current stream-table readings: the lists' count, then the table's counts and open handles

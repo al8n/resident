@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "driven from the keyed team's driver")]
 //! A keyed team's lists: which streams are ready, for whom, and which member is woken for them.
 //!
 //! One lock, the board's, holds everything: the rows of the streams that no member has; the rows of
@@ -359,11 +358,6 @@ impl<E, N: ArraySize> Lists<E, N> {
       policy,
       express,
     }
-  }
-
-  /// The team's policy over its lanes, whose numbers are live.
-  pub(crate) const fn policy(&self) -> &TeamPolicy<Row<N>> {
-    &self.policy
   }
 
   /// `me` has a seat from now on, with no listing, and is `Away`; `waker` is its generation's own.

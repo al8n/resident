@@ -5,14 +5,15 @@
 //! A team runs code that is not its own inside its own work. This is the contract between the two,
 //! and every type of this crate that takes such code in links here. **Caller code** is:
 //!
-//! - what you implement: [`Build`] and [`AsyncBuild`]; [`Work`] and [`AsyncWork`], a
+//! - what you implement: [`Build`] and [`AsyncBuild`]; [`Work`], [`AsyncWork`] and [`Pipelined`], a
 //!   [`fingerprint`](Work::fingerprint) included; [`Claim`]; [`Downstream`], and its `clone`;
 //!   [`Observer`]; [`keyed::Placer::place`]; the closure of [`keyed::Producer::release`]; a key's
 //!   `Hash` and `Eq`, a scope's `Ord`, and a stream state's `Default`; the `Display` of a build's
 //!   error and of a fault; and a lane vocabulary's methods;
 //! - the drop of every value of yours that a team holds: an item, an output, an answer, a claim, its
-//!   origin, a member's state, a stream's state, a key, a scope, a placer, an error, a fault, a
-//!   panic's payload, a request, a response, a clone of the downstream, the build and the observer;
+//!   origin, a member's state, what a `prepare` made, a stream's state, a key, a scope, a placer, an
+//!   error, a fault, a panic's payload, a request, a response, a clone of the downstream, the build
+//!   and the observer;
 //! - a [`Waker`](core::task::Waker)'s `wake`, `wake_by_ref`, `clone` and `drop`: that of a task
 //!   that waits on a team, and that of a body that polls an awaited door, or waits for a stop;
 //! - the doors of the [`runtime`] that a team runs on: `spawn`, `spawn_blocking`,

@@ -74,7 +74,6 @@ pub(crate) trait OnThread: 'static {
 pub(crate) struct Works<T>(PhantomData<fn() -> T>);
 
 /// A body of two stages, `prepare` and `advance`: a pipelined team's.
-#[allow(dead_code, reason = "called from `pipelined::threads`")]
 pub(crate) struct Stages<T>(PhantomData<fn() -> T>);
 
 impl<T: Work + 'static> OnThread for Works<T> {

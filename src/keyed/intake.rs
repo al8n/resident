@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "driven from the keyed team's launch")]
 //! A keyed member's turns: one item of one stream at a time, with that stream's state.
 
 use core::{

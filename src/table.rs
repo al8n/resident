@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "driven from the keyed team's driver")]
 //! The driver of a keyed team's stream table: it holds the table's lock for one door, and then runs
 //! what that door answered.
 //!
@@ -411,25 +410,29 @@ where
     self.act_as_caller(|streams| streams.release(covered), caught)
   }
 
-  /// Current stream-table readings under one short lock hold.
+  /// Current stream-table readings: the lists' count, then the table's counts and open handles
+  /// under one short lock hold, then each open stream's prepared count one hold at a time.
   pub(crate) fn readings(&self) -> StreamReadings {
-    let streams = lock(&self.streams);
-    StreamReadings {
-      open: streams.open_streams(),
-      unassigned: streams.unassigned(),
-      tombstones: streams.tombstones(),
-      tracked_keys: streams.tracked_keys(),
+    let (mut readings, handles) = self.snapshot_handles();
+    for stream in handles {
+      readings.prepared = readings.prepared.saturating_add(stream.prepared());
+      discard(stream);
     }
+    readings
   }
 
-  /// Reads the stream-table counts and open stream handles under one short lock hold.
+  /// Reads the lists' preparable count, then the stream-table counts and open stream handles under
+  /// one short lock hold. `prepared` is summed by the caller while walking the returned handles.
   pub(crate) fn snapshot_handles(&self) -> (StreamReadings, Vec<Stream<I, G, S, N, B>>) {
+    let preparable = self.lists.preparable();
     let streams = lock(&self.streams);
     let readings = StreamReadings {
       open: streams.open_streams(),
       unassigned: streams.unassigned(),
       tombstones: streams.tombstones(),
       tracked_keys: streams.tracked_keys(),
+      preparable,
+      prepared: 0,
     };
     let handles = streams.queues();
     (readings, handles)

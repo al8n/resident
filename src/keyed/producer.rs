@@ -25,6 +25,7 @@ use typenum::Unsigned as _;
 use crate::{
   CallbackKind, CallbackPanic, Claim, Displacement, Event, Fingerprint, Limit, Loss, MemberIndex,
   Observer, OwnedPermit, Refused, Returned, Stopping, TeamLane, TryRefused, Unanswered,
+  between::{Between, Lifts, Straight},
   claim::{discard, dispose, let_go},
   driver::{Counted, Record},
   entry::{Entry, Queue, Wakes},
@@ -421,9 +422,9 @@ pub struct Producer<K, C, I, G: Claim, L: TeamLane, U> {
 impl<K, C, I, G: Claim, L: TeamLane, U> Producer<K, C, I, G, L, U> {
   /// Builds a keyed producer over `table`, `checks`, `placer`, `policy`, and the team's input
   /// `token`.
-  pub(crate) fn new<S>(
+  pub(crate) fn new<S, B>(
     checks: StdArc<Checks<I>>,
-    table: StdArc<StreamTable<K, C, I, G, S, L::N>>,
+    table: StdArc<StreamTable<K, C, I, G, S, L::N, B>>,
     placer: U,
     policy: TeamPolicy<Row<L::N>>,
     token: Counted,
@@ -433,6 +434,7 @@ impl<K, C, I, G: Claim, L: TeamLane, U> Producer<K, C, I, G, L, U> {
     C: Ord + Send + Sync + 'static,
     I: Send + 'static,
     S: Send + 'static,
+    B: Lifts<I, G> + 'static,
   {
     let dir_table = StdArc::clone(&table);
     let dir: StdArc<dyn Directory<K, C, I, G>> = dir_table;
@@ -724,14 +726,14 @@ impl<L: TeamLane> fmt::Debug for LiveOptions<L> {
 }
 
 /// Type-erased read-only snapshot view over a keyed team's stream table.
-pub(crate) struct KeyedChannelView<K, C, I, G: Claim, S, L: TeamLane> {
-  table: StdArc<StreamTable<K, C, I, G, S, L::N>>,
+pub(crate) struct KeyedChannelView<K, C, I, G: Claim, S, L: TeamLane, B: Between = Straight> {
+  table: StdArc<StreamTable<K, C, I, G, S, L::N, B>>,
   lanes: PhantomData<fn() -> L>,
 }
 
-impl<K, C, I, G: Claim, S, L: TeamLane> KeyedChannelView<K, C, I, G, S, L> {
+impl<K, C, I, G: Claim, S, L: TeamLane, B: Between> KeyedChannelView<K, C, I, G, S, L, B> {
   /// Wraps `table` for [`Team::snapshot`](crate::Team::snapshot).
-  pub(crate) const fn new(table: StdArc<StreamTable<K, C, I, G, S, L::N>>) -> Self {
+  pub(crate) const fn new(table: StdArc<StreamTable<K, C, I, G, S, L::N, B>>) -> Self {
     Self {
       table,
       lanes: PhantomData,
@@ -739,7 +741,7 @@ impl<K, C, I, G: Claim, S, L: TeamLane> KeyedChannelView<K, C, I, G, S, L> {
   }
 }
 
-impl<K, C, I, G, S, L> ChannelSnapshot for KeyedChannelView<K, C, I, G, S, L>
+impl<K, C, I, G, S, L, B> ChannelSnapshot for KeyedChannelView<K, C, I, G, S, L, B>
 where
   K: Eq + Send + Sync + 'static,
   C: Ord + Send + Sync + 'static,
@@ -747,9 +749,10 @@ where
   G: Claim,
   S: Send + 'static,
   L: TeamLane,
+  B: Lifts<I, G> + 'static,
 {
   fn snapshot(&self) -> ChannelReadings {
-    let (streams, handles) = self.table.snapshot_handles();
+    let (mut streams, handles) = self.table.snapshot_handles();
     let mut lanes = Vec::with_capacity(L::N::USIZE);
     for index in 0..L::N::USIZE {
       if let Some(lane) = L::from_index(index) {
@@ -774,6 +777,7 @@ where
           .senders_waiting
           .saturating_add(snap.senders_waiting(Single));
       }
+      streams.prepared = streams.prepared.saturating_add(stream.prepared());
       discard(stream);
     }
     ChannelReadings {
