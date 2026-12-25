@@ -148,7 +148,7 @@ impl Sim {
       .iter()
       .map(|generation| generation.claims().in_hand())
       .sum();
-    let lent = self.lends.waiting();
+    let lent = self.lends.claims_waiting();
     assert_eq!(
       unsettled,
       queued + taken + in_hand + lent,
@@ -292,6 +292,10 @@ impl Sim {
             }
           }
         }
+        Entry::Ended(_, filing) => panic!(
+          "a pooled team told the end of a stream, under item {}, {here}",
+          filing.origin
+        ),
         Entry::Flush | Entry::Envelope => {}
       }
     }

@@ -1,0 +1,13 @@
+diff --git a/src/table.rs b/src/table.rs
+index 4394e9e..8afbf00 100644
+--- a/src/table.rs
++++ b/src/table.rs
+@@ -168,7 +168,7 @@ where
+     let mut owes = false;
+     let late = match fates {
+       Fates::Own => None,
+-      Fates::Late => Some(&*self.late),
++      Fates::Late => None,
+     };
+     // Each handle is kept to the end: one may be the last of its stream's, whose drop lets go of a
+     // caller's values.

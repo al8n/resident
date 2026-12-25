@@ -13,7 +13,9 @@ pub use address::Address;
 pub use partitioner::{Members, Mobility, Movable, Partitioner, Pinned, Placer, Pull};
 
 mod address;
+pub(crate) mod intake;
 mod partitioner;
+pub(crate) mod ways;
 
 /// A keyed team's options: what every team has, how many items one stream may hold in each lane,
 /// how many streams may hold a queue at once, and each lane's pass limit and longest wait.

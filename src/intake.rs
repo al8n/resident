@@ -1,0 +1,171 @@
+//! Where a member's turns come from: the seam between a member's loop and its team's shape.
+//!
+//! A [`Loop`](crate::member::Loop) is the same machine for every team. What a take brings, what it
+//! lends its body beside the items, and what follows a turn, are its [`Intake`]'s: a pooled team's
+//! member takes a batch from its team's channel, and a keyed team's checks out one stream.
+
+use core::task::{Context, Poll};
+
+use fairlane::Policy;
+use hybrid_array::ArraySize;
+
+use crate::{
+  Claim, Displacement, TeamLane,
+  acts::Acts,
+  cell::{ReceiverCell, Took},
+  ledger::TurnKind,
+  member::{Caught, Opened},
+  pooled::{Band, Banded, Batch, Caps, LiveQuota},
+  sync::Arc,
+};
+
+/// A member's source of turns.
+pub(crate) trait Intake: 'static {
+  /// The payload of an item.
+  type Item: Send + 'static;
+  /// The claim of an item.
+  type Claim: Claim;
+  /// What the body keeps for a stream; `()` where the team has none.
+  type Stream;
+  /// How many lanes the caller's vocabulary has: what an item is filed under names one of them.
+  type Lanes: ArraySize;
+  /// What the member's thread, or its task, makes its intake from.
+  type Seed: Send + 'static;
+
+  /// Whether its turns work a stream's items: only then does the member take the steps that a
+  /// stream's turn ends in.
+  const STREAMS: bool;
+
+  /// The intake that `seed` makes, on the member's own thread: what it keeps need not be `Send`
+  /// there.
+  fn new(seed: Self::Seed) -> Self;
+
+  /// One poll of the wait for work. What a take brought rests in the intake until it is
+  /// [opened](Self::open).
+  fn poll_take(&mut self, cx: &mut Context<'_>, caught: &mut Vec<Caught>) -> Poll<Took>;
+
+  /// Whether a take rests here, not opened yet.
+  fn holds(&self) -> bool;
+
+  /// Opens what the take brought into the member's hands, and answers the kind of the turn that it
+  /// makes. It runs the crate's own lines alone, with no code of a caller's.
+  fn open(&mut self, into: &mut Opened<'_, Self::Item, Self::Claim>) -> TurnKind;
+
+  /// The state of the stream in hand, made where there is none yet. `None`: its `Default` panicked,
+  /// which `caught` is told.
+  fn stream(&mut self, caught: &mut Vec<Caught>) -> Option<&mut Self::Stream>;
+
+  /// The turn has ended: the stream in hand is interrupted where the turn gave a `cause`, and then
+  /// checked in.
+  fn boundary(&mut self, cause: Option<Displacement>, acts: &mut dyn Acts<Self::Claim>);
+
+  /// The member lets go of every stream's state that it keeps, each under a catch, and tells nobody.
+  fn let_go(&mut self, caught: &mut Vec<Caught>);
+}
+
+/// The receiver cell that a pooled member's intake shares with its supervisor's driver.
+pub(crate) type LoopReceiver<I, G, L, Y> = Arc<ReceiverCell<Banded<I, G, L>, Band<L>, Y>>;
+
+/// What a pooled member's intake is made from.
+pub(crate) struct PooledSeed<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
+  /// The generation's receiver cell.
+  pub(crate) receiver: LoopReceiver<I, G, L, Y>,
+  /// The team's live batch caps.
+  pub(crate) caps: Arc<Caps<L>>,
+}
+
+/// A pooled member's intake: batches of its team's channel, through its generation's receiver cell.
+pub(crate) struct PooledIntake<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
+  receiver: LoopReceiver<I, G, L, Y>,
+  caps: Arc<Caps<L>>,
+  quota: LiveQuota<L>,
+  batch: Batch<I, G, L>,
+  /// What a pooled body is lent in the place of a stream's state.
+  stream: (),
+}
+
+impl<I: Send + 'static, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Intake
+  for PooledIntake<I, G, L, Y>
+{
+  type Item = I;
+  type Claim = G;
+  type Stream = ();
+  type Lanes = L::N;
+  type Seed = PooledSeed<I, G, L, Y>;
+
+  const STREAMS: bool = false;
+
+  fn new(PooledSeed { receiver, caps }: Self::Seed) -> Self {
+    let quota = LiveQuota::new(&caps);
+    Self {
+      receiver,
+      caps,
+      quota,
+      batch: Vec::new(),
+      stream: (),
+    }
+  }
+
+  fn poll_take(&mut self, cx: &mut Context<'_>, caught: &mut Vec<Caught>) -> Poll<Took> {
+    let (version, quota) = self.quota.take(&self.caps);
+    self
+      .receiver
+      .poll_take(cx, &mut self.batch, quota, version, caught)
+  }
+
+  fn holds(&self) -> bool {
+    !self.batch.is_empty()
+  }
+
+  fn open(&mut self, into: &mut Opened<'_, I, G>) -> TurnKind {
+    open_batch(&mut self.batch, into)
+  }
+
+  fn stream(&mut self, _caught: &mut Vec<Caught>) -> Option<&mut ()> {
+    Some(&mut self.stream)
+  }
+
+  fn boundary(&mut self, _cause: Option<Displacement>, _acts: &mut dyn Acts<G>) {}
+
+  fn let_go(&mut self, _caught: &mut Vec<Caught>) {}
+}
+
+#[cfg(test)]
+impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> PooledIntake<I, G, L, Y> {
+  /// How many items and suspects of the take that rests here are not lent yet.
+  pub(crate) fn taken(&self) -> usize {
+    self
+      .batch
+      .iter()
+      .filter(|received| !matches!(received.item(), Banded::Wake))
+      .count()
+  }
+}
+
+/// Opens what a take of a pooled team's channel brought. A suspect's turn keeps its lost batch; a
+/// work item's guard is told its first place, in the caller's lane it was reserved in. A wake token
+/// carries nothing, and is let go.
+pub(crate) fn open_batch<I, G: Claim, L: TeamLane>(
+  batch: &mut Batch<I, G, L>,
+  into: &mut Opened<'_, I, G>,
+) -> TurnKind {
+  let mut kind = TurnKind::Fresh;
+  for received in batch.drain(..) {
+    let ordinal = received.ordinal();
+    let (envelope, lane) = match received.into_item() {
+      Banded::Work(lane, envelope) => (envelope, Some(lane)),
+      Banded::Suspect(envelope) => {
+        kind = TurnKind::Suspect;
+        into.suspect(envelope.batch().cloned());
+        (envelope, None)
+      }
+      Banded::Wake => continue,
+    };
+    let (item, mut guard, origin) = envelope.open();
+    if let Some(lane) = lane {
+      guard.receive(lane, ordinal);
+    }
+    into.push(item, guard, origin);
+  }
+  kind
+}

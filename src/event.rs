@@ -658,8 +658,9 @@ pub enum CallbackKind {
   Waker,
   /// A destructor of a value the team lets go.
   Drop,
-  /// One of a downstream's three marks: [`begun`](crate::Downstream::begun),
-  /// [`requeued`](crate::Downstream::requeued) or [`settled`](crate::Downstream::settled).
+  /// One of a downstream's four marks: [`begun`](crate::Downstream::begun),
+  /// [`requeued`](crate::Downstream::requeued), [`settled`](crate::Downstream::settled) or
+  /// [`ended`](crate::Downstream::ended).
   Mark,
   /// A body's fingerprint of an item: [`Work::fingerprint`](crate::Work::fingerprint), or
   /// [`AsyncWork::fingerprint`](crate::AsyncWork::fingerprint).

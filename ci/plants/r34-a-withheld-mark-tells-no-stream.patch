@@ -1,0 +1,28 @@
+diff --git a/src/flusher.rs b/src/flusher.rs
+index 331bd93..767131a 100644
+--- a/src/flusher.rs
++++ b/src/flusher.rs
+@@ -714,7 +714,22 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+   };
+   late.drain(told);
+   for owed in told.drain(..) {
+-    acts.mark(owed);
++    acts.mark(match owed {
++      Owed::Settled {
++        origin,
++        at,
++        fate,
++        counts,
++        ..
++      } => Owed::Settled {
++        origin,
++        at,
++        fate,
++        counts,
++        stream: None,
++      },
++      ended @ Owed::Ended(_) => ended,
++    });
+   }
+   // The late lends, one at a time: a claim is settled, and the cell read after its `settle`; open,
+   // its mark is told before the next settle. Closed, what is left is settled with no mark, as a

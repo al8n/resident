@@ -1,15 +1,17 @@
 diff --git a/src/member.rs b/src/member.rs
-index a747c34..22b3f52 100644
+index 1aa5051..aacce95 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1667,30 +1667,7 @@
+@@ -3098,33 +3098,7 @@ where
          return;
        }
      };
 -    let (item, claim, origin) = envelope.open();
 -    if let Some(loss) = self.loss.clone() {
 -      let displaced = Unanswered::Displaced(Displacement::Lost(loss));
--      let Settlement { mark, own, .. } = self.shares.claims.settle_taken(
+-      let Settlement {
+-        mark, own, after, ..
+-      } = self.shares.claims.settle_taken(
 -        at,
 -        claim,
 -        displaced,
@@ -17,8 +19,9 @@ index a747c34..22b3f52 100644
 -        |_| {},
 -        &mut self.caught,
 -      );
+-      self.after.join(after);
 -      settled_mark::<G, O, D>(
--        self.shares.way(),
+-        self.shares.way(self.member),
 -        &self.shares.claims,
 -        at,
 -        mark,

@@ -1,13 +1,13 @@
 diff --git a/src/member.rs b/src/member.rs
-index 3c0b660..aba12f1 100644
+index 1aa5051..ea6c478 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -685,10 +685,8 @@ pub(crate) fn settled_mark<G: Claim, O, D: Downstream<G::Origin, O>>(
+@@ -777,10 +777,8 @@ pub(crate) fn settled_mark<G: Claim, O, D: Downstream<G::Origin, O>>(
      match Out::of(way, Some(first)) {
        Taken::Held(out) => break out,
        Taken::Nothing | Taken::Closed => {
 -        if let Some(moved) = claims.owe_mark(at, way.cell, way.late) {
--          let_go_origin(ended(way, moved, caught), caught);
+-          let_go_untold(ended(way, moved, caught), caught);
 -          return false;
 -        }
 +        drop(claims.take_mark(at));

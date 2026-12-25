@@ -14,6 +14,7 @@
 use core::{
   any::Any,
   future::{Future, poll_fn},
+  marker::PhantomData,
   mem,
   panic::AssertUnwindSafe,
   pin::pin,
@@ -24,10 +25,12 @@ use std::{panic::catch_unwind, sync::PoisonError, task::Wake};
 use futures_channel::mpsc::UnboundedSender;
 
 use crate::{
-  CallbackKind, Claim, Downstream, Parent,
+  CallbackKind, Claim, Downstream,
+  acts::{self, Acts},
   cell::{LateMarks, Owed, clone_waker},
-  claim::{LateLends, Unlent, discard, let_go},
+  claim::{LateLends, Lend, discard, let_go},
   driver::{Fact, Record, send_end},
+  entry::Spent,
   heartbeat::{Run, RunWord},
   held::Held,
   member::Caught,
@@ -509,27 +512,25 @@ pub(crate) enum Round {
   Flushed,
 }
 
-/// What the task of a flusher keeps from one round to the next: the two lists a round works in,
-/// each empty between two rounds, and the origins of the marks that its rounds told. Each keeps its
-/// room: once they have grown to the largest round that the flusher meets, a round allocates
-/// nothing.
+/// What the task of a flusher keeps from one round to the next: the list a round works in, empty
+/// between two rounds, and what its rounds left to go. Each keeps its room: once they have grown to
+/// the largest round that the flusher meets, a round of a pooled team allocates nothing.
 pub(crate) struct RoundLists<G: Claim> {
-  /// The marks a round tells: those it drains from the late marks, which keep this list's room,
-  /// and then those of the late lends it settles.
+  /// The marks a round tells: those it drains from the late marks, which keep this list's room.
   told: Vec<Owed<G::Origin>>,
-  /// The late lends a round settles: swapped with the team's list, which keeps this list's room.
-  lent: Vec<Unlent<G>>,
-  /// The origin of each mark that a round told, moved here once that round's clone was back: the
-  /// task hands each to its guard, outside every round. No origin is let go inside a round.
+  /// The origin of each mark that a round told, or left untold: the task hands each to its guard,
+  /// outside every round. No origin is let go inside a round.
   spent: Vec<G::Origin>,
+  /// What the items of a stream held besides: it goes as the origins go.
+  rest: Vec<Spent>,
 }
 
 impl<G: Claim> RoundLists<G> {
   pub(crate) const fn new() -> Self {
     Self {
       told: Vec::new(),
-      lent: Vec::new(),
       spent: Vec::new(),
+      rest: Vec::new(),
     }
   }
 
@@ -537,6 +538,11 @@ impl<G: Claim> RoundLists<G> {
   /// which lets each go. Emptied in place, the list keeps its room.
   pub(crate) fn spent(&mut self) -> &mut Vec<G::Origin> {
     &mut self.spent
+  }
+
+  /// What the items of a stream held besides, in order: the task's too, for its guard.
+  pub(crate) fn rest(&mut self) -> &mut Vec<Spent> {
+    &mut self.rest
   }
 }
 
@@ -548,10 +554,83 @@ impl<G: Claim> Default for RoundLists<G> {
 
 impl<G: Claim> Drop for RoundLists<G> {
   /// Never unwinds: an origin that no guard took is let go here, under a catch, with nobody to
-  /// tell; a late lend still here settles itself, as its own drop does.
+  /// tell; and what a stream's items held goes, as its own drop does.
   fn drop(&mut self) {
     self.spent.drain(..).for_each(discard);
-    self.told.drain(..).for_each(|owed| discard(owed.origin));
+    self.told.drain(..).for_each(Owed::discard);
+  }
+}
+
+/// How a round of the flusher tells the marks that are owed, and finishes what a stream left: on
+/// the round's clone, while its cell is open.
+///
+/// The cell is read before every call of the downstream: each mark, and each late lend's `settle`,
+/// is a caller's code, and only an aborting stop's finish closes the cell while a round runs. Once
+/// it reads closed, the round tells nothing more: a mark that it still holds goes to the task's
+/// guard untold, with the rest, and is the aborting stop's to leave untold.
+struct OnFlusher<'a, G: Claim, D, O> {
+  cell: &'a FlusherCell<D>,
+  /// The round's clone, out of the cell.
+  clone: D,
+  /// Whether the cell has read open so far.
+  open: bool,
+  record: &'a Record,
+  spent: &'a mut Vec<G::Origin>,
+  rest: &'a mut Vec<Spent>,
+  caught: &'a mut Vec<Caught>,
+  output: PhantomData<fn() -> O>,
+}
+
+impl<G: Claim, D: Downstream<G::Origin, O>, O> OnFlusher<'_, G, D, O> {
+  /// Whether the downstream may be called: read again at each call.
+  fn is_open(&mut self) -> bool {
+    self.open = self.open && !self.cell.is_closed();
+    self.open
+  }
+
+  /// Tells `owed` on the round's clone, where the cell reads open; what is left of it goes to the
+  /// task's guard either way.
+  fn mark(&mut self, owed: Owed<G::Origin>) {
+    if !self.is_open() {
+      owed.goes().leave_to(self.spent, self.rest);
+      return;
+    }
+    let cell = self.cell;
+    let is_open = || !cell.is_closed();
+    let (untold, left) = acts::tell::<G::Origin, O, D>(
+      &mut self.clone,
+      owed,
+      None,
+      self.record,
+      is_open,
+      self.caught,
+    );
+    left.leave_to(self.spent, self.rest);
+    self.spent.extend(untold.map(|ending| ending.origin));
+  }
+
+  /// `spent` goes to the task's guard, where it holds something.
+  fn leave(&mut self, spent: Spent) {
+    if !spent.is_empty() {
+      self.rest.push(spent);
+    }
+  }
+}
+
+impl<G: Claim, D: Downstream<G::Origin, O>, O> Acts<G> for OnFlusher<'_, G, D, O> {
+  fn tell(&mut self, owed: Owed<G::Origin>) {
+    self.mark(owed);
+  }
+
+  /// Nothing: the round goes on with the list.
+  fn help(&mut self, _: usize) {}
+
+  fn spend(&mut self, spent: Spent) {
+    self.leave(spent);
+  }
+
+  fn caught(&mut self) -> &mut Vec<Caught> {
+    self.caught
   }
 }
 
@@ -570,16 +649,17 @@ impl<G: Claim> Drop for RoundLists<G> {
 ///    on, so it drains nothing, and what was owed stays owed; it goes on as a poll that answered
 ///    `Ready`;
 /// 5. with the clone in hand, it drains the late marks into the task's `told` list, and tells
-///    each with its fate, under a catch. Then the claims that wait in the team's late `lends`, one
-///    at a time: each is settled with its outcome, and its mark is told before the next settle.
+///    each with its fate, under a catch. Then the team's late `lends`, one at a time, and as many
+///    as wait now: a later hand raises the flusher again. Each claim is settled with its outcome,
+///    its mark is told, and what its stream left is finished, before the next lend is taken.
 ///    The cell is read before every call of the downstream, since each `settled` and each `settle`
 ///    is a caller's code, and only an aborting stop's finish closes the cell while a round runs.
 ///    Where it reads closed, the round calls the downstream no more: no mark it holds is told from
-///    then on, no flush is polled, and each claim left is settled with no mark. Then, where the
+///    then on, no flush is polled, and each lend left is settled with no mark. Then, where the
 ///    cell stayed open, one poll of `poll_flush`, under a catch, with the team's flusher waker;
-///    then the clone goes back. Only then does the origin of each mark, told or not, move to the
-///    task's `spent` list, for its guard: no origin is let go inside a round, so a drop of one that
-///    blocks holds no other mark, and not the clone;
+///    then the clone goes back. The origin of each mark, told or not, moves to the task's `spent`
+///    list, for its guard: no origin is let go inside a round, so a drop of one that blocks holds
+///    no other mark, and not the clone;
 /// 6. where a later generation stands as the clone goes back, it calls the waker, and ends;
 /// 7. a poll that answered `Ready`, or panicked, with the last word set as step 3 read it, and the
 ///    flag read clear again once the clone is back: the last flush is done. A raise that came after
@@ -611,7 +691,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
   }
   let last = flusher.words.last.load(Ordering::SeqCst);
   flusher.run_before_take();
-  let mut clone = match flusher.cell.take(generation) {
+  let clone = match flusher.cell.take(generation) {
     FlusherTaken::Held(clone) => clone,
     FlusherTaken::Out => return Round::Rest,
     FlusherTaken::Replaced => {
@@ -621,35 +701,39 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
     FlusherTaken::Closed => return Round::Ended,
     FlusherTaken::Never => return if last { Round::Flushed } else { Round::Rest },
   };
-  let RoundLists { told, lent, spent } = lists;
-  // The cell is read before every call of the downstream in the round: each `settled`, and each
-  // late lend's `settle`, is a caller's code, and only an aborting stop's finish closes the cell
-  // while a round runs. Once it reads closed, the round tells nothing more: what it holds untold
-  // goes to the task's guard with the rest, and is the aborting stop's to leave untold.
-  let mut open = true;
+  let RoundLists { told, spent, rest } = lists;
+  let mut acts = OnFlusher::<'_, G, D, O> {
+    cell: &flusher.cell,
+    clone,
+    open: true,
+    record,
+    spent,
+    rest,
+    caught: &mut *caught,
+    output: PhantomData,
+  };
   late.drain(told);
-  for owed in told.iter() {
-    open = open && !flusher.cell.is_closed();
-    if !open {
-      break;
-    }
-    tell(&mut clone, owed, record, caught);
+  for owed in told.drain(..) {
+    acts.mark(owed);
   }
   // The late lends, one at a time: a claim is settled, and the cell read after its `settle`; open,
   // its mark is told before the next settle. Closed, what is left is settled with no mark, as a
   // finish settles what it finds.
-  lends.take_into(lent);
-  for unlent in lent.drain(..) {
-    let Some(owed) = unlent.settle(caught) else {
-      continue;
-    };
-    open = open && !flusher.cell.is_closed();
-    if open {
-      tell(&mut clone, &owed, record, caught);
+  for _ in 0..lends.waiting() {
+    match lends.next() {
+      Some(Lend::Claim(unlent)) => {
+        if let Some((owed, after, left)) = unlent.settle(acts.caught) {
+          acts.mark(owed);
+          after.finish::<G>(&mut acts);
+          acts.leave(left);
+        }
+      }
+      Some(Lend::Spent(spent)) => acts.leave(spent),
+      None => break,
     }
-    told.push(owed);
   }
-  open = open && !flusher.cell.is_closed();
+  let open = acts.is_open();
+  let OnFlusher { mut clone, .. } = acts;
   let ready = if open {
     // The closure holds the clone and the team's waker alone.
     let polled = catch_unwind(AssertUnwindSafe(|| {
@@ -666,10 +750,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
   } else {
     false
   };
-  let put = flusher.cell.put(generation, clone);
-  // The clone is back, or handed back: only now do the origins of the marks told go to the task.
-  spent.extend(told.drain(..).map(|owed| owed.origin));
-  match put {
+  match flusher.cell.put(generation, clone) {
     FlusherPut::Rested => {}
     FlusherPut::Replaced => {
       flusher.words.raise_caught(caught);
@@ -686,26 +767,6 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
     Round::Flushed
   } else {
     Round::Rest
-  }
-}
-
-/// Tells `owed`'s `settled` mark on `clone`, with its fate, under a catch: a mark that panics goes
-/// into `caught`, as a `Mark`, and moves the team's count in `record`. Its origin stays in its
-/// list.
-fn tell<Origin, O, D: Downstream<Origin, O>>(
-  clone: &mut D,
-  owed: &Owed<Origin>,
-  record: &Record,
-  caught: &mut Vec<Caught>,
-) {
-  // The closure holds the clone, and reads the mark: the clone goes back below, whatever the mark
-  // did.
-  let marked = catch_unwind(AssertUnwindSafe(|| {
-    clone.settled(Parent::filed(&owed.origin, owed.first), owed.fate);
-  }));
-  if let Err(payload) = marked {
-    record.faulted();
-    caught.push(Caught::new(CallbackKind::Mark, payload));
   }
 }
 

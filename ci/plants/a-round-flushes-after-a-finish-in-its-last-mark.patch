@@ -1,12 +1,13 @@
 diff --git a/src/flusher.rs b/src/flusher.rs
-index 73c5b0e..ff57b1e 100644
+index eb7713e..a02d7c5 100644
 --- a/src/flusher.rs
 +++ b/src/flusher.rs
-@@ -646,7 +646,6 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+@@ -733,7 +733,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+       None => break,
      }
-     told.push(owed);
    }
--  open = open && !flusher.cell.is_closed();
+-  let open = acts.is_open();
++  let open = acts.open;
+   let OnFlusher { mut clone, .. } = acts;
    let ready = if open {
      // The closure holds the clone and the team's waker alone.
-     let polled = catch_unwind(AssertUnwindSafe(|| {

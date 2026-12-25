@@ -1,16 +1,22 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 9fdf498..bd87a50 100644
+index 56b6395..5fa3118 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -896,9 +896,10 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
-       self.receiver.pass_on(fresh_receiver(), caught);
-     }
+@@ -1031,11 +1031,15 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+       None
+     };
      let mut passed = None;
-+    let made = catch_unwind(AssertUnwindSafe(make_clone));
-     if self.downstream.is_parked() {
++    let made = acts
++      .driver
++      .as_deref()
++      .map(|driver| catch_unwind(AssertUnwindSafe(|| make_clone(driver))));
+     if self.downstream.is_parked()
+-      && let Some(driver) = acts.driver.as_deref()
++      && let Some(made) = made
+     {
        // The closure runs the caller's clone alone, and touches nothing of the crate's.
--      match catch_unwind(AssertUnwindSafe(make_clone)) {
+-      match catch_unwind(AssertUnwindSafe(|| make_clone(driver))) {
 +      match made {
-         Ok(fresh) => match self.downstream.pass_on(fresh, caught) {
+         Ok(fresh) => match self.downstream.pass_on(fresh, acts.caught) {
            Ok(old) => passed = Some(old),
-           Err(fresh) => letting.clones.push(fresh),
+           Err(fresh) => acts.letting.clones.push(fresh),

@@ -19,6 +19,7 @@ use crate::{
   cell::{DownstreamCell, LateMarks, Owed},
   claim::{Claims, Guarded, LateLends},
   driver::Record,
+  entry::Position,
   flusher::{Flusher, Round, RoundLists, attended, round},
   member::{Downward, hand_back},
   park::park_on,
@@ -95,11 +96,7 @@ impl Claim for Late {
 
 /// A mark that the team owes.
 fn owed() -> Owed<()> {
-  Owed {
-    origin: (),
-    first: (0, 0),
-    fate: Fate::GivenUp(OutcomeKind::Stopped),
-  }
+  Owed::settled((), Position::default(), Fate::GivenUp(OutcomeKind::Stopped))
 }
 
 #[test]
@@ -472,6 +469,7 @@ fn r24_a_late_lend_against_the_last_flush() {
           late: &late,
           flusher: flusher.waker(),
           record: &record,
+          by: None,
         };
         hand_back(way, &lends, &mut lent, &outcome, &mut Vec::new());
       })

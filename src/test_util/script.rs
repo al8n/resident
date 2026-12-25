@@ -213,6 +213,10 @@ impl<O, A> Doors<O, A> for Forgetting<'_, O, A> {
     self.doors.answer(at, answer)
   }
 
+  fn give_up_stream(&mut self) {
+    self.doors.give_up_stream();
+  }
+
   fn emit_step(
     &mut self,
     cx: &mut Context<'_>,

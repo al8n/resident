@@ -1,11 +1,11 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 86ae82c..652265d 100644
+index 56b6395..9559580 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -2438,10 +2438,10 @@ where
-     actions: Vec<Action>,
-     frame: &mut DriverFrame<M, G, L, Y, R>,
-   ) {
+@@ -2531,10 +2531,10 @@ where
+   /// wake does not wait for them. A finish aborts every task that is left itself, once it has
+   /// answered.
+   fn run_actions(&mut self, now: Moment, actions: Vec<Action>, frame: &mut DriverFrame<M, W, R>) {
 -    let mut cancels = Vec::new();
 +    let cancels = Vec::new();
      for action in actions {

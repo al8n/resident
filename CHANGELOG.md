@@ -26,7 +26,7 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   team gave the item up at that door. A panic of the body beside such an item blames nobody.
 - `Downstream::settled` tells the item's `Fate`: `Whole`, or `GivenUp` with the name of the outcome
   its claim read. It is told once for an item, after its claim was settled, and after every output
-  and every other mark of that item. `Downstream` names the three kinds of item that are told none.
+  and every other mark of that item. `Downstream` names the kinds of item that are told none.
 - `CallbackKind::PollReady`, `CallbackKind::Send`, and `CallbackKind::Clone`: a panic of a
   downstream's `poll_ready`, `send` or `clone` inside an emit is caught and told to the observer.
   The item is given up, nobody is blamed, and the member's next door goes through a fresh clone.

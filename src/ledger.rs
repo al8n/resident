@@ -39,7 +39,7 @@ impl TurnKind {
 
   /// Whether the turn works an item of a stream, a keyed team's or a pipelined team's: a refusal
   /// of it interrupts the stream.
-  const fn in_a_stream(self) -> bool {
+  pub(crate) const fn in_a_stream(self) -> bool {
     matches!(self, Self::Stream | Self::Prepare | Self::Advance)
   }
 }

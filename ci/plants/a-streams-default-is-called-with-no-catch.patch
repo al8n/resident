@@ -1,0 +1,19 @@
+diff --git a/src/keyed/intake.rs b/src/keyed/intake.rs
+index cacc467..7530ce6 100644
+--- a/src/keyed/intake.rs
++++ b/src/keyed/intake.rs
+@@ -175,13 +175,7 @@ where
+     let (_, state) = self.current.as_mut()?;
+     if state.is_none() {
+       // The closure calls the caller's `Default` alone, and touches nothing of the crate's.
+-      match catch_unwind(AssertUnwindSafe(S::default)) {
+-        Ok(made) => *state = Some(made),
+-        Err(payload) => {
+-          caught.push(Caught::new(CallbackKind::StreamDefault, payload));
+-          return None;
+-        }
+-      }
++      *state = Some(S::default());
+     }
+     state.as_mut()
+   }

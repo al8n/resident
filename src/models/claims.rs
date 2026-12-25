@@ -2,7 +2,6 @@
 
 use core::{convert::Infallible, task::Waker};
 
-use fairlane::{DefaultPolicy, Single};
 use loom::{
   sync::{
     Arc,
@@ -12,13 +11,13 @@ use loom::{
 };
 use smol_bytes::Utf8Bytes;
 
-use super::model;
+use super::{Bare, model};
 use crate::{
   Claim, Displacement, Downstream, DownstreamClosed, Fate, Generation, Loss, LossKind, Member,
   MemberIndex, Outcome, Parent, Stopping, Unanswered,
   cell::{DownstreamCell, LateMarks},
-  claim::{Claims, Guarded, Owing},
-  driver::{Letting, Reach, Record, TeamWords},
+  claim::{Claims, Guarded, LateLends, Owing},
+  driver::{Letting, OnDriver, Reach, Record, TeamWords},
   heartbeat::{Beat, Heartbeat},
   ledger::{Action, Input, Ledger, TurnKind},
   member::{DoorState, Downward, MemberDoors, settled_mark},
@@ -141,6 +140,7 @@ fn r1_of_an_answer_and_a_settlement_one_settles() {
             late: &late,
             flusher: Waker::noop(),
             record: &record,
+            by: None,
           },
           &[],
           DoorState {
@@ -389,12 +389,11 @@ impl Downstream<(), Infallible> for Marks {
 fn r19_a_settled_mark_against_a_reclaim_is_told_once() {
   model(|| {
     let settlements = Arc::new(Settlements::new());
-    let reach = Arc::new(
-      Reach::<u8, Single, DefaultPolicy<Single>, Counted, Marks>::new(
-        Member::new(MemberIndex::new(0), Generation::new(0)),
-        MemberWaker::thread(),
-      ),
-    );
+    let reach = Arc::new(Reach::<(), Counted, Marks>::new(
+      Member::new(MemberIndex::new(0), Generation::new(0)),
+      MemberWaker::thread(),
+      Arc::new(()),
+    ));
     let mut lent = vec![Guarded::new(Counted(Arc::clone(&settlements)))];
     let claims = reach.claims();
     assert!(claims.lend(&mut lent).is_none());
@@ -429,6 +428,7 @@ fn r19_a_settled_mark_against_a_reclaim_is_told_once() {
           late: &late,
           flusher: Waker::noop(),
           record: &record,
+          by: None,
         };
         let _ = settled_mark::<Counted, Infallible, Marks>(
           way,
@@ -452,17 +452,21 @@ fn r19_a_settled_mark_against_a_reclaim_is_told_once() {
         // The real reclaim: a mark found owed is left for the act in flight that names its item,
         // and else told at once, on the driver's own clone.
         let (record, _input) = Record::new();
-        let defect = reach.reclaim::<Infallible>(
+        let reclaimed = reach.reclaim(
+          &Bare::new(),
           Some(Unanswered::Stopped(Stopping::Aborting)),
-          &mut own,
-          TeamWords {
-            flusher: Waker::noop(),
-            record: &record,
-          },
-          &mut Letting::default(),
-          &mut Vec::new(),
+          &mut OnDriver::<_, _, Infallible>::new(
+            Some(&mut own),
+            TeamWords {
+              flusher: Waker::noop(),
+              record: &record,
+              lends: &LateLends::new(),
+            },
+            &mut Letting::default(),
+            &mut Vec::new(),
+          ),
         );
-        assert_eq!(defect, None);
+        assert_eq!(reclaimed.defect, None);
         // The team's last round: what the late marks hold is told; a mark that joins them after
         // the drain is told by nobody.
         last_round.store(true, Ordering::SeqCst);

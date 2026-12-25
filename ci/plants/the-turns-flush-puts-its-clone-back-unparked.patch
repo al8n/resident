@@ -1,11 +1,10 @@
 diff --git a/src/member.rs b/src/member.rs
-index 41b64f3..70074b9 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -2162,11 +2162,13 @@ where
+@@ -2772,11 +2772,13 @@ where
    /// that wakes it already stays, and nothing is cloned.
    pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-     match Out::flushing(self.shares.way(), cx.waker()) {
+     match Out::flushing(self.shares.way(self.member), cx.waker()) {
 -      Taken::Held((out, parks)) => match flush::<G::Origin, O, D>(out, cx, parks, &mut self.caught)
 -      {
 -        Flushed::Ready | Flushed::Closed => Poll::Ready(()),

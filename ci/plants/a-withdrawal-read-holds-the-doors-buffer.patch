@@ -1,19 +1,20 @@
 diff --git a/src/member.rs b/src/member.rs
-index 41b64f3..97c6a7e 100644
+index 1aa5051..b0b70b1 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1399,13 +1399,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
-   /// the doors are not borrowed while the claim's code runs, so a claim that reads a sibling's
+@@ -1829,13 +1829,9 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
    /// withdrawal through these same doors finds them free.
    fn is_withdrawn(&self, at: usize) -> bool {
--    // Empty, and so with nothing allocated, unless a call of the caller's panicked.
+     // Empty, and so with nothing allocated, unless a call of the caller's panicked.
 -    let mut caught = Vec::new();
--    let answer = withdrawn::<G, O, D>(self.claims, self.way, at, &mut caught);
+     let owes = |after| self.after.borrow_mut().join(after);
+-    let answer = withdrawn::<G, O, D>(self.claims, self.way, at, owes, &mut caught);
 -    if !caught.is_empty() {
 -      self.caught.borrow_mut().append(&mut caught);
 -    }
 -    answer
-+    withdrawn::<G, O, D>(self.claims, self.way, at, &mut self.caught.borrow_mut())
++    let mut caught = self.caught.borrow_mut();
++    withdrawn::<G, O, D>(self.claims, self.way, at, owes, &mut caught)
    }
  
    fn is_stopping(&self) -> bool {

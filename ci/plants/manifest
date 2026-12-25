@@ -582,6 +582,29 @@ what-goes-last-goes-with-no-catch.patch entry::tests::what_an_act_lets_go_last_g
 an-untold-origin-goes-with-no-catch.patch entry::tests::an_after_that_goes_untold_lets_each_origin_go_under_a_catch
 a-pop-runs-a-waker-with-no-catch.patch entry::tests::a_queue_wakes_its_producers_under_a_catch
 a-queues-close-runs-a-waker-with-no-catch.patch entry::tests::a_queue_wakes_its_producers_under_a_catch
+closing-leaves-lookups-open.patch streams::tests::the_table_is_total_and_its_invariants_hold
+a-member-leaves-what-it-closed.patch keyed::ways::tests::a_boundary_works_off_what_it_closed
+a-spent-counts-as-a-claim.patch keyed::ways::tests::a_spent_on_the_way_counts_for_no_claim
+a-runner-takes-its-lends-at-once.patch keyed::ways::tests::a_runner_inside_a_mark_holds_no_other_claim
+a-caller-works-off-what-it-closed.patch table::tests::a_callers_close_settles_and_drops_nothing
+a-drop-with-no-state-tells-nothing.patch keyed::ways::tests::a_drop_is_told_with_no_state_too
+a-streams-default-is-called-with-no-catch.patch keyed::ways::tests::a_default_that_panics_displaces_its_item_and_ends_its_stream
+a-state-goes-under-idle.patch keyed::ways::tests::a_streams_state_goes_under_working
+a-body-goes-before-its-streams.patch keyed::ways::tests::a_lost_members_stream_goes_before_its_body
+a-claim-is-settled-before-the-table-hears.patch keyed::ways::tests::the_table_hears_a_last_item_before_its_claim_is_settled
+a-reclaim-tells-the-table-first.patch keyed::ways::tests::a_reclaim_closes_its_claims_before_its_streams
+a-stopped-item-notes-a-cause.patch keyed::ways::tests::a_stop_that_gives_an_item_up_gives_no_stream_up
+a-dropped-frame-leaves-its-table.patch driver::tests::a_dropped_frame_sweeps_its_table
+an-abandoned-table-keeps-its-seats.patch driver::tests::a_dropped_frame_lets_every_entry_go
+a-table-goes-and-leaves-its-lists.patch table::tests::a_table_that_goes_empties_its_lists
+a-callers-fate-is-owed-behind-its-hold.patch table::tests::a_callers_fate_is_owed_in_the_hold_that_completes_it
+a-dropped-reserves-fate-waits-for-its-after.patch table::tests::a_dropped_reserves_fate_is_owed_in_the_hold_that_completes_it
+a-stream-that-leaves-the-table-keeps-its-fate.patch table::tests::a_pinned_streams_fate_is_told_as_its_member_leaves
+a-fate-waits-for-no-total.patch table::tests::a_pinned_streams_fate_waits_for_its_total
+a-drivers-tell-reads-the-act-in-flight.patch keyed::ways::tests::a_reclaim_withholds_the_mark_of_its_own_turn_alone
+a-member-tells-a-fate-past-its-closed-cell.patch keyed::ways::tests::a_fate_is_not_told_past_a_closed_cell
+a-departure-drops-the-leavers-wake.patch driver::tests::a_member_reclaimed_as_it_joins_the_line_comes_back
+a-departure-forgets-what-was-picked.patch keyed::ways::tests::a_stream_that_was_only_picked_is_listed_again_at_a_reclaim
 an-open-gate-forgets-its-tasks.patch test_util::tests::a_gate_opens_for_a_thread_and_a_task
 a-stepper-forgets-its-seed.patch test_util::tests::one_seed_is_one_schedule
 a-script-runs-behind-the-body.patch test_util::tests::a_scripted_panic_blames_its_item_alone
@@ -666,3 +689,5 @@ r38-a-graceful-close-counts-nothing.patch models::table::r38_a_send_against_a_gr
 r38-a-late-commit-counts-again.patch models::table::r38_a_send_against_a_graceful_stop loom
 a-passed-over-member-sleeps.patch models::entry::a_pass_against_a_member_that_joins_the_line loom
 a-reclaimed-member-sleeps.patch models::entry::a_reclaim_against_a_member_that_joins_the_line loom
+r34-a-withheld-mark-tells-no-stream.patch models::table::r34_a_withheld_mark_and_the_end_of_its_stream loom
+r36-the-fate-counts-no-marks.patch models::table::r34_a_withheld_mark_and_the_end_of_its_stream loom

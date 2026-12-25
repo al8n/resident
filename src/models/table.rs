@@ -1,6 +1,7 @@
 //! A keyed stream's queue and its words, over a real channel: no lock spans the two, so the order
 //! of the acts on each side decides. A take, or a send, against the stream's close; and a send
-//! against a graceful stop.
+//! against a graceful stop. Then a mark that waits for the act in flight at its member's reclaim, and
+//! the end of its stream.
 
 use core::{
   future::Future,
@@ -9,22 +10,35 @@ use core::{
   task::{Context, Poll, Waker},
 };
 use std::sync::{
-  Arc,
+  Arc as StdArc, Mutex as StdMutex,
   atomic::{AtomicUsize, Ordering},
 };
 
-use fairlane::{DefaultPolicy, OwnedPermit, Received, SendError, Single};
-use loom::thread;
+use fairlane::{Closed, DefaultPolicy, OwnedPermit, SendError, Single};
+use hybrid_array::Array;
+use loom::{sync::Arc, thread};
+use typenum::U1;
 
 use super::model_with_branches;
 use crate::{
-  Claim, Displacement, Member, Outcome, Unanswered,
-  entry::{Checked, Ending, Queue, Streamed},
-  fixtures::table::{A, Stream, Team, at, checked_in, wake},
-  lists::Ticket,
+  Claim, Displacement, Downstream, DownstreamClosed, Fate, Member, Outcome, Parent,
+  acts::{Acts, work_off},
+  cell::{Back, LateMarks, Moved, Owed, Taken},
+  claim::{Guarded, LateLends},
+  driver::{Letting, OnDriver, Reach, Record, TeamWords},
+  entry::{Checked, Ending, Spent},
+  fixtures::table::{A, Marble, at, checked_in, lost, wake},
+  flusher::{Flusher, RoundLists, round},
+  keyed::{Movable, intake::Table, ways::Keyed},
+  lists::{Look, Ticket},
+  member::Caught,
+  park::MemberWaker,
+  policy::{TeamClock, TeamPolicy},
   pooled::Envelope,
-  streams::{Action, Deferred},
+  streams::MobilityKind,
   sync::lock,
+  table::{Fates, Shape, Stream, StreamTable, open_from},
+  ways::Ways as _,
 };
 
 /// The key of every model's stream.
@@ -36,7 +50,7 @@ const BRANCHES: usize = 10_000;
 /// A claim that counts its settlement, filed under its item's ordinal.
 struct Tally {
   origin: u8,
-  settled: Arc<AtomicUsize>,
+  settled: StdArc<AtomicUsize>,
 }
 
 impl Claim for Tally {
@@ -53,16 +67,21 @@ impl Claim for Tally {
   }
 }
 
-type Channel = Queue<(), Tally>;
+/// The table of every model, and its driver's ways over it.
+type OneLane = Table<u8, u8, (), Tally, Marble, Movable, U1>;
+type Way = Keyed<u8, u8, (), Tally, Marble, Movable, U1>;
+type Open = Stream<(), Tally, Marble, U1>;
 type Permit = OwnedPermit<Envelope<(), Tally>, Single, DefaultPolicy<Single>>;
 
-/// One model's team, and what became of its items. The counts are std's: they are no part of what
-/// loom explores.
+/// One model's team, whose member A is enlisted and seated, and what became of its items. The
+/// counts are std's: they are no part of what loom explores.
 struct Play {
-  team: Team<Channel>,
+  table: StdArc<OneLane>,
+  late: Arc<LateMarks<u8>>,
+  lends: Arc<LateLends<Tally>>,
   /// How many items the model sends.
   items: usize,
-  settled: Arc<AtomicUsize>,
+  settled: StdArc<AtomicUsize>,
   /// How many sends handed their item back.
   refused: AtomicUsize,
   /// How many marks were told, each counted before it is told.
@@ -73,11 +92,31 @@ struct Play {
 }
 
 impl Play {
+  /// The team of a model that has no flusher.
   fn new(items: usize) -> Self {
+    Self::waking(items, Waker::noop().clone())
+  }
+
+  /// The team, whose flusher `flusher` wakes. A stream's queue holds the model's items.
+  fn waking(items: usize, flusher: Waker) -> Self {
+    let (late, lends) = (Arc::new(LateMarks::new()), Arc::new(LateLends::new()));
+    let shape = Shape {
+      mobility: MobilityKind::Movable,
+      width: NonZeroUsize::MIN,
+      max_streams: None,
+      depth: Array([NonZeroUsize::new(items).expect("a model of at least one item")]),
+      policy: TeamPolicy::new(TeamClock::monotonic(), |_| None, |_| None),
+      express: Array([false]),
+    };
+    let table = StreamTable::new(shape, Arc::clone(&late), Arc::clone(&lends), flusher);
+    wake(table.lists.open(A, Waker::noop().clone()));
+    lock(&table.streams).enlisted(A);
     Self {
-      team: Team::new(),
+      table,
+      late,
+      lends,
       items,
-      settled: Arc::new(AtomicUsize::new(0)),
+      settled: StdArc::new(AtomicUsize::new(0)),
       refused: AtomicUsize::new(0),
       marks: AtomicUsize::new(0),
       endings: AtomicUsize::new(0),
@@ -85,13 +124,14 @@ impl Play {
     }
   }
 
-  /// A reserve of the key's stream, over a queue that holds the model's items, with its permit.
-  /// `placed`: whose stream it is, where it opens as a member's.
-  fn reserve(&self, placed: Option<Member>) -> (Stream<Channel>, Permit) {
-    let depth = NonZeroUsize::new(self.items).expect("a model of at least one item");
-    let stream = self.team.reserve_over(K, false, placed, || {
-      Queue::new(depth).expect("a ring of a few items")
-    });
+  /// A reserve of the key's stream, with its permit. `placed`: whose stream it is, where it opens as
+  /// a member's.
+  fn reserve(&self, placed: Option<Member>) -> (Open, Permit) {
+    let placed = placed.map(|member| member.index());
+    let stream = self
+      .table
+      .lookup(&StdArc::new(K), None, 0, false, placed, &mut Vec::new())
+      .expect("the key's stream takes the item");
     let permit = {
       let mut reserve = pin!(stream.queue().reserve());
       let mut cx = Context::from_waker(Waker::noop());
@@ -104,10 +144,10 @@ impl Play {
   }
 
   /// Sends the item `origin` of `stream`, and counts it there. Whether its queue took it.
-  fn send(&self, stream: &Stream<Channel>, permit: Permit, origin: u8) -> bool {
+  fn send(&self, stream: &Open, permit: Permit, origin: u8) -> bool {
     let claim = Tally {
       origin,
-      settled: Arc::clone(&self.settled),
+      settled: StdArc::clone(&self.settled),
     };
     match permit.send(Envelope::new((), claim)) {
       Ok(()) => {
@@ -123,80 +163,75 @@ impl Play {
     }
   }
 
-  /// Settles an item that came out of `stream`'s queue, and tells its mark. `counts`: it came to a
-  /// turn.
-  fn settle(
-    &self,
-    stream: &Stream<Channel>,
-    received: Received<Envelope<(), Tally>, Single>,
-    outcome: Outcome<(), ()>,
-    counts: bool,
-  ) {
-    let place = at(received.ordinal(), false);
-    let ((), claim, origin) = received.into_item().open();
-    // No item of a model's ends its stream, so the table hears of none.
-    assert!(stream.settles(place, outcome.kind(), counts).is_none());
-    claim.settle(outcome, &mut Vec::new());
-    self.marks.fetch_add(1, Ordering::SeqCst);
-    let (_, ending) = stream.told(origin, place, counts);
-    self.hear(ending);
-  }
-
-  /// The stream's fate, where it came.
-  fn hear(&self, ending: Option<Ending<u8>>) {
-    if ending.is_some() {
-      self.endings.fetch_add(1, Ordering::SeqCst);
-      if self.marks.load(Ordering::SeqCst) != self.items {
-        self.early.fetch_add(1, Ordering::SeqCst);
+  /// A's look: the stream of its own that it picks, with its ticket.
+  fn look(&self) -> (Open, Ticket) {
+    let looked = self.table.lists.look(A);
+    wake(looked.wakes);
+    drop(looked.let_go);
+    match looked.look {
+      Look::Own(stream, ticket) => (stream, ticket),
+      Look::Unassigned(..) | Look::Waiting | Look::Ended | Look::Closed => {
+        panic!("A's stream is listed with it")
       }
     }
+  }
+
+  /// A takes the item that it picked under `ticket`: its claim, where one came.
+  fn take(&self, stream: &Open, ticket: Ticket) -> Taking {
+    let (checked, wakes) = stream.check_out(A, ticket);
+    wake(wakes);
+    let Checked::Work(rests) = checked else {
+      return Taking::Nothing;
+    };
+    assert!(rests.is_none(), "no model's stream has a state");
+    let (mut popped, mut caught) = (Vec::new(), Vec::new());
+    stream.queue().pop(&mut popped, &mut caught);
+    assert!(caught.is_empty());
+    let claim = popped.pop().map(|received| {
+      let ((), claim, _) = open_from(stream, received);
+      claim
+    });
+    Taking::Turn(claim)
   }
 
   /// A's step: it takes what it picked under `ticket`, works it, and checks in.
-  fn work(&self, stream: &Stream<Channel>, ticket: Ticket) {
-    let (checked, wakes) = stream.check_out(A, ticket);
-    wake(wakes);
-    if matches!(checked, Checked::Work(_)) {
-      let mut popped = Vec::new();
-      stream.queue().pop(&mut popped, &mut Vec::new());
-      for received in popped {
-        self.settle(stream, received, Outcome::Answered(()), true);
-      }
-      let (_, _, ending) = checked_in(stream.check_in(A, None, false));
-      self.hear(ending);
+  fn work(&self, stream: &Open, ticket: Ticket) {
+    let Taking::Turn(claim) = self.take(stream, ticket) else {
+      return;
+    };
+    let mut acts = Finishes::new(self);
+    if let Some(claim) = claim {
+      let (owed, after) = claim.settle_for_mark(Outcome::Answered(()), true, &mut acts.caught);
+      acts.tell(owed);
+      after.finish::<Tally>(&mut acts);
     }
+    let (_, _, ending) = checked_in(stream.check_in(A, None, false));
+    if let Some(ending) = ending {
+      acts.tell(Owed::Ended(ending));
+    }
+    assert!(acts.caught.is_empty());
   }
 
-  /// `stream` is given up, and its close runs whole.
-  fn give_up(&self, stream: &Stream<Channel>) {
-    let Deferred { actions, removed } =
-      lock(&self.team.streams).interrupt(stream.id(), Displacement::Withdrawn, None);
-    assert_eq!(removed.queues(), 0);
-    for action in actions {
-      let Action::Close {
-        queue: stream,
-        outcome,
-        state,
-      } = action
-      else {
-        panic!("an interruption closes its stream, and nothing else");
-      };
-      let (rests, mut wakes) = stream.close_with(outcome, state);
-      assert!(rests.is_none());
-      let (mut drained, mut caught) = (Vec::new(), Vec::new());
-      stream.queue().close(&mut caught);
-      let total = stream.queue().total();
-      stream.queue().drain(&mut drained, &mut caught);
-      assert!(caught.is_empty());
-      let (ending, woken) = stream.counted_in(total);
-      wakes.join(woken);
-      for received in drained {
-        let outcome = Outcome::Unanswered(Unanswered::Displaced(Displacement::Withdrawn));
-        self.settle(&stream, received, outcome, false);
-      }
-      self.hear(ending);
-      wakes.join(stream.swept());
-      wake(wakes);
+  /// `stream` is given up by a runner that finishes what the act leaves.
+  fn give_up(&self, stream: &Open) {
+    let mut acts = Finishes::new(self);
+    let ((), after) = self.table.act(
+      |streams| {
+        let deferred = streams.interrupt(stream.id(), Displacement::Withdrawn, None);
+        ((), deferred)
+      },
+      Fates::Own,
+      &mut acts.caught,
+    );
+    after.finish::<Tally>(&mut acts);
+    assert!(acts.caught.is_empty());
+  }
+
+  /// The stream's fate came.
+  fn hear(&self, _: &Ending<u8>) {
+    self.endings.fetch_add(1, Ordering::SeqCst);
+    if self.marks.load(Ordering::SeqCst) != self.items {
+      self.early.fetch_add(1, Ordering::SeqCst);
     }
   }
 
@@ -213,89 +248,274 @@ impl Play {
   }
 }
 
+/// What a check-out of A's brings.
+enum Taking {
+  /// Nothing: the ticket is worth nothing any more.
+  Nothing,
+  /// The stream, for one turn: with its item's claim, where whoever closed the stream left it.
+  Turn(Option<Guarded<Tally>>),
+}
+
+/// How a runner of a model's finishes an act of the table's: it counts each mark, and each fate, in
+/// place of telling it.
+struct Finishes<'a> {
+  play: &'a Play,
+  caught: Vec<Caught>,
+}
+
+impl<'a> Finishes<'a> {
+  const fn new(play: &'a Play) -> Self {
+    Self {
+      play,
+      caught: Vec::new(),
+    }
+  }
+}
+
+impl Acts<Tally> for Finishes<'_> {
+  fn tell(&mut self, owed: Owed<u8>) {
+    match owed {
+      Owed::Settled {
+        origin,
+        at,
+        counts,
+        stream,
+        ..
+      } => {
+        self.play.marks.fetch_add(1, Ordering::SeqCst);
+        let stream = stream.expect("a stream's item has its stream");
+        let (_, ending) = stream.told(origin, at, counts);
+        if let Some(ending) = ending {
+          self.play.hear(&ending);
+        }
+      }
+      Owed::Ended(ending) => self.play.hear(&ending),
+    }
+  }
+
+  fn help(&mut self, handed: usize) {
+    let play = self.play;
+    work_off(self, &play.lends, handed);
+  }
+
+  fn spend(&mut self, spent: Spent) {
+    spent.let_go(&mut self.caught);
+  }
+
+  fn caught(&mut self) -> &mut Vec<Caught> {
+    &mut self.caught
+  }
+}
+
 #[test]
 fn r36_a_take_against_the_close_of_its_stream() {
   model_with_branches(BRANCHES, || {
-    let play = Arc::new(Play::new(2));
+    let play = StdArc::new(Play::new(2));
     let (stream, first) = play.reserve(Some(A));
     let (_, second) = play.reserve(None);
     assert!(play.send(&stream, first, 0) && play.send(&stream, second, 1));
-    let (_, ticket, own) = play.team.look(A).expect("A's stream is listed with it");
-    assert!(own);
+    let (_, ticket) = play.look();
 
     let member = {
-      let (play, stream) = (Arc::clone(&play), Arc::clone(&stream));
+      let (play, stream) = (StdArc::clone(&play), StdArc::clone(&stream));
       thread::spawn(move || play.work(&stream, ticket))
     };
     let driver = {
-      let (play, stream) = (Arc::clone(&play), Arc::clone(&stream));
+      let (play, stream) = (StdArc::clone(&play), StdArc::clone(&stream));
       thread::spawn(move || play.give_up(&stream))
     };
 
     member.join().unwrap();
     driver.join().unwrap();
     play.ends_well();
-    play.team.finish();
   });
 }
 
 #[test]
 fn r36_a_send_against_the_close_of_its_stream() {
   model_with_branches(BRANCHES, || {
-    let play = Arc::new(Play::new(1));
+    let play = StdArc::new(Play::new(1));
     let (stream, permit) = play.reserve(Some(A));
 
     let producer = {
-      let (play, stream) = (Arc::clone(&play), Arc::clone(&stream));
+      let (play, stream) = (StdArc::clone(&play), StdArc::clone(&stream));
       thread::spawn(move || {
         play.send(&stream, permit, 0);
       })
     };
     let driver = {
-      let (play, stream) = (Arc::clone(&play), Arc::clone(&stream));
+      let (play, stream) = (StdArc::clone(&play), StdArc::clone(&stream));
       thread::spawn(move || play.give_up(&stream))
     };
 
     producer.join().unwrap();
     driver.join().unwrap();
     play.ends_well();
-    play.team.finish();
   });
 }
 
 #[test]
 fn r38_a_send_against_a_graceful_stop() {
   model_with_branches(BRANCHES, || {
-    let play = Arc::new(Play::new(1));
+    let play = StdArc::new(Play::new(1));
     let (stream, permit) = play.reserve(None);
+    let (record, _input) = Record::new();
+    let way = Way::new(StdArc::clone(&play.table), record);
 
     let producer = {
-      let (play, stream) = (Arc::clone(&play), Arc::clone(&stream));
+      let (play, stream) = (StdArc::clone(&play), StdArc::clone(&stream));
       thread::spawn(move || play.send(&stream, permit, 0))
     };
     let driver = {
-      let (play, stream) = (Arc::clone(&play), Arc::clone(&stream));
+      let play = StdArc::clone(&play);
       thread::spawn(move || {
-        stream.queue().close(&mut Vec::new());
-        let (ending, wakes) = stream.counted_in(stream.queue().total());
-        assert!(ending.is_none(), "an open stream has no fate");
-        wake(wakes);
-        wake(play.team.lists.closing());
+        let mut acts = Finishes::new(&play);
+        way.close(&mut Vec::new(), &mut acts);
+        assert!(acts.caught.is_empty());
       })
     };
 
     let sent = producer.join().unwrap();
     driver.join().unwrap();
+    assert_eq!(
+      play.endings.load(Ordering::SeqCst),
+      0,
+      "an open stream has no fate"
+    );
     if sent {
       // The item is there to be worked, and keeps the team until it is.
-      assert!(!play.team.lists.has_ended());
+      assert!(!play.table.lists.has_ended());
       assert_eq!(stream.queued(), 1);
-      let unassigned = play.team.lists.unassigned();
+      let unassigned = play.table.lists.unassigned();
       assert_eq!(unassigned.len(), 1);
       assert_eq!(stream.listing(), Some((unassigned[0], None)));
     } else {
-      assert!(play.team.lists.has_ended());
+      assert!(play.table.lists.has_ended());
     }
-    play.team.finish();
+  });
+}
+
+/// A clone of the node below, which logs each `settled` and each `ended`. The log's lock is std's,
+/// held for one push: no part of what loom explores.
+#[derive(Clone)]
+struct Logs(StdArc<StdMutex<Vec<&'static str>>>);
+
+impl Logs {
+  fn push(&self, entry: &'static str) {
+    self.0.lock().unwrap().push(entry);
+  }
+}
+
+impl Downstream<u8, ()> for Logs {
+  fn poll_ready(&mut self, _: &mut Context<'_>, _: Parent<'_, u8>) -> Poll<Result<(), Closed>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn send(&mut self, _: Parent<'_, u8>, (): ()) -> Result<(), DownstreamClosed<()>> {
+    Ok(())
+  }
+
+  fn settled(&mut self, _: Parent<'_, u8>, _: Fate) {
+    self.push("settled");
+  }
+
+  fn ended(&mut self, _: Parent<'_, u8>, _: Fate) {
+    self.push("ended");
+  }
+}
+
+/// The stream's second item is in A's hands, inside an act of A's on its clone, as A is reclaimed:
+/// its mark waits for that act, and the stream's end for that mark, whoever tells the two.
+#[test]
+fn r34_a_withheld_mark_and_the_end_of_its_stream() {
+  model_with_branches(BRANCHES, || {
+    let log = Logs(StdArc::new(StdMutex::new(Vec::new())));
+    let flusher = Arc::new(Flusher::new());
+    let generation = flusher.advance(&mut Vec::new()).unwrap();
+    assert!(flusher.cell().fill(log.clone()).is_ok());
+    let play = StdArc::new(Play::waking(2, flusher.waker().clone()));
+    let (record, _input) = Record::new();
+    let way = Way::new(StdArc::clone(&play.table), Arc::clone(&record));
+    let reach = Arc::new(Reach::<(), Tally, Logs>::new(
+      A,
+      MemberWaker::task(),
+      Arc::new(()),
+    ));
+    let filled = reach.downstream().fill(log.clone(), &mut Vec::new());
+    assert!(filled.is_ok());
+
+    // The first item is worked, and its mark told, before the log begins.
+    let (stream, first) = play.reserve(Some(A));
+    let (_, second) = play.reserve(None);
+    assert!(play.send(&stream, first, 0) && play.send(&stream, second, 1));
+    let (_, ticket) = play.look();
+    play.work(&stream, ticket);
+    // The second is in A's hands, and A's clone is out for an act that names it.
+    let (_, ticket) = play.look();
+    let Taking::Turn(Some(claim)) = play.take(&stream, ticket) else {
+      panic!("the second item is A's to work");
+    };
+    assert!(reach.claims().lend(&mut vec![claim]).is_none());
+    let Taken::Held((clone, parked)) = reach.downstream().take(Some(at(1, false))) else {
+      panic!("A's clone rests in its cell");
+    };
+
+    let member = {
+      let (play, reach) = (StdArc::clone(&play), Arc::clone(&reach));
+      let (flusher, log) = (Arc::clone(&flusher), log.clone());
+      thread::spawn(move || {
+        log.push("act");
+        // A mark that the driver left for this act joins the late marks as the clone comes back.
+        if let Err(Back {
+          mark: Moved::Late, ..
+        }) = reach.downstream().put(clone, parked, &play.late)
+        {
+          flusher.waker().wake_by_ref();
+        }
+      })
+    };
+    let driver = {
+      let (play, reach) = (StdArc::clone(&play), Arc::clone(&reach));
+      let (flusher, record) = (Arc::clone(&flusher), Arc::clone(&record));
+      let mut own = log.clone();
+      thread::spawn(move || {
+        let (mut letting, mut caught) = (Letting::default(), Vec::new());
+        let team = TeamWords {
+          flusher: flusher.waker(),
+          record: &record,
+          lends: &play.lends,
+        };
+        let mut acts =
+          OnDriver::<Tally, Logs, ()>::new(Some(&mut own), team, &mut letting, &mut caught);
+        let reclaimed = reach.reclaim(&way, Some(lost()), &mut acts);
+        assert_eq!(reclaimed.defect, None);
+        assert!(caught.is_empty());
+      })
+    };
+    let round_of = {
+      let (play, flusher) = (StdArc::clone(&play), Arc::clone(&flusher));
+      let record = Arc::clone(&record);
+      move || {
+        let (mut lists, mut caught) = (RoundLists::new(), Vec::new());
+        let _ = round::<Tally, (), _>(
+          &flusher,
+          generation,
+          &play.late,
+          &play.lends,
+          &record,
+          &mut lists,
+          &mut caught,
+        );
+        assert!(caught.is_empty());
+      }
+    };
+    let flushes = thread::spawn(round_of.clone());
+
+    member.join().unwrap();
+    driver.join().unwrap();
+    flushes.join().unwrap();
+    // Whatever was owed after that round raised the flusher again.
+    round_of();
+    assert_eq!(*log.0.lock().unwrap(), ["act", "settled", "ended"]);
   });
 }

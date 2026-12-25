@@ -16,13 +16,13 @@ use loom::{
   thread,
 };
 
-use super::model;
+use super::{Bare, model};
 use crate::{
   CallbackKind, Claim, Downstream, DownstreamClosed, Generation, Member, MemberIndex, Outcome,
   Parent, Priority, Refused, Service,
   cell::Taken,
-  claim::{discard, let_go},
-  driver::{Counted, Letting, Reach, Record, TeamWords},
+  claim::{LateLends, discard, let_go},
+  driver::{Counted, Letting, OnDriver, Reach, Record, TeamWords},
   heartbeat::Standing,
   member::Caught,
   park::{MemberWaker, park},
@@ -378,19 +378,13 @@ fn r26_a_grant_that_a_starved_member_keeps() {
     let (svc_tx, svc_rx) = fairlane::bounded::<u8>(NonZeroUsize::MIN).unwrap();
     assert!(svc_tx.try_send(Single, 0).is_ok());
 
-    let (_team_tx, team_rx) = fairlane::bounded::<u8>(NonZeroUsize::MIN).unwrap();
     let (record, _input) = Record::new();
     let a = MemberWaker::thread();
     let b = MemberWaker::thread();
-    let a_reach = Arc::new(Reach::<
-      u8,
-      Single,
-      DefaultPolicy<Single>,
-      DummyClaim,
-      DummyDownstream,
-    >::new(
+    let a_reach = Arc::new(Reach::<(), DummyClaim, DummyDownstream>::new(
       Member::new(MemberIndex::new(0), Generation::new(0)),
       std::sync::Arc::clone(&a),
+      Arc::new(()),
     ));
 
     // A's request reserve parks first, and B's behind it; then one release grants A's reserve.
@@ -428,21 +422,24 @@ fn r26_a_grant_that_a_starved_member_keeps() {
 
     let driver = {
       let a_reach = Arc::clone(&a_reach);
-      let team_rx = team_rx.clone();
       let record = Arc::clone(&record);
       thread::spawn(move || {
         let mut letting = Letting::default();
         let mut caught = Vec::new();
         a_reach.pass_on(
+          &Bare::new(),
           Standing::Parked,
-          || team_rx,
-          || DummyDownstream,
-          TeamWords {
-            flusher: Waker::noop(),
-            record: &record,
-          },
-          &mut letting,
-          &mut caught,
+          DummyDownstream::clone,
+          &mut OnDriver::<_, _, ()>::new(
+            Some(&mut DummyDownstream),
+            TeamWords {
+              flusher: Waker::noop(),
+              record: &record,
+              lends: &LateLends::new(),
+            },
+            &mut letting,
+            &mut caught,
+          ),
         );
       })
     };

@@ -1,14 +1,14 @@
-diff --git a/src/models/table.rs b/src/models/table.rs
-index cd92b9f..f3cacfa 100644
---- a/src/models/table.rs
-+++ b/src/models/table.rs
-@@ -275,9 +275,6 @@ fn r38_a_send_against_a_graceful_stop() {
-       let (play, stream) = (Arc::clone(&play), Arc::clone(&stream));
-       thread::spawn(move || {
-         stream.queue().close(&mut Vec::new());
--        let (ending, wakes) = stream.counted_in(stream.queue().total());
--        assert!(ending.is_none(), "an open stream has no fate");
--        wake(wakes);
-         wake(play.team.lists.closing());
-       })
-     };
+diff --git a/src/keyed/ways.rs b/src/keyed/ways.rs
+index a2e7414..b630174 100644
+--- a/src/keyed/ways.rs
++++ b/src/keyed/ways.rs
+@@ -148,9 +148,6 @@ where
+     let mut wakes = Wakes::none();
+     for stream in &streams {
+       stream.queue().close(acts.caught());
+-      // With no late marks to owe a fate to, the flusher is owed nothing.
+-      let (_, woken) = stream.counted_in(stream.queue().total(), None, &mut after);
+-      wakes.join(woken);
+     }
+     wakes.join(self.table.lists.closing());
+     wakes.wake(acts.caught());

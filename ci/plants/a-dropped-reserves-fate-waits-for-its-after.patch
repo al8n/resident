@@ -1,0 +1,23 @@
+diff --git a/src/table.rs b/src/table.rs
+index 4394e9e..48de017 100644
+--- a/src/table.rs
++++ b/src/table.rs
+@@ -360,7 +360,17 @@ where
+   }
+ 
+   fn dropped(&self, id: StreamId, ending: bool, caught: &mut Vec<Caught>) {
+-    self.act_as_caller(|streams| ((), streams.dropped(id, ending)), caught);
++    let ((), after) = self.act(
++      |streams| ((), streams.dropped(id, ending)),
++      Fates::Own,
++      caught,
++    );
++    after.finish::<G>(&mut OnCaller {
++      late: &self.late,
++      lends: &self.lends,
++      flusher: &self.flusher,
++      caught,
++    });
+   }
+ 
+   fn refused(&self, id: StreamId, cause: Displacement, caught: &mut Vec<Caught>) {

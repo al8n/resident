@@ -2,7 +2,6 @@
 
 use core::{
   any::Any,
-  convert::Infallible,
   fmt,
   future::{Future, poll_fn},
   marker::PhantomData,
@@ -46,6 +45,7 @@ use crate::{
   supervisor::Supervisor,
   sync::{Arc, AtomicU64, AtomicUsize, Ordering},
   team::{ChannelSnapshot, Finished, LaneReading},
+  ways::Pool,
 };
 
 /// A pooled team's options: what every team has, the lanes of its queue, and each lane's batch cap
@@ -496,6 +496,8 @@ pub(crate) struct Envelope<I, G: Claim> {
   origin: Option<G::Origin>,
   /// A suspect's lost batch.
   batch: Option<Arc<LostBatch>>,
+  /// Whether the item ends its stream. A pooled team's never does.
+  last: bool,
 }
 
 impl<I, G: Claim> Envelope<I, G> {
@@ -520,7 +522,20 @@ impl<I, G: Claim> Envelope<I, G> {
       claim: Some(claim),
       origin: Some(origin),
       batch: None,
+      last: false,
     }
+  }
+
+  /// The same envelope, whose item ends its stream.
+  #[allow(dead_code, reason = "sent by a keyed team's producer")]
+  pub(crate) const fn ending(mut self) -> Self {
+    self.last = true;
+    self
+  }
+
+  /// Whether the item ends its stream.
+  pub(crate) const fn is_last(&self) -> bool {
+    self.last
   }
 
   /// A suspect's envelope: its claim's guard, which keeps its first place; `origin`, the member's
@@ -536,6 +551,7 @@ impl<I, G: Claim> Envelope<I, G> {
       claim: Some(claim),
       origin: Some(origin),
       batch: Some(batch),
+      last: false,
     }
   }
 
@@ -1034,12 +1050,13 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
     }
   }
 
-  /// The driver's `Refuse`: every producer answers `outcome` from now on.
-  pub(crate) fn refuse(&self, outcome: Unanswered<Infallible>) {
+  /// The driver's `Refuse`, as a law makes it: every producer answers `outcome` from now on.
+  #[cfg(test)]
+  pub(crate) fn refuse(&self, outcome: Unanswered<core::convert::Infallible>) {
     self.record.refuse(outcome);
   }
 
-  /// The driver's `Close`, and its frame guard's: one door for the record and the channel. Where no
+  /// The driver's `Close`, and its frame's drop's: one door for the record and the channel. Where no
   /// refusal is recorded, it records an aborting stop FIRST; then it closes the channel, under a
   /// catch, since the close wakes every reserve and receive that waits. What a waker panicked with
   /// is told to the observer, as a `Waker`, and its payload goes into `payloads`, for the guard to
@@ -1624,7 +1641,7 @@ where
   <B::State as Work>::Fault: fmt::Display,
   B::Error: fmt::Display + Send + 'static,
 {
-  launch::<R, ThreadMode<B>, G, D, Obs, L>(runtime, options, parts).await
+  launch::<R, ThreadMode<B>, <B::State as Work>::Item, G, D, Obs, L>(runtime, options, parts).await
 }
 
 /// Launches a pooled team of runtime tasks over one shared multi-lane queue.
@@ -1667,21 +1684,26 @@ where
   <B::State as AsyncWork>::Fault: fmt::Display + Send + Sync,
   B::Error: fmt::Display + Send + 'static,
 {
-  launch::<R, TaskMode<B>, G, D, Obs, L>(runtime, options, parts).await
+  launch::<R, TaskMode<B>, <B::State as AsyncWork>::Item, G, D, Obs, L>(runtime, options, parts)
+    .await
 }
 
 /// What a launch finds of a part that it took before: none, since it takes each once.
 const PART_TAKEN: &str = "a launch takes each of its parts once";
 
-async fn launch<R, M, G, D, Obs, L>(
+/// A pooled team's ways, over the crate's own policy.
+type TeamPool<I, G, L> = Pool<I, G, L, TeamPolicy<Band<L>>>;
+
+async fn launch<R, M, I, G, D, Obs, L>(
   runtime: R,
   options: Resolved<L>,
   mut parts: Parts<M::Build, D, Obs>,
-) -> Result<Staffed<Producer<M::Item, G, L>>, Unstaffed<M::Error>>
+) -> Result<Staffed<Producer<I, G, L>>, Unstaffed<M::Error>>
 where
   R: RuntimeLite,
-  M: DriverMode + 'static,
-  G: Claim<Answer = M::Answer, Fault = M::Fault>,
+  M: DriverMode<TeamPool<I, G, L>> + 'static,
+  I: Send + 'static,
+  G: Claim,
   D: Downstream<G::Origin, M::Output>,
   Obs: Observer,
   L: TeamLane,
@@ -1695,7 +1717,7 @@ where
   #[cfg(not(feature = "test-util"))]
   let team_clock = TeamClock::monotonic();
 
-  let Ok((tx, rx, policy)) = make_channel::<M::Item, G, L>(&options, team_clock) else {
+  let Ok((tx, rx, policy)) = make_channel::<I, G, L>(&options, team_clock) else {
     return Err(Unstaffed::new(LaunchFailure::Queue));
   };
 
@@ -1745,7 +1767,6 @@ where
   let frame = FrameGuard {
     active: true,
     services: Arc::clone(&services),
-    inlet: Some(Arc::clone(&inlet)),
     record: Arc::clone(&record),
     finished,
     stops: (0..width.get()).map(|_| None).collect(),
@@ -1755,16 +1776,14 @@ where
     launch_tx: Some(launch_tx),
     launch_slots,
   };
-  let driver = Driver::<R, M, G, D, L, TeamPolicy<Band<L>>>::new(DriverConfig {
+  let driver = Driver::<R, M, TeamPool<I, G, L>, D>::new(DriverConfig {
     launch: launch_instant,
     team_options: options.team().clone(),
     supervisor,
     initial_actions,
     facts_tx,
     facts_rx,
-    tx,
-    rx,
-    caps: Arc::clone(&caps),
+    way: Pool::new(tx, rx, Arc::clone(&caps), Arc::clone(&inlet)),
     quarantine: Arc::clone(&quarantine),
     record: Arc::clone(&record),
     late,

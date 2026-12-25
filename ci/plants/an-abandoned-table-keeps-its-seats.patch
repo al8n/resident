@@ -1,0 +1,12 @@
+diff --git a/src/keyed/ways.rs b/src/keyed/ways.rs
+index a2e7414..74759b3 100644
+--- a/src/keyed/ways.rs
++++ b/src/keyed/ways.rs
+@@ -176,7 +176,6 @@ where
+   /// would keep each state that rests in it, and what each member had picked.
+   fn abandon(&self, acts: Doing<'_, Self>) {
+     self.sweep(&Unanswered::Stopped(Stopping::Aborting), acts);
+-    spend_each(self.table.lists.empty(), acts);
+   }
+ 
+   fn end(self) -> Ends {

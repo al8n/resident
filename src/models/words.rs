@@ -24,6 +24,7 @@ use crate::{
   cell::{DownstreamCell, LateMarks, Taken},
   claim::{Claims, Guarded},
   driver::{self, Fact, Record},
+  entry::Position,
   heartbeat::{Beat, Fenced, Heartbeat},
   ledger::{Input as LedgerInput, Ledger, Stage, TurnKind},
   member::{DoorState, Downward, ExitGuard, Filed, MemberDoors},
@@ -218,8 +219,9 @@ fn r17_an_answer_writes_before_it_takes() {
           late: &late,
           flusher: &flusher,
           record: &record,
+          by: None,
         };
-        let filed = [Filed::new((), (0, 0))];
+        let filed = [Filed::new((), Position::default())];
         let mut closed = [false; 2];
         let vacated = SyncAtomicBool::new(false);
         let dropped = SyncAtomicBool::new(false);

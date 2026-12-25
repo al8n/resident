@@ -1,10 +1,9 @@
 diff --git a/src/claim.rs b/src/claim.rs
-index 1df09ad..c5e9fee 100644
 --- a/src/claim.rs
 +++ b/src/claim.rs
-@@ -199,13 +199,6 @@ impl<G: Claim> Guarded<G> {
- impl<G: Claim> Drop for Guarded<G> {
-   /// Never unwinds: the claim reads `Dropped`, and its origin is let go, each under a catch.
+@@ -278,13 +278,6 @@ impl<G: Claim> Drop for Guarded<G> {
+   /// Never unwinds: the claim reads `Dropped`, and its origin, and its handle on its stream, are
+   /// let go, each under a catch. The stream hears nothing: its fate is never told.
    fn drop(&mut self) {
 -    if let Some(claim) = self.claim.take()
 -      && let Err(caught) = catch_unwind(AssertUnwindSafe(move || {

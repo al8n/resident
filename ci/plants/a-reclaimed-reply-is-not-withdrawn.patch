@@ -1,11 +1,11 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 641d7a7..08bb831 100644
+index 56b6395..0aaef0c 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -845,8 +845,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
+@@ -996,8 +996,7 @@ impl<C, G: Claim, D> Reach<C, G, D> {
    /// so that its service works no request that nobody waits for; what it holds of a caller's goes
    /// to the lists.
-   fn close_request(&self, letting: &mut Letting<T, L, Y, G, D>, caught: &mut Vec<Caught>) {
+   fn close_request(&self, letting: &mut Letting<G, D>, caught: &mut Vec<Caught>) {
 -    if let Some(mut reply) = self.request.close(caught) {
 -      reply.withdraw(caught);
 +    if let Some(reply) = self.request.close(caught) {

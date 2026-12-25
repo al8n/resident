@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index 0bbe71c..14d9707 100644
+index 1aa5051..4dc1f21 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -2274,20 +2274,18 @@ pub(crate) fn hand_back<G: Claim, D>(
+@@ -2304,17 +2304,12 @@ pub(crate) fn hand_back<G: Claim, D>(
    outcome: &Unanswered<core::convert::Infallible>,
    caught: &mut Vec<Caught>,
  ) {
@@ -10,28 +10,19 @@ index 0bbe71c..14d9707 100644
 -    raise_flusher(way, caught);
 -  } else {
 -    // Every claim is settled before the first origin is let go.
--    let origins: Vec<G::Origin> = guards
+-    let untold: Vec<_> = guards
 -      .drain(..)
--      .map(|guard| {
--        guard
--          .settle_for_mark(Outcome::Unanswered(outcome.cast()), caught)
--          .0
--      })
+-      .map(|guard| guard.settle_for_mark(Outcome::Unanswered(outcome.cast()), true, caught))
 -      .collect();
--    for origin in origins {
--      let_go(origin, CallbackKind::Drop, caught);
+-    for (owed, after) in untold {
+-      owed.let_go(caught);
+-      after.let_go(caught);
 +  let _ = lends;
-+  let fate = Fate::of(outcome.kind());
 +  for guard in guards.drain(..) {
-+    let (origin, first) = guard.settle_for_mark(Outcome::Unanswered(outcome.cast()), caught);
-+    let owed = Owed {
-+      origin,
-+      first: first.unwrap_or_default(),
-+      fate,
-+    };
++    let (owed, _) = guard.settle_for_mark(Outcome::Unanswered(outcome.cast()), true, caught);
 +    match way.cell.owe(owed, way.late) {
-+      Ok(moved) => let_go_origin(ended(way, moved, caught), caught),
-+      Err(owed) => let_go(owed.origin, CallbackKind::Drop, caught),
++      Ok(moved) => let_go_untold(ended(way, moved, caught), caught),
++      Err(owed) => owed.let_go(caught),
      }
    }
  }

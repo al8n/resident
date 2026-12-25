@@ -2444,11 +2444,11 @@ fn a_last_flush_makes_a_fresh_clone_when_flusher_has_none() {
 
     assert!(
       late
-        .push(crate::cell::Owed {
-          origin: 7,
-          first: (0, 0),
-          fate: Fate::GivenUp(OutcomeKind::Displaced),
-        })
+        .push(crate::cell::Owed::settled(
+          7,
+          crate::entry::Position::default(),
+          Fate::GivenUp(OutcomeKind::Displaced)
+        ))
         .is_ok()
     );
 

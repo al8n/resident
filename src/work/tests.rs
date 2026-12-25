@@ -212,6 +212,7 @@ impl Harness {
         late: &self.late,
         flusher: Waker::noop(),
         record: &self.record,
+        by: None,
       },
       &[],
       DoorState {

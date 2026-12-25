@@ -17,12 +17,15 @@ use fairlane::{Lane, Moment};
 use super::*;
 use crate::{
   Event, Limit, LossKind, LossReport, Phase, Priority, Stopping, TeamOptions, Width,
+  cell::ReceiverCell,
+  claim::Lend,
   fixtures::{
     self, Below, Counter, CountsSettled, DropsWith, Edge, Entry, Filing, Item, LABEL, Log, Resent,
     Rx, Settling, Stub, Ticket, Tx, Watched, fingerprint,
   },
   heartbeat::{Reading, Standing},
-  pooled::{self, Band, Resolved},
+  intake::{PooledIntake, PooledSeed, open_batch},
+  pooled::{self, Band, Banded, Batch, Caps, Resolved},
   supervisor::{self, MemberKind, Supervisor},
 };
 
@@ -179,7 +182,8 @@ fn by_hand_in(items: &[(Priority, u64)], log: &Log) -> ByHand {
     guards.push(guard);
     filed.push(Filed {
       origin,
-      first: (lane_index, ordinal),
+      first: Position::in_lane(lane_index, ordinal),
+      by: None,
     });
     stubs.push(stub);
   }
@@ -216,6 +220,7 @@ fn doors_of<'t>(
       late: &turn.late,
       flusher,
       record: &turn.record,
+      by: None,
     },
     &turn.filed,
     turn.doors.state(),
@@ -582,7 +587,11 @@ fn a_cell_closed_inside_a_send_that_panics_lets_its_clone_go_outside_the_unwind(
   );
   assert_eq!(
     owed(&turn.late),
-    [(7, (batch_lane(), 0), Fate::GivenUp(OutcomeKind::Displaced))]
+    [(
+      7,
+      Position::in_lane(batch_lane(), 0),
+      Fate::GivenUp(OutcomeKind::Displaced)
+    )]
   );
 }
 
@@ -640,6 +649,7 @@ fn a_poll_ready_that_panics_goes_on_once_its_output_is_let_go() {
         late: &turn.late,
         flusher: Waker::noop(),
         record: &turn.record,
+        by: None,
       },
       &turn.filed,
       turn.doors.state(),
@@ -671,7 +681,11 @@ fn a_poll_ready_that_panics_goes_on_once_its_output_is_let_go() {
   );
   assert_eq!(
     owed(&turn.late),
-    [(7, (batch_lane(), 0), Fate::GivenUp(OutcomeKind::Displaced))]
+    [(
+      7,
+      Position::in_lane(batch_lane(), 0),
+      Fate::GivenUp(OutcomeKind::Displaced)
+    )]
   );
 }
 
@@ -695,6 +709,7 @@ fn a_downstream_clone_that_panics_goes_on_once_the_output_is_let_go() {
         late: &turn.late,
         flusher: Waker::noop(),
         record: &turn.record,
+        by: None,
       },
       &turn.filed,
       turn.doors.state(),
@@ -745,7 +760,11 @@ fn a_downstream_clone_that_panics_goes_on_once_the_output_is_let_go() {
   );
   assert_eq!(
     owed(&turn.late),
-    [(7, (batch_lane(), 0), Fate::GivenUp(OutcomeKind::Displaced))]
+    [(
+      7,
+      Position::in_lane(batch_lane(), 0),
+      Fate::GivenUp(OutcomeKind::Displaced)
+    )]
   );
 }
 
@@ -788,6 +807,7 @@ fn an_emit_let_go_while_it_waits_lets_its_output_go_under_a_catch() {
       late: &turn.late,
       flusher: Waker::noop(),
       record: &turn.record,
+      by: None,
     },
     &turn.filed,
     turn.doors.state(),
@@ -940,7 +960,7 @@ impl Bench {
     let stubs = self.send(items);
     let mut batch = self.take();
     let mut hands = self.hands();
-    assert_eq!(hands.lend(&mut batch), Lent::Turn);
+    assert_eq!(hands.lend(|into| open_batch(&mut batch, into)), Lent::Turn);
     hands.begin();
     loop {
       match hands.run(&self.doors.heartbeat, &self.doors.beat) {
@@ -1043,7 +1063,7 @@ fn p12_an_item_that_emitted_is_displaced_at_a_loss() {
     .open();
   assert_eq!(
     (item.id, origin, guard.first()),
-    (2, 2, Some((batch_lane(), 1)))
+    (2, 2, Some(Position::in_lane(batch_lane(), 1)))
   );
   let _ = guard.into_claim(&mut Vec::new());
 }
@@ -1054,7 +1074,7 @@ fn the_claims_are_lent_before_any_code_of_a_callers_runs() {
   let stubs = bench.send(&[Item::new(1), Item::new(2), Item::new(3)]);
   let mut batch = bench.take();
   let mut hands = bench.hands();
-  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  assert_eq!(hands.lend(|into| open_batch(&mut batch, into)), Lent::Turn);
   assert_eq!(bench.claims.in_hand(), 3);
 
   // A reclaim's close finds every claim lent, and settles each.
@@ -1112,7 +1132,7 @@ fn a_lost_batch_is_asked_again_alone_each_under_its_first_place() {
     let (item, guard, origin) = envelope.open();
     assert_eq!(
       (item.id, origin, guard.first()),
-      (id, id, Some((batch_lane(), ordinal)))
+      (id, id, Some(Position::in_lane(batch_lane(), ordinal)))
     );
     let _ = guard.into_claim(&mut Vec::new());
   }
@@ -1299,7 +1319,7 @@ fn a_fatal_fault_whose_display_panics_is_lost_as_declared() {
     Hands::new(member(), Utf8Bytes::from(LABEL), shares);
   let heartbeat = Heartbeat::new();
   let beat = Beat::new();
-  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  assert_eq!(hands.lend(|into| open_batch(&mut batch, into)), Lent::Turn);
   hands.begin();
   assert!(matches!(hands.run(&heartbeat, &beat), Ran::Call));
 
@@ -1346,7 +1366,10 @@ fn a_wake_token_is_let_go_at_the_lend() {
   let mut batch = bench.take();
   assert_eq!(batch.len(), 1);
   let mut hands = bench.hands();
-  assert_eq!(hands.lend(&mut batch), Lent::Nothing);
+  assert_eq!(
+    hands.lend(|into| open_batch(&mut batch, into)),
+    Lent::Nothing
+  );
   assert!(batch.is_empty());
   assert_eq!(bench.claims.in_hand(), 0);
   assert!(bench.marks().is_empty());
@@ -1361,7 +1384,7 @@ fn a_withdrawn_entry_is_refused_before_the_lend() {
   stubs[0].let_go();
   let mut batch = bench.take();
   let mut hands = bench.hands();
-  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  assert_eq!(hands.lend(|into| open_batch(&mut batch, into)), Lent::Turn);
   hands.begin();
   assert!(matches!(
     hands.run(&bench.doors.heartbeat, &bench.doors.beat),
@@ -1397,7 +1420,7 @@ fn a_withdrawn_entry_is_refused_before_the_lend() {
   stubs[0].let_go();
   let mut batch = bench.take();
   let mut hands = bench.hands();
-  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  assert_eq!(hands.lend(|into| open_batch(&mut batch, into)), Lent::Turn);
   hands.begin();
   assert!(matches!(
     hands.run(&bench.doors.heartbeat, &bench.doors.beat),
@@ -1434,7 +1457,7 @@ fn a_quarantined_entry_is_refused_with_the_loss_that_blamed_it() {
   let stubs = bench.send(&[Item::new(1).with_fingerprint(5)]);
   let mut batch = bench.take();
   let mut hands = bench.hands();
-  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  assert_eq!(hands.lend(|into| open_batch(&mut batch, into)), Lent::Turn);
   hands.begin();
   assert!(matches!(
     hands.run(&bench.doors.heartbeat, &bench.doors.beat),
@@ -1472,7 +1495,7 @@ fn a_batch_of_withdrawn_and_quarantined_entries_settles_each_with_its_own_outcom
   stubs[1].let_go();
   let mut batch = bench.take();
   let mut hands = bench.hands();
-  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  assert_eq!(hands.lend(|into| open_batch(&mut batch, into)), Lent::Turn);
   hands.begin();
   for _ in 0..4 {
     assert!(matches!(
@@ -1537,7 +1560,7 @@ fn a_suspect_blamed_alone_explains_its_batch_once() {
   for _ in 0..2 {
     let mut batch = bench.take();
     let mut hands = bench.hands();
-    assert_eq!(hands.lend(&mut batch), Lent::Turn);
+    assert_eq!(hands.lend(|into| open_batch(&mut batch, into)), Lent::Turn);
     hands.begin();
     assert!(matches!(
       hands.run(&bench.doors.heartbeat, &bench.doors.beat),
@@ -1602,7 +1625,7 @@ fn a_suspect_settled_first_by_its_supervisor_leaves_the_explanation_to_one_that_
   let mut hands = bench.hands();
   let heartbeat = Heartbeat::new();
   let beat = Beat::new();
-  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  assert_eq!(hands.lend(|into| open_batch(&mut batch, into)), Lent::Turn);
   hands.begin();
   assert!(matches!(hands.run(&heartbeat, &beat), Ran::Call));
   hands.conclude(silent());
@@ -1643,7 +1666,7 @@ fn a_suspect_settled_first_by_its_supervisor_leaves_the_explanation_to_one_that_
   let mut batch = bench.take();
   let heartbeat = Heartbeat::new();
   let beat = Beat::new();
-  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  assert_eq!(hands.lend(|into| open_batch(&mut batch, into)), Lent::Turn);
   hands.begin();
   assert!(matches!(hands.run(&heartbeat, &beat), Ran::Call));
   hands.conclude(silent());
@@ -1732,7 +1755,10 @@ fn a_lend_into_closed_claims_hands_them_to_the_team_unsettled() {
       .is_empty()
   );
   let mut hands = bench.hands();
-  assert_eq!(hands.lend(&mut batch), Lent::Closed);
+  assert_eq!(
+    hands.lend(|into| open_batch(&mut batch, into)),
+    Lent::Closed
+  );
   // No claim of the reclaimed generation is made of the batch: each waits, unsettled, in the
   // team's late lends, and the flusher is raised once. No mark is owed, and none told below.
   for stub in &stubs {
@@ -1747,9 +1773,10 @@ fn a_lend_into_closed_claims_hands_them_to_the_team_unsettled() {
   // The flusher settles each with the outcome that closed the claims, and owes its mark to the
   // round that holds its clone.
   let (mut told, mut caught) = (Vec::new(), Vec::new());
-  bench
-    .lends
-    .settle_into(&mut Vec::new(), &mut told, &mut caught);
+  while let Some(Lend::Claim(unlent)) = bench.lends.next() {
+    let settled = unlent.settle(&mut caught);
+    told.extend(settled.map(|(owed, ..)| owed));
+  }
   for stub in &stubs {
     assert_eq!(
       stub.outcome(),
@@ -1760,11 +1787,11 @@ fn a_lend_into_closed_claims_hands_them_to_the_team_unsettled() {
   assert_eq!(
     told
       .iter()
-      .map(|owed| (owed.origin, owed.first, owed.fate))
+      .map(|owed| (*owed.origin(), owed.at(), owed.fate()))
       .collect::<Vec<_>>(),
     [
-      (1, (batch_lane(), 0), stopped),
-      (2, (batch_lane(), 1), stopped)
+      (1, Position::in_lane(batch_lane(), 0), stopped),
+      (2, Position::in_lane(batch_lane(), 1), stopped)
     ]
   );
   assert!(caught.is_empty());
@@ -1840,7 +1867,11 @@ fn a_send_that_takes_its_output_in_and_panics_counts_it_as_sent() {
   );
   assert_eq!(
     owed(&bench.late),
-    [(1, (batch_lane(), 0), Fate::GivenUp(OutcomeKind::Displaced))]
+    [(
+      1,
+      Position::in_lane(batch_lane(), 0),
+      Fate::GivenUp(OutcomeKind::Displaced)
+    )]
   );
   // Later doors for item 0 see it given up; its answer is refused.
   let second = hands.with_doors(bench.doors.state(), |_, doors| {
@@ -1915,7 +1946,7 @@ fn a_clone_parked_at_the_turns_flush_is_changed_at_the_next_items_first_door() {
   let mut batch = bench.take();
   let heartbeat = Heartbeat::new();
   let beat = Beat::new();
-  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  assert_eq!(hands.lend(|into| open_batch(&mut batch, into)), Lent::Turn);
   hands.begin();
   assert!(matches!(hands.run(&heartbeat, &beat), Ran::Call));
   let polled = hands.with_doors(bench.doors.state(), |_, doors| {
@@ -2188,6 +2219,7 @@ fn a_claim_that_reads_its_siblings_withdrawal_through_the_same_doors_is_answered
       late,
       flusher: Waker::noop(),
       record,
+      by: None,
     },
     &[],
     plumbing.state(),
@@ -2267,12 +2299,12 @@ fn record() -> Arc<Record> {
 }
 
 /// What each owed mark names: its origin, its first place, and its fate.
-fn owed(late: &LateMarks<u64>) -> Vec<(u64, (usize, u64), Fate)> {
+fn owed(late: &LateMarks<u64>) -> Vec<(u64, Position, Fate)> {
   let mut owed = Vec::new();
   late.drain(&mut owed);
   owed
     .iter()
-    .map(|owed| (owed.origin, owed.first, owed.fate))
+    .map(|owed| (*owed.origin(), owed.at(), owed.fate()))
     .collect()
 }
 
@@ -2293,7 +2325,10 @@ fn a_settled_mark_that_finds_no_clone_is_owed_to_the_team() {
   assert_eq!(stub.outcome(), Some(Ok(7)));
   assert!(below.marks().is_empty());
   assert_eq!(raised.wakes(), 1);
-  assert_eq!(owed(&turn.late), [(7, (batch_lane(), 0), Fate::Whole)]);
+  assert_eq!(
+    owed(&turn.late),
+    [(7, Position::in_lane(batch_lane(), 0), Fate::Whole)]
+  );
 }
 
 #[test]
@@ -2325,13 +2360,9 @@ fn a_mark_left_for_the_act_in_flight_comes_back_with_its_clone_and_is_owed() {
     );
     let stopped: Unanswered<Infallible> = Unanswered::Stopped(Stopping::Aborting);
     for claim in closing_claims.close(stopped.clone(), &mut Vec::new()) {
-      let (origin, place) =
-        claim.settle_for_mark(Outcome::Unanswered(stopped.clone().cast()), &mut Vec::new());
-      let owed = Owed {
-        origin,
-        first: place.unwrap_or_default(),
-        fate: Fate::GivenUp(OutcomeKind::Stopped),
-      };
+      let (owed, _) =
+        claim.settle_for_mark(Outcome::Unanswered(stopped.cast()), true, &mut Vec::new());
+      assert_eq!(owed.fate(), Fate::GivenUp(OutcomeKind::Stopped));
       assert!(closing.withhold(owed).is_ok());
     }
   });
@@ -2344,6 +2375,7 @@ fn a_mark_left_for_the_act_in_flight_comes_back_with_its_clone_and_is_owed() {
       late: &late,
       flusher: &flusher,
       record: &record,
+      by: None,
     },
     &filed,
     doors.state(),
@@ -2383,7 +2415,10 @@ fn a_lend_into_closed_claims_after_the_finish_settles_with_no_mark() {
 
   // Each claim is settled at the lend, with the outcome that closed the claims, after the finish:
   // no mark is owed, and the flusher is not raised.
-  assert_eq!(hands.lend(&mut batch), Lent::Closed);
+  assert_eq!(
+    hands.lend(|into| open_batch(&mut batch, into)),
+    Lent::Closed
+  );
   let aborted = Some(Err(Unanswered::Stopped(Stopping::Aborting)));
   for stub in &stubs {
     assert_eq!(stub.outcome(), aborted);
@@ -2442,7 +2477,10 @@ fn a_receive_out_of_its_cell_at_its_reclaim(
   assert!(flusher.cell().fill(bench.below.edge()).is_ok());
   let mut hands = bench.hands();
   if lend_first {
-    assert_eq!(hands.lend(&mut batch), Lent::Closed);
+    assert_eq!(
+      hands.lend(|into| open_batch(&mut batch, into)),
+      Lent::Closed
+    );
   }
   // The team's last drain.
   flusher.flush(true, &mut Vec::new());
@@ -2457,7 +2495,10 @@ fn a_receive_out_of_its_cell_at_its_reclaim(
     &mut caught,
   );
   if !lend_first {
-    assert_eq!(hands.lend(&mut batch), Lent::Closed);
+    assert_eq!(
+      hands.lend(|into| open_batch(&mut batch, into)),
+      Lent::Closed
+    );
   }
   drop(hands);
   (stub, round, bench)
@@ -2578,8 +2619,8 @@ fn an_item_is_asked_again_only_where_requeued_was_told() {
   assert_eq!(
     owed(&bench.late),
     [
-      (1, (batch_lane(), 0), displaced),
-      (2, (batch_lane(), 1), displaced)
+      (1, Position::in_lane(batch_lane(), 0), displaced),
+      (2, Position::in_lane(batch_lane(), 1), displaced)
     ]
   );
   assert!(bench.marks().iter().all(|(mark, _)| *mark == Mark::Begun));
@@ -2597,8 +2638,8 @@ impl Drop for LastDrain {
     let mut drained = Vec::new();
     self.late.drain(&mut drained);
     let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
-    found.extend(drained.iter().map(|owed| owed.origin));
-    found.extend(self.late.close().iter().map(|owed| owed.origin));
+    found.extend(drained.iter().map(|owed| *owed.origin()));
+    found.extend(self.late.close().iter().map(|owed| *owed.origin()));
   }
 }
 
@@ -2618,19 +2659,16 @@ fn a_withheld_mark_is_late_before_its_clone_is_let_go() {
     late: &late,
     flusher: Waker::noop(),
     record: &record,
+    by: None,
   };
-  let x = (batch_lane(), 7);
+  let x = Position::in_lane(batch_lane(), 7);
   let Taken::Held(out) = Out::of(way, Some(x)) else {
     panic!("the clone rests in its cell");
   };
   // The reclaim lands while the act is in flight: X's mark waits in the closed cell.
   let mut caught = Vec::new();
   assert_eq!(cell.close(&mut caught).in_flight, Some(x));
-  let owed = Owed {
-    origin: 70,
-    first: x,
-    fate: Fate::GivenUp(OutcomeKind::Stopped),
-  };
+  let owed = Owed::settled(70, x, Fate::GivenUp(OutcomeKind::Stopped));
   assert!(cell.withhold(owed).is_ok());
 
   // The act ends: the mark joins the late marks before the clone is let go, and so the last drain,
@@ -2748,7 +2786,7 @@ fn an_aborting_stops_finish_leaves_a_late_mark_untold() {
     .late
     .close()
     .iter()
-    .map(|owed| (owed.origin, owed.fate))
+    .map(|owed| (*owed.origin(), owed.fate()))
     .collect();
   assert_eq!(left, [(y, Fate::Whole)]);
   assert!(flusher.words().is_raised(), "no round ran after Y's settle");
@@ -2806,7 +2844,7 @@ fn a_reclaim_during_the_first_flush_after_a_send_tells_the_mark_at_once() {
 #[derive(Debug, PartialEq, Eq)]
 struct Reclaimed {
   /// The first place that the act in flight named.
-  in_flight: Option<(usize, u64)>,
+  in_flight: Option<Position>,
   /// How many marks the close found owed in their places.
   found: usize,
   /// The marks told at once, as their origins.
@@ -2825,22 +2863,17 @@ fn reclaim(cell: &DownstreamCell<Edge<u64>, u64>, claims: &Claims<Ticket>) -> Re
   let rested = claims.close(stopped.clone(), &mut owed);
   let found = owed.len();
   for claim in rested {
-    let (origin, first) =
-      claim.settle_for_mark(Outcome::Unanswered(stopped.clone().cast()), &mut caught);
-    owed.push(Owed {
-      origin,
-      first: first.unwrap_or_default(),
-      fate: Fate::GivenUp(OutcomeKind::Stopped),
-    });
+    let (mark, _) = claim.settle_for_mark(Outcome::Unanswered(stopped.cast()), true, &mut caught);
+    owed.push(mark);
   }
   let mut told = Vec::new();
   for owed in owed {
-    if closing.in_flight == Some(owed.first) {
+    if closing.in_flight == Some(owed.at()) {
       if let Err(owed) = cell.withhold(owed) {
-        told.push(owed.origin);
+        told.push(*owed.origin());
       }
     } else {
-      told.push(owed.origin);
+      told.push(*owed.origin());
     }
   }
   assert!(caught.is_empty());
@@ -2882,6 +2915,7 @@ fn a_reclaim_right_after_a_settlement_tells_its_mark_at_once() {
       late: &late,
       flusher: Waker::noop(),
       record: &record,
+      by: None,
     },
     &filed,
     doors.state(),
@@ -2937,6 +2971,7 @@ fn a_reclaim_with_the_clone_out_leaves_the_mark_for_its_act() {
       late: &late,
       flusher: &flusher,
       record: &record,
+      by: None,
     },
     &filed,
     doors.state(),
@@ -2982,6 +3017,7 @@ fn a_waker_clone_that_panics_keeps_the_doors_parked_wait() {
       late: &turn.late,
       flusher: Waker::noop(),
       record: &turn.record,
+      by: None,
     },
     &turn.filed,
     turn.doors.state(),
@@ -3088,7 +3124,7 @@ fn a_reclaim_inside_a_refusals_spent_waker(refuse: fn(&Below<u64>)) -> (Reclaime
       let mut drained = Vec::new();
       late.drain(&mut drained);
       drained.extend(late.close());
-      let drained: Vec<u64> = drained.into_iter().map(|owed| owed.origin).collect();
+      let drained: Vec<u64> = drained.into_iter().map(|owed| *owed.origin()).collect();
       *seen.lock().unwrap_or_else(PoisonError::into_inner) = Some((reclaimed, drained));
     });
   }
@@ -3101,6 +3137,7 @@ fn a_reclaim_inside_a_refusals_spent_waker(refuse: fn(&Below<u64>)) -> (Reclaime
       late: &late,
       flusher: Waker::noop(),
       record: &record,
+      by: None,
     },
     &filed,
     doors.state(),
@@ -3176,7 +3213,7 @@ fn a_reclaim_while_a_sends_spent_waker_goes_tells_its_mark_at_once() {
       let mut drained = Vec::new();
       late.drain(&mut drained);
       drained.extend(late.close());
-      let drained: Vec<u64> = drained.into_iter().map(|owed| owed.origin).collect();
+      let drained: Vec<u64> = drained.into_iter().map(|owed| *owed.origin()).collect();
       *seen.lock().unwrap_or_else(PoisonError::into_inner) = Some((reclaimed, drained));
     });
   }
@@ -3188,6 +3225,7 @@ fn a_reclaim_while_a_sends_spent_waker_goes_tells_its_mark_at_once() {
       late: &late,
       flusher: Waker::noop(),
       record: &record,
+      by: None,
     },
     &filed,
     doors.state(),
@@ -3304,7 +3342,7 @@ fn a_reclaim_inside_a_changed_clones_drop_ends_the_door_before_its_poll() {
   let mut batch = bench.take();
   let heartbeat = Heartbeat::new();
   let beat = Beat::new();
-  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  assert_eq!(hands.lend(|into| open_batch(&mut batch, into)), Lent::Turn);
   hands.begin();
   assert!(matches!(hands.run(&heartbeat, &beat), Ran::Call));
   let (cell, claims) = (Arc::clone(&bench.cell), Arc::clone(&bench.claims));
@@ -3363,6 +3401,7 @@ fn a_reclaim_inside_a_ready_poll_ready_sends_nothing() {
       late: &late,
       flusher: Waker::noop(),
       record: &record,
+      by: None,
     },
     &filed,
     doors.state(),
@@ -3472,6 +3511,7 @@ fn a_close_after_the_put_of_a_pending_flush_after_a_send_wakes_its_door() {
       late: &late,
       flusher: Waker::noop(),
       record: &record,
+      by: None,
     },
     &filed,
     doors.state(),
@@ -3541,6 +3581,7 @@ fn a_close_before_the_put_of_a_pending_flush_after_a_send_ends_the_emit() {
       late: &late,
       flusher: Waker::noop(),
       record: &record,
+      by: None,
     },
     &filed,
     doors.state(),
@@ -3634,6 +3675,7 @@ fn a_door_that_waits_on_its_flush_again_with_the_same_waker_clones_nothing() {
       late: &late,
       flusher: Waker::noop(),
       record: &record,
+      by: None,
     },
     &filed,
     doors.state(),
@@ -3729,6 +3771,7 @@ fn a_returned_act_raises_the_flusher_before_its_wakers_drop() {
       late: &late,
       flusher: &flusher,
       record: &record,
+      by: None,
     },
     &filed,
     doors.state(),
@@ -3760,7 +3803,7 @@ fn a_returned_act_raises_the_flusher_before_its_wakers_drop() {
   late.drain(&mut drained);
   let mut clone = below.edge();
   for owed in &drained {
-    clone.settled(Parent::filed(&owed.origin, owed.first), owed.fate);
+    clone.settled(Parent::filed(owed.origin(), owed.at(), None), owed.fate());
   }
   assert_eq!(below.marks(), [(Mark::Settled(Fate::Whole), filing(7, 0))]);
   assert_eq!(stubs[0].outcome(), Some(Ok(7)));
@@ -3909,6 +3952,7 @@ fn change_parked_clone_replaces_a_dropped_doors_clone_under_emitting() {
     late: &turn.late,
     flusher: Waker::noop(),
     record: &turn.record,
+    by: None,
   };
   let mut caught = Vec::new();
   assert_eq!(
@@ -3953,6 +3997,7 @@ fn change_parked_clone_that_panics_vacates_the_cell_without_giving_up_an_item() 
     late: &turn.late,
     flusher: Waker::noop(),
     record: &turn.record,
+    by: None,
   };
   let mut caught = Vec::new();
   assert_eq!(
@@ -4120,7 +4165,11 @@ fn a_closed_cell_gives_up_its_item_whether_the_output_left_or_not() {
   );
   assert_eq!(
     owed(&turn.late),
-    [(7, (batch_lane(), 0), Fate::GivenUp(OutcomeKind::Stopped))]
+    [(
+      7,
+      Position::in_lane(batch_lane(), 0),
+      Fate::GivenUp(OutcomeKind::Stopped)
+    )]
   );
 
   // Output already sent, flush pending, cell closed while claims are still open and stop raised:
@@ -4156,7 +4205,11 @@ fn a_closed_cell_gives_up_its_item_whether_the_output_left_or_not() {
   );
   assert_eq!(
     owed(&turn.late),
-    [(7, (batch_lane(), 0), Fate::GivenUp(OutcomeKind::Stopped))]
+    [(
+      7,
+      Position::in_lane(batch_lane(), 0),
+      Fate::GivenUp(OutcomeKind::Stopped)
+    )]
   );
 }
 
@@ -4246,13 +4299,15 @@ fn member_loop_steps_build_enlist_turn_and_graceful_exit() {
     fingerprint,
   };
   let hands: BenchHands = Hands::new(member(), Utf8Bytes::from(LABEL), shares);
-  let mut machine = Loop::new(
+  let mut machine = Loop::<PooledIntake<_, _, _, _>, _, _>::new(
     member(),
     MemberKind::Task,
     Arc::clone(&words),
     Waker::noop().clone(),
-    Arc::clone(&receiver),
-    caps,
+    PooledSeed {
+      receiver: Arc::clone(&receiver),
+      caps,
+    },
     hands,
   );
   fn assert_send<T: Send>(_: &T) {}
@@ -4291,7 +4346,7 @@ fn member_loop_steps_build_enlist_turn_and_graceful_exit() {
     let mut lent = machine.lend().expect("call lends its doors");
     let cleanup = lent.cleanup();
     assert_send(&cleanup);
-    let (items, doors) = lent.split();
+    let (items, _, doors) = lent.split();
     assert_eq!(items.len(), 1);
     assert!(Doors::<u64, u64>::answer(doors, 0, 7).is_ok());
   }
@@ -4351,13 +4406,15 @@ fn member_loop_yields_after_recovered_and_at_takes_per_poll() {
     fingerprint,
   };
   let hands: BenchHands = Hands::new(gen1, Utf8Bytes::from(LABEL), shares);
-  let mut machine = Loop::new(
+  let mut machine = Loop::<PooledIntake<_, _, _, _>, _, _>::new(
     gen1,
     MemberKind::Task,
     Arc::clone(&words),
     Waker::noop().clone(),
-    Arc::clone(&receiver),
-    caps,
+    PooledSeed {
+      receiver: Arc::clone(&receiver),
+      caps,
+    },
     hands,
   );
   let mut out = Outbox::default();
@@ -4406,7 +4463,7 @@ fn member_loop_yields_after_recovered_and_at_takes_per_poll() {
         calls += 1;
         {
           let mut lent = machine.lend().expect("call lends doors");
-          let (_, doors) = lent.split();
+          let (_, _, doors) = lent.split();
           assert!(Doors::<u64, u64>::answer(doors, 0, calls as u64).is_ok());
         }
         machine.called(CallEnd::Ended(Ended::returned(Ok(()))));
@@ -4428,13 +4485,15 @@ fn member_loop_waits_for_refill_after_vacate_and_crashes_when_closed_unmarked() 
   let receiver = Arc::new(ReceiverCell::new());
   assert!(receiver.fill(bench.rx.clone()).is_ok());
   let caps = Arc::new(Caps::new(&bench.resolved));
-  let mut machine = Loop::new(
+  let mut machine = Loop::<PooledIntake<_, _, _, _>, _, _>::new(
     member(),
     MemberKind::Thread,
     Arc::clone(&words),
     Waker::noop().clone(),
-    Arc::clone(&receiver),
-    caps,
+    PooledSeed {
+      receiver: Arc::clone(&receiver),
+      caps,
+    },
     bench.hands(),
   );
   let mut out = Outbox::default();
@@ -4450,7 +4509,7 @@ fn member_loop_waits_for_refill_after_vacate_and_crashes_when_closed_unmarked() 
   bench.below.panic_next_send();
   {
     let mut lent = machine.lend().expect("call lends doors");
-    let (_, doors) = lent.split();
+    let (_, _, doors) = lent.split();
     let cx = &mut Context::from_waker(Waker::noop());
     assert!(matches!(
       doors.poll_emit(cx, &mut Emit::new(0, 10)),
@@ -4503,13 +4562,15 @@ fn a_fenced_pre_call_flush_lets_go_before_begun() {
     let receiver = Arc::new(ReceiverCell::new());
     assert!(receiver.fill(bench.rx.clone()).is_ok());
     let caps = Arc::new(Caps::new(&bench.resolved));
-    let mut machine = Loop::new(
+    let mut machine = Loop::<PooledIntake<_, _, _, _>, _, _>::new(
       member(),
       MemberKind::Thread,
       Arc::clone(&words),
       Waker::noop().clone(),
-      Arc::clone(&receiver),
-      caps,
+      PooledSeed {
+        receiver: Arc::clone(&receiver),
+        caps,
+      },
       bench.hands(),
     );
     let mut out = Outbox::default();
@@ -4568,13 +4629,15 @@ fn a_fenced_pre_call_flush_lets_go_before_begun() {
     let receiver = Arc::new(ReceiverCell::new());
     assert!(receiver.fill(bench.rx.clone()).is_ok());
     let caps = Arc::new(Caps::new(&bench.resolved));
-    let mut machine = Loop::new(
+    let mut machine = Loop::<PooledIntake<_, _, _, _>, _, _>::new(
       member(),
       MemberKind::Thread,
       Arc::clone(&words),
       Waker::noop().clone(),
-      Arc::clone(&receiver),
-      caps,
+      PooledSeed {
+        receiver: Arc::clone(&receiver),
+        caps,
+      },
       bench.hands(),
     );
     let mut out = Outbox::default();
@@ -4673,7 +4736,7 @@ fn a_resumed_flush_into_a_closed_cell_gives_its_item_up() {
     let mut drained = Vec::new();
     turn.late.drain(&mut drained);
     assert_eq!(drained.len(), 1);
-    assert_eq!(drained[0].fate, Fate::GivenUp(OutcomeKind::Displaced));
+    assert_eq!(drained[0].fate(), Fate::GivenUp(OutcomeKind::Displaced));
     if panic_flush {
       assert_eq!(
         caught.iter().map(|c| c.call).collect::<Vec<_>>(),
@@ -4712,6 +4775,7 @@ fn dropped_flush_and_refill_waits_clean_up_waiter_and_heartbeat() {
       late: &turn.late,
       flusher: Waker::noop(),
       record: &turn.record,
+      by: None,
     };
     let mut caught = Vec::new();
     assert!(
@@ -4764,6 +4828,7 @@ fn dropped_flush_and_refill_waits_clean_up_waiter_and_heartbeat() {
       late: &turn.late,
       flusher: Waker::noop(),
       record: &turn.record,
+      by: None,
     };
     let mut caught = Vec::new();
     assert!(
@@ -4816,6 +4881,7 @@ fn dropped_flush_and_refill_waits_clean_up_waiter_and_heartbeat() {
       late: &turn.late,
       flusher: Waker::noop(),
       record: &turn.record,
+      by: None,
     };
     let mut caught = Vec::new();
     assert!(
@@ -4868,6 +4934,7 @@ fn stopped_emit_cleans_up_abandoned_readiness_wait_on_pending_body() {
       late: &turn.late,
       flusher: Waker::noop(),
       record: &turn.record,
+      by: None,
     };
     let mut doors = MemberDoors::new(
       &mut turn.ledger,
@@ -4965,6 +5032,7 @@ fn stopped_emit_cleans_up_abandoned_readiness_wait_on_pending_body() {
       late: &turn.late,
       flusher: Waker::noop(),
       record: &turn.record,
+      by: None,
     };
     let mut doors = MemberDoors::new(
       &mut turn.ledger,
@@ -5067,6 +5135,7 @@ fn stopped_emit_cleans_up_abandoned_readiness_wait_on_pending_body() {
       late: &turn.late,
       flusher: Waker::noop(),
       record: &turn.record,
+      by: None,
     };
     let mut doors = MemberDoors::new(
       &mut turn.ledger,
@@ -5164,6 +5233,7 @@ fn repeated_cleanup_clone_panics_forward_without_retaining_payloads() {
     late: &turn.late,
     flusher: Waker::noop(),
     record: &turn.record,
+    by: None,
   };
   let cleanup = Cleanup {
     heartbeat: &heartbeat,
@@ -5660,6 +5730,7 @@ fn a_request_writes_before_it_starts_its_reserve() {
       late: &turn.late,
       flusher: Waker::noop(),
       record: &turn.record,
+      by: None,
     },
     &turn.filed,
     DoorState {
@@ -5750,6 +5821,7 @@ fn a_stopped_request_gives_back_before_it_drops() {
         late: &turn.late,
         flusher: Waker::noop(),
         record: &turn.record,
+        by: None,
       },
       &turn.filed,
       DoorState {
@@ -5983,6 +6055,7 @@ fn a_let_go_request_cleans_up_under_requesting_without_door_bit() {
       late: &turn.late,
       flusher: Waker::noop(),
       record: &turn.record,
+      by: None,
     };
     let cleanup = Cleanup {
       heartbeat: &heartbeat,
@@ -6118,13 +6191,15 @@ where
     record,
     fingerprint,
   };
-  let args = TaskArgs {
+  let args = TaskArgs::<_, PooledIntake<_, _, _, _>, _> {
     member,
     label: Utf8Bytes::from_static(LABEL),
     words: Arc::clone(&words),
     member_waker,
-    receiver,
-    caps: Arc::new(Caps::new(resolved)),
+    seed: PooledSeed {
+      receiver,
+      caps: Arc::new(Caps::new(resolved)),
+    },
     shares,
     facts: facts_tx,
     exit_guard,
@@ -6132,7 +6207,9 @@ where
     build: Arc::new(build),
     launch_error: None,
   };
-  let task = Box::pin(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _, _, _>(args));
+  let task = Box::pin(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _>(
+    args,
+  ));
   (
     task,
     HandTask {
@@ -6472,13 +6549,15 @@ fn p33_a_door_that_is_let_go_leaves_nothing_behind() {
     record,
     fingerprint,
   };
-  let args = TaskArgs {
+  let args = TaskArgs::<_, PooledIntake<_, _, _, _>, _> {
     member,
     label: Utf8Bytes::from_static(LABEL),
     words: Arc::clone(&words),
     member_waker,
-    receiver,
-    caps: Arc::new(Caps::new(&resolved)),
+    seed: PooledSeed {
+      receiver,
+      caps: Arc::new(Caps::new(&resolved)),
+    },
     shares,
     facts: facts_tx,
     exit_guard,
@@ -6489,7 +6568,9 @@ fn p33_a_door_that_is_let_go_leaves_nothing_behind() {
     }),
     launch_error: None,
   };
-  let mut task = pin!(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _, _, _>(args));
+  let mut task = pin!(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _>(
+    args
+  ));
   let stub1 = enqueue_hand_item(&tx, 1, &log);
 
   let (_, rt_waker) = Counter::waker();
@@ -6619,13 +6700,15 @@ fn a_fenced_generation_neither_starts_nor_repolls_its_build() {
       record,
       fingerprint,
     };
-    let args = TaskArgs {
+    let args = TaskArgs::<_, PooledIntake<_, _, _, _>, _> {
       member,
       label: Utf8Bytes::from_static(LABEL),
       words: Arc::clone(&words),
       member_waker,
-      receiver,
-      caps: Arc::new(Caps::new(&resolved)),
+      seed: PooledSeed {
+        receiver,
+        caps: Arc::new(Caps::new(&resolved)),
+      },
       shares,
       facts: facts_tx,
       exit_guard,
@@ -6637,7 +6720,9 @@ fn a_fenced_generation_neither_starts_nor_repolls_its_build() {
       }),
       launch_error: None,
     };
-    let mut task = pin!(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _, _, _>(args));
+    let mut task = pin!(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _>(
+      args
+    ));
     let (_, rt_waker) = Counter::waker();
     let mut cx = Context::from_waker(&rt_waker);
 
@@ -6687,13 +6772,15 @@ fn a_fenced_generation_neither_starts_nor_repolls_its_build() {
       record,
       fingerprint,
     };
-    let args = TaskArgs {
+    let args = TaskArgs::<_, PooledIntake<_, _, _, _>, _> {
       member,
       label: Utf8Bytes::from_static(LABEL),
       words: Arc::clone(&words),
       member_waker,
-      receiver,
-      caps: Arc::new(Caps::new(&resolved)),
+      seed: PooledSeed {
+        receiver,
+        caps: Arc::new(Caps::new(&resolved)),
+      },
       shares,
       facts: facts_tx,
       exit_guard,
@@ -6705,7 +6792,9 @@ fn a_fenced_generation_neither_starts_nor_repolls_its_build() {
       }),
       launch_error: None,
     };
-    let mut task = pin!(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _, _, _>(args));
+    let mut task = pin!(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _>(
+      args
+    ));
     let (_, rt_waker) = Counter::waker();
     let mut cx = Context::from_waker(&rt_waker);
 
@@ -6981,6 +7070,7 @@ fn a_same_poll_request_replacement_cleans_stale_under_requesting_without_door_bi
       late: &turn.late,
       flusher: Waker::noop(),
       record: &turn.record,
+      by: None,
     },
     &turn.filed,
     DoorState {
@@ -7086,6 +7176,7 @@ fn a_stopped_request_writes_requesting_before_stop_take_on_repoll() {
         late: &turn.late,
         flusher: Waker::noop(),
         record: &turn.record,
+        by: None,
       },
       &turn.filed,
       DoorState {
@@ -7197,6 +7288,7 @@ fn a_stop_during_a_request_act_writes_requesting_without_door_before_stop_take()
         late: &turn.late,
         flusher: Waker::noop(),
         record: &turn.record,
+        by: None,
       },
       &turn.filed,
       DoorState {
@@ -7290,6 +7382,7 @@ fn cleanup_cleans_waiter_only_emit_under_emitting_without_door_beside_live_reque
       late: &turn.late,
       flusher: Waker::noop(),
       record: &turn.record,
+      by: None,
     };
     let cleanup = Cleanup {
       heartbeat: &heartbeat,
@@ -7433,13 +7526,15 @@ fn a_caught_door_unwind_flushes_and_releases_panics_before_pending() {
     record,
     fingerprint,
   };
-  let args = TaskArgs {
+  let args = TaskArgs::<_, PooledIntake<_, _, _, _>, _> {
     member,
     label: Utf8Bytes::from_static(LABEL),
     words,
     member_waker,
-    receiver,
-    caps: Arc::new(Caps::new(&resolved)),
+    seed: PooledSeed {
+      receiver,
+      caps: Arc::new(Caps::new(&resolved)),
+    },
     shares,
     facts: facts_tx,
     exit_guard,
@@ -7447,7 +7542,9 @@ fn a_caught_door_unwind_flushes_and_releases_panics_before_pending() {
     build: Arc::new(CatchDoorUnwindBuild),
     launch_error: None,
   };
-  let mut task = pin!(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _, _, _>(args));
+  let mut task = pin!(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _>(
+    args
+  ));
   let stub1 = enqueue_hand_item(&tx, 1, &log);
   stub1.panic_in_settle();
 
@@ -7906,6 +8003,7 @@ fn a_door_that_answers_beside_a_leaked_one_leaves_the_poll_to_the_body() {
       late: &turn.late,
       flusher: Waker::noop(),
       record: &turn.record,
+      by: None,
     };
     let cleanup = Cleanup {
       heartbeat: &heartbeat,
@@ -7983,6 +8081,7 @@ fn a_lend_after_the_finish_settles_every_claim_before_it_lets_an_origin_go() {
       late: &late,
       flusher: Waker::noop(),
       record: &record,
+      by: None,
     },
     &lends,
     &mut guards,
@@ -8032,7 +8131,7 @@ fn a_fatal_fault_is_let_go_once_every_claim_it_left_is_settled() {
   };
   let mut hands: Hands<Item, CountsSettled, (), Infallible> =
     Hands::new(member(), Utf8Bytes::from(LABEL), shares);
-  assert_eq!(hands.lend(&mut batch), Lent::Turn);
+  assert_eq!(hands.lend(|into| open_batch(&mut batch, into)), Lent::Turn);
   hands.begin();
   assert!(matches!(
     hands.run(&Heartbeat::new(), &Beat::new()),

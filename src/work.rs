@@ -367,6 +367,10 @@ pub(crate) trait Doors<O, A> {
   fn request_dropped(&self);
   /// Settles the item at `at` with `answer`, or hands `answer` back where it was settled before.
   fn answer(&mut self, at: usize, answer: A) -> Result<(), AlreadySettled<A>>;
+  /// Notes that the body gives up the stream that the turn's item is of: it is interrupted once the
+  /// turn has ended. A turn whose items have no stream notes nothing.
+  #[allow(dead_code, reason = "called by a keyed team's turn")]
+  fn give_up_stream(&mut self) {}
   /// One step of `emit`, which holds the door's own state: a refusal, a write of the heartbeat, or
   /// an act. Each runner steps it until [`Stepped::Park`] or [`Stepped::Done`].
   fn emit_step(

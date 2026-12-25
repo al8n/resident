@@ -1,17 +1,16 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index ec6d374..cf4deee 100644
+index 56b6395..c4139a9 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -620,11 +620,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
-     letting: &mut Letting<T, L, Y, G, D>,
-     caught: &mut Vec<Caught>,
-   ) -> Enlisted {
+@@ -947,10 +947,7 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+     W: Ways<Cells = C, Claim = G>,
+     D: Downstream<G::Origin, O>,
+   {
 -    if flusher.is_never_filled() {
--      letting.clones.push(clone);
--      letting.receivers.push(receiver);
+-      acts.letting.clones.push(clone);
 -      return Enlisted::NotYet;
 -    }
 +    let _ = flusher;
-     if let Err(receiver) = self.receiver.fill(receiver) {
-       letting.receivers.push(receiver);
-     }
+     let waker = Waker::from(std::sync::Arc::clone(&self.waker));
+     way.enlist(&self.cells, self.member, &waker, acts);
+     if let Err(clone) = self.downstream.fill(clone, acts.caught) {

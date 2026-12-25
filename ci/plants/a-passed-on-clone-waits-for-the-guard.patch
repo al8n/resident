@@ -1,15 +1,15 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 641d7a7..8f5be08 100644
+index 56b6395..894d399 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -892,9 +892,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
+@@ -1050,9 +1050,7 @@ impl<C, G: Claim, D> Reach<C, G, D> {
      if woken || passed.is_some() {
-       wake_caught(team.flusher, caught);
+       wake_caught(acts.team.flusher, acts.caught);
      }
 -    if let Some(old) = passed {
--      let_go(old, CallbackKind::Drop, caught);
+-      let_go(old, CallbackKind::Drop, acts.caught);
 -    }
-+    letting.clones.extend(passed);
++    acts.letting.clones.extend(passed);
+     reassigned
    }
  
-   /// The generation's reclaim, whole. The downstream cell is closed FIRST. Then the claims are

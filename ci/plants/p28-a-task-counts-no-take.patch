@@ -1,9 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index 0dec6f0..4830ef5 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -3065,7 +3065,6 @@ where
-         );
+@@ -3919,7 +3919,6 @@ where
+           .poll_take(&mut Context::from_waker(&self.waker), &mut out.caught);
          match polled {
            Poll::Ready(Took::Work) => {
 -            self.takes_this_poll = self.takes_this_poll.saturating_add(1);

@@ -1,36 +1,23 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index ec6d374..f26bcdf 100644
+index 56b6395..9e995a6 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -538,12 +538,15 @@ pub(crate) struct TeamWords<'a> {
- }
- 
- /// What an enlistment answers.
--pub(crate) enum Enlisted {
-+pub(crate) enum Enlisted<T, L: Lane, Y: Policy<L>, D> {
-   /// Both cells are filled, the receiver cell first.
+@@ -860,7 +860,7 @@ pub(crate) enum Enlisted {
    Done,
-   /// Not yet: the flusher's cell holds no clone yet. Neither cell changed: the clone and the
-   /// receiver went to the lists, for the guard to let go.
+   /// Not yet: the flusher's cell holds no clone yet. Nothing of the generation changed: the clone
+   /// went to the lists, for the guard to let go.
 -  NotYet,
-+  NotYet {
-+    clone: D,
-+    receiver: Receiver<T, L, Y>,
-+  },
++  NotYet(Box<dyn Any>),
  }
  
- impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D> {
-@@ -619,11 +622,9 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
-     receiver: Receiver<T, L, Y>,
-     letting: &mut Letting<T, L, Y, G, D>,
-     caught: &mut Vec<Caught>,
--  ) -> Enlisted {
-+  ) -> Enlisted<T, L, Y, D> {
+ /// What a reclaim answers.
+@@ -948,8 +948,7 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+     D: Downstream<G::Origin, O>,
+   {
      if flusher.is_never_filled() {
--      letting.clones.push(clone);
--      letting.receivers.push(receiver);
+-      acts.letting.clones.push(clone);
 -      return Enlisted::NotYet;
-+      return Enlisted::NotYet { clone, receiver };
++      return Enlisted::NotYet(Box::new(clone));
      }
-     if let Err(receiver) = self.receiver.fill(receiver) {
-       letting.receivers.push(receiver);
+     let waker = Waker::from(std::sync::Arc::clone(&self.waker));
+     way.enlist(&self.cells, self.member, &waker, acts);

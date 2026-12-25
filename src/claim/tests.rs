@@ -72,7 +72,7 @@ fn names(log: &Log) -> Vec<OutcomeKind> {
 }
 
 /// Where a law has no use for the mark that a reading owes: it is let go.
-fn unowed(_: Owed<()>, _: &mut Vec<Caught>) {}
+fn unowed(_: Owed<()>, _: After<()>, _: &mut Vec<Caught>) {}
 
 /// Settles `claim` with `outcome`, and answers the names of the calls that panicked there.
 fn settled(claim: Guarded<Kept>, outcome: Outcome<(), ()>) -> Vec<CallbackKind> {
@@ -188,13 +188,14 @@ fn a_guard_reads_its_origin_once_and_keeps_its_first_place() {
   assert_eq!(guarded.first(), None);
 
   guarded.receive(Priority::Batch, 4);
-  assert_eq!(guarded.first(), Some((1, 4)));
+  let first = Position::in_lane(1, 4);
+  assert_eq!(guarded.first(), Some(first));
   guarded.receive(Priority::Interactive, 9);
-  assert_eq!(guarded.first(), Some((1, 4)));
+  assert_eq!(guarded.first(), Some(first));
 
   let mut caught = Vec::new();
-  let filed = guarded.settle_for_mark(Outcome::Answered(()), &mut caught);
-  assert_eq!(filed, (7, Some((1, 4))));
+  let (owed, _) = guarded.settle_for_mark(Outcome::Answered(()), true, &mut caught);
+  assert_eq!((*owed.origin(), owed.at()), (7, first));
   assert!(caught.is_empty());
   assert_eq!(origins.load(Ordering::SeqCst), 1);
 
@@ -504,13 +505,14 @@ fn a_claim_read_across_a_settlement_is_settled_by_its_outcome() {
   let closed = claims.read(
     0,
     &mut caught,
-    |mark, _| owed = Some((mark.first, mark.fate)),
+    |mark, _, _| owed = Some((mark.at(), mark.fate())),
     |_| elsewhere(&claims, close),
   );
   assert_eq!(closed, Some(Ok(0)));
   assert_eq!(names(&log), [OutcomeKind::Stopped]);
   // Its `settled` mark is owed, with the fate it was settled with.
-  assert_eq!(owed, Some(((0, 0), Fate::GivenUp(OutcomeKind::Stopped))));
+  let fate = Fate::GivenUp(OutcomeKind::Stopped);
+  assert_eq!(owed, Some((Position::default(), fate)));
   assert!(!claims.holds(0));
   assert_eq!(claims.in_hand(), 0);
   assert!(caught.is_empty());

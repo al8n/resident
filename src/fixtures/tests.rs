@@ -1,8 +1,12 @@
 use super::*;
+use crate::entry::Position;
 
 /// One poll of `edge`'s `poll_ready`, with `waker`, for the item 7 at the batch lane's ordinal 0.
 fn ready(edge: &mut Edge<u64>, waker: &Waker) -> Poll<Result<(), fairlane::Closed>> {
-  edge.poll_ready(&mut Context::from_waker(waker), Parent::filed(&7, (1, 0)))
+  edge.poll_ready(
+    &mut Context::from_waker(waker),
+    Parent::filed(&7, Position::in_lane(1, 0), None),
+  )
 }
 
 /// How often each of `counters` was woken, in order.

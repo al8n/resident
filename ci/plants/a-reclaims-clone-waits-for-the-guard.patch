@@ -1,15 +1,15 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 9fdf498..2446261 100644
+index 56b6395..244275f 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -982,9 +982,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
-     self.close_request(letting, caught);
-     self.receiver.close(caught);
-     wake_caught(team.flusher, caught);
+@@ -1123,9 +1123,7 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+     self.close_request(acts.letting, acts.caught);
+     way.shut(&self.cells, acts.caught);
+     wake_caught(acts.team.flusher, acts.caught);
 -    if let Some(clone) = closing.rested {
--      let_go(clone, CallbackKind::Drop, caught);
+-      let_go(clone, CallbackKind::Drop, acts.caught);
 -    }
-+    letting.clones.extend(closing.rested);
-     defect
++    acts.letting.clones.extend(closing.rested);
+     Reclaimed { defect, reassigned }
    }
  

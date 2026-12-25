@@ -1,26 +1,28 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 9fdf498..99a0033 100644
+index 56b6395..cc3c6e9 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -1016,20 +1016,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
+@@ -1160,22 +1160,7 @@ impl<C, G: Claim, D> Reach<C, G, D> {
        &self.claims,
        turns,
      );
--    if sampled.refill {
+-    if sampled.refill
+-      && let Some(driver) = acts.driver.as_deref()
+-    {
 -      // The closure runs the caller's clone alone, and touches nothing of the crate's.
--      match catch_unwind(AssertUnwindSafe(make_clone)) {
+-      match catch_unwind(AssertUnwindSafe(|| make_clone(driver))) {
 -        Ok(fresh) => {
--          if let Err(fresh) = self.downstream.refill(fresh, late, caught) {
--            letting.clones.push(fresh);
+-          if let Err(fresh) = self.downstream.refill(fresh, late, acts.caught) {
+-            acts.letting.clones.push(fresh);
 -          }
 -        }
 -        Err(payload) => {
--          caught.push(Caught::new(CallbackKind::Clone, payload));
--          self.enlist_failed(record, caught);
+-          acts.caught.push(Caught::new(CallbackKind::Clone, payload));
+-          self.enlist_failed(way, acts.team.record, acts.caught);
 -        }
 -      }
 -    }
-+    let _ = (make_clone, record, letting, caught);
++    let _ = (way, make_clone, acts);
      sampled.sample
    }
  

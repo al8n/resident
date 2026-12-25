@@ -12,7 +12,7 @@ use agnostic_lite::{
   AsyncSpawner, JoinHandle as _, RuntimeLite,
   time::{AsyncSleep as _, Instant as _},
 };
-use fairlane::{Lane, Moment, Policy, Receiver, Sender};
+use fairlane::Moment;
 use futures_channel::{
   mpsc::{UnboundedReceiver, UnboundedSender},
   oneshot,
@@ -23,28 +23,31 @@ use smol_bytes::Utf8Bytes;
 use crate::replay::{Launch, Tape};
 use crate::{
   Activity, AsyncBuild, AsyncWork, Build, BuildFailure, CallbackKind, CallbackPanic, Claim, Defect,
-  Downstream, Effective, Event, Fate, Fingerprint, Generation, LaunchFailure, Limit, Loss,
-  LossKind, Member, MemberFailure, MemberIndex, MemberState, Observer, Outcome, Parent, Phase,
-  ShutdownReport, Stopping, TeamLane, TeamOptions, Tiered, Unanswered, Unbuilt, Unstaffed, Work,
-  cell::{DownstreamCell, LateMarks, Owed, ReceiverCell},
-  claim::{Claims, Guarded, LateLends, Unlent, discard, dispose, let_go, wake_caught},
+  Downstream, Effective, Event, Fingerprint, Generation, LaunchFailure, Limit, Loss, LossKind,
+  Member, MemberFailure, MemberIndex, MemberState, Observer, Outcome, Phase, Reassignment,
+  ShutdownReport, Stopping, TeamOptions, Tiered, Unanswered, Unbuilt, Unstaffed, Work,
+  acts::{self, Acts, work_off},
+  cell::{DownstreamCell, LateMarks, Owed},
+  claim::{Claims, Guarded, LateLends, Lend, discard, dispose, let_go, wake_caught},
+  entry::{After, Spent},
   event::{tell, tell_keeping},
   flusher::{self, Flusher, FlusherCell, FlusherGuard, Round, RoundLists},
   heartbeat::{Heartbeat, Reading, RunWord, Sample, Standing},
   held::{Held, release},
+  intake::Intake,
   ledger::{Stage, TurnKind},
   member::{
     Caught, ExitGuard, LaunchSlot, Shares, TaskArgs, ThreadArgs, member_loop, task_loop,
     thread_name,
   },
   park::{self, MemberWaker, Raced},
-  pooled::{Band, Banded, Caps, Inlet},
   quarantine::Quarantine,
   requests::{ErasedReply, GenRequestCell, RequestCell, ServiceCell},
   stop::StopSignal,
   supervisor::{Action, Change, Input, MemberKind, Supervisor, Timer},
   sync::{Arc, AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering, lock},
   team::Finished,
+  ways::{Ends, Ways},
 };
 
 /// Sends `fact`, the end fact of a member's or of a flusher's, through `facts`, under a catch: the
@@ -620,75 +623,109 @@ impl Words {
 }
 
 /// What the supervisor's driver reaches of one generation: its heartbeat; its waker, which holds
-/// its run word; its stop signal; its claims; and its two cells. Each act of the driver's on that
-/// generation is one door of it, which the `Sim`'s driver, the models and the team's driver all
-/// call: so no order between the driver and a member is written twice.
+/// its run word; its stop signal; its claims; its downstream and request cells; and the cells `C`
+/// that are its team's [`Ways`]' own. Each act of the driver's on that generation is one door of it,
+/// which the `Sim`'s driver, the models and the team's driver all call: so no order between the
+/// driver and a member is written twice.
 ///
 /// No act awaits; none holds a lock of the crate's own while it calls a caller's code; and none
 /// drops a caller's value but one: what an act lets go, it puts in the [`Letting`] lists that its
 /// caller hands it. The one is a clone of the downstream that rested with a member. It can hold a
 /// unit of room that another waits for, so the act that takes it out lets it go itself, under a
 /// catch, as its last line: that unit waits for no thread. A clone's drop is bound not to block.
-pub(crate) struct Reach<T, L: Lane, Y: Policy<L>, G: Claim, D> {
+pub(crate) struct Reach<C, G: Claim, D> {
   member: Member,
   words: Arc<Words>,
   waker: std::sync::Arc<MemberWaker>,
   claims: Arc<Claims<G>>,
-  receiver: Arc<ReceiverCell<T, L, Y>>,
+  cells: Arc<C>,
   downstream: Arc<DownstreamCell<D, G::Origin>>,
   request: Arc<GenRequestCell>,
 }
 
 /// What the driver's acts let go of, each kind in a list of its own, for its caller's guard to
 /// drop, each under a catch.
-pub(crate) struct Letting<T, L: Lane, Y: Policy<L>, G: Claim, D> {
+pub(crate) struct Letting<G: Claim, D> {
   /// Clones of the downstream: those that a cell refused, and so never rested with a member; and,
   /// until the finish or the teardown that found them has answered, those that rested, the
   /// flusher's and the driver's own.
   pub(crate) clones: Vec<D>,
-  /// Receivers that a cell handed back.
-  pub(crate) receivers: Vec<Receiver<T, L, Y>>,
   /// The origins of items whose `settled` mark was told.
   pub(crate) origins: Vec<G::Origin>,
   /// The claims of a generation that never served, which a reclaim with no outcome found.
   pub(crate) claims: Vec<Guarded<G>>,
-  /// The claims that a late lend handed to the team, and that no round of the flusher settled
-  /// before the team's finish: each is settled with its outcome where it is let go, with no mark.
-  pub(crate) lends: Vec<Unlent<G>>,
+  /// The late lends that nobody had worked off before the team's finish: each claim is settled with
+  /// its outcome where it is let go, with no mark.
+  pub(crate) lends: Vec<Lend<G>>,
   /// Parked reply receivers handed back when a generation's request cell closes.
   pub(crate) replies: Vec<ErasedReply>,
   /// What a caller's code panicked with on the driver's path, once its message was read.
   pub(crate) payloads: Vec<Box<dyn core::any::Any + Send>>,
+  /// What goes last of what an act let go, its types erased: the payloads that a sweep took, what a
+  /// stream's items held, and what the team's ways own.
+  pub(crate) rest: Vec<Spent>,
 }
 
-impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Letting<T, L, Y, G, D> {
+impl<G: Claim, D> Letting<G, D> {
   pub(crate) fn is_empty(&self) -> bool {
     self.clones.is_empty()
-      && self.receivers.is_empty()
       && self.origins.is_empty()
       && self.claims.is_empty()
       && self.lends.is_empty()
       && self.replies.is_empty()
       && self.payloads.is_empty()
+      && self.rest.is_empty()
   }
 
   /// Settles every claim that the lists hold, each under a catch, before anything of a caller's is
   /// let go: the origin of each goes to the origins. What a `settle` panicked with goes into
   /// `caught`.
   pub(crate) fn settle(&mut self, caught: &mut Vec<Caught>) {
-    for claim in self.claims.drain(..) {
-      let (origin, _) = claim.settle_for_mark(Outcome::Unanswered(Unanswered::Dropped), caught);
-      self.origins.push(origin);
+    for claim in mem::take(&mut self.claims) {
+      let outcome = Outcome::Unanswered(Unanswered::Dropped);
+      let (owed, after) = claim.settle_for_mark(outcome, true, caught);
+      self.leave_untold(owed, after);
     }
-    for unlent in self.lends.drain(..) {
-      if let Some(owed) = unlent.settle(caught) {
-        self.origins.push(owed.origin);
+    for lend in mem::take(&mut self.lends) {
+      match lend {
+        Lend::Claim(unlent) => {
+          if let Some((owed, after, rest)) = unlent.settle(caught) {
+            self.leave_untold(owed, after);
+            self.spend(rest);
+          }
+        }
+        Lend::Spent(spent) => self.spend(spent),
       }
     }
   }
+
+  /// `spent` goes with the rest, where it holds something.
+  pub(crate) fn spend(&mut self, spent: Spent) {
+    if !spent.is_empty() {
+      self.rest.push(spent);
+    }
+  }
+
+  /// Nobody tells `marks`: what each holds goes to the lists.
+  pub(crate) fn leave_marks(&mut self, marks: Vec<Owed<G::Origin>>) {
+    for owed in marks {
+      owed.goes().leave_to(&mut self.origins, &mut self.rest);
+    }
+  }
+
+  /// A claim was settled that nobody tells the mark of: the mark goes to the lists, and so does
+  /// what its stream left.
+  fn leave_untold(&mut self, owed: Owed<G::Origin>, mut after: After<G::Origin>) {
+    owed.goes().leave_to(&mut self.origins, &mut self.rest);
+    let endings = mem::take(&mut after.endings);
+    self
+      .origins
+      .extend(endings.into_iter().map(|ending| ending.origin));
+    self.spend(mem::take(&mut after.spent));
+  }
 }
 
-impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Drop for Letting<T, L, Y, G, D> {
+impl<G: Claim, D> Drop for Letting<G, D> {
   /// Never unwinds: what the lists still hold, where no guard took it first, is let go here, each
   /// under a catch, with nobody to tell. The claims are settled first: one of a generation that
   /// never served reads `Dropped`, and one that a late lend handed to the team reads its own
@@ -697,51 +734,153 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Drop for Letting<T, L, Y, G, D> {
     let mut caught = Vec::new();
     self.settle(&mut caught);
     self.clones.drain(..).for_each(discard);
-    self.receivers.drain(..).for_each(discard);
     self.origins.drain(..).for_each(discard);
     self.replies.drain(..).for_each(discard);
     self.payloads.drain(..).for_each(dispose);
+    self.rest.clear();
     for caught in caught {
       dispose(caught.into_payload());
     }
   }
 }
 
-impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Default for Letting<T, L, Y, G, D> {
+impl<G: Claim, D> Default for Letting<G, D> {
   fn default() -> Self {
     Self {
       clones: Vec::new(),
-      receivers: Vec::new(),
       origins: Vec::new(),
       claims: Vec::new(),
       lends: Vec::new(),
       replies: Vec::new(),
       payloads: Vec::new(),
+      rest: Vec::new(),
     }
   }
 }
 
-/// What an act of the driver's reaches of the whole team: its flusher's waker, and its record.
-#[derive(Clone, Copy)]
-pub(crate) struct TeamWords<'a> {
+/// What an act of the driver's reaches of the whole team: its flusher's waker, its record, and its
+/// late lends.
+pub(crate) struct TeamWords<'a, G: Claim> {
   pub(crate) flusher: &'a Waker,
   pub(crate) record: &'a Record,
+  pub(crate) lends: &'a LateLends<G>,
+}
+
+/// How the driver finishes what an act leaves, while its team runs. A mark is told at once, on the
+/// driver's own clone, which rests in no cell, and so is called whatever became of a member's or of
+/// the flusher's: it reads no act in flight. What was handed to the late lends is worked off, and
+/// what goes last goes to the lists.
+///
+/// The driver's own clone goes at the team's finish: a mark that comes with none stays untold, and
+/// goes to the lists.
+pub(crate) struct OnDriver<'a, G: Claim, D, O> {
+  /// The driver's own clone of the downstream.
+  pub(crate) driver: Option<&'a mut D>,
+  pub(crate) team: TeamWords<'a, G>,
+  pub(crate) letting: &'a mut Letting<G, D>,
+  pub(crate) caught: &'a mut Vec<Caught>,
+  output: PhantomData<fn() -> O>,
+}
+
+impl<'a, G: Claim, D, O> OnDriver<'a, G, D, O> {
+  pub(crate) const fn new(
+    driver: Option<&'a mut D>,
+    team: TeamWords<'a, G>,
+    letting: &'a mut Letting<G, D>,
+    caught: &'a mut Vec<Caught>,
+  ) -> Self {
+    Self {
+      driver,
+      team,
+      letting,
+      caught,
+      output: PhantomData,
+    }
+  }
+}
+
+impl<G: Claim, O, D: Downstream<G::Origin, O>> Acts<G> for OnDriver<'_, G, D, O> {
+  fn tell(&mut self, owed: Owed<G::Origin>) {
+    let left = match self.driver.as_deref_mut() {
+      Some(driver) => {
+        let record = self.team.record;
+        let (untold, left) =
+          acts::tell::<G::Origin, O, D>(driver, owed, None, record, || true, self.caught);
+        debug_assert!(untold.is_none(), "the driver's own clone is never closed");
+        left
+      }
+      None => owed.goes(),
+    };
+    left.leave_to(&mut self.letting.origins, &mut self.letting.rest);
+  }
+
+  fn help(&mut self, handed: usize) {
+    let lends = self.team.lends;
+    work_off(self, lends, handed);
+  }
+
+  fn spend(&mut self, spent: Spent) {
+    self.letting.spend(spent);
+  }
+
+  fn caught(&mut self) -> &mut Vec<Caught> {
+    self.caught
+  }
+}
+
+/// How the driver's drop, and its frame's, finish what an act leaves: each claim is settled, and no
+/// mark is told. What is left goes to the lists.
+struct OnDrop<'a, G: Claim, D> {
+  lends: &'a LateLends<G>,
+  letting: &'a mut Letting<G, D>,
+  caught: &'a mut Vec<Caught>,
+}
+
+impl<G: Claim, D> Acts<G> for OnDrop<'_, G, D> {
+  fn tell(&mut self, owed: Owed<G::Origin>) {
+    owed
+      .goes()
+      .leave_to(&mut self.letting.origins, &mut self.letting.rest);
+  }
+
+  fn help(&mut self, handed: usize) {
+    let lends = self.lends;
+    work_off(self, lends, handed);
+  }
+
+  fn spend(&mut self, spent: Spent) {
+    self.letting.spend(spent);
+  }
+
+  fn caught(&mut self) -> &mut Vec<Caught> {
+    self.caught
+  }
 }
 
 /// What an enlistment answers.
 pub(crate) enum Enlisted {
-  /// Both cells are filled, the receiver cell first.
+  /// The team's ways enlisted the member, and then its downstream cell was filled.
   Done,
-  /// Not yet: the flusher's cell holds no clone yet. Neither cell changed: the clone and the
-  /// receiver went to the lists, for the guard to let go.
+  /// Not yet: the flusher's cell holds no clone yet. Nothing of the generation changed: the clone
+  /// went to the lists, for the guard to let go.
   NotYet,
 }
 
-impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D> {
-  /// A generation of `member`'s, which `waker` wakes: its words, its claims and its two cells, all
-  /// new, and its cells empty. The words are born with the woken mark set, here and nowhere else:
-  /// so a thread's first park returns at once, whoever starts the thread.
-  pub(crate) fn new(member: Member, waker: std::sync::Arc<MemberWaker>) -> Self {
+/// What a reclaim answers.
+#[must_use = "the driver tells its observer"]
+pub(crate) struct Reclaimed {
+  /// A `Defect`'s text, where a generation that never served held claims.
+  pub(crate) defect: Option<&'static str>,
+  /// What became of the member's streams, where the team has them.
+  pub(crate) reassigned: Option<Reassignment>,
+}
+
+impl<C, G: Claim, D> Reach<C, G, D> {
+  /// A generation of `member`'s, which `waker` wakes, over its team's own `cells` for it: its words,
+  /// its claims, and its downstream and request cells, all new, and its cells empty. The words are
+  /// born with the woken mark set, here and nowhere else: so a thread's first park returns at once,
+  /// whoever starts the thread.
+  pub(crate) fn new(member: Member, waker: std::sync::Arc<MemberWaker>, cells: Arc<C>) -> Self {
     waker.run().wake();
     let words = Arc::new(Words::new(Waker::from(std::sync::Arc::clone(&waker))));
     Self {
@@ -749,7 +888,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
       words,
       waker,
       claims: Arc::new(Claims::new()),
-      receiver: Arc::new(ReceiverCell::new()),
+      cells,
       downstream: Arc::new(DownstreamCell::new()),
       request: Arc::new(RequestCell::new()),
     }
@@ -779,8 +918,9 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
     &self.claims
   }
 
-  pub(crate) const fn receiver(&self) -> &Arc<ReceiverCell<T, L, Y>> {
-    &self.receiver
+  /// The generation's cells that are its team's ways' own.
+  pub(crate) const fn cells(&self) -> &Arc<C> {
+    &self.cells
   }
 
   pub(crate) const fn downstream(&self) -> &Arc<DownstreamCell<D, G::Origin>> {
@@ -791,43 +931,49 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
     &self.request
   }
 
-  /// The enlistment of `clone` and `receiver`: the receiver cell is filled FIRST, and the
-  /// downstream cell LAST, whose fill wakes the member that waits on it; that member then finds
-  /// both cells filled. A cell that hands its thing back puts it in the lists.
+  /// The enlistment of `clone`: the team's `way` enlists the member FIRST, and the downstream cell
+  /// is filled LAST, whose fill wakes the member that waits on it; that member then finds where its
+  /// work comes from. What a cell hands back goes to the lists.
   ///
   /// No member is enlisted before the flusher's cell holds its first clone: until then the answer
-  /// is [`Enlisted::NotYet`], neither cell changes, and the clone and the receiver go to the lists,
-  /// for the guard to let go: an answer that its driver drops holds nothing of a caller's. So no
-  /// member pushes a late mark while no clone exists to tell it on, and no driver has to remember
-  /// to wait.
-  pub(crate) fn enlist(
+  /// is [`Enlisted::NotYet`], nothing changes, and the clone goes to the lists, for the guard to let
+  /// go: an answer that its driver drops holds nothing of a caller's. So no member pushes a late
+  /// mark while no clone exists to tell it on, and no driver has to remember to wait.
+  pub(crate) fn enlist<W, O>(
     &self,
+    way: &W,
     flusher: &FlusherCell<D>,
     clone: D,
-    receiver: Receiver<T, L, Y>,
-    letting: &mut Letting<T, L, Y, G, D>,
-    caught: &mut Vec<Caught>,
-  ) -> Enlisted {
+    acts: &mut OnDriver<'_, G, D, O>,
+  ) -> Enlisted
+  where
+    W: Ways<Cells = C, Claim = G>,
+    D: Downstream<G::Origin, O>,
+  {
     if flusher.is_never_filled() {
-      letting.clones.push(clone);
-      letting.receivers.push(receiver);
+      acts.letting.clones.push(clone);
       return Enlisted::NotYet;
     }
-    if let Err(receiver) = self.receiver.fill(receiver) {
-      letting.receivers.push(receiver);
-    }
-    if let Err(clone) = self.downstream.fill(clone, caught) {
-      letting.clones.push(clone);
+    let waker = Waker::from(std::sync::Arc::clone(&self.waker));
+    way.enlist(&self.cells, self.member, &waker, acts);
+    if let Err(clone) = self.downstream.fill(clone, acts.caught) {
+      acts.letting.clones.push(clone);
     }
     Enlisted::Done
   }
 
   /// The driver could make no clone for the enlistment, or for a vacated cell's refill: the
-  /// team's count of the downstream's panics in `record` moves, once, and both cells are closed
-  /// empty, which wakes the member: it ends as at a crash. No claim is closed.
-  pub(crate) fn enlist_failed(&self, record: &Record, caught: &mut Vec<Caught>) {
+  /// team's count of the downstream's panics in `record` moves, once, and the generation's own cells
+  /// and its downstream cell are closed empty, which wakes the member: it ends as at a crash. No
+  /// claim is closed.
+  pub(crate) fn enlist_failed<W: Ways<Cells = C>>(
+    &self,
+    way: &W,
+    record: &Record,
+    caught: &mut Vec<Caught>,
+  ) {
     record.faulted();
-    self.receiver.close(caught);
+    way.shut(&self.cells, caught);
     if let Some(clone) = self.downstream.close(caught).rested {
       let_go(clone, CallbackKind::Drop, caught);
     }
@@ -836,121 +982,137 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
   /// Closes the generation's cells in the reclaim's order, and touches no claim: a finish's, and
   /// the teardown's, for a generation that no reclaim closed. The clone that rested goes to the
   /// lists, since somebody is still to be answered.
-  fn close_cells(&self, letting: &mut Letting<T, L, Y, G, D>, caught: &mut Vec<Caught>) {
+  fn close_cells<W: Ways<Cells = C>>(
+    &self,
+    way: &W,
+    letting: &mut Letting<G, D>,
+    caught: &mut Vec<Caught>,
+  ) {
     if let Some(clone) = self.downstream.close(caught).rested {
       letting.clones.push(clone);
     }
     self.close_request(letting, caught);
-    self.receiver.close(caught);
+    way.shut(&self.cells, caught);
   }
 
   /// Closes the request cell. A parked reserve is let go there. A parked reply is withdrawn here,
   /// so that its service works no request that nobody waits for; what it holds of a caller's goes
   /// to the lists.
-  fn close_request(&self, letting: &mut Letting<T, L, Y, G, D>, caught: &mut Vec<Caught>) {
+  fn close_request(&self, letting: &mut Letting<G, D>, caught: &mut Vec<Caught>) {
     if let Some(mut reply) = self.request.close(caught) {
       reply.withdraw(caught);
       letting.replies.push(reply);
     }
   }
 
-  /// A pass: for `Woken`, the receiver cell's parked wait is let go, and a fresh receiver from
-  /// `fresh_receiver` rests in its place. For every standing, and only where the downstream cell
-  /// reads a door's wait parked, a fresh clone, which `make_clone` makes from the driver's own,
-  /// under a catch, takes the old one's place; a fresh one that is refused goes to the lists. Then
+  /// A pass: for `Woken`, the team's `way` passes on what waits for the member's take. For every
+  /// standing, and only where the downstream cell reads a door's wait parked, a fresh clone, which
+  /// `make_clone` makes from the driver's own, under a catch, takes the old one's place; a fresh one
+  /// that is refused goes to the lists. Then
   /// the request cell's parked reserve is passed on, and the team's flusher waker is called: always
   /// for `Woken`, and else only where a clone was changed. It wakes no member itself: the cells do.
   /// A clone that panics moves the team's count in its record, and goes into `caught`, as a
   /// `Clone`: that step does nothing more. Last, the old clone is let go here, under a catch: the
   /// unit of room that it may hold goes on in its drop, and waits for no other thread. What that
-  /// drop panicked with goes into `caught`, as a `Drop`.
-  pub(crate) fn pass_on(
+  /// drop panicked with goes into `caught`, as a `Drop`. What became of the member's streams, where
+  /// the team has them, is answered.
+  pub(crate) fn pass_on<W, O>(
     &self,
+    way: &W,
     standing: Standing,
-    fresh_receiver: impl FnOnce() -> Receiver<T, L, Y>,
-    make_clone: impl FnOnce() -> D,
-    team: TeamWords<'_>,
-    letting: &mut Letting<T, L, Y, G, D>,
-    caught: &mut Vec<Caught>,
-  ) {
+    make_clone: impl FnOnce(&D) -> D,
+    acts: &mut OnDriver<'_, G, D, O>,
+  ) -> Option<Reassignment>
+  where
+    W: Ways<Cells = C, Claim = G>,
+    D: Downstream<G::Origin, O>,
+  {
     let woken = standing == Standing::Woken;
-    if woken {
-      self.receiver.pass_on(fresh_receiver(), caught);
-    }
+    let reassigned = if woken {
+      way.pass_over(&self.cells, self.member, acts)
+    } else {
+      None
+    };
     let mut passed = None;
-    if self.downstream.is_parked() {
+    if self.downstream.is_parked()
+      && let Some(driver) = acts.driver.as_deref()
+    {
       // The closure runs the caller's clone alone, and touches nothing of the crate's.
-      match catch_unwind(AssertUnwindSafe(make_clone)) {
-        Ok(fresh) => match self.downstream.pass_on(fresh, caught) {
+      match catch_unwind(AssertUnwindSafe(|| make_clone(driver))) {
+        Ok(fresh) => match self.downstream.pass_on(fresh, acts.caught) {
           Ok(old) => passed = Some(old),
-          Err(fresh) => letting.clones.push(fresh),
+          Err(fresh) => acts.letting.clones.push(fresh),
         },
         Err(payload) => {
-          team.record.faulted();
-          caught.push(Caught::new(CallbackKind::Clone, payload));
+          acts.team.record.faulted();
+          acts.caught.push(Caught::new(CallbackKind::Clone, payload));
         }
       }
     }
-    self.request.pass_on(caught);
+    self.request.pass_on(acts.caught);
     if woken || passed.is_some() {
-      wake_caught(team.flusher, caught);
+      wake_caught(acts.team.flusher, acts.caught);
     }
     if let Some(old) = passed {
-      let_go(old, CallbackKind::Drop, caught);
+      let_go(old, CallbackKind::Drop, acts.caught);
     }
+    reassigned
   }
 
   /// The generation's reclaim, whole. The downstream cell is closed FIRST. Then the claims are
-  /// closed with `outcome`: each that comes back is settled so, and its `settled` mark carries that
-  /// outcome's fate; and each mark that a member's settle left owed in its place comes back with
-  /// them. Where a mark's first place is the one that the close named for an act in flight, the
-  /// mark waits in the cell for that act, and every other is told at once, on `driver`, the
-  /// driver's own clone. Then the request cell is closed, whose parked reply is withdrawn, and the
-  /// receiver cell; then the team's flusher waker is called. Last, the clone that rested in the
-  /// downstream cell is let go here, under a catch, as a pass lets its old one go.
+  /// closed with `outcome`; then the team's `way` is told that the member left; and then each claim
+  /// that came back is settled so, and its `settled` mark carries that outcome's fate; and each
+  /// mark that a member's settle left owed in its place comes back with them. The way hears of it
+  /// between the two: whoever its wakes run reads the member's claims closed, and a settle comes to
+  /// a team that has dealt with the member's streams. Where a mark's first place is the one that
+  /// the close named for an act in flight, the mark waits in the cell for that act, and every other
+  /// is told at once, on `driver`, the driver's own clone. This loop alone reads a mark against the
+  /// act in flight, and withholds it: what a generation's claims hold are the items of its own
+  /// turn. Whatever else the driver tells, it tells at once. Then what the settles left of the
+  /// items' streams is finished. Then the request cell is closed, whose parked reply is withdrawn,
+  /// and the generation's own cells; then the team's flusher waker is called. Last, the clone that
+  /// rested in the downstream cell is let go here, under a catch, as a pass lets its old one go.
   ///
   /// With no outcome, the claims are closed with `Dropped`, which answers no claim of a generation
   /// that never served; a claim that it does answer goes to the lists, and the answer is a
   /// `Defect`'s text, for the caller to tell.
-  pub(crate) fn reclaim<O>(
+  pub(crate) fn reclaim<W, O>(
     &self,
+    way: &W,
     outcome: Option<Unanswered<Infallible>>,
-    driver: &mut D,
-    team: TeamWords<'_>,
-    letting: &mut Letting<T, L, Y, G, D>,
-    caught: &mut Vec<Caught>,
-  ) -> Option<&'static str>
+    acts: &mut OnDriver<'_, G, D, O>,
+  ) -> Reclaimed
   where
+    W: Ways<Cells = C, Claim = G>,
     D: Downstream<G::Origin, O>,
   {
-    let closing = self.downstream.close(caught);
-    let mut defect = None;
+    let closing = self.downstream.close(acts.caught);
     // The marks that the close found owed in their places, then those of the claims it settles.
     let mut owed = Vec::new();
+    let closed_with = outcome.clone().unwrap_or(Unanswered::Dropped);
+    let answered = self.claims.close(closed_with, &mut owed);
+    let reassigned = way.depart(&self.cells, self.member, outcome.as_ref(), acts);
+    let mut defect = None;
+    let mut afters = After::default();
     match outcome {
       Some(outcome) => {
-        let fate = Fate::of(outcome.kind());
-        for claim in self.claims.close(outcome.clone(), &mut owed) {
-          let (origin, first) =
-            claim.settle_for_mark(Outcome::Unanswered(outcome.clone().cast()), caught);
-          owed.push(Owed {
-            origin,
-            first: first.unwrap_or_default(),
-            fate,
-          });
+        for claim in answered {
+          let outcome = Outcome::Unanswered(outcome.cast());
+          let (mark, after) = claim.settle_for_mark(outcome, true, acts.caught);
+          owed.push(mark);
+          afters.join(after);
         }
       }
       None => {
-        let answered = self.claims.close(Unanswered::Dropped, &mut owed);
         if !answered.is_empty() {
           defect = Some(UNSERVED_CLAIMS);
         }
-        letting.claims.extend(answered);
+        acts.letting.claims.extend(answered);
       }
     }
     for owed in owed {
       // The mark of the item that the act in flight names waits in the cell for that act.
-      let owed = if closing.in_flight == Some(owed.first) {
+      let owed = if closing.in_flight == Some(owed.at()) {
         match self.downstream.withhold(owed) {
           Ok(()) => continue,
           Err(owed) => owed,
@@ -958,15 +1120,16 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
       } else {
         owed
       };
-      tell_settled(driver, owed, team.record, letting, caught);
+      acts.tell(owed);
     }
-    self.close_request(letting, caught);
-    self.receiver.close(caught);
-    wake_caught(team.flusher, caught);
+    afters.finish(acts);
+    self.close_request(acts.letting, acts.caught);
+    way.shut(&self.cells, acts.caught);
+    wake_caught(acts.team.flusher, acts.caught);
     if let Some(clone) = closing.rested {
-      let_go(clone, CallbackKind::Drop, caught);
+      let_go(clone, CallbackKind::Drop, acts.caught);
     }
-    defect
+    Reclaimed { defect, reassigned }
   }
 
   /// A sample of the generation: its one reading, [`sample`], with `turns` for its count of turns.
@@ -978,15 +1141,18 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
   /// refilled at a later sample: so no generation adds a second batch while its first waits. A
   /// clone that cannot be made is [`enlist_failed`](Self::enlist_failed), which moves the count
   /// once and closes both cells.
-  pub(crate) fn sample(
+  pub(crate) fn sample<W, O>(
     &self,
+    way: &W,
     turns: u64,
-    make_clone: impl FnOnce() -> D,
-    record: &Record,
+    make_clone: impl FnOnce(&D) -> D,
     late: &LateMarks<G::Origin>,
-    letting: &mut Letting<T, L, Y, G, D>,
-    caught: &mut Vec<Caught>,
-  ) -> Sample {
+    acts: &mut OnDriver<'_, G, D, O>,
+  ) -> Sample
+  where
+    W: Ways<Cells = C, Claim = G>,
+    D: Downstream<G::Origin, O>,
+  {
     let sampled = sample(
       self.member,
       self.words.heartbeat(),
@@ -997,17 +1163,19 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
       &self.claims,
       turns,
     );
-    if sampled.refill {
+    if sampled.refill
+      && let Some(driver) = acts.driver.as_deref()
+    {
       // The closure runs the caller's clone alone, and touches nothing of the crate's.
-      match catch_unwind(AssertUnwindSafe(make_clone)) {
+      match catch_unwind(AssertUnwindSafe(|| make_clone(driver))) {
         Ok(fresh) => {
-          if let Err(fresh) = self.downstream.refill(fresh, late, caught) {
-            letting.clones.push(fresh);
+          if let Err(fresh) = self.downstream.refill(fresh, late, acts.caught) {
+            acts.letting.clones.push(fresh);
           }
         }
         Err(payload) => {
-          caught.push(Caught::new(CallbackKind::Clone, payload));
-          self.enlist_failed(record, caught);
+          acts.caught.push(Caught::new(CallbackKind::Clone, payload));
+          self.enlist_failed(way, acts.team.record, acts.caught);
         }
       }
     }
@@ -1030,56 +1198,6 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
 pub(crate) const UNSERVED_CLAIMS: &str =
   "a reclaim with no outcome found claims in the hands of a generation that never served";
 
-/// One claim, settled with `outcome`, and then its `settled` mark told on `clone`, the driver's
-/// own, each under a catch: the reclaim's line for each claim, and a sweep's. The mark's fate is
-/// read from `outcome` before the settle; the origin goes to the lists.
-pub(crate) fn settle_and_mark<T, L: Lane, Y: Policy<L>, G: Claim, D, O>(
-  claim: Guarded<G>,
-  outcome: Outcome<G::Answer, G::Fault>,
-  clone: &mut D,
-  record: &Record,
-  letting: &mut Letting<T, L, Y, G, D>,
-  caught: &mut Vec<Caught>,
-) where
-  D: Downstream<G::Origin, O>,
-{
-  let fate = Fate::of(outcome.kind());
-  let (origin, first) = claim.settle_for_mark(outcome, caught);
-  let owed = Owed {
-    origin,
-    first: first.unwrap_or_default(),
-    fate,
-  };
-  tell_settled(clone, owed, record, letting, caught);
-}
-
-/// Tells `owed`'s `settled` mark on `clone`, under a catch: a mark that panics goes into `caught`,
-/// as a `Mark`, and moves the team's count in `record`. Its origin goes to the lists.
-fn tell_settled<T, L: Lane, Y: Policy<L>, G: Claim, D, O>(
-  clone: &mut D,
-  owed: Owed<G::Origin>,
-  record: &Record,
-  letting: &mut Letting<T, L, Y, G, D>,
-  caught: &mut Vec<Caught>,
-) where
-  D: Downstream<G::Origin, O>,
-{
-  let Owed {
-    origin,
-    first,
-    fate,
-  } = owed;
-  // The closure holds the clone, and reads the origin: neither is left half written by an unwind.
-  let told = catch_unwind(AssertUnwindSafe(|| {
-    clone.settled(Parent::filed(&origin, first), fate);
-  }));
-  if let Err(payload) = told {
-    record.faulted();
-    caught.push(Caught::new(CallbackKind::Mark, payload));
-  }
-  letting.origins.push(origin);
-}
-
 /// Drops `value` under a catch, telling `observer` as [`CallbackKind::Drop`] if its destructor
 /// panics.
 fn drop_telling<V>(value: V, observer: &Held<std::sync::Arc<dyn Observer>>) {
@@ -1089,6 +1207,15 @@ fn drop_telling<V>(value: V, observer: &Held<std::sync::Arc<dyn Observer>>) {
     if let Some(observer) = observer.get() {
       tell(&**observer, &Event::CallbackPanicked(panicked));
     }
+  }
+}
+
+/// Lets go what `spent` holds, each under a catch, telling `observer` each panic of a drop.
+fn spend_telling(spent: Spent, observer: &Held<std::sync::Arc<dyn Observer>>) {
+  let mut caught = Vec::new();
+  spent.let_go(&mut caught);
+  for item in caught {
+    tell_guard_caught(observer, item);
   }
 }
 
@@ -1120,63 +1247,60 @@ fn drop_on_the_pool<R: RuntimeLite, V: Send + 'static>(guard: V, observer: &dyn 
 /// the driver's or the flusher's own: see [`Reach`].
 ///
 /// Its `Drop` settles every unserved claim and late lend; then it lets every downstream clone go,
-/// before any other value of a caller's; then receivers, origins, parked replies, swept items,
-/// untaken build errors, caught panic payloads, and the build factory — each under a catch of its
-/// own, telling the observer any panic — and lets the observer go last.
-pub(crate) struct Guard<T, L: Lane, Y: Policy<L>, G: Claim, D, I = (), E = (), B = ()> {
-  letting: Letting<T, L, Y, G, D>,
-  items: Vec<I>,
+/// before any other value of a caller's; then origins, parked replies, the rest of what the driver's
+/// acts let go, untaken build errors, caught panic payloads, the build factory, and what the team's
+/// producers share — each under a catch of its own, telling the observer any panic — and lets the
+/// observer go last.
+pub(crate) struct Guard<G: Claim, D, E = (), B = ()> {
+  letting: Letting<G, D>,
   build_errors: Vec<BuildFailure<E>>,
   build: Option<std::sync::Arc<B>>,
-  finish_inlet: Option<Box<dyn Any + Send>>,
+  last: Option<Box<dyn Any + Send>>,
   observer: Held<std::sync::Arc<dyn Observer>>,
 }
 
-impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Guard<T, L, Y, G, D, I, E, B> {
+impl<G: Claim, D, E, B> Guard<G, D, E, B> {
   /// Builds a guard over everything one driver step or finish let go of.
   pub(crate) fn new(
-    letting: Letting<T, L, Y, G, D>,
-    items: Vec<I>,
+    letting: Letting<G, D>,
     build_errors: Vec<BuildFailure<E>>,
     build: Option<std::sync::Arc<B>>,
     observer: std::sync::Arc<dyn Observer>,
   ) -> Self {
     Self {
       letting,
-      items,
       build_errors,
       build,
-      finish_inlet: None,
+      last: None,
       observer: Held::new(observer),
     }
   }
 
-  /// Attaches the driver's inlet handle to be dropped on the blocking thread at finish.
-  pub(crate) fn with_finish_inlet(mut self, inlet: Box<dyn Any + Send>) -> Self {
-    self.finish_inlet = Some(inlet);
+  /// Attaches what the team's producers share, to be dropped on the blocking thread at finish.
+  pub(crate) fn with_last(mut self, last: Box<dyn Any + Send>) -> Self {
+    self.last = Some(last);
     self
   }
 
   pub(crate) fn is_empty(&self) -> bool {
     self.letting.is_empty()
-      && self.items.is_empty()
       && self.build_errors.is_empty()
       && self.build.is_none()
-      && self.finish_inlet.is_none()
+      && self.last.is_none()
   }
 }
 
-impl<T, L: Lane, Y: Policy<L>, G: Claim, D> Guard<T, L, Y, G, D> {
-  /// Builds a guard over `letting` alone, with no swept items, build errors, or build factory.
+impl<G: Claim, D> Guard<G, D> {
+  /// Builds a guard over `letting` alone, with no build errors, or build factory.
   pub(crate) fn from_letting(
-    letting: Letting<T, L, Y, G, D>,
+    letting: Letting<G, D>,
     observer: std::sync::Arc<dyn Observer>,
   ) -> Self {
-    Self::new(letting, Vec::new(), Vec::new(), None, observer)
+    Self::new(letting, Vec::new(), None, observer)
   }
 }
 
-impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Drop for Guard<T, L, Y, G, D, I, E, B> {
+impl<G: Claim, D, E, B> Drop for Guard<G, D, E, B> {
   /// Never unwinds: every claim left is settled; then every downstream clone goes, before any other
   /// value of a caller's; then the rest, each under a catch of its own; the observer goes last.
   fn drop(&mut self) {
@@ -1188,9 +1312,6 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Drop for Guard<T, L, Y, G, 
     for clone in self.letting.clones.drain(..) {
       drop_telling(clone, &self.observer);
     }
-    for receiver in self.letting.receivers.drain(..) {
-      drop_telling(receiver, &self.observer);
-    }
     for origin in self.letting.origins.drain(..) {
       drop_telling(origin, &self.observer);
     }
@@ -1201,8 +1322,8 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Drop for Guard<T, L, Y, G, 
         tell_guard_caught(&self.observer, item);
       }
     }
-    for item in self.items.drain(..) {
-      drop_telling(item, &self.observer);
+    for spent in self.letting.rest.drain(..) {
+      spend_telling(spent, &self.observer);
     }
     for error in self.build_errors.drain(..) {
       drop_telling(error, &self.observer);
@@ -1213,8 +1334,8 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Drop for Guard<T, L, Y, G, 
     if let Some(build) = self.build.take() {
       drop_telling(build, &self.observer);
     }
-    if let Some(inlet) = self.finish_inlet.take() {
-      drop_telling(inlet, &self.observer);
+    if let Some(last) = self.last.take() {
+      drop_telling(last, &self.observer);
     }
     if let Some(observer) = self.observer.take() {
       discard(observer);
@@ -1222,30 +1343,34 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Drop for Guard<T, L, Y, G, 
   }
 }
 
-/// What the flusher's task hands to `R::spawn_blocking` so spent origins and caught panic payloads
-/// are dropped off the runtime's async workers.
+/// What the flusher's task hands to `R::spawn_blocking` so spent origins, what a stream's items
+/// held besides, and caught panic payloads are dropped off the runtime's async workers.
 pub(crate) struct FlusherDropGuard<Origin> {
   origins: Vec<Origin>,
+  rest: Vec<Spent>,
   payloads: Vec<Box<dyn Any + Send>>,
   observer: Held<std::sync::Arc<dyn Observer>>,
 }
 
 impl<Origin> FlusherDropGuard<Origin> {
-  /// Builds a guard over spent `origins` and caught `payloads`.
+  /// Builds a guard over spent `origins`, the `rest` that a stream's items held, and caught
+  /// `payloads`.
   pub(crate) fn new(
     origins: Vec<Origin>,
+    rest: Vec<Spent>,
     payloads: Vec<Box<dyn Any + Send>>,
     observer: std::sync::Arc<dyn Observer>,
   ) -> Self {
     Self {
       origins,
+      rest,
       payloads,
       observer: Held::new(observer),
     }
   }
 
   pub(crate) fn is_empty(&self) -> bool {
-    self.origins.is_empty() && self.payloads.is_empty()
+    self.origins.is_empty() && self.rest.is_empty() && self.payloads.is_empty()
   }
 }
 
@@ -1253,6 +1378,9 @@ impl<Origin> Drop for FlusherDropGuard<Origin> {
   fn drop(&mut self) {
     for origin in self.origins.drain(..) {
       drop_telling(origin, &self.observer);
+    }
+    for spent in self.rest.drain(..) {
+      spend_telling(spent, &self.observer);
     }
     for payload in self.payloads.drain(..) {
       drop_telling(payload, &self.observer);
@@ -1263,10 +1391,8 @@ impl<Origin> Drop for FlusherDropGuard<Origin> {
   }
 }
 
-type PoolReach<I, G, L, Y, D> = Reach<Banded<I, G, L>, Band<L>, Y, G, D>;
-type PoolLetting<I, G, L, Y, D> = Letting<Banded<I, G, L>, Band<L>, Y, G, D>;
-type PoolSender<I, G, L, Y> = Sender<Banded<I, G, L>, Band<L>, Y>;
-type PoolReceiver<I, G, L, Y> = Receiver<Banded<I, G, L>, Band<L>, Y>;
+/// What the driver of a team whose ways are `W` reaches of one generation.
+type WayReach<W, D> = Reach<<W as Ways>::Cells, <W as Ways>::Claim, D>;
 type TaskHandle<R> = <<R as RuntimeLite>::Spawner as AsyncSpawner>::JoinHandle<()>;
 /// What the supervisor answers the launch: its refusal holds a build's error, which is held, so
 /// that a launch whose future was dropped lets it go under a catch.
@@ -1283,8 +1409,7 @@ pub(crate) enum SpawnError {
 }
 
 /// Result of starting one generation in a [`DriverMode`].
-type Spawned<I, G, L, Y, D, R> =
-  Result<(PoolReach<I, G, L, Y, D>, Option<TaskHandle<R>>), SpawnError>;
+type Spawned<W, D, R> = Result<(WayReach<W, D>, Option<TaskHandle<R>>), SpawnError>;
 
 /// The supervisor driver's list of armed timers (at most `2w + 3` entries).
 #[derive(Debug, Default)]
@@ -1336,10 +1461,9 @@ impl Timers {
 /// task with the driver, as a [`FramedDriver`], whose drop runs these acts in its own order, with
 /// the driver's: this has no drop of its own. `active` holds until a finish, or that drop, has done
 /// them.
-pub(crate) struct FrameGuard<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, E, R: RuntimeLite> {
+pub(crate) struct FrameGuard<E, R: RuntimeLite> {
   pub(crate) active: bool,
   pub(crate) services: Arc<ServiceCell>,
-  pub(crate) inlet: Option<Arc<Inlet<I, G, L, Y>>>,
   pub(crate) record: Arc<Record>,
   pub(crate) finished: Arc<Finished>,
   pub(crate) stops: Vec<Option<Arc<Words>>>,
@@ -1350,18 +1474,7 @@ pub(crate) struct FrameGuard<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, E, R:
   pub(crate) launch_slots: Vec<Arc<LaunchSlot<E>>>,
 }
 
-impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, E, R: RuntimeLite> FrameGuard<I, G, L, Y, E, R> {
-  /// Closes the team's inlet so future sends are refused, deferring both caught wake/observer
-  /// panic payloads and the inlet handle itself until after every generation has closed.
-  fn close_inlet_into(
-    &mut self,
-    payloads: &mut Vec<Box<dyn Any + Send>>,
-  ) -> Option<Arc<Inlet<I, G, L, Y>>> {
-    let inlet = self.inlet.take()?;
-    inlet.close(payloads);
-    Some(inlet)
-  }
-
+impl<E, R: RuntimeLite> FrameGuard<E, R> {
   /// Raises every live member's stop signal, collecting any waker panics in `caught`.
   fn raise_stops(&mut self, caught: &mut Vec<Caught>) {
     for words in self.stops.iter().flatten() {
@@ -1402,8 +1515,8 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, E, R: RuntimeLite> FrameGuard
 }
 
 /// Active generation slot held by [`Driver`] for one member index.
-struct DriverPlace<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>, D> {
-  reach: PoolReach<I, G, L, Y, D>,
+struct DriverPlace<W: Ways, D> {
+  reach: WayReach<W, D>,
   enlisted: bool,
   closed: bool,
 }
@@ -1420,37 +1533,33 @@ struct MemberTotals {
   launch_timed_out: Option<Duration>,
 }
 
-/// How [`Driver`] builds and starts one generation of a member: OS threads ([`ThreadMode`]) or
-/// runtime tasks ([`TaskMode`]).
+/// How [`Driver`] builds and starts one generation of a member, whose work comes from the team's
+/// ways `W`: OS threads ([`ThreadMode`]) or runtime tasks ([`TaskMode`]).
 // On the trait: clippy 1.101 reads no `allow` on `spawn` itself where its parameter behind a `cfg`
 // is in the build.
 #[allow(
   clippy::too_many_arguments,
   reason = "`spawn` is one handoff, which bundles the generation's shares"
 )]
-pub(crate) trait DriverMode {
+pub(crate) trait DriverMode<W: Ways> {
   type Build: Send + Sync + 'static;
-  type Item: Send + 'static;
   type Output;
-  type Answer;
-  type Fault: fmt::Display;
   type Error: fmt::Display + Send + 'static;
 
   fn kind() -> MemberKind;
 
-  fn fingerprint(item: &Self::Item) -> Option<Fingerprint>;
+  fn fingerprint(item: &W::Item) -> Option<Fingerprint>;
 
   /// Starts one generation of `member`, returning its [`Reach`] and, for tasks, its join handle.
-  fn spawn<R, G, D, L, Y>(
+  fn spawn<R, D>(
     member: Member,
     options: &TeamOptions,
-    tx: PoolSender<Self::Item, G, L, Y>,
-    caps: Arc<Caps<L>>,
+    way: &W,
     services: Arc<ServiceCell>,
     quarantine: Arc<Quarantine>,
     flusher: Waker,
-    late: Arc<LateMarks<G::Origin>>,
-    lends: Arc<LateLends<G>>,
+    late: Arc<LateMarks<<W::Claim as Claim>::Origin>>,
+    lends: Arc<LateLends<W::Claim>>,
     record: Arc<Record>,
     facts: UnboundedSender<Fact>,
     observer: std::sync::Arc<dyn Observer>,
@@ -1459,51 +1568,49 @@ pub(crate) trait DriverMode {
     #[cfg(all(feature = "test-util", not(loom)))] stepper: Option<
       &std::sync::Arc<crate::stepper::Core>,
     >,
-  ) -> Spawned<Self::Item, G, L, Y, D, R>
+  ) -> Spawned<W, D, R>
   where
     R: RuntimeLite,
-    G: Claim<Answer = Self::Answer, Fault = Self::Fault>,
-    D: Downstream<G::Origin, Self::Output>,
-    L: TeamLane,
-    Y: Policy<Band<L>>;
+    D: Downstream<<W::Claim as Claim>::Origin, Self::Output>;
 }
 
-/// [`DriverMode`] for a pooled team of resident OS threads.
+/// [`DriverMode`] for a team of resident OS threads.
 pub(crate) struct ThreadMode<B>(PhantomData<fn() -> B>);
 
-impl<B> DriverMode for ThreadMode<B>
+impl<B, W> DriverMode<W> for ThreadMode<B>
 where
   B: Build,
-  B::State: Work<Stream = ()>,
-  <B::State as Work>::Item: Send + 'static,
-  <B::State as Work>::Fault: fmt::Display,
+  B::State: Work<
+      Item = W::Item,
+      Answer = <W::Claim as Claim>::Answer,
+      Fault = <W::Claim as Claim>::Fault,
+      Stream = <W::Intake as Intake>::Stream,
+    >,
+  <W::Claim as Claim>::Fault: fmt::Display,
   B::Error: fmt::Display + Send + 'static,
+  W: Ways,
 {
   type Build = B;
-  type Item = <B::State as Work>::Item;
   type Output = <B::State as Work>::Output;
-  type Answer = <B::State as Work>::Answer;
-  type Fault = <B::State as Work>::Fault;
   type Error = B::Error;
 
   fn kind() -> MemberKind {
     MemberKind::Thread
   }
 
-  fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
+  fn fingerprint(item: &W::Item) -> Option<Fingerprint> {
     <B::State as Work>::fingerprint(item)
   }
 
-  fn spawn<R, G, D, L, Y>(
+  fn spawn<R, D>(
     member: Member,
     options: &TeamOptions,
-    tx: PoolSender<Self::Item, G, L, Y>,
-    caps: Arc<Caps<L>>,
+    way: &W,
     services: Arc<ServiceCell>,
     quarantine: Arc<Quarantine>,
     flusher: Waker,
-    late: Arc<LateMarks<G::Origin>>,
-    lends: Arc<LateLends<G>>,
+    late: Arc<LateMarks<<W::Claim as Claim>::Origin>>,
+    lends: Arc<LateLends<W::Claim>>,
     record: Arc<Record>,
     facts: UnboundedSender<Fact>,
     observer: std::sync::Arc<dyn Observer>,
@@ -1512,13 +1619,10 @@ where
     #[cfg(all(feature = "test-util", not(loom)))] stepper: Option<
       &std::sync::Arc<crate::stepper::Core>,
     >,
-  ) -> Spawned<Self::Item, G, L, Y, D, R>
+  ) -> Spawned<W, D, R>
   where
     R: RuntimeLite,
-    G: Claim<Answer = Self::Answer, Fault = Self::Fault>,
-    D: Downstream<G::Origin, Self::Output>,
-    L: TeamLane,
-    Y: Policy<Band<L>>,
+    D: Downstream<<W::Claim as Claim>::Origin, Self::Output>,
   {
     #[cfg(all(feature = "test-util", not(loom)))]
     let member_waker = if let Some(stepper) = stepper {
@@ -1540,7 +1644,11 @@ where
       }
     };
 
-    let reach = Reach::new(member, std::sync::Arc::clone(&member_waker));
+    let reach = Reach::new(
+      member,
+      std::sync::Arc::clone(&member_waker),
+      Arc::new(way.cells()),
+    );
     let end_facts = facts.clone();
     let shares = Shares {
       claims: Arc::clone(reach.claims()),
@@ -1548,20 +1656,19 @@ where
       request: Arc::clone(reach.request()),
       services,
       quarantine,
-      suspects: Box::new(tx),
+      suspects: way.suspects(),
       flusher,
       late,
       lends,
       record,
-      fingerprint: Self::fingerprint,
+      fingerprint: <Self as DriverMode<W>>::fingerprint,
     };
-    let args = ThreadArgs {
+    let args = ThreadArgs::<B, W::Intake, D> {
       member,
       label: options.label().clone(),
       words: Arc::clone(reach.words()),
       member_waker: std::sync::Arc::clone(&member_waker),
-      receiver: Arc::clone(reach.receiver()),
-      caps,
+      seed: way.seed(reach.cells(), member),
       shares,
       facts,
       end_facts,
@@ -1590,42 +1697,46 @@ where
   }
 }
 
-/// [`DriverMode`] for a pooled team of runtime tasks.
+/// [`DriverMode`] for a team of runtime tasks.
 pub(crate) struct TaskMode<B>(PhantomData<fn() -> B>);
 
-impl<B> DriverMode for TaskMode<B>
+impl<B, W> DriverMode<W> for TaskMode<B>
 where
   B: AsyncBuild,
-  B::State: AsyncWork<Stream = ()>,
-  <B::State as AsyncWork>::Item: Send + Sync + 'static,
-  <B::State as AsyncWork>::Fault: fmt::Display + Send + Sync,
+  B::State: AsyncWork<
+      Item = W::Item,
+      Answer = <W::Claim as Claim>::Answer,
+      Fault = <W::Claim as Claim>::Fault,
+      Stream = <W::Intake as Intake>::Stream,
+    >,
+  <W::Claim as Claim>::Fault: fmt::Display + Send + Sync,
   B::Error: fmt::Display + Send + 'static,
+  W: Ways,
+  W::Item: Sync,
+  W::Intake: Send,
+  <W::Intake as Intake>::Stream: Send,
 {
   type Build = B;
-  type Item = <B::State as AsyncWork>::Item;
   type Output = <B::State as AsyncWork>::Output;
-  type Answer = <B::State as AsyncWork>::Answer;
-  type Fault = <B::State as AsyncWork>::Fault;
   type Error = B::Error;
 
   fn kind() -> MemberKind {
     MemberKind::Task
   }
 
-  fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
+  fn fingerprint(item: &W::Item) -> Option<Fingerprint> {
     <B::State as AsyncWork>::fingerprint(item)
   }
 
-  fn spawn<R, G, D, L, Y>(
+  fn spawn<R, D>(
     member: Member,
     options: &TeamOptions,
-    tx: PoolSender<Self::Item, G, L, Y>,
-    caps: Arc<Caps<L>>,
+    way: &W,
     services: Arc<ServiceCell>,
     quarantine: Arc<Quarantine>,
     flusher: Waker,
-    late: Arc<LateMarks<G::Origin>>,
-    lends: Arc<LateLends<G>>,
+    late: Arc<LateMarks<<W::Claim as Claim>::Origin>>,
+    lends: Arc<LateLends<W::Claim>>,
     record: Arc<Record>,
     facts: UnboundedSender<Fact>,
     observer: std::sync::Arc<dyn Observer>,
@@ -1634,19 +1745,20 @@ where
     #[cfg(all(feature = "test-util", not(loom)))] stepper: Option<
       &std::sync::Arc<crate::stepper::Core>,
     >,
-  ) -> Spawned<Self::Item, G, L, Y, D, R>
+  ) -> Spawned<W, D, R>
   where
     R: RuntimeLite,
-    G: Claim<Answer = Self::Answer, Fault = Self::Fault>,
-    D: Downstream<G::Origin, Self::Output>,
-    L: TeamLane,
-    Y: Policy<Band<L>>,
+    D: Downstream<<W::Claim as Claim>::Origin, Self::Output>,
   {
     #[cfg(all(feature = "test-util", not(loom)))]
     let _ = stepper;
 
     let member_waker = MemberWaker::task();
-    let reach = Reach::new(member, std::sync::Arc::clone(&member_waker));
+    let reach = Reach::new(
+      member,
+      std::sync::Arc::clone(&member_waker),
+      Arc::new(way.cells()),
+    );
     let exit_guard = ExitGuard::new(
       facts.clone(),
       member,
@@ -1659,20 +1771,19 @@ where
       request: Arc::clone(reach.request()),
       services,
       quarantine,
-      suspects: Box::new(tx),
+      suspects: way.suspects(),
       flusher,
       late,
       lends,
       record,
-      fingerprint: Self::fingerprint,
+      fingerprint: <Self as DriverMode<W>>::fingerprint,
     };
-    let args = TaskArgs {
+    let args = TaskArgs::<B, W::Intake, D> {
       member,
       label: options.label().clone(),
       words: Arc::clone(reach.words()),
       member_waker,
-      receiver: Arc::clone(reach.receiver()),
-      caps,
+      seed: way.seed(reach.cells(), member),
       shares,
       facts,
       exit_guard,
@@ -1680,7 +1791,7 @@ where
       build,
       launch_error,
     };
-    let future = task_loop::<R, B, G, D, L, Y>(args);
+    let future = task_loop::<R, B, W::Intake, D>(args);
     // The closure submits the member's task to the runtime alone; a panic drops `future` cleanly
     // with an unfenced `ExitGuard` that sends no end fact.
     match catch_unwind(AssertUnwindSafe(move || R::spawn(future))) {
@@ -1696,27 +1807,18 @@ where
   }
 }
 
-pub(crate) struct DriverConfig<
-  R: RuntimeLite,
-  M: DriverMode,
-  G: Claim,
-  D,
-  L: TeamLane,
-  Y: Policy<Band<L>>,
-> {
+pub(crate) struct DriverConfig<R: RuntimeLite, M: DriverMode<W>, W: Ways, D> {
   pub(crate) launch: R::Instant,
   pub(crate) team_options: TeamOptions,
   pub(crate) supervisor: Supervisor,
   pub(crate) initial_actions: Vec<Action>,
   pub(crate) facts_tx: UnboundedSender<Fact>,
   pub(crate) facts_rx: UnboundedReceiver<Fact>,
-  pub(crate) tx: PoolSender<M::Item, G, L, Y>,
-  pub(crate) rx: PoolReceiver<M::Item, G, L, Y>,
-  pub(crate) caps: Arc<Caps<L>>,
+  pub(crate) way: W,
   pub(crate) quarantine: Arc<Quarantine>,
   pub(crate) record: Arc<Record>,
-  pub(crate) late: Arc<LateMarks<G::Origin>>,
-  pub(crate) lends: Arc<LateLends<G>>,
+  pub(crate) late: Arc<LateMarks<<W::Claim as Claim>::Origin>>,
+  pub(crate) lends: Arc<LateLends<W::Claim>>,
   pub(crate) flusher: Arc<Flusher<D>>,
   pub(crate) services: Arc<ServiceCell>,
   pub(crate) driver_clone: D,
@@ -1729,37 +1831,23 @@ pub(crate) struct DriverConfig<
   pub(crate) mode: PhantomData<fn() -> M>,
 }
 
-type DriverPlaces<M, G, L, Y, D> = Vec<Option<DriverPlace<<M as DriverMode>::Item, G, L, Y, D>>>;
-
-pub(crate) type DriverFrame<M, G, L, Y, R> =
-  FrameGuard<<M as DriverMode>::Item, G, L, Y, <M as DriverMode>::Error, R>;
-
-type ClosedInlet<M, G, L, Y> = Option<Arc<Inlet<<M as DriverMode>::Item, G, L, Y>>>;
+pub(crate) type DriverFrame<M, W, R> = FrameGuard<<M as DriverMode<W>>::Error, R>;
 
 /// The supervisor task's one value: its [`FrameGuard`] and its [`Driver`], whose drop ends the team
 /// where the runtime drops that task unpolled or mid-run.
-pub(crate) struct FramedDriver<
-  R: RuntimeLite,
-  M: DriverMode,
-  G: Claim,
-  D,
-  L: TeamLane,
-  Y: Policy<Band<L>>,
-> {
-  pub(crate) frame: DriverFrame<M, G, L, Y, R>,
-  pub(crate) driver: Driver<R, M, G, D, L, Y>,
+pub(crate) struct FramedDriver<R: RuntimeLite, M: DriverMode<W>, W: Ways, D> {
+  pub(crate) frame: DriverFrame<M, W, R>,
+  pub(crate) driver: Driver<R, M, W, D>,
 }
 
-impl<R: RuntimeLite, M: DriverMode, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>> Drop
-  for FramedDriver<R, M, G, D, L, Y>
-{
+impl<R: RuntimeLite, M: DriverMode<W>, W: Ways, D> Drop for FramedDriver<R, M, W, D> {
   /// Never unwinds. It closes the services, whose handles go as handles on a team's input do;
-  /// closes the inlet, recording `Stopped(Aborting)` where no refusal stands; raises every member's
-  /// stop signal; closes every generation's cells, which releases every parked reserve, and the
-  /// shared ones; answers the launch and the shutdown; and aborts the tasks that are left. Only
-  /// then does it let any caller's value go: first the places, whose resting claims read `Dropped`,
-  /// and then the rest through [`Guard`]. It sets no fence, and settles no claim in flight or
-  /// queued.
+  /// closes the team's ways, recording `Stopped(Aborting)` where no refusal stands; raises every
+  /// member's stop signal; closes every generation's cells, which releases every parked reserve;
+  /// abandons the ways; closes the shared cells; answers the launch and the shutdown; and aborts the
+  /// tasks that are left. Only then does it let any caller's value go: first the places, whose
+  /// resting claims read `Dropped`, and then the rest through [`Guard`]. It sets no fence, and
+  /// settles no claim in flight, nor one that is queued in a team's channel.
   fn drop(&mut self) {
     if !self.frame.active {
       return;
@@ -1769,12 +1857,11 @@ impl<R: RuntimeLite, M: DriverMode, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>
     // observer's destructor before what follows is woken or answered.
     self.frame.services.close();
     self.driver.services.close();
-    let closed_inlet = self
-      .frame
-      .close_inlet_into(&mut self.driver.letting.payloads);
     let mut caught = Vec::new();
+    self.driver.close_way(&mut caught);
     self.frame.raise_stops(&mut caught);
     self.driver.close_places(&mut caught);
+    self.driver.abandon(&mut caught);
     self.driver.close_shared_cells(&mut caught);
     for slot in &self.frame.launch_slots {
       if let Some(error) = slot.close_and_take() {
@@ -1782,7 +1869,7 @@ impl<R: RuntimeLite, M: DriverMode, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>
       }
     }
     self.frame.finish_cancelled_into(&mut caught);
-    self.driver.drop_collected(caught, closed_inlet);
+    self.driver.drop_collected(caught);
   }
 }
 
@@ -1824,15 +1911,8 @@ async fn yield_once() {
   .await;
 }
 
-/// The pooled team's supervisor driver task, running on `R`.
-pub(crate) struct Driver<
-  R: RuntimeLite,
-  M: DriverMode,
-  G: Claim,
-  D,
-  L: TeamLane,
-  Y: Policy<Band<L>>,
-> {
+/// A team's supervisor driver task, running on `R`, over the team's ways `W`.
+pub(crate) struct Driver<R: RuntimeLite, M: DriverMode<W>, W: Ways, D> {
   launch: R::Instant,
   team_options: TeamOptions,
   supervisor: Supervisor,
@@ -1840,13 +1920,12 @@ pub(crate) struct Driver<
   timers: Timers,
   facts_tx: Held<UnboundedSender<Fact>>,
   facts_rx: Held<UnboundedReceiver<Fact>>,
-  tx: Option<PoolSender<M::Item, G, L, Y>>,
-  rx: Option<PoolReceiver<M::Item, G, L, Y>>,
-  caps: Arc<Caps<L>>,
+  /// The team's ways, until the team ends.
+  way: Option<W>,
   quarantine: Arc<Quarantine>,
   record: Arc<Record>,
-  late: Arc<LateMarks<G::Origin>>,
-  lends: Arc<LateLends<G>>,
+  late: Arc<LateMarks<<W::Claim as Claim>::Origin>>,
+  lends: Arc<LateLends<W::Claim>>,
   flusher: Arc<Flusher<D>>,
   services: Arc<ServiceCell>,
   flusher_generation: Option<u64>,
@@ -1857,15 +1936,13 @@ pub(crate) struct Driver<
   driver_clone: Option<D>,
   build: Option<std::sync::Arc<M::Build>>,
   observer: Option<std::sync::Arc<dyn Observer>>,
-  places: DriverPlaces<M, G, L, Y, D>,
+  places: Vec<Option<DriverPlace<W, D>>>,
   totals: Vec<MemberTotals>,
   pending_enlist: VecDeque<Member>,
   owed_fences: VecDeque<Member>,
   immediate_inputs: VecDeque<Input>,
-  letting: PoolLetting<M::Item, G, L, Y, D>,
-  swept_items: Vec<M::Item>,
+  letting: Letting<W::Claim, D>,
   untaken_errors: Vec<BuildFailure<M::Error>>,
-  sweep_batch: crate::pooled::Batch<M::Item, G, L>,
   finished: bool,
   #[cfg(all(feature = "test-util", not(loom)))]
   stepper: Option<std::sync::Arc<crate::stepper::Core>>,
@@ -1874,16 +1951,46 @@ pub(crate) struct Driver<
   _mode: PhantomData<fn() -> M>,
 }
 
-impl<R: RuntimeLite, M: DriverMode, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>>
-  Driver<R, M, G, D, L, Y>
-{
+impl<R: RuntimeLite, M: DriverMode<W>, W: Ways, D> Driver<R, M, W, D> {
+  /// Closes the team's ways, so that whatever is sent from now on is refused. What a waker
+  /// panicked with goes to the lists.
+  fn close_way(&mut self, caught: &mut Vec<Caught>) {
+    let Some(way) = self.way.as_ref() else {
+      return;
+    };
+    let mut payloads = Vec::new();
+    way.close(
+      &mut payloads,
+      &mut OnDrop {
+        lends: &self.lends,
+        letting: &mut self.letting,
+        caught,
+      },
+    );
+    self.letting.payloads.append(&mut payloads);
+  }
+
+  /// Abandons the team's ways: the team goes with no finish.
+  fn abandon(&mut self, caught: &mut Vec<Caught>) {
+    if let Some(way) = self.way.as_ref() {
+      way.abandon(&mut OnDrop {
+        lends: &self.lends,
+        letting: &mut self.letting,
+        caught,
+      });
+    }
+  }
+
   /// Closes the cells of every generation that is still open, through [`Reach::close_cells`]. The
   /// places stay: one may hold the last of its generation's claims, whose drop settles what rests
   /// there and lets its origins go, and a teardown answers its callers before that.
   fn close_places(&mut self, caught: &mut Vec<Caught>) {
+    let Some(way) = self.way.as_ref() else {
+      return;
+    };
     for place in self.places.iter_mut().flatten() {
       if !place.closed {
-        place.reach.close_cells(&mut self.letting, caught);
+        place.reach.close_cells(way, &mut self.letting, caught);
         place.closed = true;
       }
     }
@@ -1896,25 +2003,23 @@ impl<R: RuntimeLite, M: DriverMode, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>
     if let Some(clone) = self.flusher.cell().close() {
       self.letting.clones.insert(0, clone);
     }
-    let left_marks = self.late.close();
-    self
-      .letting
-      .origins
-      .extend(left_marks.into_iter().map(|owed| owed.origin));
+    self.letting.leave_marks(self.late.close());
     self.letting.lends.extend(self.lends.close());
     self.letting.settle(caught);
   }
 
   /// Lets the places go, whose last claims are settled where they rest; then destroys all collected
   /// caller values in [`Guard`]'s order (reporting panics to the observer when still present), then
-  /// drops the deferred inlet handle and remaining internal channel ends under catches.
-  fn drop_collected(&mut self, caught: Vec<Caught>, closed_inlet: ClosedInlet<M, G, L, Y>) {
+  /// drops what the team's producers share, and the facts' channel, under catches.
+  fn drop_collected(&mut self, caught: Vec<Caught>) {
     self.places.clear();
+    let last = self.way.take().map(|way| {
+      let Ends { channel, last } = way.end();
+      self.letting.spend(channel);
+      last
+    });
     if let Some(clone) = self.driver_clone.take() {
       self.letting.clones.push(clone);
-    }
-    if let Some(rx) = self.rx.take() {
-      self.letting.receivers.push(rx);
     }
     if let Some(observer) = self.observer.take() {
       for item in caught {
@@ -1930,7 +2035,6 @@ impl<R: RuntimeLite, M: DriverMode, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>
       }
       let guard = Guard::new(
         mem::take(&mut self.letting),
-        mem::take(&mut self.swept_items),
         mem::take(&mut self.untaken_errors),
         self.build.take(),
         observer,
@@ -1941,19 +2045,14 @@ impl<R: RuntimeLite, M: DriverMode, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>
         dispose(item.into_payload());
       }
       drop(mem::take(&mut self.letting));
-      self.swept_items.drain(..).for_each(discard);
       self.untaken_errors.drain(..).for_each(discard);
       if let Some(build) = self.build.take() {
         discard(build);
       }
     }
-    if let Some(inlet) = closed_inlet {
-      discard(inlet);
+    if let Some(last) = last {
+      discard(last);
     }
-    if let Some(tx) = self.tx.take() {
-      discard(tx);
-    }
-    self.sweep_batch.drain(..).for_each(discard);
     if let Some(facts) = self.facts_tx.take() {
       discard(facts);
     }
@@ -1963,9 +2062,7 @@ impl<R: RuntimeLite, M: DriverMode, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>
   }
 }
 
-impl<R: RuntimeLite, M: DriverMode, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>> Drop
-  for Driver<R, M, G, D, L, Y>
-{
+impl<R: RuntimeLite, M: DriverMode<W>, W: Ways, D> Drop for Driver<R, M, W, D> {
   /// Never unwinds: if the supervisor's future is dropped unpolled or cancelled mid-run, every
   /// caller-owned value is let go in `Guard`'s order (downstream clones first, observer last),
   /// each under a catch of its own.
@@ -1977,21 +2074,20 @@ impl<R: RuntimeLite, M: DriverMode, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>
     self.services.close();
     let mut caught = Vec::new();
     self.close_places(&mut caught);
+    self.abandon(&mut caught);
     self.close_shared_cells(&mut caught);
-    self.drop_collected(caught, None);
+    self.drop_collected(caught);
   }
 }
 
-impl<R, M, G, D, L, Y> Driver<R, M, G, D, L, Y>
+impl<R, M, W, D> Driver<R, M, W, D>
 where
   R: RuntimeLite,
-  M: DriverMode,
-  G: Claim<Answer = M::Answer, Fault = M::Fault>,
-  D: Downstream<G::Origin, M::Output>,
-  L: TeamLane,
-  Y: Policy<Band<L>>,
+  M: DriverMode<W>,
+  W: Ways,
+  D: Downstream<<W::Claim as Claim>::Origin, M::Output>,
 {
-  pub(crate) fn new(config: DriverConfig<R, M, G, D, L, Y>) -> Self {
+  pub(crate) fn new(config: DriverConfig<R, M, W, D>) -> Self {
     #[cfg(feature = "replay")]
     if let Some(tape) = &config.tape {
       tape.launched(Launch::of(config.supervisor.taped()));
@@ -2007,9 +2103,7 @@ where
       timers: Timers::new(),
       facts_tx: Held::new(config.facts_tx),
       facts_rx: Held::new(config.facts_rx),
-      tx: Some(config.tx),
-      rx: Some(config.rx),
-      caps: config.caps,
+      way: Some(config.way),
       quarantine: config.quarantine,
       record: config.record,
       late: config.late,
@@ -2030,9 +2124,7 @@ where
       owed_fences: VecDeque::new(),
       immediate_inputs: VecDeque::new(),
       letting: Letting::default(),
-      swept_items: Vec::new(),
       untaken_errors: Vec::new(),
-      sweep_batch: Vec::new(),
       finished: false,
       #[cfg(all(feature = "test-util", not(loom)))]
       stepper: config.stepper,
@@ -2069,7 +2161,7 @@ where
 
   /// Hands everything let go so far to a blocking task, ended by `detach()`.
   fn hand_over(&mut self) {
-    if self.letting.is_empty() && self.swept_items.is_empty() && self.untaken_errors.is_empty() {
+    if self.letting.is_empty() && self.untaken_errors.is_empty() {
       return;
     }
     let Some(observer) = self.observer.as_ref() else {
@@ -2077,7 +2169,6 @@ where
     };
     let guard = Guard::new(
       mem::take(&mut self.letting),
-      mem::take(&mut self.swept_items),
       mem::take(&mut self.untaken_errors),
       None::<std::sync::Arc<M::Build>>,
       std::sync::Arc::clone(observer),
@@ -2139,11 +2230,11 @@ where
 
   /// Runs the supervisor driver task to completion, with `frame` held ahead of `driver` in the
   /// future's state.
-  pub(crate) async fn run_framed(mut framed: FramedDriver<R, M, G, D, L, Y>) {
+  pub(crate) async fn run_framed(mut framed: FramedDriver<R, M, W, D>) {
     framed.driver.run(&mut framed.frame).await;
   }
 
-  async fn run(&mut self, frame: &mut DriverFrame<M, G, L, Y, R>) {
+  async fn run(&mut self, frame: &mut DriverFrame<M, W, R>) {
     let initial = mem::take(&mut self.initial_actions);
     self.run_actions(Moment::from_nanos(0), initial, frame);
     self.drain_owed_and_immediate(Moment::from_nanos(0), frame);
@@ -2225,7 +2316,7 @@ where
 
   /// Notes flusher end/flush facts and detaches task handles on member end facts before handing
   /// them to the supervisor.
-  fn note_fact(&mut self, fact: &Fact, frame: &mut DriverFrame<M, G, L, Y, R>) {
+  fn note_fact(&mut self, fact: &Fact, frame: &mut DriverFrame<M, W, R>) {
     match *fact {
       Fact::Flushed(generation) => {
         if self.flusher_generation == Some(generation) {
@@ -2248,7 +2339,7 @@ where
   }
 
   /// Ends `member`'s task handle by `detach()`, if it is still the standing handle for that slot.
-  fn detach_member_handle(&mut self, member: Member, frame: &mut DriverFrame<M, G, L, Y, R>) {
+  fn detach_member_handle(&mut self, member: Member, frame: &mut DriverFrame<M, W, R>) {
     let at = member.index().get() as usize;
     if let Some(slot) = frame.member_handles.get_mut(at)
       && slot
@@ -2271,7 +2362,7 @@ where
   }
 
   /// Ends `member`'s task by `abort()`, if its handle is still the standing one for that slot.
-  fn cancel_member(&mut self, member: Member, frame: &mut DriverFrame<M, G, L, Y, R>) {
+  fn cancel_member(&mut self, member: Member, frame: &mut DriverFrame<M, W, R>) {
     let at = member.index().get() as usize;
     if let Some(slot) = frame.member_handles.get_mut(at)
       && slot
@@ -2284,7 +2375,7 @@ where
   }
 
   /// Drains all facts currently queued in `facts_rx`, oldest first, before any timer.
-  fn drain_facts(&mut self, now: Moment, frame: &mut DriverFrame<M, G, L, Y, R>) {
+  fn drain_facts(&mut self, now: Moment, frame: &mut DriverFrame<M, W, R>) {
     while !self.finished {
       let Some(facts_rx) = self.facts_rx.get_mut() else {
         break;
@@ -2300,7 +2391,7 @@ where
   }
 
   /// Fires every armed timer whose moment has arrived (`moment <= now`), earliest first.
-  fn fire_due(&mut self, now: Moment, frame: &mut DriverFrame<M, G, L, Y, R>) {
+  fn fire_due(&mut self, now: Moment, frame: &mut DriverFrame<M, W, R>) {
     while !self.finished {
       let Some((timer, moment)) = self.timers.next_due(now) else {
         break;
@@ -2317,7 +2408,7 @@ where
 
   /// Runs one complete sample tick at `now`: `Fired(Sample)`, then `Stop`, then each live
   /// `Changed`, then `Sampled`.
-  fn run_sample(&mut self, now: Moment, frame: &mut DriverFrame<M, G, L, Y, R>) {
+  fn run_sample(&mut self, now: Moment, frame: &mut DriverFrame<M, W, R>) {
     self.feed(now, Input::Fired(Timer::Sample), frame);
     if self.finished {
       return;
@@ -2380,28 +2471,25 @@ where
         continue;
       }
       let turns = place.reach.words().turns();
-      let sampled = if let Some(driver) = self.driver_clone.as_ref() {
-        place.reach.sample(
-          turns,
-          || driver.clone(),
-          &self.record,
-          &self.late,
+      let Some(way) = self.way.as_ref() else {
+        continue;
+      };
+      let sampled = place.reach.sample(
+        way,
+        turns,
+        D::clone,
+        &self.late,
+        &mut OnDriver::<_, _, M::Output>::new(
+          self.driver_clone.as_mut(),
+          TeamWords {
+            flusher: self.flusher.waker(),
+            record: &self.record,
+            lends: &self.lends,
+          },
           &mut self.letting,
           &mut caught,
-        )
-      } else {
-        sample(
-          place.reach.member(),
-          place.reach.heartbeat(),
-          place.reach.waker().run(),
-          place.reach.downstream(),
-          place.reach.request(),
-          &self.late,
-          place.reach.claims(),
-          turns,
-        )
-        .sample
-      };
+        ),
+      );
       self.totals[at].samples_total = self.totals[at].samples_total.saturating_add(1);
       if sampled.heartbeat.activity == Activity::Working {
         self.totals[at].samples_working = self.totals[at].samples_working.saturating_add(1);
@@ -2433,7 +2521,7 @@ where
 
   /// Feeds one input to the supervisor, runs all resulting actions, drains any owed `Fenced` and
   /// immediate inputs in order, and publishes the updated snapshot rows.
-  fn feed(&mut self, now: Moment, input: Input, frame: &mut DriverFrame<M, G, L, Y, R>) {
+  fn feed(&mut self, now: Moment, input: Input, frame: &mut DriverFrame<M, W, R>) {
     if self.finished {
       return;
     }
@@ -2447,7 +2535,7 @@ where
 
   /// Runs every owed `Fenced` first, then any immediate input produced by an action (such as a
   /// failed spawn), before returning to the next fact or timer.
-  fn drain_owed_and_immediate(&mut self, now: Moment, frame: &mut DriverFrame<M, G, L, Y, R>) {
+  fn drain_owed_and_immediate(&mut self, now: Moment, frame: &mut DriverFrame<M, W, R>) {
     while !self.finished {
       if let Some(member) = self.owed_fences.pop_front() {
         let actions = self.decide(now, Input::Fenced(member));
@@ -2467,12 +2555,7 @@ where
   /// an `abort` may run a member's destructors at once, and what the other actions settle, tell and
   /// wake does not wait for them. A finish aborts every task that is left itself, once it has
   /// answered.
-  fn run_actions(
-    &mut self,
-    now: Moment,
-    actions: Vec<Action>,
-    frame: &mut DriverFrame<M, G, L, Y, R>,
-  ) {
+  fn run_actions(&mut self, now: Moment, actions: Vec<Action>, frame: &mut DriverFrame<M, W, R>) {
     let mut cancels = Vec::new();
     for action in actions {
       if let Action::Cancel(member) = action {
@@ -2489,7 +2572,7 @@ where
     }
   }
 
-  fn spawn(&mut self, member: Member, frame: &mut DriverFrame<M, G, L, Y, R>) {
+  fn spawn(&mut self, member: Member, frame: &mut DriverFrame<M, W, R>) {
     let at = member.index().get() as usize;
     if at >= self.places.len() {
       return;
@@ -2503,8 +2586,8 @@ where
         .saturating_add(old.reach.words().items());
     }
 
-    let (Some(tx), Some(build), Some(observer), Some(facts)) = (
-      self.tx.as_ref().cloned(),
+    let (Some(way), Some(build), Some(observer), Some(facts)) = (
+      self.way.as_ref(),
       self.build.as_ref().cloned(),
       self.observer.as_ref().cloned(),
       self.facts_tx.get().cloned(),
@@ -2520,11 +2603,10 @@ where
       None
     };
 
-    let spawned = M::spawn::<R, G, D, L, Y>(
+    let spawned = M::spawn::<R, D>(
       member,
       &self.team_options,
-      tx,
-      Arc::clone(&self.caps),
+      way,
       Arc::clone(&self.services),
       Arc::clone(&self.quarantine),
       self.flusher.waker().clone(),
@@ -2579,7 +2661,7 @@ where
     &mut self,
     member: Member,
     error: std::io::Error,
-    frame: &mut DriverFrame<M, G, L, Y, R>,
+    frame: &mut DriverFrame<M, W, R>,
   ) {
     let reason = Utf8Bytes::from(error.to_string());
     let at = member.index().get() as usize;
@@ -2627,7 +2709,7 @@ where
     if place.reach.member() != member || place.closed || place.enlisted {
       return;
     }
-    let (Some(driver), Some(rx)) = (self.driver_clone.as_ref(), self.rx.as_ref()) else {
+    let (Some(driver), Some(way)) = (self.driver_clone.as_ref(), self.way.as_ref()) else {
       return;
     };
     let mut caught = Vec::new();
@@ -2635,11 +2717,19 @@ where
     match catch_unwind(AssertUnwindSafe(|| driver.clone())) {
       Ok(clone) => {
         let enlisted = place.reach.enlist(
+          way,
           self.flusher.cell(),
           clone,
-          rx.clone(),
-          &mut self.letting,
-          &mut caught,
+          &mut OnDriver::<_, _, M::Output>::new(
+            self.driver_clone.as_mut(),
+            TeamWords {
+              flusher: self.flusher.waker(),
+              record: &self.record,
+              lends: &self.lends,
+            },
+            &mut self.letting,
+            &mut caught,
+          ),
         );
         if matches!(enlisted, Enlisted::Done) {
           place.enlisted = true;
@@ -2647,7 +2737,7 @@ where
       }
       Err(payload) => {
         caught.push(Caught::new(CallbackKind::Clone, payload));
-        place.reach.enlist_failed(&self.record, &mut caught);
+        place.reach.enlist_failed(way, &self.record, &mut caught);
       }
     }
     self.tell_caught(caught);
@@ -2661,23 +2751,39 @@ where
     if place.reach.member() != member {
       return;
     }
-    let Some(driver) = self.driver_clone.as_mut() else {
+    let (Some(driver), Some(way)) = (self.driver_clone.as_mut(), self.way.as_ref()) else {
       return;
     };
     let mut caught = Vec::new();
-    let team = TeamWords {
-      flusher: self.flusher.waker(),
-      record: &self.record,
-    };
-    let defect =
-      place
-        .reach
-        .reclaim::<M::Output>(outcome, driver, team, &mut self.letting, &mut caught);
+    let Reclaimed { defect, reassigned } = place.reach.reclaim(
+      way,
+      outcome,
+      &mut OnDriver::<_, _, M::Output>::new(
+        Some(driver),
+        TeamWords {
+          flusher: self.flusher.waker(),
+          record: &self.record,
+          lends: &self.lends,
+        },
+        &mut self.letting,
+        &mut caught,
+      ),
+    );
     place.closed = true;
     self.pending_enlist.retain(|&pending| pending != member);
     self.tell_caught(caught);
     if let Some(what) = defect {
       self.tell_event(&Event::Defect(Defect::new(what)));
+    }
+    self.tell_reassigned(reassigned);
+  }
+
+  /// Tells what became of a member's streams, where one was handed off or displaced.
+  fn tell_reassigned(&mut self, reassigned: Option<Reassignment>) {
+    if let Some(reassigned) = reassigned
+      && (reassigned.handed_off() > 0 || reassigned.displaced() > 0)
+    {
+      self.tell_event(&Event::Reassigned(reassigned));
     }
   }
 
@@ -2690,23 +2796,27 @@ where
     if place.reach.member() != member {
       return;
     }
-    let (Some(driver), Some(rx)) = (self.driver_clone.as_ref(), self.rx.as_ref()) else {
+    let (Some(driver), Some(way)) = (self.driver_clone.as_mut(), self.way.as_ref()) else {
       return;
     };
     let mut caught = Vec::new();
-    let team = TeamWords {
-      flusher: self.flusher.waker(),
-      record: &self.record,
-    };
-    place.reach.pass_on(
+    let reassigned = place.reach.pass_on(
+      way,
       standing,
-      || rx.clone(),
-      || driver.clone(),
-      team,
-      &mut self.letting,
-      &mut caught,
+      D::clone,
+      &mut OnDriver::<_, _, M::Output>::new(
+        Some(driver),
+        TeamWords {
+          flusher: self.flusher.waker(),
+          record: &self.record,
+          lends: &self.lends,
+        },
+        &mut self.letting,
+        &mut caught,
+      ),
     );
     self.tell_caught(caught);
+    self.tell_reassigned(reassigned);
   }
 
   /// Raises the flusher's flag, taking a fresh clone first if `last` and the cell was never filled.
@@ -2726,7 +2836,7 @@ where
 
   /// Advances the flusher generation, fills its first clone if needed, aborts any prior flusher
   /// handle, and spawns the new flusher task on `R`.
-  fn spawn_flusher(&mut self, frame: &mut DriverFrame<M, G, L, Y, R>) {
+  fn spawn_flusher(&mut self, frame: &mut DriverFrame<M, W, R>) {
     if self.flusher_replaces_in_poll >= MAX_FLUSHER_REPLACES_PER_POLL {
       self.flusher_spawn_deferred = true;
       return;
@@ -2770,10 +2880,10 @@ where
     let inner = async move {
       let mut guard = guard;
       let observer = inner_observer;
-      let mut lists = RoundLists::<G>::new();
+      let mut lists = RoundLists::<W::Claim>::new();
       let mut caught = Vec::new();
       loop {
-        let outcome = flusher::round::<G, M::Output, D>(
+        let outcome = flusher::round::<W::Claim, M::Output, D>(
           &flusher,
           generation,
           &late,
@@ -2793,12 +2903,15 @@ where
           }
         }
         let spent = mem::take(lists.spent());
-        if !spent.is_empty() || !payloads.is_empty() {
+        let rest = mem::take(lists.rest());
+        if !spent.is_empty() || !rest.is_empty() || !payloads.is_empty() {
           if let Some(obs) = observer.get() {
-            let drop_guard = FlusherDropGuard::new(spent, payloads, std::sync::Arc::clone(obs));
+            let drop_guard =
+              FlusherDropGuard::new(spent, rest, payloads, std::sync::Arc::clone(obs));
             drop_on_the_pool::<R, _>(drop_guard, &**obs);
           } else {
             spent.into_iter().for_each(discard);
+            drop(rest);
             payloads.into_iter().for_each(dispose);
           }
         }
@@ -2824,8 +2937,12 @@ where
         payloads.push(payload);
         if let Some(obs) = observer.get() {
           tell_keeping(&**obs, &Event::CallbackPanicked(panicked), &mut payloads);
-          let drop_guard =
-            FlusherDropGuard::<G::Origin>::new(Vec::new(), payloads, std::sync::Arc::clone(obs));
+          let drop_guard = FlusherDropGuard::<<W::Claim as Claim>::Origin>::new(
+            Vec::new(),
+            Vec::new(),
+            payloads,
+            std::sync::Arc::clone(obs),
+          );
           drop_on_the_pool::<R, _>(drop_guard, &**obs);
         } else {
           payloads.into_iter().for_each(dispose);
@@ -2841,56 +2958,47 @@ where
     }
   }
 
-  /// Sweeps every item still queued in the team's channel, settling each with `outcome` and
-  /// telling its `settled` mark on the driver's downstream clone.
-  fn sweep(&mut self, outcome: &Unanswered<Infallible>) {
+  /// Runs `act` of the team's ways, over a runner that tells on the driver's own clone; then tells
+  /// what a caller's code panicked with.
+  fn on_way(&mut self, act: impl FnOnce(&W, &mut OnDriver<'_, W::Claim, D, M::Output>)) {
     let mut caught = Vec::new();
-    if let Some(rx) = self.rx.as_ref() {
-      crate::cell::sweep(rx, &mut self.sweep_batch, &mut caught);
-    }
-    if let Some(driver) = self.driver_clone.as_mut() {
-      for received in self.sweep_batch.drain(..) {
-        let ordinal = received.ordinal();
-        let (envelope, lane) = match received.into_item() {
-          Banded::Work(lane, envelope) => (envelope, Some(lane)),
-          Banded::Suspect(envelope) => (envelope, None),
-          Banded::Wake => continue,
-        };
-        let (item, mut claim, origin) = envelope.open();
-        if let Some(lane) = lane {
-          claim.receive(lane, ordinal);
-        }
-        settle_and_mark::<_, _, _, _, _, M::Output>(
-          claim,
-          Outcome::Unanswered(outcome.cast()),
-          driver,
-          &self.record,
+    if let Some(way) = self.way.as_ref() {
+      act(
+        way,
+        &mut OnDriver::new(
+          self.driver_clone.as_mut(),
+          TeamWords {
+            flusher: self.flusher.waker(),
+            record: &self.record,
+            lends: &self.lends,
+          },
           &mut self.letting,
           &mut caught,
-        );
-        self.letting.origins.push(origin);
-        self.swept_items.push(item);
-      }
-    } else {
-      for received in self.sweep_batch.drain(..) {
-        match received.into_item() {
-          Banded::Work(_, envelope) | Banded::Suspect(envelope) => {
-            let (item, claim, origin) = envelope.open();
-            self.letting.claims.push(claim);
-            self.letting.origins.push(origin);
-            self.swept_items.push(item);
-          }
-          Banded::Wake => {}
-        }
-      }
+        ),
+      );
     }
-    wake_caught(self.flusher.waker(), &mut caught);
     self.tell_caught(caught);
+  }
+
+  /// Nothing more comes in through the team's ways.
+  fn close(&mut self) {
+    let mut payloads = Vec::new();
+    self.on_way(|way, acts| way.close(&mut payloads, acts));
+    self.letting.payloads.append(&mut payloads);
+  }
+
+  /// Sweeps whatever is still queued: each item is settled with `outcome`, and its `settled` mark is
+  /// told on the driver's own clone.
+  fn sweep(&mut self, outcome: &Unanswered<Infallible>) {
+    self.on_way(|way, acts| {
+      way.sweep(outcome, acts);
+      wake_caught(acts.team.flusher, acts.caught);
+    });
   }
 
   /// Resolves the launch as staffed after publishing the running snapshot rows, moving any stray
   /// launch errors to the guard.
-  fn staff(&mut self, now: Moment, frame: &mut DriverFrame<M, G, L, Y, R>) {
+  fn staff(&mut self, now: Moment, frame: &mut DriverFrame<M, W, R>) {
     for slot in &frame.launch_slots {
       if let Some(error) = slot.close_and_take() {
         self.untaken_errors.push(error);
@@ -2909,7 +3017,7 @@ where
   /// Resolves the launch as refused for `index`, closing the service cell before delivering the
   /// refusal, and keeping its typed failure while handing all other members' untaken launch errors
   /// (and any rejected send's error) to the guard.
-  fn unstaff(&mut self, index: MemberIndex, frame: &mut DriverFrame<M, G, L, Y, R>) {
+  fn unstaff(&mut self, index: MemberIndex, frame: &mut DriverFrame<M, W, R>) {
     // Handles on other teams' inputs: they go before the refusal is delivered, so that whoever
     // reads it finds those teams' ends of input raised.
     self.services.close();
@@ -2961,22 +3069,18 @@ where
     }
   }
 
-  /// Finishes the team: closes remaining state, releases member and flusher handles, drops channel
-  /// ends under catch, tells `Stopped`, answers `shutdown`, lets the downstream's clones go,
+  /// Finishes the team: closes remaining state, releases member and flusher handles, ends the team's
+  /// ways, tells `Stopped`, answers `shutdown`, lets the downstream's clones go,
   /// disarms the frame guard, and hands every other caller value (the observer last) to
   /// `R::spawn_blocking`.
-  fn finish(&mut self, now: Moment, detached: usize, frame: &mut DriverFrame<M, G, L, Y, R>) {
+  fn finish(&mut self, now: Moment, detached: usize, frame: &mut DriverFrame<M, W, R>) {
     // Handles on other teams' inputs, which go before anything else of this team's, its stop's
     // report included: a chain of teams that waits for its ends of input moves on.
     self.services.close();
     let mut caught = Vec::new();
     self.close_places(&mut caught);
 
-    let left_marks = self.late.close();
-    self
-      .letting
-      .origins
-      .extend(left_marks.into_iter().map(|owed| owed.origin));
+    self.letting.leave_marks(self.late.close());
     // Settled here, with every other claim that the driver settles: a reply waits for no thread of
     // the blocking pool, and for no destructor that a guard runs there.
     self.letting.lends.extend(self.lends.close());
@@ -3003,12 +3107,12 @@ where
     self.immediate_inputs.clear();
     frame.stops.clear();
 
-    if let Some(tx) = self.tx.take() {
-      discard(tx);
-    }
-    if let Some(rx) = self.rx.take() {
-      discard(rx);
-    }
+    let last = self.way.take().map(|way| {
+      let Ends { channel, last } = way.end();
+      // Each half goes under a catch of its own.
+      drop(channel);
+      last
+    });
     if let Some(facts) = self.facts_tx.take() {
       discard(facts);
     }
@@ -3054,13 +3158,12 @@ where
     if let Some(observer) = self.observer.take() {
       let mut guard = Guard::new(
         mem::take(&mut self.letting),
-        mem::take(&mut self.swept_items),
         mem::take(&mut self.untaken_errors),
         self.build.take(),
         observer,
       );
-      if let Some(inlet) = frame.inlet.take() {
-        guard = guard.with_finish_inlet(Box::new(inlet));
+      if let Some(last) = last {
+        guard = guard.with_last(last);
       }
       // The guard holds the last of the observer. It is shared with its job, so that a panic of the
       // runtime's here is told through it where that job never took it.
@@ -3085,7 +3188,7 @@ where
     }
   }
 
-  fn act(&mut self, now: Moment, action: Action, frame: &mut DriverFrame<M, G, L, Y, R>) {
+  fn act(&mut self, now: Moment, action: Action, frame: &mut DriverFrame<M, W, R>) {
     match action {
       Action::Spawn(member) => self.spawn(member, frame),
       Action::Enlist(member) => self.enlist(member),
@@ -3122,16 +3225,8 @@ where
           self.tell_caught(caught);
         }
       }
-      Action::Refuse(outcome) => {
-        if let Some(inlet) = frame.inlet.as_ref() {
-          inlet.refuse(outcome);
-        }
-      }
-      Action::Close => {
-        if let Some(inlet) = frame.inlet.as_ref() {
-          inlet.close(&mut self.letting.payloads);
-        }
-      }
+      Action::Refuse(outcome) => self.record.refuse(outcome),
+      Action::Close => self.close(),
       Action::Sweep(outcome) => self.sweep(&outcome),
       Action::Tell(event) => {
         if let Event::Lost(ref report) = event {
