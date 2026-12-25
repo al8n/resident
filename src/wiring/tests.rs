@@ -1381,6 +1381,60 @@ async fn a_graceful_stop_becomes_an_abort_at_its_deadline() {
 
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
+async fn a_deadlines_grace_lets_a_turn_return() {
+  let stepper = Stepper::install(23);
+  let log = Log::default();
+  // No room below: the body waits in its emit, until the stop ends the wait.
+  let below = Below::<(u64, u64)>::new(0, &log);
+  let observer = EventLog::new();
+  let handed_back = Arc::new(AtomicBool::new(false));
+
+  let handed_back_b = Arc::clone(&handed_back);
+  let build = FnBuild::new(move |_| {
+    let handed_back = Arc::clone(&handed_back_b);
+    Ok(FnWork::new(move |turn| {
+      let id = turn.items()[0].id;
+      let sent = turn.emit(0, (id, 0));
+      handed_back.store(
+        matches!(sent, Err(EmitError::Stopping(_))),
+        Ordering::SeqCst,
+      );
+      Ok(())
+    }))
+  });
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
+  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+
+  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+  settle().await;
+
+  let deadline =
+    Deadline::after(Duration::from_secs(2)).with_grace(Grace::after(Duration::from_secs(60)));
+  let mut stop = pin!(team.shutdown(Shutdown::Graceful(deadline)));
+  let _ = poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await;
+  // Read at the sample of 1 s: the deadline is at 3 s.
+  advance_secs(2).await;
+  assert_eq!(s1.outcome(), None, "the graceful stop waits for its turn");
+
+  advance_secs(2).await;
+  let stopped = poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await;
+  let Poll::Ready(report) = stopped else {
+    panic!("the stop ends once its turn has returned, long before its grace is over");
+  };
+  assert_eq!(report.detached(), 0);
+  assert!(handed_back.load(Ordering::SeqCst));
+  assert_eq!(
+    s1.outcome(),
+    Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+  );
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
 async fn a_dropped_team_is_detached() {
   let stepper = Stepper::install(24);
   let log = Log::default();
@@ -4786,6 +4840,90 @@ async fn task_a_graceful_stop_becomes_an_abort_at_its_deadline() {
   );
   gate_guard.open();
   settle().await;
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_deadlines_grace_lets_a_turn_return() {
+  struct WaitsForRoom(Arc<AtomicBool>);
+  impl AsyncWork for WaitsForRoom {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let handed_back = Arc::clone(&self.0);
+      async move {
+        let id = turn.items()[0].id;
+        let sent = turn.emit(0, (id, 0)).await;
+        handed_back.store(
+          matches!(sent, Err(EmitError::Stopping(_))),
+          Ordering::SeqCst,
+        );
+        Ok(())
+      }
+    }
+  }
+  struct WaitsForRoomBuild(Arc<AtomicBool>);
+  impl AsyncBuild for WaitsForRoomBuild {
+    type State = WaitsForRoom;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(WaitsForRoom(Arc::clone(&self.0))))
+    }
+  }
+
+  let log = Log::default();
+  // No room below: the body waits in its emit, until the stop ends the wait.
+  let below = Below::<(u64, u64)>::new(0, &log);
+  let observer = EventLog::new();
+  let handed_back = Arc::new(AtomicBool::new(false));
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(
+    WaitsForRoomBuild(Arc::clone(&handed_back)),
+    below.edge(),
+    observer,
+  );
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+
+  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+  settle().await;
+
+  let deadline =
+    Deadline::after(Duration::from_secs(2)).with_grace(Grace::after(Duration::from_secs(60)));
+  let mut stop = pin!(team.shutdown(Shutdown::Graceful(deadline)));
+  let _ = poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await;
+  // Read at the sample of 1 s: the deadline is at 3 s.
+  advance_secs(2).await;
+  assert_eq!(s1.outcome(), None, "the graceful stop waits for its turn");
+
+  advance_secs(2).await;
+  let stopped = poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await;
+  let Poll::Ready(report) = stopped else {
+    panic!("the stop ends once its turn has returned, long before its grace is over");
+  };
+  assert_eq!(report.detached(), 0);
+  assert!(
+    handed_back.load(Ordering::SeqCst),
+    "the task was polled again after the deadline, and its body returned"
+  );
+  assert_eq!(
+    s1.outcome(),
+    Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+  );
 }
 
 #[tokio::test(start_paused = true)]

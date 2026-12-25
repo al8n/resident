@@ -342,24 +342,25 @@ pub(crate) struct Raised {
   /// A graceful stop's deadline, or none; an aborting stop's grace, where `None` reads as no grace
   /// at all.
   pub(crate) limit: Option<Duration>,
+  /// The grace that begins at a graceful stop's deadline, where `None` reads as no grace at all.
+  /// `None` beside an aborting stop, whose limit is its grace.
+  pub(crate) grace: Option<Duration>,
 }
 
 impl Raised {
   /// `self`, merged with `later`, which was raised after it. An aborting stop stands over a
   /// graceful one, with the aborting stop's grace, whichever came first. Of two graceful stops,
-  /// the earlier deadline stands, where none is the latest; of two aborting stops, the shorter
-  /// grace, where none is the shortest.
+  /// the earlier deadline stands, where none is the latest, with its own grace; of two deadlines at
+  /// one moment, the one with the shorter grace; and of two aborting stops, the shorter grace. No
+  /// grace is the shortest.
   fn merge(self, later: Self) -> Self {
     match (self.stopping, later.stopping) {
       (Stopping::Graceful, Stopping::Aborting) => later,
       (Stopping::Aborting, Stopping::Graceful) => self,
-      (Stopping::Graceful, Stopping::Graceful) => Self {
-        stopping: Stopping::Graceful,
-        limit: match (self.limit, later.limit) {
-          (Some(one), Some(other)) => Some(one.min(other)),
-          (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
-          (None, None) => None,
-        },
+      (Stopping::Graceful, Stopping::Graceful) => match (self.limit, later.limit) {
+        (Some(one), Some(other)) if (one, self.grace) <= (other, later.grace) => self,
+        (None, _) | (Some(_), Some(_)) => later,
+        (Some(_), None) => self,
       },
       (Stopping::Aborting, Stopping::Aborting) => Self {
         stopping: Stopping::Aborting,
@@ -367,6 +368,7 @@ impl Raised {
           (Some(one), Some(other)) => Some(one.min(other)),
           (Some(_), None) | (None, Some(_)) | (None, None) => None,
         },
+        grace: None,
       },
     }
   }
@@ -510,6 +512,7 @@ impl Drop for Counted {
       self.record.stop.raise(Raised {
         stopping: Stopping::Graceful,
         limit: None,
+        grace: None,
       });
     }
   }
@@ -2419,6 +2422,7 @@ where
         Input::Stop {
           stopping: raised.stopping,
           limit: raised.limit,
+          grace: raised.grace,
         },
         frame,
       );

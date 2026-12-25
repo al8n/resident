@@ -1343,6 +1343,7 @@ impl Drop for LaunchGuard {
       self.record.stop.raise(Raised {
         stopping: Stopping::Aborting,
         limit: None,
+        grace: None,
       });
     }
   }

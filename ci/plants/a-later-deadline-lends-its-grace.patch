@@ -1,0 +1,18 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 57b47c2..c7c8c7e 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1460,10 +1460,11 @@ impl Supervisor {
+       .find(|(timer, _)| *timer == Timer::Deadline)
+       .map(|&(_, armed)| armed);
+     // No grace is the shortest: `None` is less than any.
+-    if armed.is_some_and(|armed| (armed, self.deadline_grace) <= (at, grace)) {
++    let stands = armed.is_some_and(|armed| (armed, self.deadline_grace) <= (at, grace));
++    self.deadline_grace = grace;
++    if stands {
+       return;
+     }
+-    self.deadline_grace = grace;
+     if armed != Some(at) {
+       self.arm(Timer::Deadline, at, actions);
+     }

@@ -1,0 +1,15 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 57b47c2..8cfc258 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -1344,7 +1344,9 @@ impl Supervisor {
+     match (self.phase, stopping) {
+       (Phase::Launching, _) => self.launch_stopped(actions),
+       (Phase::Running, Stopping::Graceful) => self.graceful(now, limit, grace, actions),
+-      (Phase::Running | Phase::Graceful, Stopping::Aborting) => self.abort(now, limit, actions),
++      (Phase::Running | Phase::Graceful, Stopping::Aborting) => {
++        self.abort(now, self.deadline_grace.or(limit), actions);
++      }
+       (Phase::Graceful, Stopping::Graceful) => self.earlier_deadline(now, limit, grace, actions),
+       // A dead team asks for its last flush, and keeps the stop's deadline.
+       (Phase::Dead, Stopping::Graceful) => {

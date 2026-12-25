@@ -58,6 +58,7 @@ const fn graceful() -> Raised {
   Raised {
     stopping: Stopping::Graceful,
     limit: None,
+    grace: None,
   }
 }
 
@@ -65,6 +66,7 @@ const fn aborting() -> Raised {
   Raised {
     stopping: Stopping::Aborting,
     limit: Some(Duration::from_secs(1)),
+    grace: None,
   }
 }
 

@@ -388,19 +388,51 @@ pub struct Staffed<In> {
   pub producer: In,
 }
 
-/// How long a graceful stop may wait for queued work before becoming an aborting stop.
+/// How long a graceful stop may wait for queued work before becoming an aborting stop, and the
+/// grace that it then has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Deadline(Option<Duration>);
+pub struct Deadline(Option<(Duration, Grace)>);
 
 impl Deadline {
-  /// A graceful stop that becomes an aborting stop after `duration`.
+  /// A graceful stop that becomes an aborting stop after `duration`. It has no grace then, unless
+  /// [`with_grace`](Self::with_grace) gives it one.
   pub const fn after(duration: Duration) -> Self {
-    Self(Some(duration))
+    Self(Some((duration, Grace::after(Duration::ZERO))))
   }
 
   /// A graceful stop with no deadline: it serves everything queued until done.
   pub const fn unlimited() -> Self {
     Self(None)
+  }
+
+  /// The same deadline, with `grace` for the aborting stop that begins there.
+  ///
+  /// At the deadline what is still queued is let go, and every member is told that the team stops.
+  /// With no grace, a member that has not left yet is taken out in that moment: a task is
+  /// cancelled where it awaits, and a thread is left behind. With one, it has that long to return:
+  /// its body reads `is_stopping`; a wait for room below ends, and gives its item up; what the body
+  /// answers of any other item is kept. The stop ends as soon as every member has returned.
+  ///
+  /// The grace is the members' own: the team's last flush is not waited for once the deadline has
+  /// passed. Beside [`unlimited`](Self::unlimited) a grace says nothing.
+  ///
+  /// ```
+  /// use core::time::Duration;
+  ///
+  /// use resident::{Deadline, Grace, Shutdown};
+  ///
+  /// // Thirty seconds for what is queued, and then five for the calls that still run.
+  /// let how = Shutdown::Graceful(
+  ///   Deadline::after(Duration::from_secs(30)).with_grace(Grace::after(Duration::from_secs(5))),
+  /// );
+  /// # let _ = how;
+  /// ```
+  #[must_use]
+  pub const fn with_grace(self, grace: Grace) -> Self {
+    match self.0 {
+      Some((duration, _)) => Self(Some((duration, grace))),
+      None => self,
+    }
   }
 }
 
@@ -415,12 +447,18 @@ impl Grace {
   pub const fn after(duration: Duration) -> Self {
     Self(duration)
   }
+
+  /// The grace as the supervisor reads it: `None` for a duration of zero.
+  const fn limit(self) -> Option<Duration> {
+    if self.0.is_zero() { None } else { Some(self.0) }
+  }
 }
 
 /// How to stop a team through [`Team::shutdown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Shutdown {
-  /// Serve what is queued first, refusing new items, up to the given [`Deadline`].
+  /// Serve what is queued first, refusing new items, up to the given [`Deadline`]. There it
+  /// becomes an aborting stop, with the grace that the deadline was given, or with none.
   Graceful(Deadline),
   /// Refuse new items, sweep what is queued, signal members, and wait up to the given [`Grace`].
   Abort(Grace),
@@ -826,7 +864,8 @@ impl Team {
   /// Stops the team and waits for its [`ShutdownReport`].
   ///
   /// A stop is read at the team's next sample: it begins up to one sample period after it is
-  /// asked. A graceful stop serves what is queued; at its deadline it becomes an aborting stop.
+  /// asked. A graceful stop serves what is queued; at its deadline it becomes an aborting stop,
+  /// with no grace, unless [`Deadline::with_grace`] gave it one.
   /// Dropped once it was polled, it has still stopped the team. Dropping the future before its
   /// first poll detaches the team. The report comes before the team lets the last values it holds
   /// go: tasks that are left are aborted after it, and their destructors may run after it too.
@@ -836,13 +875,20 @@ impl Team {
   /// panic of that drop has nobody to tell: it is disposed of.
   pub async fn shutdown(mut self, how: Shutdown) -> ShutdownReport {
     let raised = match how {
-      Shutdown::Graceful(deadline) => Raised {
+      Shutdown::Graceful(Deadline(None)) => Raised {
         stopping: Stopping::Graceful,
-        limit: deadline.0,
+        limit: None,
+        grace: None,
+      },
+      Shutdown::Graceful(Deadline(Some((duration, grace)))) => Raised {
+        stopping: Stopping::Graceful,
+        limit: Some(duration),
+        grace: grace.limit(),
       },
       Shutdown::Abort(grace) => Raised {
         stopping: Stopping::Aborting,
-        limit: (!grace.0.is_zero()).then_some(grace.0),
+        limit: grace.limit(),
+        grace: None,
       },
     };
     self.record.stop.raise(raised);

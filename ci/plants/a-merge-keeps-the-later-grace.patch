@@ -1,0 +1,16 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 206c59a..0a2bb83 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -353,7 +353,10 @@ impl Raised {
+       (Stopping::Graceful, Stopping::Aborting) => later,
+       (Stopping::Aborting, Stopping::Graceful) => self,
+       (Stopping::Graceful, Stopping::Graceful) => match (self.limit, later.limit) {
+-        (Some(one), Some(other)) if (one, self.grace) <= (other, later.grace) => self,
++        (Some(one), Some(other)) if one <= other => Self {
++          grace: later.grace,
++          ..self
++        },
+         (None, _) | (Some(_), Some(_)) => later,
+         (Some(_), None) => self,
+       },

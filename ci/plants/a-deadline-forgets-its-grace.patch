@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 57b47c2..0806d3d 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -735,7 +735,7 @@ impl Supervisor {
+       Timer::Rebuild(index) => self.rebuild(now, index, actions),
+       Timer::Deadline => match self.phase {
+         // The graceful stop becomes an aborting one, with the grace its deadline was given.
+-        Phase::Graceful => self.abort(now, self.deadline_grace, actions),
++        Phase::Graceful => self.abort(now, None, actions),
+         // The deadline fires before the last flush has returned.
+         Phase::Dead => self.finish(actions),
+         Phase::Launching | Phase::Running | Phase::Aborting | Phase::Stopped => {}

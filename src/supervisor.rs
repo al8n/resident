@@ -55,10 +55,12 @@ pub(crate) enum Input {
   /// A timer went off.
   Fired(Timer),
   /// The stop's flag, as one sample read it. `limit`: a graceful stop's deadline, or none; an
-  /// aborting stop's grace, where `None` reads as no grace at all.
+  /// aborting stop's grace, where `None` reads as no grace at all. `grace`: the one that begins at
+  /// a graceful stop's deadline, read the same way.
   Stop {
     stopping: Stopping,
     limit: Option<Duration>,
+    grace: Option<Duration>,
   },
   /// A live number changed.
   Changed(Change),
@@ -178,6 +180,9 @@ pub(crate) struct Supervisor {
   members: Vec<Record>,
   /// The timers that are armed, each with its moment.
   armed: Vec<(Timer, Moment)>,
+  /// The grace that begins at the deadline that is armed, where `None` reads as no grace at all.
+  /// `earlier_deadline` alone writes it, beside that deadline.
+  deadline_grace: Option<Duration>,
   flusher: Flusher,
   /// Whether the last flush was asked for.
   last_flush: bool,
@@ -270,6 +275,7 @@ impl Supervisor {
       numbers,
       members: records,
       armed: Vec::new(),
+      deadline_grace: None,
       flusher: Flusher::default(),
       last_flush: false,
       detached: 0,
@@ -320,7 +326,11 @@ impl Supervisor {
           self.fired(now, timer, &mut actions);
         }
       }
-      Input::Stop { stopping, limit } => self.stop(now, stopping, limit, &mut actions),
+      Input::Stop {
+        stopping,
+        limit,
+        grace,
+      } => self.stop(now, stopping, limit, grace, &mut actions),
       Input::Changed(change) => self.changed(change, &mut actions),
     }
     self.after_stop(&mut actions);
@@ -736,8 +746,8 @@ impl Supervisor {
       }
       Timer::Rebuild(index) => self.rebuild(now, index, actions),
       Timer::Deadline => match self.phase {
-        // The graceful stop becomes an aborting one, with no grace left.
-        Phase::Graceful => self.abort(now, None, actions),
+        // The graceful stop becomes an aborting one, with the grace its deadline was given.
+        Phase::Graceful => self.abort(now, self.deadline_grace, actions),
         // The deadline fires before the last flush has returned.
         Phase::Dead => self.finish(actions),
         Phase::Launching | Phase::Running | Phase::Aborting | Phase::Stopped => {}
@@ -1340,20 +1350,21 @@ impl Supervisor {
     now: Moment,
     stopping: Stopping,
     limit: Option<Duration>,
+    grace: Option<Duration>,
     actions: &mut Vec<Action>,
   ) {
     match (self.phase, stopping) {
       (Phase::Launching, _) => self.launch_stopped(actions),
-      (Phase::Running, Stopping::Graceful) => self.graceful(now, limit, actions),
+      (Phase::Running, Stopping::Graceful) => self.graceful(now, limit, grace, actions),
       (Phase::Running | Phase::Graceful, Stopping::Aborting) => self.abort(now, limit, actions),
-      (Phase::Graceful, Stopping::Graceful) => self.earlier_deadline(now, limit, actions),
+      (Phase::Graceful, Stopping::Graceful) => self.earlier_deadline(now, limit, grace, actions),
       // A dead team asks for its last flush, and keeps the stop's deadline.
       (Phase::Dead, Stopping::Graceful) => {
         if !self.last_flush {
           self.last_flush = true;
           actions.push(Action::Flush { last: true });
         }
-        self.earlier_deadline(now, limit, actions);
+        self.earlier_deadline(now, limit, grace, actions);
       }
       (Phase::Dead, Stopping::Aborting) => self.finish(actions),
       // A stop under way, or over, answers nothing more.
@@ -1361,15 +1372,18 @@ impl Supervisor {
     }
   }
 
-  /// A graceful stop. Each member in service leaves once it reads the end of its work. A deadline
-  /// whose moment the clock cannot read is none.
-  fn graceful(&mut self, now: Moment, deadline: Option<Duration>, actions: &mut Vec<Action>) {
+  /// A graceful stop. Each member in service leaves once it reads the end of its work.
+  fn graceful(
+    &mut self,
+    now: Moment,
+    deadline: Option<Duration>,
+    grace: Option<Duration>,
+    actions: &mut Vec<Action>,
+  ) {
     self.phase = Phase::Graceful;
     actions.push(Action::Refuse(Unanswered::Stopped(Stopping::Graceful)));
     actions.push(Action::Close);
-    if let Some(deadline) = deadline.and_then(|deadline| later(now, deadline)) {
-      self.arm(Timer::Deadline, deadline, actions);
-    }
+    self.earlier_deadline(now, deadline, grace, actions);
     self.leave(false, actions);
   }
 
@@ -1439,12 +1453,14 @@ impl Supervisor {
     }
   }
 
-  /// A graceful stop's deadline is armed where none is, or where this one is earlier. A deadline
-  /// whose moment the clock cannot read is none.
+  /// A graceful stop's deadline is armed where none is, or where this one is earlier, and the grace
+  /// that begins at it is kept beside it. Of two at one moment, the shorter grace is kept. A
+  /// deadline whose moment the clock cannot read is none.
   fn earlier_deadline(
     &mut self,
     now: Moment,
     deadline: Option<Duration>,
+    grace: Option<Duration>,
     actions: &mut Vec<Action>,
   ) {
     let Some(at) = deadline.and_then(|deadline| later(now, deadline)) else {
@@ -1455,7 +1471,12 @@ impl Supervisor {
       .iter()
       .find(|(timer, _)| *timer == Timer::Deadline)
       .map(|&(_, armed)| armed);
-    if armed.is_none_or(|armed| at < armed) {
+    // No grace is the shortest: `None` is less than any.
+    if armed.is_some_and(|armed| (armed, self.deadline_grace) <= (at, grace)) {
+      return;
+    }
+    self.deadline_grace = grace;
+    if armed != Some(at) {
       self.arm(Timer::Deadline, at, actions);
     }
   }
