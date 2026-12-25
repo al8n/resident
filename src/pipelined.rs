@@ -10,6 +10,7 @@ use fairlane::PerLane;
 
 use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions, keyed};
 
+pub(crate) mod intake;
 pub(crate) mod window;
 
 /// A pipelined team's options: a keyed team's, and the window.

@@ -275,3 +275,6 @@ where
     (checked, front, wakes)
   }
 }
+
+#[cfg(all(test, not(loom)))]
+mod tests;

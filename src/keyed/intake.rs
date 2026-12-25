@@ -18,6 +18,7 @@ use hybrid_array::ArraySize;
 use crate::{
   CallbackKind, Claim, Displacement, Member,
   acts::Acts,
+  between::{Between, Lifts, Straight},
   cell::{Owed, Took},
   claim::{dispose, let_go},
   entry::{Checked, CheckedIn},
@@ -31,18 +32,29 @@ use crate::{
   table::{Fates, Stream, StreamTable, open_from},
 };
 
-/// The table of a team whose streams keep an `S`, which rests between two items as `M` says.
-pub(crate) type Table<K, C, I, G, S, M, N> = StreamTable<K, C, I, G, <M as Mobility<S>>::Rests, N>;
+/// The table of a team whose streams keep an `S`, which rests between two items as `M` says. `B`
+/// stands between a stream's queue and its turns.
+pub(crate) type Table<K, C, I, G, S, M, N, B = Straight> =
+  StreamTable<K, C, I, G, <M as Mobility<S>>::Rests, N, B>;
 
 /// The stream that a member has in hand, with its state.
-type InHand<I, G, S, M, N> = (Stream<I, G, <M as Mobility<S>>::Rests, N>, Option<S>);
+type InHand<I, G, S, M, N, B> = (Stream<I, G, <M as Mobility<S>>::Rests, N, B>, Option<S>);
 
 /// What a keyed member's intake is made from.
-pub(crate) struct KeyedSeed<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize> {
+pub(crate) struct KeyedSeed<
+  K,
+  C,
+  I,
+  G: Claim,
+  S,
+  M: Mobility<S>,
+  N: ArraySize,
+  B: Between = Straight,
+> {
   /// The member.
   pub(crate) me: Member,
   /// Its team's table.
-  pub(crate) table: Arc<Table<K, C, I, G, S, M, N>>,
+  pub(crate) table: Arc<Table<K, C, I, G, S, M, N, B>>,
 }
 
 /// A keyed member's intake: it looks for its next stream, checks it out, pops one item, and checks
@@ -50,21 +62,44 @@ pub(crate) struct KeyedSeed<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize> 
 ///
 /// It lives on its member's own thread, or in its task: a pinned state rests on its shelf, and need
 /// not be `Send`.
-pub(crate) struct KeyedIntake<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize> {
-  me: Member,
-  table: Arc<Table<K, C, I, G, S, M, N>>,
+pub(crate) struct KeyedIntake<
+  K,
+  C,
+  I,
+  G: Claim,
+  S,
+  M: Mobility<S>,
+  N: ArraySize,
+  B: Between = Straight,
+> {
+  pub(crate) me: Member,
+  pub(crate) table: Arc<Table<K, C, I, G, S, M, N, B>>,
   /// The states of the member's pinned streams, by their streams' ids.
   shelf: BTreeMap<u64, S>,
   /// The item that the last take popped, until it is opened.
-  popped: Vec<Received<Envelope<I, G>, Single>>,
+  pub(crate) popped: Vec<Received<Envelope<I, G>, Single>>,
   /// The stream in hand, from its check-out to its check-in, with its state: none where it has none
   /// yet.
-  current: Option<InHand<I, G, S, M, N>>,
+  current: Option<InHand<I, G, S, M, N, B>>,
 }
 
-impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize> KeyedIntake<K, C, I, G, S, M, N> {
+impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize, B: Between>
+  KeyedIntake<K, C, I, G, S, M, N, B>
+{
+  /// The intake that `seed` makes: no stream is in hand, and none has its state here.
+  pub(crate) fn over(seed: KeyedSeed<K, C, I, G, S, M, N, B>) -> Self {
+    let KeyedSeed { me, table } = seed;
+    Self {
+      me,
+      table,
+      shelf: BTreeMap::new(),
+      popped: Vec::new(),
+      current: None,
+    }
+  }
+
   /// Takes the state of `stream`, which was checked out with what `rests`, and holds both.
-  fn hold(&mut self, stream: Stream<I, G, M::Rests, N>, rests: Option<M::Rests>) {
+  pub(crate) fn hold(&mut self, stream: Stream<I, G, M::Rests, N, B>, rests: Option<M::Rests>) {
     debug_assert!(self.current.is_none(), "a turn has one stream");
     let state = rests.and_then(|rests| M::take(stream.id().get(), rests, &mut self.shelf));
     self.current = Some((stream, state));
@@ -72,7 +107,7 @@ impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize> KeyedIntake<K, C, I, G,
 
   /// Lets go of every state it keeps, each under a catch: the one in hand first, then the shelf's
   /// in their streams' order.
-  fn empty(&mut self, caught: &mut Vec<Caught>) {
+  pub(crate) fn empty(&mut self, caught: &mut Vec<Caught>) {
     if let Some((stream, state)) = self.current.take() {
       if let Some(state) = state {
         let_go(state, CallbackKind::Drop, caught);
@@ -82,6 +117,77 @@ impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize> KeyedIntake<K, C, I, G,
     for state in mem::take(&mut self.shelf).into_values() {
       let_go(state, CallbackKind::Drop, caught);
     }
+  }
+}
+
+impl<K, C, I, G, S, M, N, B> KeyedIntake<K, C, I, G, S, M, N, B>
+where
+  K: Eq + Send + Sync + 'static,
+  C: Ord + Send + Sync + 'static,
+  I: Send + 'static,
+  G: Claim,
+  S: Default + 'static,
+  M: Mobility<S>,
+  N: ArraySize,
+  B: Lifts<I, G> + 'static,
+{
+  /// The state of the stream in hand, made where there is none yet. `None`: its `Default` panicked,
+  /// which `caught` is told; or no stream is in hand.
+  pub(crate) fn state(&mut self, caught: &mut Vec<Caught>) -> Option<&mut S> {
+    let (_, state) = self.current.as_mut()?;
+    if state.is_none() {
+      // The closure calls the caller's `Default` alone, and touches nothing of the crate's.
+      match catch_unwind(AssertUnwindSafe(S::default)) {
+        Ok(made) => *state = Some(made),
+        Err(payload) => {
+          caught.push(Caught::new(CallbackKind::StreamDefault, payload));
+          return None;
+        }
+      }
+    }
+    state.as_mut()
+  }
+
+  /// The turn over the stream in hand has ended, or its state was to be dropped: the stream is
+  /// interrupted where the turn gave a `cause`, and then checked in. Nothing, where none is in hand.
+  pub(crate) fn check_in(&mut self, cause: Option<Displacement>, acts: &mut dyn Acts<G>) {
+    let Some((stream, state)) = self.current.take() else {
+      return;
+    };
+    let (id, me) = (stream.id(), self.me);
+    let gave_up = cause.is_some();
+    if let Some(cause) = cause {
+      let ((), after) = self.table.act(
+        |streams| ((), streams.interrupt(id, cause, Some(me))),
+        Fates::Own,
+        acts.caught(),
+      );
+      after.finish(acts);
+    }
+    // The shelf has no state of this stream here: an id is never given twice, so only this member
+    // ever put one there, and the check-out took it from there before the turn. Where the check-out
+    // found none, the state in hand is the first that this stream has.
+    let rests = state.map(|state| M::rest(id.get(), state, &mut self.shelf));
+    match stream.check_in(me, rests, gave_up) {
+      CheckedIn::Open(wakes) => wakes.wake(acts.caught()),
+      CheckedIn::Closed { rests, ending } => {
+        if let Some(ending) = ending {
+          acts.tell(Owed::Ended(ending));
+        }
+        if let Some(state) = rests.and_then(|rests| M::take(id.get(), rests, &mut self.shelf)) {
+          let_go(state, CallbackKind::Drop, acts.caught());
+        }
+        // The table hears of the drop whether there was a state or not: the key's next stream waits
+        // for it.
+        let ((), after) = self.table.act(
+          |streams| ((), streams.ended(id, me)),
+          Fates::Own,
+          acts.caught(),
+        );
+        after.finish(acts);
+      }
+    }
+    let_go(stream, CallbackKind::Drop, acts.caught());
   }
 }
 
@@ -104,14 +210,8 @@ where
 
   const STREAMS: bool = true;
 
-  fn new(KeyedSeed { me, table }: Self::Seed) -> Self {
-    Self {
-      me,
-      table,
-      shelf: BTreeMap::new(),
-      popped: Vec::new(),
-      current: None,
-    }
+  fn new(seed: Self::Seed) -> Self {
+    Self::over(seed)
   }
 
   /// Each turn of the loop spends one listing, or ends the poll. Nothing is parked here: the
@@ -182,58 +282,11 @@ where
   }
 
   fn stream(&mut self, caught: &mut Vec<Caught>) -> Option<&mut S> {
-    let (_, state) = self.current.as_mut()?;
-    if state.is_none() {
-      // The closure calls the caller's `Default` alone, and touches nothing of the crate's.
-      match catch_unwind(AssertUnwindSafe(S::default)) {
-        Ok(made) => *state = Some(made),
-        Err(payload) => {
-          caught.push(Caught::new(CallbackKind::StreamDefault, payload));
-          return None;
-        }
-      }
-    }
-    state.as_mut()
+    self.state(caught)
   }
 
   fn boundary(&mut self, cause: Option<Displacement>, acts: &mut dyn Acts<G>) {
-    let Some((stream, state)) = self.current.take() else {
-      return;
-    };
-    let (id, me) = (stream.id(), self.me);
-    let gave_up = cause.is_some();
-    if let Some(cause) = cause {
-      let ((), after) = self.table.act(
-        |streams| ((), streams.interrupt(id, cause, Some(me))),
-        Fates::Own,
-        acts.caught(),
-      );
-      after.finish(acts);
-    }
-    // The shelf has no state of this stream here: an id is never given twice, so only this member
-    // ever put one there, and the check-out took it from there before the turn. Where the check-out
-    // found none, the state in hand is the first that this stream has.
-    let rests = state.map(|state| M::rest(id.get(), state, &mut self.shelf));
-    match stream.check_in(me, rests, gave_up) {
-      CheckedIn::Open(wakes) => wakes.wake(acts.caught()),
-      CheckedIn::Closed { rests, ending } => {
-        if let Some(ending) = ending {
-          acts.tell(Owed::Ended(ending));
-        }
-        if let Some(state) = rests.and_then(|rests| M::take(id.get(), rests, &mut self.shelf)) {
-          let_go(state, CallbackKind::Drop, acts.caught());
-        }
-        // The table hears of the drop whether there was a state or not: the key's next stream waits
-        // for it.
-        let ((), after) = self.table.act(
-          |streams| ((), streams.ended(id, me)),
-          Fates::Own,
-          acts.caught(),
-        );
-        after.finish(acts);
-      }
-    }
-    let_go(stream, CallbackKind::Drop, acts.caught());
+    self.check_in(cause, acts);
   }
 
   fn let_go(&mut self, caught: &mut Vec<Caught>) {
@@ -241,7 +294,9 @@ where
   }
 }
 
-impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize> Drop for KeyedIntake<K, C, I, G, S, M, N> {
+impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize, B: Between> Drop
+  for KeyedIntake<K, C, I, G, S, M, N, B>
+{
   /// Never unwinds: a state that nobody let go before goes under a catch, with nobody to tell.
   fn drop(&mut self) {
     let mut caught = Vec::new();

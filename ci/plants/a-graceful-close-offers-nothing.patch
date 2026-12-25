@@ -1,0 +1,14 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 3cbb9c1..b699051 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -989,9 +989,6 @@ impl<Q, O: Send + 'static, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
+     if !words.closed {
+       // A queue's depth is a `usize`, so what it still holds is one too.
+       words.queued = usize::try_from(total.saturating_sub(words.taken)).unwrap_or(usize::MAX);
+-      if words.queued > 0 {
+-        words.between.offered();
+-      }
+     }
+     let owes = words.owe(late, after);
+     self.publish(&mut words, &mut wakes);

@@ -32,8 +32,8 @@ fn a_table_that_goes_empties_its_lists() {
   let mut caught = Vec::new();
   table.lists.open(A, Waker::noop().clone()).wake(&mut caught);
   let [picked, listed] = [1, 2].map(|key| {
-    let stream = lookup::<Movable>(&table, of(key)).expect("the item has a stream");
-    send::<Movable>(&stream, of(key), u64::from(key), &log)
+    let stream = lookup::<Movable, _>(&table, of(key)).expect("the item has a stream");
+    send::<Movable, _>(&stream, of(key), u64::from(key), &log)
   });
   let looked = table.lists.look(A);
   assert!(matches!(looked.look, Look::Unassigned(..)));
@@ -134,7 +134,7 @@ fn a_callers_fate_is_owed_in_the_hold_that_completes_it() {
   });
   // A later scope comes to its key.
   owed_inside_the_count(|rig, stream| {
-    let later = lookup::<Movable>(&rig.table, of(K).under(2)).expect("the next stream opens");
+    let later = lookup::<Movable, _>(&rig.table, of(K).under(2)).expect("the next stream opens");
     assert_ne!(later.id(), stream.id());
   });
   // An item of it is refused at its send.
@@ -148,8 +148,8 @@ fn a_callers_fate_is_owed_in_the_hold_that_completes_it() {
 fn a_dropped_reserves_fate_is_owed_in_the_hold_that_completes_it() {
   // The reserve that would have ended the stream goes, behind its key's next stream.
   owed_inside_the_count(|rig, stream| {
-    let last = lookup::<Movable>(&rig.table, of(K).under(1).ending()).expect("a last reserve");
-    let next = lookup::<Movable>(&rig.table, of(K).under(1)).expect("the next stream opens");
+    let last = lookup::<Movable, _>(&rig.table, of(K).under(1).ending()).expect("a last reserve");
+    let next = lookup::<Movable, _>(&rig.table, of(K).under(1)).expect("the next stream opens");
     assert_eq!(last.id(), stream.id());
     assert_ne!(next.id(), stream.id());
     assert!(last.unsent(true));

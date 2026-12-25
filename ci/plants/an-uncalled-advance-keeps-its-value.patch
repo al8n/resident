@@ -1,0 +1,14 @@
+diff --git a/src/pipelined/intake.rs b/src/pipelined/intake.rs
+index 9cc8baa..d67c4a2 100644
+--- a/src/pipelined/intake.rs
++++ b/src/pipelined/intake.rs
+@@ -329,9 +329,6 @@ where
+     }
+     // Of a front whose `advance` was never called; or of an item that the supervisor settled while
+     // this member prepared it.
+-    if let Some(made) = self.made.take() {
+-      let_go(made, CallbackKind::Drop, acts.caught());
+-    }
+   }
+ 
+   fn let_go(&mut self, caught: &mut Vec<Caught>) {

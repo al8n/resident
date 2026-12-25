@@ -656,6 +656,28 @@ one-place-stands-for-both-rows.patch lists::tests::a_stream_that_asks_wakes_a_me
 a-look-prepares-first.patch lists::tests::what_is_prepared_already_goes_first
 a-picked-ask-is-not-noted.patch lists::tests::a_seat_keeps_what_it_was_asked_for
 a-close-leaves-the-asks.patch lists::tests::closed_lists_take_no_ask
+r14-a-stream-asks-for-what-is-not-counted.patch entry::ahead::tests::a_stream_asks_for_an_item_and_for_no_empty_room
+a-hand-off-takes-the-ask-back.patch entry::ahead::tests::a_stream_that_changes_hands_is_still_asked_for
+a-closed-stream-stays-asked.patch entry::ahead::tests::a_closed_stream_asks_for_nobody
+a-graceful-close-offers-nothing.patch entry::ahead::tests::a_graceful_close_offers_what_was_not_counted
+a-window-that-holds-is-no-work.patch entry::ahead::tests::a_team_does_not_end_over_what_its_windows_hold
+a-take-in-flight-is-nobodys.patch entry::ahead::tests::a_member_that_leaves_on_its_way_to_an_item_interrupts_its_stream
+a-last-item-ends-its-stream-from-anywhere.patch entry::ahead::tests::an_item_ends_its_stream_only_from_its_advance
+any-front-is-the-last.patch entry::ahead::tests::an_item_ends_its_stream_only_from_its_advance
+a-lift-leaves-what-waits.patch entry::ahead::tests::a_close_hands_out_a_window_in_its_streams_order
+a-lift-leaves-what-waits.patch entry::ahead::tests::random::the_windows_hold_over_random_doors
+a-queue-is-handed-over-before-its-window.patch entry::ahead::tests::a_close_hands_out_a_window_in_its_streams_order
+a-refused-result-goes-under-the-lock.patch entry::ahead::tests::nothing_of_a_callers_goes_under_a_streams_lock
+r14-a-take-asks-for-no-next.patch entry::ahead::tests::random::the_windows_hold_over_random_doors
+a-refused-result-goes-first.patch pipelined::intake::tests::a_rest_that_is_refused_wakes_before_it_lets_go
+an-item-rests-before-its-requeued.patch pipelined::intake::tests::an_item_is_requeued_before_it_rests
+a-refused-rest-lets-its-claim-go.patch pipelined::intake::tests::no_mark_comes_behind_a_settled
+an-advance-reads-its-caller-again.patch pipelined::intake::tests::an_advance_reads_nothing_against_its_item
+a-second-prepare-begins-as-a-first.patch pipelined::intake::tests::a_prepare_that_is_lost_twice_is_made_no_third_time
+a-prepares-fault-prepares-again.patch pipelined::intake::tests::a_fault_of_a_prepare_reaches_its_advance
+an-uncalled-advance-keeps-its-value.patch pipelined::intake::tests::a_front_that_is_never_advanced_lets_its_value_go
+a-refused-prepare-tells-no-table.patch pipelined::intake::tests::an_item_refused_before_its_prepare_interrupts_its_stream
+every-call-is-work.patch pipelined::intake::tests::a_call_is_told_of_its_stage
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress

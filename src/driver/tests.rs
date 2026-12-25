@@ -3064,14 +3064,14 @@ fn a_member_reclaimed_as_it_joins_the_line_comes_back() {
   let (release, released) = mpsc::channel::<()>();
   let stray: KeyedStream<Movable> = {
     let other = table_of::<Ticket, Movable>(1, None, &rig.late, &rig.lends, Waker::noop().clone());
-    harness::lookup::<Movable>(&other, harness::of(1)).expect("the item has a stream")
+    harness::lookup::<Movable, _>(&other, harness::of(1)).expect("the item has a stream")
   };
   let (ticket, _) = Ticket::new(99, &rig.log);
   let parcel = Parcel::new(99).whose_drop(move || {
     let _ = hangs.send(());
     let _ = released.recv();
   });
-  let room = room::<Movable>(&stray).expect("the stream's queue has room");
+  let room = room::<Movable, _>(&stray).expect("the stream's queue has room");
   assert!(room.send(Envelope::new(parcel, ticket)).is_ok());
 
   // The lists hold the one handle on it from here on, and A is parked: it looks once it is woken.

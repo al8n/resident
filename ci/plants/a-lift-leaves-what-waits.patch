@@ -1,0 +1,14 @@
+diff --git a/src/entry/ahead.rs b/src/entry/ahead.rs
+index 30d909f..0419679 100644
+--- a/src/entry/ahead.rs
++++ b/src/entry/ahead.rs
+@@ -146,6 +146,9 @@ impl<I: Send, G: Claim<Fault: Send>, P: Send> Between for Ahead<I, G, P> {
+ impl<I: Send, G: Claim<Fault: Send + 'static>, P: Send + 'static> Lifts<I, G> for Ahead<I, G, P> {
+   fn lift(&mut self, why: Unanswered<Infallible>, into: &mut Vec<Kept<I, G>>, spent: &mut Spent) {
+     for (kept, made) in self.tell(Input::Interrupted(why)).left {
++      if made.is_none() {
++        continue;
++      }
+       into.push(kept);
+       if let Some(made) = made {
+         spent.push(One(made));

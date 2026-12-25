@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index cb0d3ef..50e4ef2 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -2712,7 +2712,7 @@ where
+   /// Nothing is read against an item that a `prepare` began on already: from then on the team works
+   /// it to its end, and its body asks by itself whether its caller let go.
+   pub(crate) fn begin(&mut self) {
+-    let reads = self.kind != TurnKind::Advance && !self.second;
++    let reads = !self.second;
+     let watched = !self.shares.quarantine.is_empty();
+     let mut entries = Vec::with_capacity(self.places.len());
+     for at in 0..self.places.len() {

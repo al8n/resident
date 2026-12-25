@@ -1,0 +1,14 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 3cbb9c1..763dcd1 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -1041,9 +1041,6 @@ impl<Q, O, S, N: ArraySize, B: Between> Cells for Handle<Q, O, S, N, B> {
+     let mut words = lock(&self.words);
+     words.closed = true;
+     self.unlist(&mut words);
+-    if let Some(ticket) = words.asked.take() {
+-      self.lists.take_back_ask(self.lane, ticket);
+-    }
+     // It counts from now on until its close has run: a count that rises, and a listing that leaves,
+     // wake nobody.
+     self.count(&mut words, &mut wakes);
