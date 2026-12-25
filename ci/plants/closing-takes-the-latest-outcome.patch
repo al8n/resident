@@ -1,0 +1,13 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index b1142e8..a5822a5 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -1249,7 +1249,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+   #[must_use = "its driver closes these queues: a reserve may wait on one for room"]
+   pub(crate) fn closing(&mut self, outcome: Unanswered<Infallible>) -> Vec<E> {
+     if self.swept.is_none() {
+-      self.closing.get_or_insert(outcome);
++      self.closing = Some(outcome);
+     }
+     self.queues()
+   }

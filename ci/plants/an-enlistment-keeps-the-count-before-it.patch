@@ -1,0 +1,12 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index b1142e8..3510847 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -656,7 +656,6 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+     if place.standing.is_none() && !place.spent && member.generation().get() >= place.floor {
+       place.standing = Some(member.generation());
+       place.passed_over = false;
+-      place.open = 0;
+     }
+   }
+ 

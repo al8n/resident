@@ -1246,6 +1246,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// outcome stands: a later call keeps it. After the sweep it changes nothing.
   ///
   /// It answers each open stream's handle, as `queues` does: its driver closes their queues.
+  #[must_use = "its driver closes these queues: a reserve may wait on one for room"]
   pub(crate) fn closing(&mut self, outcome: Unanswered<Infallible>) -> Vec<E> {
     if self.swept.is_none() {
       self.closing.get_or_insert(outcome);

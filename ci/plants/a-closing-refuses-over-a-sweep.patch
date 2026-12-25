@@ -1,0 +1,13 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index b1142e8..d7858b2 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -697,7 +697,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+     open: &mut F,
+   ) -> (Lookup<E>, Deferred<K, C, E>) {
+     let mut deferred = Deferred::default();
+-    if let Some(outcome) = self.swept.as_ref().or(self.closing.as_ref()) {
++    if let Some(outcome) = self.closing.as_ref().or(self.swept.as_ref()) {
+       return (Lookup::Refused(outcome.clone()), deferred);
+     }
+     // A placer's answer for a member that was passed over, and has taken no stream since, is no
