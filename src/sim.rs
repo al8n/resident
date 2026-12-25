@@ -170,7 +170,7 @@ struct Sim<F: Field = PoolField> {
   request_replies: BTreeMap<u64, Vec<SimRequestReply>>,
   given_up_reads: BTreeMap<u64, Vec<bool>>,
   withdrawn_reads: BTreeMap<u64, Vec<bool>>,
-  prepare_calls: BTreeMap<u64, usize>,
+  prepare_callers: BTreeMap<u64, Vec<Member>>,
   advance_made: BTreeMap<u64, Result<u64, &'static str>>,
   // The tickets.
   stubs: BTreeMap<u64, Arc<Stub>>,
@@ -614,7 +614,7 @@ impl<F: Field> Sim<F> {
       request_replies: BTreeMap::new(),
       given_up_reads: BTreeMap::new(),
       withdrawn_reads: BTreeMap::new(),
-      prepare_calls: BTreeMap::new(),
+      prepare_callers: BTreeMap::new(),
       advance_made: BTreeMap::new(),
       stubs: BTreeMap::new(),
       lanes: BTreeMap::new(),
@@ -1623,7 +1623,32 @@ impl<F: Field> Sim<F> {
 
   /// How many times `prepare` was entered for item `id`.
   fn prepare_calls(&self, id: u64) -> usize {
-    self.prepare_calls.get(&id).copied().unwrap_or(0)
+    self.prepare_callers.get(&id).map_or(0, Vec::len)
+  }
+
+  /// Members that entered `prepare` for item `id`, in call order.
+  fn prepare_callers(&self, id: u64) -> &[Member] {
+    self
+      .prepare_callers
+      .get(&id)
+      .map(Vec::as_slice)
+      .unwrap_or_default()
+  }
+
+  /// Member `index`'s latest spawned generation.
+  fn current_member(&self, index: MemberIndex) -> Member {
+    self.gens[self.current(index)].member
+  }
+
+  /// Steps member `index`'s current generation once, if it can move, and audits.
+  fn step_member(&mut self, index: MemberIndex) -> bool {
+    let g = self.current(index);
+    if !self.can_move(g) {
+      return false;
+    }
+    self.member_step(g);
+    self.audit("a member");
+    true
   }
 
   /// What `advance` was handed (`Ok(id)` or `Err(fault)`) for item `id`, if advanced.
@@ -1664,7 +1689,7 @@ impl<F: Field> Sim<F> {
         request_replies: &mut self.request_replies,
         given_up_reads: &mut self.given_up_reads,
         withdrawn_reads: &mut self.withdrawn_reads,
-        prepare_calls: &mut self.prepare_calls,
+        prepare_callers: &mut self.prepare_callers,
         advance_made: &mut self.advance_made,
       };
       self.gens[g].step(&mut self.field, &mut ctx);
@@ -1831,7 +1856,7 @@ impl<F: Field> Sim<F> {
           request_replies: &mut self.request_replies,
           given_up_reads: &mut self.given_up_reads,
           withdrawn_reads: &mut self.withdrawn_reads,
-          prepare_calls: &mut self.prepare_calls,
+          prepare_callers: &mut self.prepare_callers,
           advance_made: &mut self.advance_made,
         };
         let generation = &mut self.gens[g];

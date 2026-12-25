@@ -756,6 +756,31 @@ a-finish-does-not-ask-its-window.patch entry::ahead::tests::a_finish_waits_for_w
 a-prepares-fault-ends-its-call.patch body::tests::a_stage_ends_as_its_body_says
 a-pipelined-turn-gives-up-no-stream.patch pipelined::turn::tests::a_turn_works_through_its_items_doors
 a-snapshot-reads-one-count-twice.patch pipelined::tests::a_snapshot_counts_what_asks_and_what_is_prepared
+r14-a-take-asks-for-no-next.patch sim::pipelined::tests::items_are_prepared_side_by_side_and_advanced_in_order
+a-prepares-fault-prepares-again.patch sim::pipelined::tests::a_prepare_that_fails_reaches_its_advance
+a-cell-that-waits-is-not-asked-for.patch sim::pipelined::tests::a_prepare_lost_by_its_own_word_is_made_again
+p12-an-item-is-prepared-a-third-time.patch sim::pipelined::tests::a_prepare_that_is_lost_twice_ends_its_stream
+p21-a-waiting-cell-needs-room.patch sim::pipelined::tests::a_front_lost_once_in_a_full_window_is_made_again
+p21-a-waiting-cell-needs-room.patch sim::pipelined::tests::an_earlier_item_lost_once_behind_the_last_take
+a-close-leaves-its-window.patch sim::pipelined::tests::a_prepare_that_panics_ends_its_stream
+a-refused-prepare-tells-no-table.patch sim::pipelined::tests::a_refused_item_takes_what_is_prepared_before_it
+a-lost-prepares-stream-goes-on.patch sim::pipelined::tests::a_prepare_that_hangs_is_blamed_and_rests_nothing
+a-close-leaves-its-window.patch sim::pipelined::tests::an_advance_that_is_lost_ends_its_stream
+k17-a-departed-members-streams-stay-its-own.patch sim::pipelined::tests::an_owner_lost_in_a_prepare_leaves_its_own_streams
+p3-one-count-for-every-stage.patch sim::pipelined::tests::a_state_that_fails_on_every_advance_retires
+p3-one-count-for-every-stage.patch sim::pipelined::tests::an_encoder_that_always_loses_retires
+p3-a-loss-in-no-stage-is-charged-to-each.patch sim::pipelined::tests::a_member_that_only_prepares_is_not_charged_for_its_builds
+a-promotion-tells-no-window.patch sim::pipelined::tests::a_stream_that_waits_in_line_is_not_prepared
+a-close-leaves-its-window.patch sim::pipelined::tests::a_release_discards_a_window_by_name
+a-close-leaves-its-window.patch sim::pipelined::tests::an_abort_takes_in_no_prepare_that_comes_back
+a-window-that-holds-is-no-work.patch sim::pipelined::tests::a_graceful_stop_advances_what_its_windows_hold
+a-body-that-gives-up-goes-on.patch sim::pipelined::tests::a_body_gives_up_its_stream_from_its_advance
+an-advance-reads-its-caller-again.patch sim::pipelined::tests::a_caller_that_lets_go_behind_the_take_is_worked_through
+k21-a-pass-leaves-a-members-own-streams.patch sim::pipelined::tests::a_front_behind_a_starved_owner_is_advanced_by_another
+an-ask-wakes-nobody.patch sim::pipelined::tests::two_kinds_of_listing_wake_two_members
+r14-a-take-asks-for-no-next.patch wiring::tests::pipelined_one_stream_is_prepared_by_two_threads
+a-snapshot-reads-one-count-twice.patch wiring::tests::pipelined_a_snapshot_reads_its_windows
+a-launch-tries-no-lanes-queue.patch wiring::tests::pipelined_a_launch_that_cannot_have_its_queues_is_refused
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress

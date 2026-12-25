@@ -1,0 +1,14 @@
+diff --git a/src/table.rs b/src/table.rs
+index 09a4ca4..c50dd91 100644
+--- a/src/table.rs
++++ b/src/table.rs
+@@ -218,8 +218,7 @@ where
+           }
+           stream.queue().close(caught);
+           // What rests in front of the stream's turns comes before what is still queued: its order.
+-          let mut drained = lifted(&stream, &outcome, &mut after.spent);
+-          drained.append(&mut drain(&stream, &outcome, caught));
++          let drained = drain(&stream, &outcome, caught);
+           let (owed, woken) = stream.counted_in(stream.queue().total(), late, &mut after);
+           owes |= owed;
+           wakes.join(woken);

@@ -130,6 +130,22 @@ pub(super) fn resolve_keyed_opts(
     .expect("keyed test options resolve")
 }
 
+/// Resolves pipelined options with the given per-lane depth, window, and optional stream cap over
+/// [`Priority`].
+pub(super) fn resolve_pipelined_opts(
+  team: TeamOptions,
+  depth: usize,
+  window: Option<usize>,
+  max_streams: Option<usize>,
+) -> crate::pipelined::Resolved<Priority> {
+  let depths = fairlane::PerLane::from_fn(|_| nz(depth));
+  crate::pipelined::Options::new(team, depths)
+    .with_window(window.map(nz))
+    .with_max_streams(max_streams.map(nz))
+    .resolve(&Machine::with_cores(NonZeroUsize::MIN))
+    .expect("pipelined test options resolve")
+}
+
 /// Standard team options with label `"decode"` and 1s sample period.
 pub(super) fn team_opts(width: usize, stall_timeout: Limit, build_timeout: Limit) -> TeamOptions {
   TeamOptions::new(LABEL, Width::Fixed(nz(width)), stall_timeout, build_timeout)

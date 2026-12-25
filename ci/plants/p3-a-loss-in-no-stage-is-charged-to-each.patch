@@ -1,0 +1,17 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index ed4597d..58f59bb 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -2162,7 +2162,11 @@ impl ConsecutiveLosses {
+         let count = &mut self.stages[stage.slot()];
+         *count = count.saturating_add(1);
+       }
+-      None => self.outside = self.outside.saturating_add(1),
++      None => {
++        for count in &mut self.stages {
++          *count = count.saturating_add(1);
++        }
++      }
+     }
+   }
+ 

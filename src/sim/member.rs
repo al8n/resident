@@ -64,8 +64,8 @@ pub(super) struct Ctx<'a> {
   pub(super) given_up_reads: &'a mut BTreeMap<u64, Vec<bool>>,
   /// Readings of `is_withdrawn` for each item, in order.
   pub(super) withdrawn_reads: &'a mut BTreeMap<u64, Vec<bool>>,
-  /// Number of times `prepare` was entered for each item.
-  pub(super) prepare_calls: &'a mut BTreeMap<u64, usize>,
+  /// Members that entered `prepare` for each item, in call order.
+  pub(super) prepare_callers: &'a mut BTreeMap<u64, Vec<Member>>,
   /// What `advance` received (`Ok(id)` or `Err(fault)`) for each item.
   pub(super) advance_made: &'a mut BTreeMap<u64, Result<u64, &'static str>>,
 }
@@ -746,9 +746,9 @@ impl<F: Field> Gen<F> {
           Stage::Prepare => {
             let items = lent.items().to_vec();
             assert_eq!(items.len(), 1, "a prepare turn lends one item");
-            let calls = ctx.prepare_calls.entry(items[0].id).or_insert(0);
-            let second = *calls > 0;
-            *calls += 1;
+            let callers = ctx.prepare_callers.entry(items[0].id).or_default();
+            let second = !callers.is_empty();
+            callers.push(self.member);
             self.call = Some(Call::prepare(items, second));
           }
           Stage::Advance => {

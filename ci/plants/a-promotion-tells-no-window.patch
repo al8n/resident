@@ -1,0 +1,12 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 56f4c22..9e84ecc 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -715,7 +715,6 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
+     let mut wakes = Wakes::none();
+     let mut words = lock(&self.words);
+     words.first = true;
+-    words.between.promoted();
+     self.publish(&mut words, &mut wakes);
+     wakes
+   }
