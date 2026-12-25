@@ -3526,6 +3526,8 @@ struct Drive {
   collected: BTreeSet<StreamId>,
   /// The ended streams listed for whoever is free to drop their state.
   listed_ended: BTreeSet<StreamId>,
+  /// The first closing's outcome, once the table is closing.
+  closing: Option<Unanswered<Infallible>>,
   /// The sweep's outcome, once the table is swept.
   swept: Option<Unanswered<Infallible>>,
 }
@@ -3540,6 +3542,7 @@ impl Drive {
       announced: BTreeSet::new(),
       collected: BTreeSet::new(),
       listed_ended: BTreeSet::new(),
+      closing: None,
       swept: None,
     }
   }
@@ -3687,7 +3690,7 @@ impl Drive {
       next
     };
     assert_eq!(self.table.streams.next, spent, "the next id");
-    if let Some(outcome) = &self.swept {
+    if let Some(outcome) = self.swept.as_ref().or(self.closing.as_ref()) {
       assert_eq!(lookup, Lookup::Refused(outcome.clone()));
     }
     // The queues that the door collected before its opening: a later scope interrupts its key's
@@ -3923,6 +3926,30 @@ impl Drive {
     }
   }
 
+  /// A graceful stop: every open stream's handle is answered, in the order of the ids.
+  fn closing(&mut self, selector: u8) {
+    let outcome = Unanswered::Stopped(if selector.is_multiple_of(2) {
+      Stopping::Graceful
+    } else {
+      Stopping::Aborting
+    });
+    let queues = self.table.closing(outcome.clone());
+    assert_eq!(queues, self.twin.closing(outcome.clone()));
+    let ids: Vec<StreamId> = queues.iter().map(|queue| queue.opening().id).collect();
+    let open: Vec<StreamId> = self
+      .table
+      .streams
+      .entries
+      .iter()
+      .filter(|(_, record)| matches!(record.kind, Kind::Stream { .. }))
+      .map(|(&id, _)| id)
+      .collect();
+    assert_eq!(ids, open);
+    if self.swept.is_none() {
+      self.closing.get_or_insert(outcome);
+    }
+  }
+
   fn sweep(&mut self) {
     let outcome = Unanswered::Stopped(Stopping::Aborting);
     let step = self.table.swept(outcome.clone());
@@ -3983,6 +4010,9 @@ fn drive(mobility: MobilityKind, draws: &[Draw]) {
       24 => drive.passed_over(selector, number),
       25 => drive.max_streams(number),
       26 => drive.rest(selector, number),
+      // A graceful stop, now and then.
+      27 if number.is_multiple_of(7) => drive.closing(selector),
+      27 => {}
       _ => {
         // A sweep, now and then.
         if number.is_multiple_of(5) {
@@ -4001,7 +4031,7 @@ proptest! {
   #[test]
   #[cfg_attr(miri, ignore)]
   fn the_table_is_total_and_its_invariants_hold(
-    draws in proptest::collection::vec((0_u8..28, any::<u8>(), any::<u64>()), 80),
+    draws in proptest::collection::vec((0_u8..29, any::<u8>(), any::<u64>()), 80),
   ) {
     drive(MobilityKind::Movable, &draws);
     drive(MobilityKind::Pinned, &draws);

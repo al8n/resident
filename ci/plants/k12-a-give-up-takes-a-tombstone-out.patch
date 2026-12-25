@@ -1,0 +1,19 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index b1142e8..76134f6 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -868,7 +868,13 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+     });
+     match stream {
+       Some(id) => (true, self.interrupt(id, Displacement::GivenUp, None)),
+-      None => (false, Deferred::default()),
++      None => {
++        let mut deferred = Deferred::default();
++        if let Some(id) = self.newest_under(newest, scope) {
++          self.end_tombstone(id, &mut deferred);
++        }
++        (false, deferred)
++      }
+     }
+   }
+ 

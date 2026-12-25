@@ -1,0 +1,18 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index b1142e8..f13c483 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -1552,10 +1552,11 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+       Some(Kind::Stream {
+         seal: None | Some(Seal::Closing),
+         ..
+-      }) => self.conclude(
++      }) => self.collect(
+         id,
+         Unanswered::Displaced(Displacement::Superseded),
+-        None,
++        Turn::Outside,
++        Some(Displacement::Superseded),
+         deferred,
+       ),
+       Some(

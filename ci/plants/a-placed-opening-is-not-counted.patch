@@ -1,0 +1,14 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index b1142e8..7aef0f7 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -1415,9 +1415,6 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+           };
+           self.enter(key, id, record);
+           self.open += 1;
+-          if let Some(place) = placed_at(&mut self.roster, member) {
+-            place.open += 1;
+-          }
+           return lookup;
+         }
+         None => Displacement::Unopened,

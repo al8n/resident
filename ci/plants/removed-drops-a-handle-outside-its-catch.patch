@@ -1,0 +1,13 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index b1142e8..16bbaa5 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -309,7 +309,7 @@ impl<K, C, E> Removed<K, C, E> {
+   /// value is let go all the same.
+   pub(crate) fn let_go(mut self, caught: &mut Vec<Caught>) {
+     for queue in self.queues.drain(..) {
+-      let_go(queue, CallbackKind::Drop, caught);
++      drop(queue);
+     }
+     for key in self.keys.drain(..) {
+       let_go(key, CallbackKind::Drop, caught);
