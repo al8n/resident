@@ -1,8 +1,8 @@
 diff --git a/src/claim.rs b/src/claim.rs
-index 5c1712c..8c33814 100644
+index 78e6124..a1e67fd 100644
 --- a/src/claim.rs
 +++ b/src/claim.rs
-@@ -592,6 +592,11 @@
+@@ -644,6 +644,11 @@ impl<G: Claim> Claims<G> {
      blame: impl FnOnce(&mut Vec<Caught>),
      caught: &mut Vec<Caught>,
    ) -> Settlement<G::Origin, T> {
@@ -14,14 +14,14 @@ index 5c1712c..8c33814 100644
      let closed = self.closed.load(Ordering::SeqCst);
      let closing = if closed { self.closing_outcome() } else { None };
      debug_assert!(
-@@ -605,7 +610,9 @@
-         (settled, fate, Some(own))
-       }
+@@ -653,7 +658,9 @@ impl<G: Claim> Claims<G> {
+     let (outcome, own) = match closing {
+       Some(closing) => (Outcome::Unanswered(closing.cast()), Some(own)),
        None => {
 -        blame(caught);
 +        if let Some(blame) = blame.take() {
 +          blame(caught);
 +        }
-         let outcome = outcome(own);
-         let fate = Fate::of(outcome.kind());
-         (claim.settle_for_mark(outcome, caught), fate, None)
+         (outcome(own), None)
+       }
+     };

@@ -1,17 +1,17 @@
 diff --git a/src/member.rs b/src/member.rs
-index 3c0b660..93bdd58 100644
+index 1aa5051..b2a40ec 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -511,11 +511,11 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
+@@ -565,11 +565,11 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
          mark,
        }) = self.way.cell.put(clone, parked, self.way.late)
        {
--        let origin = ended(self.way, mark, caught);
+-        let untold = ended(self.way, mark, caught);
          let_go(clone, CallbackKind::Drop, caught);
          if let Some(parked) = parked {
            let_go(parked, CallbackKind::Waker, caught);
          }
-+        let origin = ended(self.way, mark, caught);
-         let_go_origin(origin, caught);
++        let untold = ended(self.way, mark, caught);
+         let_go_untold(untold, caught);
          return false;
        }

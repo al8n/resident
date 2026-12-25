@@ -1,15 +1,15 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 9fdf498..1f61ab5 100644
+index 56b6395..0ce03e4 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -1892,10 +1892,9 @@ impl<R: RuntimeLite, M: DriverMode, G: Claim, D, L: TeamLane, Y: Policy<Band<L>>
-   /// places stay: one may hold the last of its generation's claims, whose drop settles what rests
-   /// there and lets its origins go, and a teardown answers its callers before that.
-   fn close_places(&mut self, caught: &mut Vec<Caught>) {
+@@ -1979,10 +1979,9 @@ impl<R: RuntimeLite, M: DriverMode<W>, W: Ways, D> Driver<R, M, W, D> {
+     let Some(way) = self.way.as_ref() else {
+       return;
+     };
 -    for place in self.places.iter_mut().flatten() {
 +    for place in self.places.drain(..).flatten() {
        if !place.closed {
-         place.reach.close_cells(&mut self.letting, caught);
+         place.reach.close_cells(way, &mut self.letting, caught);
 -        place.closed = true;
        }
      }

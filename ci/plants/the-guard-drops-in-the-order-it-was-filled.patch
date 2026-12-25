@@ -1,20 +1,20 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index acd7221..138b8b7 100644
+index 56b6395..267e710 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -1160,9 +1160,6 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Drop for Guard<T, L, Y, G,
+@@ -1306,9 +1306,6 @@ impl<G: Claim, D, E, B> Drop for Guard<G, D, E, B> {
      for item in caught {
        tell_guard_caught(&self.observer, item);
      }
 -    for clone in self.letting.clones.drain(..) {
 -      drop_telling(clone, &self.observer);
 -    }
-     for receiver in self.letting.receivers.drain(..) {
-       drop_telling(receiver, &self.observer);
+     for origin in self.letting.origins.drain(..) {
+       drop_telling(origin, &self.observer);
      }
-@@ -1179,6 +1176,9 @@ impl<T, L: Lane, Y: Policy<L>, G: Claim, D, I, E, B> Drop for Guard<T, L, Y, G,
-     for item in self.items.drain(..) {
-       drop_telling(item, &self.observer);
+@@ -1322,6 +1319,9 @@ impl<G: Claim, D, E, B> Drop for Guard<G, D, E, B> {
+     for spent in self.letting.rest.drain(..) {
+       spend_telling(spent, &self.observer);
      }
 +    for clone in self.letting.clones.drain(..) {
 +      drop_telling(clone, &self.observer);

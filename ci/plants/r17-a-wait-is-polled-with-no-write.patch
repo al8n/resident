@@ -1,8 +1,7 @@
 diff --git a/src/member.rs b/src/member.rs
-index 41b64f3..96c62bd 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -3001,7 +3001,8 @@ where
+@@ -3911,7 +3911,8 @@ where
            self.phase = Phase::TakeWrite;
            return Ask::Yield;
          }
@@ -11,4 +10,4 @@ index 41b64f3..96c62bd 100644
 +        Ask::Go
        }
        Phase::TakePoll => {
-         let (version, quota) = self.quota.take(&self.caps);
+         let polled = self

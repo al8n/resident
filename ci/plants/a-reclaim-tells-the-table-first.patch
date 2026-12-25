@@ -1,0 +1,14 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 56b6395..d9fbc1f 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -1087,8 +1087,8 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+     // The marks that the close found owed in their places, then those of the claims it settles.
+     let mut owed = Vec::new();
+     let closed_with = outcome.clone().unwrap_or(Unanswered::Dropped);
+-    let answered = self.claims.close(closed_with, &mut owed);
+     let reassigned = way.depart(&self.cells, self.member, outcome.as_ref(), acts);
++    let answered = self.claims.close(closed_with, &mut owed);
+     let mut defect = None;
+     let mut afters = After::default();
+     match outcome {

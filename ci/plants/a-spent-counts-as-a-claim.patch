@@ -1,0 +1,16 @@
+diff --git a/src/acts.rs b/src/acts.rs
+index 4eca84b..8ac0d29 100644
+--- a/src/acts.rs
++++ b/src/acts.rs
+@@ -135,7 +135,10 @@ pub(crate) fn work_off<G: Claim>(acts: &mut dyn Acts<G>, lends: &LateLends<G>, m
+           }
+         }
+       }
+-      Some(Lend::Spent(spent)) => acts.spend(spent),
++      Some(Lend::Spent(spent)) => {
++        handed -= 1;
++        acts.spend(spent);
++      }
+       None => return,
+     }
+   }

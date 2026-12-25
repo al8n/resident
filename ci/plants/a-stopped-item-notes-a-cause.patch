@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index 1b02707..275dfe8 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1225,7 +1225,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+     let Some(claim) = self.claims.take(at) else {
+       return;
+     };
+-    if self.is_streamed(at) && matches!(outcome, Unanswered::Displaced(Displacement::Undelivered)) {
++    if self.is_streamed(at) {
+       note(&mut self.cause, Displacement::GivenUp);
+     }
+     let caught = self.caught.get_mut();

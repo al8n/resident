@@ -1,8 +1,7 @@
 diff --git a/src/member.rs b/src/member.rs
-index 0dec6f0..15a4bec 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1809,7 +1809,7 @@ pub(crate) enum Lent {
+@@ -2458,7 +2458,7 @@ pub(crate) enum Lent {
  #[allow(dead_code, reason = "driven from step 2")]
  pub(crate) enum Ended<F> {
    /// It returned, with the body's own words.
@@ -11,7 +10,7 @@ index 0dec6f0..15a4bec 100644
    /// It panicked, with this payload.
    Panicked(Held<Box<dyn Any + Send>>),
  }
-@@ -1818,7 +1818,7 @@ pub(crate) enum Ended<F> {
+@@ -2467,7 +2467,7 @@ pub(crate) enum Ended<F> {
  impl<F> Ended<F> {
    /// The end of a call that returned `returned`.
    pub(crate) const fn returned(returned: Result<(), Fault<F>>) -> Self {
@@ -20,16 +19,16 @@ index 0dec6f0..15a4bec 100644
    }
  
    /// The end of a call that panicked with `payload`.
-@@ -2147,7 +2147,7 @@ where
-         .map(|(item, filed)| Some(Place { item, filed })),
-     );
+@@ -2869,7 +2869,7 @@ where
+   pub(crate) fn conclude(&mut self, ended: Ended<G::Fault>) {
+     self.back_to_their_places();
      let ended = match ended {
 -      Ended::Returned(returned) => Ok(returned.into_inner()),
 +      Ended::Returned(returned) => Ok(Some(returned)),
        Ended::Panicked(payload) => Err(payload),
      };
      let input = match ended {
-@@ -3385,7 +3385,7 @@ where
+@@ -4303,7 +4303,7 @@ where
        CallEnd::Ended(ended) => {
          self.lost = match &ended {
            Ended::Panicked(_) => true,
@@ -38,7 +37,7 @@ index 0dec6f0..15a4bec 100644
          };
          self.ended = Some(ended);
          self.phase = Phase::CallEnd;
-@@ -4119,7 +4119,9 @@ where
+@@ -5236,7 +5236,9 @@ where
                )
                .await;
                match called {

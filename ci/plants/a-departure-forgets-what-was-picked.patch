@@ -1,0 +1,21 @@
+diff --git a/src/keyed/ways.rs b/src/keyed/ways.rs
+index a2e7414..0d9b974 100644
+--- a/src/keyed/ways.rs
++++ b/src/keyed/ways.rs
+@@ -120,10 +120,12 @@ where
+       Fates::Own,
+       acts.caught(),
+     );
+-    if let Some((stream, _)) = holding {
+-      let (ending, wakes) = stream.departed(member);
+-      wakes.wake(acts.caught());
+-      after.endings.extend(ending);
++    if let Some((stream, ticket)) = holding {
++      if stream.hold_of(member, ticket).is_some() {
++        let (ending, wakes) = stream.departed(member);
++        wakes.wake(acts.caught());
++        after.endings.extend(ending);
++      }
+       after.spent.push(One(stream));
+     }
+     if !rows.is_empty() {

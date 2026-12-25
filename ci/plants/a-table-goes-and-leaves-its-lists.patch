@@ -1,0 +1,16 @@
+diff --git a/src/table.rs b/src/table.rs
+index 4394e9e..fd08722 100644
+--- a/src/table.rs
++++ b/src/table.rs
+@@ -372,10 +372,7 @@ impl<K, C, I, G: Claim, S, N: ArraySize> Drop for StreamTable<K, C, I, G, S, N>
+   /// Never unwinds, and tells nobody: the lists end, and every entry that they still hold goes,
+   /// each under a catch. The lists' entries hold the lists: without this none of them would go.
+   fn drop(&mut self) {
+-    let mut caught = Vec::new();
+-    let (rows, wakes) = self.lists.close();
+-    wakes.wake(&mut caught);
+-    rows.into_iter().chain(self.lists.empty()).for_each(discard);
++    let caught: Vec<Caught> = Vec::new();
+     for caught in caught {
+       dispose(caught.into_payload());
+     }

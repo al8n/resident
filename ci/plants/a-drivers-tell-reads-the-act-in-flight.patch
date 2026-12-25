@@ -1,0 +1,65 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 56b6395..76994fc 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -854,6 +854,40 @@ impl<G: Claim, D> Acts<G> for OnDrop<'_, G, D> {
+   }
+ }
+ 
++/// How the driver finishes what a departure leaves: a mark whose place is the one that the act in
++/// flight names waits in the leaver's cell.
++struct Withholds<'a, G: Claim, D> {
++  acts: &'a mut dyn Acts<G>,
++  cell: &'a DownstreamCell<D, G::Origin>,
++  in_flight: Option<crate::entry::Position>,
++  lends: &'a LateLends<G>,
++}
++
++impl<G: Claim, D> Acts<G> for Withholds<'_, G, D> {
++  fn tell(&mut self, owed: Owed<G::Origin>) {
++    if self.in_flight == Some(owed.at()) {
++      if let Err(owed) = self.cell.withhold(owed) {
++        self.acts.tell(owed);
++      }
++    } else {
++      self.acts.tell(owed);
++    }
++  }
++
++  fn help(&mut self, handed: usize) {
++    let lends = self.lends;
++    work_off(self, lends, handed);
++  }
++
++  fn spend(&mut self, spent: Spent) {
++    self.acts.spend(spent);
++  }
++
++  fn caught(&mut self) -> &mut Vec<Caught> {
++    self.acts.caught()
++  }
++}
++
+ /// What an enlistment answers.
+ pub(crate) enum Enlisted {
+   /// The team's ways enlisted the member, and then its downstream cell was filled.
+@@ -1088,7 +1122,18 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+     let mut owed = Vec::new();
+     let closed_with = outcome.clone().unwrap_or(Unanswered::Dropped);
+     let answered = self.claims.close(closed_with, &mut owed);
+-    let reassigned = way.depart(&self.cells, self.member, outcome.as_ref(), acts);
++    let mut withholds = Withholds {
++      lends: acts.team.lends,
++      cell: &*self.downstream,
++      in_flight: closing.in_flight,
++      acts: &mut *acts,
++    };
++    let reassigned = way.depart(
++      &self.cells,
++      self.member,
++      outcome.as_ref(),
++      &mut withholds,
++    );
+     let mut defect = None;
+     let mut afters = After::default();
+     match outcome {

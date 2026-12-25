@@ -1,0 +1,12 @@
+diff --git a/src/member.rs b/src/member.rs
+index 1b02707..3bb2499 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -4387,7 +4387,6 @@ where
+           let _ = hands.finish(self.words.heartbeat(), &self.beat);
+           drain_hands(hands, out);
+         }
+-        self.intake.let_go(&mut out.caught);
+         self.phase = Phase::DroppingState;
+         Ask::DropState
+       }

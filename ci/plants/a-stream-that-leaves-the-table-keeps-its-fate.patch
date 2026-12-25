@@ -1,0 +1,14 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index e745625..9fc68d1 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -929,7 +929,8 @@ impl<Q, O: Send + 'static, S, N: ArraySize> Entry<Q, O, S, N> {
+     let mut wakes = Wakes::none();
+     let mut words = lock(&self.words);
+     words.owes = Owes::Done;
+-    let owes = words.owe(late, after);
++    let _ = (late, after);
++    let owes = false;
+     self.publish(&mut words, &mut wakes);
+     (owes, wakes)
+   }

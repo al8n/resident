@@ -1,0 +1,13 @@
+diff --git a/src/keyed/ways.rs b/src/keyed/ways.rs
+index a2e7414..1bcf62c 100644
+--- a/src/keyed/ways.rs
++++ b/src/keyed/ways.rs
+@@ -107,7 +107,7 @@ where
+       rows,
+       wakes,
+     } = self.table.lists.leave(member);
+-    wakes.wake(acts.caught());
++    drop(wakes);
+     let dropped = Unanswered::Dropped;
+     let outcome = outcome.unwrap_or(&dropped);
+     let (reassigned, mut after) = self.table.act(

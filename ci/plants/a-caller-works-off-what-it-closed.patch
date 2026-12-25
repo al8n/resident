@@ -1,0 +1,16 @@
+diff --git a/src/acts.rs b/src/acts.rs
+index 4eca84b..3715ba1 100644
+--- a/src/acts.rs
++++ b/src/acts.rs
+@@ -95,7 +95,10 @@ impl<G: Claim> Acts<G> for OnCaller<'_, G> {
+   }
+ 
+   /// Nothing: the flusher was woken as the claims were handed, and works them off.
+-  fn help(&mut self, _handed: usize) {}
++  fn help(&mut self, handed: usize) {
++    let lends = self.lends;
++    work_off(self, lends, handed);
++  }
+ 
+   fn spend(&mut self, spent: Spent) {
+     match self.lends.spend(spent) {

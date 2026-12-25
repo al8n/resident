@@ -1,13 +1,13 @@
 diff --git a/src/flusher.rs b/src/flusher.rs
-index 73c5b0e..aef7e6e 100644
+index eb7713e..f6303b2 100644
 --- a/src/flusher.rs
 +++ b/src/flusher.rs
-@@ -644,7 +644,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
-     if open {
-       tell(&mut clone, &owed, record, caught);
-     }
--    told.push(owed);
-+    let_go(owed.origin, CallbackKind::Drop, caught);
+@@ -606,7 +606,7 @@ impl<G: Claim, D: Downstream<G::Origin, O>, O> OnFlusher<'_, G, D, O> {
+       is_open,
+       self.caught,
+     );
+-    left.leave_to(self.spent, self.rest);
++    left.let_go(self.caught);
+     self.spent.extend(untold.map(|ending| ending.origin));
    }
-   open = open && !flusher.cell.is_closed();
-   let ready = if open {
+ 

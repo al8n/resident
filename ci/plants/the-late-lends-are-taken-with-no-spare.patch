@@ -1,13 +1,12 @@
 diff --git a/src/claim.rs b/src/claim.rs
-index 37bcd0a..cafed98 100644
+index 78e6124..8f0473f 100644
 --- a/src/claim.rs
 +++ b/src/claim.rs
-@@ -902,7 +902,7 @@ impl<G: Claim> LateLends<G> {
-       return;
-     };
-     self.waiting.store(0, Ordering::SeqCst);
--    mem::swap(waiting, lent);
-+    *lent = mem::take(waiting);
+@@ -975,6 +975,7 @@ impl<G: Claim> LateLends<G> {
+     let mut list = lock(&self.list);
+     let waiting = list.as_mut()?;
+     let next = waiting.pop_front();
++    waiting.shrink_to_fit();
+     self.waiting.store(waiting.len(), Ordering::SeqCst);
+     next
    }
- 
-   /// The room of the list's buffer, for a law that reads that equal batches grow it no more.

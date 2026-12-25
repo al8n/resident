@@ -1,26 +1,26 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 641d7a7..20dd0b2 100644
+index 56b6395..45caef8 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -879,7 +879,10 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
+@@ -1037,7 +1037,10 @@ impl<C, G: Claim, D> Reach<C, G, D> {
        // The closure runs the caller's clone alone, and touches nothing of the crate's.
-       match catch_unwind(AssertUnwindSafe(make_clone)) {
-         Ok(fresh) => match self.downstream.pass_on(fresh, caught) {
+       match catch_unwind(AssertUnwindSafe(|| make_clone(driver))) {
+         Ok(fresh) => match self.downstream.pass_on(fresh, acts.caught) {
 -          Ok(old) => passed = Some(old),
 +          Ok(old) => {
-+            let_go(old, CallbackKind::Drop, caught);
++            let_go(old, CallbackKind::Drop, acts.caught);
 +            passed = Some(());
 +          }
-           Err(fresh) => letting.clones.push(fresh),
+           Err(fresh) => acts.letting.clones.push(fresh),
          },
          Err(payload) => {
-@@ -892,9 +895,6 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>, G: Claim, D> Reach<T, L, Y, G, D>
+@@ -1050,9 +1053,6 @@ impl<C, G: Claim, D> Reach<C, G, D> {
      if woken || passed.is_some() {
-       wake_caught(team.flusher, caught);
+       wake_caught(acts.team.flusher, acts.caught);
      }
 -    if let Some(old) = passed {
--      let_go(old, CallbackKind::Drop, caught);
+-      let_go(old, CallbackKind::Drop, acts.caught);
 -    }
+     reassigned
    }
  
-   /// The generation's reclaim, whole. The downstream cell is closed FIRST. Then the claims are
