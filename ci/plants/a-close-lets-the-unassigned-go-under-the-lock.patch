@@ -1,13 +1,13 @@
 diff --git a/src/lists.rs b/src/lists.rs
-index 879dc6e..84e6386 100644
+index b07bff2..4d2dff4 100644
 --- a/src/lists.rs
 +++ b/src/lists.rs
-@@ -480,7 +480,7 @@ impl<E, N: ArraySize> Lists<E, N> {
+@@ -504,7 +504,7 @@ impl<E, N: ArraySize> Lists<E, N> {
      let mut board = lock(&self.board);
      board.ended = true;
      board.closed = true;
 -    board.unassigned.empty_into(&mut rows);
 +    board.unassigned = Rows::new();
+     board.to_prepare.empty_into(&mut rows);
      for at in 0..board.seats.len() {
        board.change(at, |seat| seat.own.empty_into(&mut rows));
-     }

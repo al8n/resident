@@ -651,6 +651,11 @@ an-abort-borrows-a-deadlines-grace.patch supervisor::tests::t5_an_abort_asked_fo
 a-dead-teams-deadline-begins-a-grace.patch supervisor::tests::t8_a_dead_teams_deadline_finishes_whatever_its_grace
 a-deadline-forgets-its-grace.patch wiring::tests::a_deadlines_grace_lets_a_turn_return
 a-deadline-forgets-its-grace.patch wiring::tests::task_a_deadlines_grace_lets_a_turn_return
+an-ask-wakes-nobody.patch lists::tests::a_stream_that_asks_wakes_a_member_as_an_unassigned_one_does
+one-place-stands-for-both-rows.patch lists::tests::a_stream_that_asks_wakes_a_member_as_an_unassigned_one_does
+a-look-prepares-first.patch lists::tests::what_is_prepared_already_goes_first
+a-picked-ask-is-not-noted.patch lists::tests::a_seat_keeps_what_it_was_asked_for
+a-close-leaves-the-asks.patch lists::tests::closed_lists_take_no_ask
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress

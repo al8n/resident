@@ -1,17 +1,21 @@
 #![allow(dead_code, reason = "driven from the keyed team's driver")]
 //! A keyed team's lists: which streams are ready, for whom, and which member is woken for them.
 //!
-//! One lock, the board's, holds everything: the rows of the streams that no member has; for each
-//! member that stands its seat, with the rows of its own streams, and what it picked last; the line
-//! of the places that wait; and how many streams keep the team from its end.
+//! One lock, the board's, holds everything: the rows of the streams that no member has; the rows of
+//! the streams that ask for a member to prepare an item; for each member that stands its seat, with
+//! the rows of its own streams, and what it picked last; the line of the places that wait; and how
+//! many streams keep the team from its end.
 //!
 //! - **A listing is one ticket,** and rests in one row until a look picks it, or its stream takes it
 //!   back. A stream's own words say which ticket is its listing now, so a ticket that was taken back
 //!   after it was picked is worth nothing to whoever holds it.
-//! - **A free place stands for one unassigned listing.** A place is free where it was woken, has not
+//! - **A free place stands for one listing that anyone may take:** of a stream that no member has,
+//!   or of one that asks for an item to be prepared. A place is free where it was woken, has not
 //!   looked since, and has no stream of its own to take first. Every door but
-//!   [`take_back`](Lists::take_back), which only takes away, ends by waking places from the front of
-//!   the line until the free ones are as many as the unassigned listings, or until none waits.
+//!   [`take_back`](Lists::take_back) and [`take_back_ask`](Lists::take_back_ask), which only take
+//!   away, ends by waking places from the front of the line until the free ones are as many as those
+//!   listings of both kinds together, or until none waits. One count serves both: a place that was
+//!   woken takes whichever it finds.
 //! - **The end is one word,** set where the streams that keep the team busy fall to none while it is
 //!   closing. It wakes every place that waits.
 //! - **No code of a caller's runs under the lock.** A lane is read by its index, through the crate's
@@ -101,6 +105,8 @@ pub(crate) struct Lists<E, N: ArraySize> {
 struct Board<E, N: ArraySize> {
   /// The listings that no member has.
   unassigned: Rows<E, N>,
+  /// The listings of the streams that ask for a member to prepare an item, whoever's they are.
+  to_prepare: Rows<E, N>,
   /// Each member's seat, by its index: none where nobody stands.
   seats: Vec<Option<Seat<E, N>>>,
   /// The places that are `Queued`, by their join, which rises: the front has waited longest.
@@ -235,6 +241,8 @@ pub(crate) enum Look<E> {
   Own(E, Ticket),
   /// A stream that no member has, with its ticket.
   Unassigned(E, Ticket),
+  /// A stream that asks for an item to be prepared, with its ticket.
+  Prepare(E, Ticket),
   /// Nothing: the member's place has joined the line, and is woken once there is something.
   Waiting,
   /// Nothing, and nothing is to come.
@@ -309,10 +317,11 @@ impl<E, N: ArraySize> Board<E, N> {
     waited.flatten()
   }
 
-  /// The last line of every door but `take_back`: wakes places from the front of the line until the
-  /// free ones are as many as the unassigned listings; and every place once the lists have ended.
+  /// The last line of every door but the two that take back: wakes places from the front of the
+  /// line until the free ones are as many as the listings that anyone may take; and every place once
+  /// the lists have ended.
   fn wake_free(&mut self, wakes: &mut Wakes) {
-    while (self.ended || self.free < self.unassigned.len)
+    while (self.ended || self.free < self.unassigned.len + self.to_prepare.len)
       && let Some((_, at)) = self.line.pop_first()
     {
       self.change(at, |seat| {
@@ -337,6 +346,7 @@ impl<E, N: ArraySize> Lists<E, N> {
     Self {
       board: Mutex::new(Board {
         unassigned: Rows::new(),
+        to_prepare: Rows::new(),
         seats: core::iter::repeat_with(|| None).take(width).collect(),
         line: BTreeMap::new(),
         free: 0,
@@ -398,6 +408,20 @@ impl<E, N: ArraySize> Lists<E, N> {
       }
     };
     drop(taken);
+  }
+
+  /// A stream's ask `ticket` in `lane` is taken back, where it is still listed. It wakes nobody,
+  /// since it only takes away.
+  ///
+  /// The entry that leaves is never the last of its stream's: whoever calls holds another.
+  pub(crate) fn take_back_ask(&self, lane: usize, ticket: Ticket) {
+    let taken = lock(&self.board).to_prepare.take(lane, ticket);
+    drop(taken);
+  }
+
+  /// How many streams ask for a member to prepare an item.
+  pub(crate) fn preparable(&self) -> usize {
+    lock(&self.board).to_prepare.len
   }
 
   /// `me` was passed over: its place leaves the line, and its rows and what it picked stay. It is
@@ -481,6 +505,7 @@ impl<E, N: ArraySize> Lists<E, N> {
     board.ended = true;
     board.closed = true;
     board.unassigned.empty_into(&mut rows);
+    board.to_prepare.empty_into(&mut rows);
     for at in 0..board.seats.len() {
       board.change(at, |seat| seat.own.empty_into(&mut rows));
     }
@@ -550,8 +575,23 @@ impl<E: Clone, N: ArraySize> Lists<E, N> {
     Some(ticket)
   }
 
+  /// `entry` asks, in `lane`, for a member to prepare an item: whoever looks next and finds nothing
+  /// else. Its ticket; or none, and nothing is listed, where the lists are closed.
+  pub(crate) fn ask(&self, lane: usize, entry: &E, wakes: &mut Wakes) -> Option<Ticket> {
+    let mut board = lock(&self.board);
+    if board.closed {
+      return None;
+    }
+    let ticket = Ticket(board.count());
+    let stamp = self.policy.stamp();
+    board.to_prepare.add(lane, ticket, entry.clone(), stamp);
+    board.wake_free(wakes);
+    Some(ticket)
+  }
+
   /// `me` looks for its next stream: one that no member has, in a lane more urgent than every lane
-  /// in which a stream of its own is listed; else one of its own. What it picks leaves its row, and
+  /// in which a stream of its own is listed; else one of its own; else one that asks for an item to
+  /// be prepared, so that what is prepared already goes first. What it picks leaves its row, and
   /// its seat keeps a handle on it, with its ticket, until its next look.
   ///
   /// Where there is nothing, its place joins the back of the line, in this same hold: a listing that
@@ -580,6 +620,10 @@ impl<E: Clone, N: ArraySize> Lists<E, N> {
         .flatten()
       {
         Look::Own(entry, ticket)
+      } else if let Some((entry, ticket)) =
+        board.to_prepare.pick(N::USIZE, &self.policy, &self.express)
+      {
+        Look::Prepare(entry, ticket)
       } else if board.ended {
         Look::Ended
       } else {
@@ -589,7 +633,9 @@ impl<E: Clone, N: ArraySize> Lists<E, N> {
         Look::Waiting
       };
     let holding = match &look {
-      Look::Own(entry, ticket) | Look::Unassigned(entry, ticket) => Some((entry.clone(), *ticket)),
+      Look::Own(entry, ticket) | Look::Unassigned(entry, ticket) | Look::Prepare(entry, ticket) => {
+        Some((entry.clone(), *ticket))
+      }
       Look::Waiting | Look::Ended | Look::Closed => None,
     };
     let let_go = board
@@ -615,6 +661,11 @@ impl<E, N: ArraySize> Lists<E, N> {
   /// The tickets of the unassigned listings: by the lanes, and in their order.
   pub(crate) fn unassigned(&self) -> Vec<Ticket> {
     lock(&self.board).unassigned.tickets()
+  }
+
+  /// The tickets of the streams that ask: by the lanes, and in their order.
+  pub(crate) fn asked(&self) -> Vec<Ticket> {
+    lock(&self.board).to_prepare.tickets()
   }
 
   /// The tickets of the listings of `me`'s own streams. None where it has no seat.

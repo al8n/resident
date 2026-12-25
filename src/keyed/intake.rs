@@ -132,6 +132,11 @@ where
           lock(&self.table.streams).assign(stream.id(), self.me);
           (stream, ticket)
         }
+        Look::Prepare(stream, _) => {
+          debug_assert!(false, "a keyed stream asks for no member");
+          let_go(stream, CallbackKind::Drop, caught);
+          continue;
+        }
         Look::Waiting => return Poll::Pending,
         Look::Ended => return Poll::Ready(Took::Ended),
         Look::Closed => return Poll::Ready(Took::Closed),
