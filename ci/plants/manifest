@@ -253,6 +253,7 @@ k7-a-refused-ending-item-is-not-its-streams-own-end.patch streams::tests::k7_an_
 scopes-lets-its-scopes-go-whole.patch streams::tests::scopes_lets_each_scope_go_under_a_catch_of_its_own
 covered-lets-its-scopes-go-whole.patch streams::tests::covered_lets_each_scope_go_under_a_catch_of_its_own
 removed-lets-its-keys-and-scopes-go-whole.patch streams::tests::removed_lets_each_key_and_scope_go_under_a_catch_of_its_own
+removed-stops-at-the-first-panic.patch streams::tests::removed_lets_each_value_go_into_a_list
 a-table-lets-its-keys-and-scopes-go-whole.patch streams::tests::a_table_lets_each_key_and_scope_go_under_a_catch_of_its_own
 a-closed-cell-keeps-work-for-an-empty-batch.patch cell::tests::a_cell_closed_inside_a_take_that_brought_nothing_answers_closed
 r17-a-heartbeat-is-written-with-a-plain-store.patch heartbeat::tests::r17_a_write_that_meets_the_fence_writes_nothing

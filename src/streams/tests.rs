@@ -1744,6 +1744,38 @@ fn removed_lets_each_key_and_scope_go_under_a_catch_of_its_own() {
 }
 
 #[test]
+fn removed_lets_each_value_go_into_a_list() {
+  let drops = Rc::new(Drops::default());
+  let removed: Removed<Brittle, Brittle, Brittle> = Removed {
+    keys: vec![brittle(K, &drops), brittle(Q, &drops)],
+    scopes: vec![brittle(B1, &drops), brittle(B2, &drops)],
+    queues: vec![brittle(0, &drops)],
+  };
+  let mut caught = Vec::new();
+  removed.let_go(&mut caught);
+  assert_eq!(caught.len(), 5);
+  assert!(
+    caught
+      .iter()
+      .all(|caught| caught.call == CallbackKind::Drop)
+  );
+  assert_eq!((drops.dropped.get(), drops.unwinding.get()), (5, 0));
+}
+
+#[test]
+fn removed_hands_its_handles_over_once() {
+  let mut removed: Removed<u64, u64, Probe> = Removed {
+    keys: vec![K],
+    scopes: vec![B1],
+    queues: vec![Probe::of(S0), Probe::of(S1)],
+  };
+  assert_eq!(removed.take_queues(), [Probe::of(S0), Probe::of(S1)]);
+  assert_eq!(removed.queues(), 0);
+  assert!(removed.take_queues().is_empty());
+  assert_eq!((removed.keys(), removed.scopes()), (1, 1));
+}
+
+#[test]
 fn a_table_lets_each_key_and_scope_go_under_a_catch_of_its_own() {
   let drops = Rc::new(Drops::default());
   let mut streams = Streams::<Brittle, Brittle, Probe>::new(MobilityKind::Movable, width(2), None);

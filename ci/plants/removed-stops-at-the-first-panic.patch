@@ -1,0 +1,14 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index ace255d..5cd52e7 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -312,6 +312,9 @@ impl<K, C, E> Removed<K, C, E> {
+     for key in self.keys.drain(..) {
+       let_go(key, CallbackKind::Drop, caught);
+     }
++    if !caught.is_empty() {
++      return;
++    }
+     for scope in self.scopes.drain(..) {
+       let_go(scope, CallbackKind::Drop, caught);
+     }
