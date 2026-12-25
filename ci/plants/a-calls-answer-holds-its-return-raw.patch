@@ -1,8 +1,17 @@
 diff --git a/src/body.rs b/src/body.rs
-index 63a7723..3c52e37 100644
+index e140441..67fbd0f 100644
 --- a/src/body.rs
 +++ b/src/body.rs
-@@ -289,7 +289,7 @@ async fn drive<F: Future, D: Clone, O>(
+@@ -296,7 +296,7 @@ where
+           body.prepare(item)
+         });
+         match drive(future, around).await {
+-          Called::Returned(returned) => match returned.into_inner() {
++          Called::Returned(returned) => match Some(returned) {
+             Some(Ok(prepared)) => CallEnd::Made(Ok(prepared)),
+             // The item's own failure: its `advance` is given it, and nothing of the turn is settled.
+             Some(Err(Fault::Recoverable(fault))) => CallEnd::Made(Err(fault)),
+@@ -358,7 +358,7 @@ async fn drive<F: Future, D: Clone, O>(
  /// How an awaited call ended that deals with its turn's items itself: `work`, or `advance`.
  fn awaited<F, M>(called: Called<Result<(), Fault<F>>>) -> CallEnd<F, M> {
    match called {

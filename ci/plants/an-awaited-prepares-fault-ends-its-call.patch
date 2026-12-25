@@ -1,0 +1,15 @@
+diff --git a/src/body.rs b/src/body.rs
+index e140441..85b4d7f 100644
+--- a/src/body.rs
++++ b/src/body.rs
+@@ -299,7 +299,9 @@ where
+           Called::Returned(returned) => match returned.into_inner() {
+             Some(Ok(prepared)) => CallEnd::Made(Ok(prepared)),
+             // The item's own failure: its `advance` is given it, and nothing of the turn is settled.
+-            Some(Err(Fault::Recoverable(fault))) => CallEnd::Made(Err(fault)),
++            Some(Err(Fault::Recoverable(fault))) => {
++              CallEnd::Ended(Ended::returned(Err(Fault::Recoverable(fault))))
++            }
+             Some(Err(fatal @ Fault::Fatal(_))) => CallEnd::Ended(Ended::returned(Err(fatal))),
+             // `in_call` answers no empty place.
+             None => uncalled(),

@@ -1,0 +1,24 @@
+diff --git a/src/body.rs b/src/body.rs
+index e140441..92ba4a1 100644
+--- a/src/body.rs
++++ b/src/body.rs
+@@ -293,7 +293,8 @@ where
+         // The closure makes the call's future alone.
+         let future = catch_once(move || {
+           let (body, item) = given;
+-          body.prepare(item)
++          let future = body.prepare(item);
++          async move { future.await }
+         });
+         match drive(future, around).await {
+           Called::Returned(returned) => match returned.into_inner() {
+@@ -318,7 +319,8 @@ where
+         // The closure makes the call's future alone.
+         let future = catch_once(move || {
+           let (body, stream, made, turn) = given;
+-          body.advance(stream, made, turn)
++          let future = body.advance(stream, made, turn);
++          async move { future.await }
+         });
+         awaited(drive(future, around).await)
+       }

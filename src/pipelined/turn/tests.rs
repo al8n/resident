@@ -1,13 +1,18 @@
 use core::{
   cell::RefCell,
-  task::{Context, Waker},
+  future::{Future, ready},
+  pin::pin,
+  task::{Context, Poll, Waker},
 };
 
 use super::*;
 use crate::{
-  Fault, Priority, Unanswered,
+  AsyncPipelined, Fault, Priority, Unanswered,
+  fixtures::Counter,
+  heartbeat::Heartbeat,
   member::Stepped,
   requests::RequestDrive,
+  stop::{Ends, StopSignal},
   work::{Doors, Emit},
 };
 
@@ -133,6 +138,98 @@ fn a_turn_works_through_its_items_doors() {
       turn.request(ProbeSvc, Priority::Batch, 5),
       Err(RequestError::Unanswered(Unanswered::Withdrawn))
     ));
+    assert!(turn.answer(88).is_ok());
+    turn.give_up_stream();
+  }
+
+  assert_eq!(
+    *doors.calls.borrow(),
+    [
+      Noted::GivenUp(0),
+      Noted::Withdrawn(0),
+      Noted::Stopping,
+      Noted::Emit(0, 99),
+      Noted::Request,
+      Noted::Answer(0, 88),
+      Noted::GiveUpStream,
+    ]
+  );
+}
+
+struct AsyncProbeBody;
+
+impl Calls<ProbeSvc> for AsyncProbeBody {}
+
+impl AsyncPipelined for AsyncProbeBody {
+  type Item = u32;
+  type Output = u64;
+  type Answer = u32;
+  type Fault = &'static str;
+  type Stream = ();
+  type Prepared = u32;
+
+  fn prepare(
+    &mut self,
+    item: &u32,
+  ) -> impl Future<Output = Result<u32, Fault<&'static str>>> + Send {
+    ready(Ok(*item))
+  }
+
+  fn advance(
+    &mut self,
+    _: &mut (),
+    _: Result<u32, &'static str>,
+    _: &mut AsyncTurn<'_, Self>,
+  ) -> impl Future<Output = Result<(), Fault<&'static str>>> + Send {
+    ready(Ok(()))
+  }
+}
+
+#[test]
+fn an_awaited_turn_works_through_its_items_doors() {
+  let item = 77_u32;
+  let stop = StopSignal::new(Waker::noop().clone());
+  let heartbeat = Heartbeat::new();
+  let ends = Ends::new(&stop, &heartbeat);
+  let mut doors = RecordingDoors::default();
+
+  let (wakes, stop_waker) = Counter::waker();
+  let mut stop_cx = Context::from_waker(&stop_waker);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  {
+    let mut turn = AsyncTurn::<AsyncProbeBody>::new(&item, true, &mut doors, ends);
+    assert_eq!(*turn.item(), 77);
+    assert!(turn.is_last());
+    assert!(turn.is_given_up());
+    assert!(turn.is_withdrawn());
+    assert!(turn.is_stopping());
+
+    // `stopping()` borrows no turn and can be held across `emit`.
+    let mut stopping = pin!(turn.stopping());
+    assert!(stopping.as_mut().poll(&mut stop_cx).is_pending());
+
+    {
+      let mut emit = pin!(turn.emit(99));
+      assert!(matches!(emit.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+    }
+
+    assert!(stopping.as_mut().poll(&mut stop_cx).is_pending());
+    stop.raise(&mut Vec::new());
+    assert_eq!(wakes.wakes(), 1);
+    assert!(matches!(
+      stopping.as_mut().poll(&mut stop_cx),
+      Poll::Ready(())
+    ));
+
+    {
+      let mut req = pin!(turn.request(ProbeSvc, Priority::Batch, 5));
+      assert!(matches!(
+        req.as_mut().poll(&mut cx),
+        Poll::Ready(Err(RequestError::Unanswered(Unanswered::Withdrawn)))
+      ));
+    }
+
     assert!(turn.answer(88).is_ok());
     turn.give_up_stream();
   }

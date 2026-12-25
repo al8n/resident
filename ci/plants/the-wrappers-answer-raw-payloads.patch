@@ -1,8 +1,17 @@
 diff --git a/src/body.rs b/src/body.rs
-index 63a7723..616de4f 100644
+index e140441..4007904 100644
 --- a/src/body.rs
 +++ b/src/body.rs
-@@ -282,7 +282,7 @@ async fn drive<F: Future, D: Clone, O>(
+@@ -304,7 +304,7 @@ where
+             // `in_call` answers no empty place.
+             None => uncalled(),
+           },
+-          Called::Panicked(payload) => CallEnd::Ended(Ended::Panicked(payload)),
++          Called::Panicked(payload) => CallEnd::Ended(Ended::panicked(payload)),
+           Called::Fenced => CallEnd::Fenced,
+         }
+       }
+@@ -351,7 +351,7 @@ async fn drive<F: Future, D: Clone, O>(
        )
        .await
      }
@@ -11,7 +20,7 @@ index 63a7723..616de4f 100644
    }
  }
  
-@@ -290,7 +290,7 @@ async fn drive<F: Future, D: Clone, O>(
+@@ -359,7 +359,7 @@ async fn drive<F: Future, D: Clone, O>(
  fn awaited<F, M>(called: Called<Result<(), Fault<F>>>) -> CallEnd<F, M> {
    match called {
      Called::Returned(returned) => CallEnd::Ended(Ended::Returned(returned)),

@@ -1,6 +1,8 @@
 //! The body of a pipelined team: what a member's state does with one item, in two stages.
 
-use super::Turn;
+use core::future::Future;
+
+use super::{AsyncTurn, Turn};
 use crate::{Fault, Fingerprint};
 
 /// The contract of a body whose work on an item has two stages, on a resident thread: one that
@@ -124,6 +126,69 @@ pub trait Pipelined {
     prepared: Result<Self::Prepared, Self::Fault>,
     turn: &mut Turn<'_, Self>,
   ) -> Result<(), Fault<Self::Fault>>;
+
+  /// What `item` asks, as content: the caller's own digest of it, as
+  /// [`Work::fingerprint`](crate::Work::fingerprint) says. It is read once, before the item's first
+  /// `prepare`. `None` quarantines nothing.
+  fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
+    let _ = item;
+    None
+  }
+}
+
+/// The contract of [`Pipelined`], awaited: the body of a pipelined team's task member. One call at a
+/// time for each member.
+///
+/// It is for a `prepare` that waits for another party, such as a remote service: `advance` then puts
+/// the answers together in the stream's order. What a failure costs is what [`Pipelined`] says, but
+/// for one thing: a member that is silent past the stall timeout is cancelled, and its state is
+/// built again.
+///
+/// A body that computes without awaiting holds its runtime's worker: such work belongs on resident
+/// threads, under [`Pipelined`].
+///
+/// A body, its calls' futures, their drops, the drop of what it is lent, and that of what it makes
+/// are [caller code](crate#caller-code).
+pub trait AsyncPipelined {
+  /// What a turn lends the body. It is lent, and never given.
+  type Item;
+  /// What the body sends downstream, under the item that made it.
+  type Output;
+  /// What settles one item: the body's own word.
+  type Answer;
+  /// A failure that is not one item's.
+  type Fault;
+  /// What one stream keeps between its items.
+  type Stream: Default;
+  /// What [`prepare`](Self::prepare) makes of one item: plain data, as [`Pipelined::Prepared`] is.
+  type Prepared: Send;
+
+  /// Makes of `item` what its [`advance`](Self::advance) needs, as [`Pipelined::prepare`] does.
+  ///
+  /// It has no door, so all of its time is the member's own silence, a remote party's answer
+  /// included. Past the stall timeout the item reads [`Blamed`](crate::Unanswered::Blamed), and its
+  /// stream is given up. So a call that waits for another party carries a limit of its own, below
+  /// that timeout, and answers [`Fault::Recoverable`] when it passes: that costs this item alone.
+  ///
+  /// # Errors
+  ///
+  /// As [`Pipelined::prepare`]'s.
+  fn prepare(
+    &mut self,
+    item: &Self::Item,
+  ) -> impl Future<Output = Result<Self::Prepared, Fault<Self::Fault>>> + Send;
+
+  /// Works the item that `turn` lends, with its stream's state, as [`Pipelined::advance`] does.
+  ///
+  /// # Errors
+  ///
+  /// As [`Work::work`](crate::Work::work)'s.
+  fn advance(
+    &mut self,
+    stream: &mut Self::Stream,
+    prepared: Result<Self::Prepared, Self::Fault>,
+    turn: &mut AsyncTurn<'_, Self>,
+  ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send;
 
   /// What `item` asks, as content: the caller's own digest of it, as
   /// [`Work::fingerprint`](crate::Work::fingerprint) says. It is read once, before the item's first

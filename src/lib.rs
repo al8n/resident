@@ -5,8 +5,9 @@
 //! A team runs code that is not its own inside its own work. This is the contract between the two,
 //! and every type of this crate that takes such code in links here. **Caller code** is:
 //!
-//! - what you implement: [`Build`] and [`AsyncBuild`]; [`Work`], [`AsyncWork`] and [`Pipelined`], a
-//!   [`fingerprint`](Work::fingerprint) included; [`Claim`]; [`Downstream`], and its `clone`;
+//! - what you implement: [`Build`] and [`AsyncBuild`]; [`Work`], [`AsyncWork`], [`Pipelined`] and
+//!   [`AsyncPipelined`], a [`fingerprint`](Work::fingerprint) included; [`Claim`]; [`Downstream`],
+//!   and its `clone`;
 //!   [`Observer`]; [`keyed::Placer::place`]; the closure of [`keyed::Producer::release`]; a key's
 //!   `Hash` and `Eq`, a scope's `Ord`, and a stream state's `Default`; the `Display` of a build's
 //!   error and of a fault; and a lane vocabulary's methods;
@@ -107,7 +108,7 @@ pub use options::{
 };
 pub use outcome::{Displacement, Outcome, OutcomeKind, Unanswered};
 pub use permit::{OwnedPermit, Permit, Refused, Returned, TryRefused};
-pub use pipelined::body::Pipelined;
+pub use pipelined::body::{AsyncPipelined, Pipelined};
 pub use requests::{Calls, Reply, RequestError, Requests, Service};
 pub use team::{
   Activity, BuildFailure, Deadline, Grace, LaneSnapshot, LaunchFailure, LiveOptions, MemberFailure,

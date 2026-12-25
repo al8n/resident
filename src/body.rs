@@ -12,7 +12,7 @@ use core::{
 use std::panic::catch_unwind;
 
 use crate::{
-  AsyncTurn, AsyncWork, Fault, Fingerprint, Observer, Pipelined, Turn, Work,
+  AsyncPipelined, AsyncTurn, AsyncWork, Fault, Fingerprint, Observer, Pipelined, Turn, Work,
   claim::discard,
   held::Held,
   member::{CallEnd, Cleanup, Ended, catch_once, tell_caught},
@@ -254,6 +254,75 @@ where
       body.work(stream, turn)
     });
     awaited(drive(future, around).await)
+  }
+}
+
+impl<T> OnTask for Stages<T>
+where
+  T: AsyncPipelined<Item: Send + Sync + 'static, Fault: Send + Sync, Stream: Send> + Send + 'static,
+{
+  type Body = T;
+  type Item = T::Item;
+  type Output = T::Output;
+  type Answer = T::Answer;
+  type Fault = T::Fault;
+  type Stream = T::Stream;
+  type Made = Result<T::Prepared, T::Fault>;
+
+  fn fingerprint(item: &T::Item) -> Option<Fingerprint> {
+    T::fingerprint(item)
+  }
+
+  async fn call<D, O>(
+    body: &mut T,
+    call: Call<'_, T::Item, T::Stream, Self::Made>,
+    doors: &mut (dyn Doors<T::Output, T::Answer> + Send),
+    around: Around<'_, D, O>,
+  ) -> CallEnd<T::Fault, Self::Made>
+  where
+    D: Clone + Send + 'static,
+    O: Clone + Send + Sync + 'static,
+  {
+    match call.given {
+      Given::Work(_) => uncalled(),
+      Given::Prepare => {
+        let [item] = call.items else {
+          return uncalled();
+        };
+        let given = (body, item);
+        // The closure makes the call's future alone.
+        let future = catch_once(move || {
+          let (body, item) = given;
+          body.prepare(item)
+        });
+        match drive(future, around).await {
+          Called::Returned(returned) => match returned.into_inner() {
+            Some(Ok(prepared)) => CallEnd::Made(Ok(prepared)),
+            // The item's own failure: its `advance` is given it, and nothing of the turn is settled.
+            Some(Err(Fault::Recoverable(fault))) => CallEnd::Made(Err(fault)),
+            Some(Err(fatal @ Fault::Fatal(_))) => CallEnd::Ended(Ended::returned(Err(fatal))),
+            // `in_call` answers no empty place.
+            None => uncalled(),
+          },
+          Called::Panicked(payload) => CallEnd::Ended(Ended::Panicked(payload)),
+          Called::Fenced => CallEnd::Fenced,
+        }
+      }
+      Given::Advance(stream, made) => {
+        let [item] = call.items else {
+          discard(made);
+          return uncalled();
+        };
+        let mut turn = pipelined::AsyncTurn::<T>::new(item, call.last, doors, around.ends);
+        let given = (body, stream, made, &mut turn);
+        // The closure makes the call's future alone.
+        let future = catch_once(move || {
+          let (body, stream, made, turn) = given;
+          body.advance(stream, made, turn)
+        });
+        awaited(drive(future, around).await)
+      }
+    }
   }
 }
 

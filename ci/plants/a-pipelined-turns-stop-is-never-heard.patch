@@ -1,0 +1,14 @@
+diff --git a/src/pipelined/turn.rs b/src/pipelined/turn.rs
+index 03756d0..dc964e6 100644
+--- a/src/pipelined/turn.rs
++++ b/src/pipelined/turn.rs
+@@ -195,7 +195,8 @@ impl<'t, W: AsyncPipelined + ?Sized> AsyncTurn<'t, W> {
+   /// Waits until an aborting stop begins, as [`AsyncTurn::stopping`](crate::AsyncTurn::stopping)
+   /// says: it borrows no turn, and is held beside a door or a future of the body's own.
+   pub fn stopping(&self) -> impl Future<Output = ()> + Send + use<'t, W> {
+-    self.ends.wait()
++    let _ = self.ends;
++    core::future::pending()
+   }
+ 
+   /// Sends `output` downstream, filed under the item, waiting asynchronously for room below and then

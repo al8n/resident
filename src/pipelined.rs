@@ -20,7 +20,7 @@ use crate::{
   keyed::{self, Mobility, Partitioner, Placer},
 };
 
-pub use turn::Turn;
+pub use turn::{AsyncTurn, Turn};
 
 pub(crate) mod body;
 pub(crate) mod intake;

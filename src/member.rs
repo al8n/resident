@@ -3699,6 +3699,27 @@ impl<D, Origin> Clone for Cleanup<'_, D, Origin> {
 impl<D, Origin> Copy for Cleanup<'_, D, Origin> {}
 
 impl<'a, D, Origin> Cleanup<'a, D, Origin> {
+  #[cfg(test)]
+  pub(crate) const fn new(
+    heartbeat: &'a Heartbeat,
+    beat: &'a Beat,
+    way: Downward<'a, D, Origin>,
+    dropped: &'a AtomicBool,
+    vacated: &'a AtomicBool,
+    request: &'a GenRequestCell,
+    request_dropped: &'a AtomicBool,
+  ) -> Self {
+    Self {
+      heartbeat,
+      beat,
+      way,
+      dropped,
+      vacated,
+      request,
+      request_dropped,
+    }
+  }
+
   pub(crate) const fn heartbeat(&self) -> &'a Heartbeat {
     self.heartbeat
   }
