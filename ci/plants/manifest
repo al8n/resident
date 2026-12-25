@@ -159,6 +159,9 @@ k4-a-refused-scope-is-not-remembered.patch streams::tests::p23_a_refused_scope_i
 k1-a-released-latest-scope-opens-a-stream.patch streams::tests::p23_a_released_scopes_late_item_is_refused
 k14-an-ended-stream-waits-for-its-own-member.patch streams::tests::p27_an_ended_stream_at_rest_is_dropped_by_whoever_is_free
 k3-a-tombstone-leaves-with-its-state-still-out.patch streams::tests::k15_a_tombstone_that_waits_for_its_state_does_not_leave_its_line
+k3-a-later-scope-seals-and-drains.patch streams::tests::a_later_scope_interrupts_the_newest_stream
+k3-a-later-scope-interrupts-whatever-the-seal.patch streams::tests::a_later_scope_leaves_a_stream_whose_last_item_is_on_its_way
+k3-a-later-scope-reads-any-seal-as-last.patch streams::tests::a_later_scope_interrupts_a_stream_that_cannot_end_whole
 k19-a-removed-line-is-dropped-where-it-is-removed.patch streams::tests::k19_a_row_hands_back_what_it_lets_go
 k17-an-ended-stream-waits-for-the-member-that-left.patch streams::tests::p27_a_sealed_stream_lent_to_a_member_that_left_leaves_at_once
 k17-an-ended-stream-waits-for-the-member-that-left.patch streams::tests::p27_a_pinned_stream_of_a_member_lost_in_another_turn_leaves_at_once
