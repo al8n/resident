@@ -13,10 +13,12 @@ use super::super::{
 use crate::{
   DeathCause, Displacement, Event, Fate, Generation, LossKind, Member, MemberIndex, MemberState,
   OutcomeKind, Priority, Refused, RetirementCause, Stopping, Unanswered,
+  driver::Fact,
   fixtures::Entry as Logged,
   keyed::{Mobility, Movable, Pinned},
+  ledger::Stage,
   member::Mark,
-  supervisor::MemberKind,
+  supervisor::{Action, MemberKind, Timer},
 };
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -1902,4 +1904,209 @@ fn two_kinds_of_listing_wake_two_members() {
       }
     }
   });
+}
+
+fn sample_to_fence_pipelined<M: Mobility<Trace>>(
+  sim: &mut Sim<WindowField<M>>,
+  sample: Moment,
+  index: MemberIndex,
+) {
+  let (timer, due) = sim.next_timer(sample).expect("a timer is armed");
+  assert_eq!((timer, due), (Timer::Sample, sample));
+  sim.armed.retain(|&(armed, ..)| armed != timer);
+  let now = due.max(sim.now());
+  sim.set_now(now);
+  sim.due = Some(timer);
+  while !matches!(
+    sim.answer.front(),
+    Some(Action::Fence { member, .. }) if member.index() == index
+  ) {
+    assert!(sim.driver_step(), "the sample fences member {index}");
+    sim.audit("the driver");
+  }
+}
+
+#[test]
+fn a_task_rests_what_it_prepared_before_it_yields() {
+  let g_b = Gate(1);
+  let g_a = Gate(2);
+  let mut plan = Plan::standing(MemberKind::Task, 2)
+    .window(2)
+    .depth(8)
+    .address(1, 10, None, true)
+    .address(2, 20, None, false)
+    .address(3, 20, None, true)
+    .prepare_acts(1, &[Act::Panic])
+    .acts(2, &[Act::Stall(g_b)])
+    .prepare_acts(3, &[Act::Stall(g_a)]);
+  plan.backoff = Duration::ZERO;
+  plan.stall_timeout = secs(10);
+  let mut sim = Sim::<WindowField<Movable>>::pipelined(plan);
+  sim.launch();
+
+  // A's gen 0 panics in prepare(1), then rebuilds as gen 1.
+  sim.send(Priority::Batch, 1);
+  sim.settle();
+  sim.advance(secs(1));
+  let a = sim.prepare_callers(1)[0].index();
+  let b = if a == MemberIndex::new(0) {
+    MemberIndex::new(1)
+  } else {
+    MemberIndex::new(0)
+  };
+  assert_eq!(sim.gens[sim.current(a)].member.generation().get(), 1);
+
+  // Hold A so B takes stream 20 and waits at gate g_b in advance(2).
+  sim.hold(a);
+  sim.send(Priority::Batch, 2);
+  sim.settle();
+  let s2 = sim.stream_of(2).expect("stream 20 opened");
+  assert_eq!(sim.seen_by_stream(s2).len(), 1);
+  assert_eq!(sim.seen_by_stream(s2)[0].3.index(), b);
+
+  // Release A to take prepare(3) on gen 1 and wait at gate g_a.
+  sim.send(Priority::Batch, 3);
+  sim.release(a);
+  sim.settle();
+  assert_eq!(
+    sim.prepare_callers(3),
+    &[Member::new(a, Generation::new(1))]
+  );
+
+  // Open g_a and step A until it yields behind `Recovered` for `Stage::Prepare`.
+  sim.open(g_a);
+  let mut steps = 0_u32;
+  while !sim.facts.iter().any(|fact| {
+    matches!(
+      fact,
+      Fact::Recovered {
+        member,
+        stage: Stage::Prepare,
+      } if *member == Member::new(a, Generation::new(1))
+    )
+  }) {
+    assert!(sim.step_member(a), "A stopped before emitting Recovered");
+    steps += 1;
+    assert!(steps < 256, "A never emitted Recovered");
+  }
+  sim.hold(a);
+
+  // At that yield, item 3 must already rest in its window and have told `requeued`.
+  assert_eq!(
+    sim.table().readings().prepared,
+    1,
+    "item 3 must rest prepared before yielding behind Recovered"
+  );
+  let requeued_3 = sim.log_entries().into_iter().any(|entry| {
+    matches!(
+      entry,
+      Logged::Mark(Mark::Requeued, filing) if filing.origin == 3
+    )
+  });
+  assert!(
+    requeued_3,
+    "item 3 must be told requeued before yielding behind Recovered"
+  );
+
+  // Run A no further and open B's gate: B advances item 3 long before A is fenced.
+  sim.open(g_b);
+  sim.settle();
+  assert_eq!(sim.outcome(2), Some(Ok(2)));
+  assert_eq!(sim.outcome(3), Some(Ok(3)));
+  let seen = sim.seen_by_stream(s2);
+  let ids: Vec<u64> = seen.iter().map(|&(id, ..)| id).collect();
+  assert_eq!(ids, vec![2, 3]);
+  assert_eq!(seen[1].3.index(), b);
+  assert_eq!(sim.state(a), MemberState::Serving);
+
+  sim.release(a);
+  end(&mut sim);
+}
+
+#[test]
+fn a_prepare_that_returns_behind_its_fence_rests_nothing() {
+  let g1 = Gate(1);
+  let mut plan = Plan::standing(MemberKind::Task, 1)
+    .window(2)
+    .depth(8)
+    .address(1, 10, None, true)
+    .address(2, 20, None, true)
+    .prepare_acts(1, &[Act::Stall(g1)]);
+  plan.stall_timeout = secs(5);
+  plan.backoff = Duration::ZERO;
+  let mut sim = Sim::<WindowField<Movable>>::pipelined(plan);
+  sim.launch();
+
+  let m0 = MemberIndex::new(0);
+  sim.advance(Duration::from_millis(500));
+  sim.send(Priority::Batch, 1);
+  sim.settle();
+  let g0 = sim.current(m0);
+  assert_eq!(
+    sim.prepare_callers(1),
+    &[Member::new(m0, Generation::new(0))]
+  );
+
+  // Fire the 6 s sample and execute `Action::Fence` alone, before reclaim or cancel.
+  sim.advance(secs(5));
+  sample_to_fence_pipelined(&mut sim, at(6), m0);
+  assert!(sim.driver_step(), "fence runs on {m0}");
+  sim.audit("the driver");
+
+  // Another stream asks meanwhile; open g1 and let fenced gen 0's poll run on to its own end.
+  sim.send(Priority::Batch, 2);
+  sim.open(g1);
+  while sim.can_move(g0) {
+    sim.member_step(g0);
+    sim.audit("a member");
+  }
+  assert!(sim.gens[g0].ended, "fenced task poll ran to its own end");
+  assert_eq!(
+    sim.table().readings().prepared,
+    0,
+    "fenced generation must rest nothing"
+  );
+  let requeued_1 = sim.log_entries().into_iter().any(|entry| {
+    matches!(
+      entry,
+      Logged::Mark(Mark::Requeued, filing) if filing.origin == 1
+    )
+  });
+  assert!(
+    !requeued_1,
+    "fenced generation must tell no requeued for item 1"
+  );
+  assert_eq!(
+    sim.prepare_calls(2),
+    0,
+    "fenced generation must take nothing from the other stream"
+  );
+  assert_eq!(sim.outcome(1), None);
+  assert_eq!(sim.outcome(2), None);
+
+  // Let the driver reclaim item 1 as Blamed(Stalled), cancel gen 0, rebuild gen 1, and serve 2.
+  sim.advance(secs(6));
+  assert!(
+    matches!(
+      sim.outcome(1),
+      Some(Err(Unanswered::Blamed(ref loss))) if loss.kind() == LossKind::Stalled
+    ),
+    "item 1 must read Blamed(Stalled), got {:?}",
+    sim.outcome(1)
+  );
+  let prep = sim.prep_events();
+  assert_eq!(count_prep(&prep, PrepEvent::Made(1)), 1);
+  assert_eq!(count_prep(&prep, PrepEvent::LetGo(1)), 1);
+  assert_eq!(count_prep(&prep, PrepEvent::Advanced(1)), 0);
+
+  let gen1 = Member::new(m0, Generation::new(1));
+  assert_eq!(sim.outcome(2), Some(Ok(2)));
+  assert_eq!(sim.prepare_callers(2), &[gen1]);
+  let s2 = sim.stream_of(2).expect("stream 20 opened");
+  let seen = sim.seen_by_stream(s2);
+  assert_eq!(seen.len(), 1);
+  assert_eq!(seen[0].0, 2);
+  assert_eq!(seen[0].3, gen1);
+  assert_eq!(sim.ended_fate(s2).map(|(f, _)| f), Some(Fate::Whole));
+  end(&mut sim);
 }

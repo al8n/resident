@@ -785,6 +785,13 @@ an-awaited-prepares-fault-ends-its-call.patch body::tests::an_awaited_stage_ends
 a-stages-future-is-wrapped.patch body::tests::a_stages_future_that_panics_in_its_drop_costs_nothing
 an-awaited-pipelined-turn-gives-up-no-stream.patch pipelined::turn::tests::an_awaited_turn_works_through_its_items_doors
 a-pipelined-turns-stop-is-never-heard.patch pipelined::turn::tests::an_awaited_turn_works_through_its_items_doors
+a-recovery-is-told-before-its-item-rests.patch sim::pipelined::tests::a_task_rests_what_it_prepared_before_it_yields
+r17-a-heartbeat-is-written-with-a-plain-store.patch sim::pipelined::tests::a_prepare_that_returns_behind_its_fence_rests_nothing
+r14-a-take-asks-for-no-next.patch wiring::tests::task_pipelined_one_stream_is_prepared_by_two_tasks
+a-snapshot-reads-one-count-twice.patch wiring::tests::task_pipelined_a_snapshot_reads_its_windows
+r14-a-take-asks-for-no-next.patch wiring::tests::task_pipelined_a_window_of_answers_waits_on_one_stream
+a-close-leaves-its-window.patch wiring::tests::task_pipelined_a_prepare_that_never_answers_is_cancelled
+a-raise-wakes-its-member-alone.patch wiring::tests::task_pipelined_a_stop_reaches_an_advance_that_waits
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress

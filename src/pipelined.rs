@@ -12,10 +12,10 @@ use agnostic_lite::RuntimeLite;
 use fairlane::{Lane, PerLane};
 
 use crate::{
-  Build, Claim, Downstream, Effective, Limit, Machine, Observer, Parts, Pipelined, ResolveError,
-  Staffed, TeamLane, TeamOptions, Unstaffed,
+  AsyncBuild, AsyncPipelined, Build, Claim, Downstream, Effective, Limit, Machine, Observer, Parts,
+  Pipelined, ResolveError, Staffed, TeamLane, TeamOptions, Unstaffed,
   body::Stages,
-  driver::ThreadMode,
+  driver::{TaskMode, ThreadMode},
   entry::Ahead,
   keyed::{self, Mobility, Partitioner, Placer},
 };
@@ -263,6 +263,85 @@ where
       M,
       <L as Lane>::N,
       <B::State as Pipelined>::Prepared,
+    >,
+  >(
+    runtime,
+    options.keyed(),
+    partitioner,
+    parts,
+    options.window(),
+  )
+  .await
+}
+
+/// Launches a pipelined team of runtime tasks: the team of [`threads`], whose two stages are
+/// awaited.
+///
+/// Every member may wait inside a [`prepare`](AsyncPipelined::prepare) at once. So one stream has
+/// up to its [`window`](Options::with_window) of answers under way, and its
+/// [`advance`](AsyncPipelined::advance) still takes them in the stream's order. What a member
+/// waits for there is its own silence: [`AsyncPipelined::prepare`] says what a body does about
+/// that.
+///
+/// [`keyed::tasks`] says what a body that computes without awaiting holds up, what a runtime's
+/// `abort` may run on the team's supervisor's task, when this future resolves, and what dropping
+/// it lets go of.
+///
+/// # Errors
+///
+/// As [`keyed::tasks`]'.
+pub async fn tasks<R, B, G, D, Obs, L, K, C, M, U>(
+  runtime: R,
+  options: Resolved<L>,
+  partitioner: Partitioner<K, C, M, U>,
+  parts: Parts<B, D, Obs>,
+) -> Result<
+  Staffed<keyed::Producer<K, C, <B::State as AsyncPipelined>::Item, G, L, U>>,
+  Unstaffed<B::Error>,
+>
+where
+  R: RuntimeLite,
+  B: AsyncBuild,
+  B::State: AsyncPipelined,
+  G: Claim<
+      Answer = <B::State as AsyncPipelined>::Answer,
+      Fault = <B::State as AsyncPipelined>::Fault,
+    >,
+  D: Downstream<G::Origin, <B::State as AsyncPipelined>::Output>,
+  Obs: Observer,
+  L: TeamLane,
+  K: Eq + Hash + Send + Sync + 'static,
+  C: Ord + Send + Sync + 'static,
+  M: Mobility<<B::State as AsyncPipelined>::Stream>,
+  U: Placer<K> + Send + Sync + 'static,
+  <B::State as AsyncPipelined>::Item: Send + Sync + 'static,
+  <B::State as AsyncPipelined>::Fault: fmt::Display + Send + Sync,
+  <B::State as AsyncPipelined>::Stream: Send,
+  B::Error: fmt::Display + Send + 'static,
+{
+  keyed::launch::<
+    R,
+    TaskMode<B, Stages<B::State>>,
+    <B::State as AsyncPipelined>::Item,
+    G,
+    D,
+    Obs,
+    L,
+    K,
+    C,
+    <B::State as AsyncPipelined>::Stream,
+    M,
+    U,
+    Ahead<<B::State as AsyncPipelined>::Item, G, <B::State as AsyncPipelined>::Prepared>,
+    intake::PipelinedIntake<
+      K,
+      C,
+      <B::State as AsyncPipelined>::Item,
+      G,
+      <B::State as AsyncPipelined>::Stream,
+      M,
+      <L as Lane>::N,
+      <B::State as AsyncPipelined>::Prepared,
     >,
   >(
     runtime,
