@@ -1037,6 +1037,21 @@ impl<'t, W: AsyncWork + ?Sized> AsyncTurn<'t, W> {
   pub fn answer(&mut self, at: usize, answer: W::Answer) -> Result<(), AlreadySettled<W::Answer>> {
     self.inner.answer(at, answer)
   }
+
+  /// Gives up the stream that the turn's item belongs to, at the end of this turn.
+  ///
+  /// May be called before or after answering the item in hand, including when that item is the
+  /// stream's last item. The item in hand keeps its own answer; anything still queued in the
+  /// stream reads [`Displaced`](crate::Unanswered::Displaced) with
+  /// [`Displacement::GivenUp`](crate::Displacement::GivenUp) when the turn ends; the stream's
+  /// state is dropped while this member's state stands and no loss is counted; and the downstream
+  /// hears [`Downstream::ended`](crate::Downstream::ended) with
+  /// [`Fate::GivenUp`](crate::Fate::GivenUp).
+  ///
+  /// In a pooled team, whose items belong to no stream, this does nothing.
+  pub fn give_up_stream(&mut self) {
+    self.inner.give_up_stream();
+  }
 }
 
 impl<W: AsyncWork + ?Sized> fmt::Debug for AsyncTurn<'_, W> {
