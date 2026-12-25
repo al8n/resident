@@ -32,7 +32,7 @@ use crate::{
   driver::{Guard, Letting},
   entry::{One, Spent},
   fixtures::{Below, Edge, Entry, Item, LABEL, Log, Ticket},
-  keyed::{self, Address, Members, Movable, Partitioner, Placer, Pull},
+  keyed::{self, Address, Members, Movable, Partitioner, Pinned, Placer, Pull},
   member::Mark,
   pooled,
   stepper::Stepper,
@@ -73,19 +73,35 @@ fn public_futures_are_send() {
     parts: Parts<super::AnswerBuild, Edge<(u64, u64)>, EventLog>,
     keyed_parts: Parts<super::AnswerBuild, Edge<(u64, u64)>, EventLog>,
     async_parts: Parts<super::AsyncAnswerBuild, Edge<(u64, u64)>, EventLog>,
+    keyed_async_parts: Parts<super::AsyncAnswerBuild, Edge<(u64, u64)>, EventLog>,
+    keyed_pinned_async_parts: Parts<super::AsyncAnswerBuild, Edge<(u64, u64)>, EventLog>,
     task_args: AsyncTaskArgs,
   ) {
     let launch = pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, options.clone(), parts);
     assert_send(&launch);
     let keyed_launch = keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
       TokioRuntime,
-      keyed_options,
+      keyed_options.clone(),
       Partitioner::new(),
       keyed_parts,
     );
     assert_send(&keyed_launch);
     let task_launch = pooled::tasks::<_, _, Ticket, _, _, _>(TokioRuntime, options, async_parts);
     assert_send(&task_launch);
+    let keyed_task_launch = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+      TokioRuntime,
+      keyed_options.clone(),
+      Partitioner::new(),
+      keyed_async_parts,
+    );
+    assert_send(&keyed_task_launch);
+    let keyed_pinned_task_launch = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Pinned, Pull>(
+      TokioRuntime,
+      keyed_options,
+      Partitioner::new().pinned(),
+      keyed_pinned_async_parts,
+    );
+    assert_send(&keyed_pinned_task_launch);
     let member = crate::member::task_loop::<TokioRuntime, _, _, _>(task_args);
     assert_send(&member);
   }
@@ -9442,4 +9458,1709 @@ async fn keyed_a_doom_crosses_two_teams_in_order() {
   );
   assert!(evs.contains(&T2Event::Output(1)));
   assert!(evs.contains(&T2Event::StateDropped));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(miri, ignore)]
+async fn task_keyed_a_streams_items_are_answered_in_order_on_one_state() {
+  static NEXT_STATE: AtomicUsize = AtomicUsize::new(1);
+
+  struct StreamState {
+    id: usize,
+  }
+
+  impl Default for StreamState {
+    fn default() -> Self {
+      Self {
+        id: NEXT_STATE.fetch_add(1, Ordering::SeqCst),
+      }
+    }
+  }
+
+  struct OrderBuild {
+    seen: Arc<Mutex<Vec<(usize, u64, bool)>>>,
+    done_tx: std::sync::mpsc::Sender<u64>,
+  }
+
+  struct OrderWork {
+    seen: Arc<Mutex<Vec<(usize, u64, bool)>>>,
+    done_tx: std::sync::mpsc::Sender<u64>,
+  }
+
+  impl AsyncBuild for OrderBuild {
+    type State = OrderWork;
+    type Error = core::convert::Infallible;
+
+    async fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(OrderWork {
+        seen: Arc::clone(&self.seen),
+        done_tx: self.done_tx.clone(),
+      })
+    }
+  }
+
+  impl AsyncWork for OrderWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = StreamState;
+
+    async fn work(
+      &mut self,
+      stream: &mut Self::Stream,
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let id = turn.items()[0].id;
+      let last = turn.is_last(0);
+      lock(&self.seen).push((stream.id, id, last));
+      turn.emit(0, (id, 0)).await.expect("emit succeeds");
+      turn.answer(0, id).expect("answer succeeds");
+      let _ = self.done_tx.send(id);
+      Ok(())
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(16, &log);
+  let seen = Arc::new(Mutex::new(Vec::new()));
+  let (done_tx, done_rx) = std::sync::mpsc::channel();
+  let opts = resolve_keyed_opts(
+    team_opts(2, Limit::Unlimited, Limit::Unlimited).with_sample_period(Duration::from_millis(20)),
+    8,
+    None,
+  );
+  let Staffed { team, producer } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(
+      OrderBuild {
+        seen: Arc::clone(&seen),
+        done_tx,
+      },
+      below.edge(),
+      EventLog::new(),
+    ),
+  )
+  .await
+  .expect("keyed task launch succeeds");
+
+  let mut stubs = Vec::new();
+  for id in 1..=6_u64 {
+    let mut addr = Address::new(10_u64);
+    if id == 6 {
+      addr = addr.ending();
+    }
+    let (ticket, stub) = Ticket::new(id, &log);
+    producer
+      .reserve(&addr, Priority::Batch)
+      .await
+      .expect("reserve")
+      .send(Item::new(id), ticket)
+      .expect("send");
+    stubs.push((id, stub));
+  }
+  for _ in 0..6 {
+    done_rx
+      .recv_timeout(Duration::from_secs(10))
+      .expect("stream 1 item completes");
+  }
+
+  let (t7, s7) = Ticket::new(7, &log);
+  producer
+    .reserve(&Address::new(10_u64).ending(), Priority::Batch)
+    .await
+    .expect("reserve 7")
+    .send(Item::new(7), t7)
+    .expect("send 7");
+  assert_eq!(
+    done_rx
+      .recv_timeout(Duration::from_secs(10))
+      .expect("item 7 completes"),
+    7
+  );
+
+  drop(producer);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+
+  for (id, stub) in stubs {
+    assert_eq!(stub.outcome(), Some(Ok(id)));
+  }
+  assert_eq!(s7.outcome(), Some(Ok(7)));
+
+  let recorded = lock(&seen).clone();
+  assert_eq!(recorded.len(), 7);
+  let first_state = recorded[0].0;
+  for (idx, &(state_id, id, last)) in recorded[..6].iter().enumerate() {
+    assert_eq!(state_id, first_state, "all 6 items share one stream state");
+    assert_eq!(id, u64::try_from(idx + 1).unwrap());
+    assert_eq!(last, idx == 5);
+  }
+  assert_ne!(
+    recorded[6].0, first_state,
+    "next stream on same key gets a fresh state"
+  );
+  assert!(recorded[6].2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[cfg_attr(miri, ignore)]
+async fn task_keyed_a_keys_drop_runs_outside_the_tables_lock() {
+  struct DropHook {
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    gate: SyncGate,
+  }
+
+  struct GatedKey {
+    id: u64,
+    hook: Option<Arc<DropHook>>,
+  }
+
+  impl PartialEq for GatedKey {
+    fn eq(&self, other: &Self) -> bool {
+      self.id == other.id
+    }
+  }
+
+  impl Eq for GatedKey {}
+
+  impl core::hash::Hash for GatedKey {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+      self.id.hash(state);
+    }
+  }
+
+  impl Drop for GatedKey {
+    fn drop(&mut self) {
+      if let Some(hook) = self.hook.take() {
+        if let Some(tx) = lock(&hook.entered).take() {
+          let _ = tx.send(());
+        }
+        hook.gate.wait();
+      }
+    }
+  }
+
+  struct GateBuild(AsyncGate);
+  struct GateWork(AsyncGate);
+
+  impl AsyncBuild for GateBuild {
+    type State = GateWork;
+    type Error = core::convert::Infallible;
+
+    async fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(GateWork(self.0.clone()))
+    }
+  }
+
+  impl AsyncWork for GateWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    async fn work(
+      &mut self,
+      _: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      self.0.wait().await;
+      let id = turn.items()[0].id;
+      let _ = turn.answer(0, id);
+      Ok(())
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let work_gate = AsyncGate::new();
+  let mut work_guard = OpenAsyncOnDrop::new(work_gate.clone());
+  let drop_gate = SyncGate::new();
+  let mut drop_guard = OpenSyncOnDrop::new(drop_gate.clone());
+  let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+
+  let opts = resolve_keyed_opts(
+    team_opts(1, Limit::Unlimited, Limit::Unlimited).with_sample_period(Duration::from_millis(20)),
+    4,
+    None,
+  );
+  let Staffed { team, producer } =
+    keyed::tasks::<_, _, Ticket, _, _, _, GatedKey, u64, Movable, Pull>(
+      TokioRuntime,
+      opts,
+      Partitioner::new(),
+      Parts::new(GateBuild(work_gate), below.edge(), EventLog::new()),
+    )
+    .await
+    .expect("keyed task launch succeeds");
+
+  let hook = Arc::new(DropHook {
+    entered: Mutex::new(Some(entered_tx)),
+    gate: drop_gate.clone(),
+  });
+  let (t1, s1) = Ticket::new(1, &log);
+  {
+    let addr1 = Address::new(GatedKey {
+      id: 1,
+      hook: Some(hook),
+    })
+    .ending();
+    producer
+      .reserve(&addr1, Priority::Batch)
+      .await
+      .expect("reserve 1")
+      .send(Item::new(1), t1)
+      .expect("send 1");
+  }
+
+  work_guard.open();
+  entered_rx
+    .recv_timeout(Duration::from_secs(10))
+    .expect("key 1's Drop entered");
+
+  let producer2 = producer.clone();
+  let (lookup_tx, lookup_rx) = std::sync::mpsc::channel();
+  let helper = std::thread::spawn(move || {
+    let addr2 = Address::new(GatedKey { id: 2, hook: None }).ending();
+    let res = producer2.try_reserve(&addr2, Priority::Batch);
+    let _ = lookup_tx.send(res.is_ok());
+    drop(res);
+  });
+
+  let lookup_result = lookup_rx.recv_timeout(Duration::from_secs(5));
+  drop_guard.open();
+  helper.join().expect("helper thread joins");
+
+  drop(producer);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+  assert_eq!(s1.outcome(), Some(Ok(1)));
+
+  assert_eq!(
+    lookup_result,
+    Ok(true),
+    "another key's lookup must go through while key 1's Drop waits on its gate"
+  );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(miri, ignore)]
+async fn task_keyed_an_unbuildable_queue_refuses_launch() {
+  type Huge = [u64; 1 << 23];
+
+  struct HugeBuild(Arc<AtomicUsize>);
+  struct HugeWork;
+
+  impl AsyncBuild for HugeBuild {
+    type State = HugeWork;
+    type Error = core::convert::Infallible;
+
+    async fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      self.0.fetch_add(1, Ordering::SeqCst);
+      Ok(HugeWork)
+    }
+  }
+
+  impl AsyncWork for HugeWork {
+    type Item = Huge;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    async fn work(
+      &mut self,
+      _: &mut (),
+      _turn: &mut AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      Ok(())
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let built = Arc::new(AtomicUsize::new(0));
+  let opts = resolve_keyed_opts(
+    team_opts(1, Limit::Unlimited, Limit::Unlimited).with_sample_period(Duration::from_millis(20)),
+    1 << 22,
+    None,
+  );
+  let launched = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(HugeBuild(Arc::clone(&built)), below.edge(), EventLog::new()),
+  )
+  .await;
+
+  match launched {
+    Err(unstaffed) => {
+      assert!(
+        matches!(unstaffed.cause(), LaunchFailure::Queue),
+        "expected LaunchFailure::Queue, got {:?}",
+        unstaffed.cause()
+      );
+      assert_eq!(built.load(Ordering::SeqCst), 0);
+    }
+    Ok(Staffed { team, producer }) => {
+      drop(producer);
+      let _ = team
+        .shutdown(Shutdown::Abort(Grace::after(Duration::ZERO)))
+        .await;
+      panic!("expected LaunchFailure::Queue for unbuildable queue depth, but launch succeeded");
+    }
+  }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(miri, ignore)]
+async fn task_keyed_a_full_stream_holds_its_own_producer_alone() {
+  struct HoldBuild {
+    gate1: AsyncGate,
+    entered_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+    k2_tx: std::sync::mpsc::Sender<()>,
+  }
+
+  struct HoldWork {
+    gate1: AsyncGate,
+    entered_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+    k2_tx: std::sync::mpsc::Sender<()>,
+  }
+
+  impl AsyncBuild for HoldBuild {
+    type State = HoldWork;
+    type Error = core::convert::Infallible;
+
+    async fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(HoldWork {
+        gate1: self.gate1.clone(),
+        entered_tx: Arc::clone(&self.entered_tx),
+        k2_tx: self.k2_tx.clone(),
+      })
+    }
+  }
+
+  impl AsyncWork for HoldWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    async fn work(
+      &mut self,
+      _: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let id = turn.items()[0].id;
+      if id == 1 {
+        if let Some(tx) = lock(&self.entered_tx).take() {
+          let _ = tx.send(());
+        }
+        self.gate1.wait().await;
+      }
+      let _ = turn.answer(0, id);
+      if id == 10 {
+        let _ = self.k2_tx.send(());
+      }
+      Ok(())
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let gate1 = AsyncGate::new();
+  let mut guard1 = OpenAsyncOnDrop::new(gate1.clone());
+  let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+  let (k2_tx, k2_rx) = std::sync::mpsc::channel();
+
+  let opts = resolve_keyed_opts(
+    team_opts(2, Limit::Unlimited, Limit::Unlimited).with_sample_period(Duration::from_millis(20)),
+    1,
+    None,
+  );
+  let Staffed { team, producer } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(
+      HoldBuild {
+        gate1,
+        entered_tx: Arc::new(Mutex::new(Some(entered_tx))),
+        k2_tx,
+      },
+      below.edge(),
+      EventLog::new(),
+    ),
+  )
+  .await
+  .expect("keyed task launch succeeds");
+
+  let (t1, s1) = Ticket::new(1, &log);
+  producer
+    .reserve(&Address::new(1_u64), Priority::Batch)
+    .await
+    .expect("reserve 1")
+    .send(Item::new(1), t1)
+    .expect("send 1");
+  entered_rx
+    .recv_timeout(Duration::from_secs(10))
+    .expect("item 1 entered work");
+
+  let (t2, s2) = Ticket::new(2, &log);
+  producer
+    .reserve(&Address::new(1_u64), Priority::Batch)
+    .await
+    .expect("reserve 2")
+    .send(Item::new(2), t2)
+    .expect("send 2");
+
+  let (p3_done_tx, mut p3_done_rx) = tokio::sync::oneshot::channel();
+  let prod_k1 = producer.clone();
+  let (t3, s3) = Ticket::new(3, &log);
+  let waiter = tokio::spawn(async move {
+    let permit = prod_k1
+      .reserve(&Address::new(1_u64).ending(), Priority::Batch)
+      .await
+      .expect("reserve 3 eventually succeeds");
+    let _ = p3_done_tx.send(());
+    permit.send(Item::new(3), t3).expect("send 3");
+  });
+
+  let (t10, s10) = Ticket::new(10, &log);
+  producer
+    .reserve(&Address::new(2_u64).ending(), Priority::Batch)
+    .await
+    .expect("reserve key 2 succeeds")
+    .send(Item::new(10), t10)
+    .expect("send key 2");
+  k2_rx
+    .recv_timeout(Duration::from_secs(10))
+    .expect("key 2 item 10 completes while key 1 is stalled");
+  assert!(
+    p3_done_rx.try_recv().is_err(),
+    "key 1's producer must still be waiting while gate1 is closed"
+  );
+
+  guard1.open();
+  waiter.await.expect("waiter joins");
+  drop(producer);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+  assert_eq!(s1.outcome(), Some(Ok(1)));
+  assert_eq!(s2.outcome(), Some(Ok(2)));
+  assert_eq!(s3.outcome(), Some(Ok(3)));
+  assert_eq!(s10.outcome(), Some(Ok(10)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(miri, ignore)]
+async fn task_keyed_try_reserve_on_a_full_stream_leaves_nothing_behind() {
+  static NEXT_STATE: AtomicUsize = AtomicUsize::new(1);
+
+  struct TraceState(usize);
+
+  impl Default for TraceState {
+    fn default() -> Self {
+      Self(NEXT_STATE.fetch_add(1, Ordering::SeqCst))
+    }
+  }
+
+  struct FullBuild {
+    gate: AsyncGate,
+    entered: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+    seen: Arc<Mutex<Vec<(usize, u64, bool)>>>,
+  }
+
+  struct FullWork {
+    gate: AsyncGate,
+    entered: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+    seen: Arc<Mutex<Vec<(usize, u64, bool)>>>,
+  }
+
+  impl AsyncBuild for FullBuild {
+    type State = FullWork;
+    type Error = core::convert::Infallible;
+
+    async fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(FullWork {
+        gate: self.gate.clone(),
+        entered: Arc::clone(&self.entered),
+        seen: Arc::clone(&self.seen),
+      })
+    }
+  }
+
+  impl AsyncWork for FullWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = TraceState;
+
+    async fn work(
+      &mut self,
+      stream: &mut Self::Stream,
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let id = turn.items()[0].id;
+      let last = turn.is_last(0);
+      lock(&self.seen).push((stream.0, id, last));
+      if id == 1 {
+        if let Some(tx) = lock(&self.entered).take() {
+          let _ = tx.send(());
+        }
+        self.gate.wait().await;
+      }
+      let _ = turn.answer(0, id);
+      Ok(())
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let gate = AsyncGate::new();
+  let mut guard = OpenAsyncOnDrop::new(gate.clone());
+  let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+  let seen = Arc::new(Mutex::new(Vec::new()));
+
+  let opts = resolve_keyed_opts(
+    team_opts(1, Limit::Unlimited, Limit::Unlimited).with_sample_period(Duration::from_millis(20)),
+    1,
+    None,
+  );
+  let Staffed { team, producer } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(
+      FullBuild {
+        gate,
+        entered: Arc::new(Mutex::new(Some(entered_tx))),
+        seen: Arc::clone(&seen),
+      },
+      below.edge(),
+      EventLog::new(),
+    ),
+  )
+  .await
+  .expect("keyed task launch succeeds");
+
+  let (t1, s1) = Ticket::new(1, &log);
+  producer
+    .reserve(&Address::new(1_u64), Priority::Batch)
+    .await
+    .expect("reserve 1")
+    .send(Item::new(1), t1)
+    .expect("send 1");
+  entered_rx
+    .recv_timeout(Duration::from_secs(10))
+    .expect("item 1 entered");
+
+  let (t2, s2) = Ticket::new(2, &log);
+  producer
+    .reserve(&Address::new(1_u64), Priority::Batch)
+    .await
+    .expect("reserve 2")
+    .send(Item::new(2), t2)
+    .expect("send 2");
+
+  let res = producer.try_reserve(&Address::new(1_u64).ending(), Priority::Batch);
+  assert!(
+    matches!(res, Err(TryRefused::Full)),
+    "try_reserve on full stream must return Full"
+  );
+
+  guard.open();
+
+  let (t3, s3) = Ticket::new(3, &log);
+  producer
+    .reserve(&Address::new(1_u64), Priority::Batch)
+    .await
+    .expect("reserve 3")
+    .send(Item::new(3), t3)
+    .expect("send 3");
+  let (t4, s4) = Ticket::new(4, &log);
+  producer
+    .reserve(&Address::new(1_u64).ending(), Priority::Batch)
+    .await
+    .expect("reserve 4")
+    .send(Item::new(4), t4)
+    .expect("send 4");
+
+  drop(producer);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+  assert_eq!(s1.outcome(), Some(Ok(1)));
+  assert_eq!(s2.outcome(), Some(Ok(2)));
+  assert_eq!(s3.outcome(), Some(Ok(3)));
+  assert_eq!(s4.outcome(), Some(Ok(4)));
+
+  let recorded = lock(&seen).clone();
+  assert_eq!(recorded.len(), 4);
+  let state0 = recorded[0].0;
+  assert!(
+    recorded.iter().all(|&(st, _, _)| st == state0),
+    "dropped Full ending try_reserve must leave stream open on the same state: {recorded:?}"
+  );
+  assert!(!recorded[2].2);
+  assert!(recorded[3].2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(miri, ignore)]
+async fn task_keyed_panics_in_key_scope_and_placer_leave_the_table_working() {
+  #[derive(Clone, Debug)]
+  struct PanickyKey {
+    id: u64,
+    panic_hash: bool,
+    panic_eq: bool,
+    panic_place: bool,
+  }
+
+  impl PanickyKey {
+    const fn good(id: u64) -> Self {
+      Self {
+        id,
+        panic_hash: false,
+        panic_eq: false,
+        panic_place: false,
+      }
+    }
+  }
+
+  impl PartialEq for PanickyKey {
+    fn eq(&self, other: &Self) -> bool {
+      assert!(
+        !self.panic_eq && !other.panic_eq,
+        "key Eq panicked intentionally"
+      );
+      self.id == other.id
+    }
+  }
+
+  impl Eq for PanickyKey {}
+
+  impl core::hash::Hash for PanickyKey {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+      assert!(!self.panic_hash, "key Hash panicked intentionally");
+      self.id.hash(state);
+    }
+  }
+
+  #[derive(Clone, Debug)]
+  struct PanickyScope {
+    rank: u64,
+    panic_ord: bool,
+  }
+
+  impl PartialEq for PanickyScope {
+    fn eq(&self, other: &Self) -> bool {
+      self.cmp(other) == core::cmp::Ordering::Equal
+    }
+  }
+
+  impl Eq for PanickyScope {}
+
+  impl PartialOrd for PanickyScope {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+      Some(self.cmp(other))
+    }
+  }
+
+  impl Ord for PanickyScope {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+      assert!(
+        !self.panic_ord && !other.panic_ord,
+        "scope Ord panicked intentionally"
+      );
+      self.rank.cmp(&other.rank)
+    }
+  }
+
+  struct PanickyPlacer;
+
+  impl Placer<PanickyKey> for PanickyPlacer {
+    fn place(&self, key: &PanickyKey, _members: &Members<'_>) -> Option<MemberIndex> {
+      assert!(!key.panic_place, "placer panicked intentionally");
+      None
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(16, &log);
+  let opts = resolve_keyed_opts(
+    team_opts(2, Limit::Unlimited, Limit::Unlimited).with_sample_period(Duration::from_millis(20)),
+    4,
+    None,
+  );
+  let Staffed { team, producer } =
+    keyed::tasks::<_, _, Ticket, _, _, _, PanickyKey, PanickyScope, Movable, PanickyPlacer>(
+      TokioRuntime,
+      opts,
+      Partitioner::new().with_placer(PanickyPlacer),
+      Parts::new(async_answer_build(), below.edge(), EventLog::new()),
+    )
+    .await
+    .expect("keyed task launch succeeds");
+
+  let (t0, s0) = Ticket::new(100, &log);
+  let seed_addr = Address::new(PanickyKey::good(1)).under(PanickyScope {
+    rank: 1,
+    panic_ord: false,
+  });
+  producer
+    .reserve(&seed_addr, Priority::Batch)
+    .await
+    .expect("seed reserve")
+    .send(Item::new(100), t0)
+    .expect("seed send");
+
+  let cases = [
+    (
+      "Hash",
+      Address::new(PanickyKey {
+        id: 1,
+        panic_hash: true,
+        panic_eq: false,
+        panic_place: false,
+      }),
+    ),
+    (
+      "Eq",
+      Address::new(PanickyKey {
+        id: 1,
+        panic_hash: false,
+        panic_eq: true,
+        panic_place: false,
+      }),
+    ),
+    (
+      "Ord",
+      Address::new(PanickyKey::good(1)).under(PanickyScope {
+        rank: 2,
+        panic_ord: true,
+      }),
+    ),
+    (
+      "Placer",
+      Address::new(PanickyKey {
+        id: 2,
+        panic_hash: false,
+        panic_eq: false,
+        panic_place: true,
+      }),
+    ),
+  ];
+
+  let mut next_id = 1_u64;
+  let mut stubs = vec![(100, s0)];
+  for (name, bad_addr) in cases {
+    let p = producer.clone();
+    let err = tokio::spawn(async move {
+      let _ = p.reserve(&bad_addr, Priority::Batch).await;
+    })
+    .await
+    .expect_err("panicking caller callback must unwind through reserve");
+    assert!(
+      err.is_panic(),
+      "{name} panic must propagate as a task panic"
+    );
+
+    let id = next_id;
+    next_id += 1;
+    let (ticket, stub) = Ticket::new(id, &log);
+    let good = Address::new(PanickyKey::good(10 + id)).ending();
+    producer
+      .reserve(&good, Priority::Batch)
+      .await
+      .expect("reserve after panic succeeds")
+      .send(Item::new(id), ticket)
+      .expect("send after panic succeeds");
+    stubs.push((id, stub));
+  }
+
+  drop(producer);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+  for (id, stub) in stubs {
+    assert_eq!(stub.outcome(), Some(Ok(id)));
+  }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(miri, ignore)]
+async fn task_keyed_snapshot_reads_stream_counts_and_lanes() {
+  struct SnapBuild {
+    gate: AsyncGate,
+    entered_tx: std::sync::mpsc::Sender<u64>,
+  }
+
+  struct SnapWork {
+    gate: AsyncGate,
+    entered_tx: std::sync::mpsc::Sender<u64>,
+  }
+
+  impl AsyncBuild for SnapBuild {
+    type State = SnapWork;
+    type Error = core::convert::Infallible;
+
+    async fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(SnapWork {
+        gate: self.gate.clone(),
+        entered_tx: self.entered_tx.clone(),
+      })
+    }
+  }
+
+  impl AsyncWork for SnapWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    async fn work(
+      &mut self,
+      _: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let id = turn.items()[0].id;
+      if id == 1 || id == 3 {
+        let _ = self.entered_tx.send(id);
+        self.gate.wait().await;
+      }
+      let _ = turn.answer(0, id);
+      Ok(())
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(16, &log);
+  let gate = AsyncGate::new();
+  let mut guard = OpenAsyncOnDrop::new(gate.clone());
+  let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+
+  let opts = resolve_keyed_opts(
+    team_opts(2, Limit::Unlimited, Limit::Unlimited).with_sample_period(Duration::from_millis(20)),
+    4,
+    Some(2),
+  );
+  let Staffed { team, producer } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(
+      SnapBuild { gate, entered_tx },
+      below.edge(),
+      EventLog::new(),
+    ),
+  )
+  .await
+  .expect("keyed task launch succeeds");
+
+  let (t1, s1) = Ticket::new(1, &log);
+  producer
+    .reserve(&Address::new(1_u64), Priority::Batch)
+    .await
+    .expect("reserve 1")
+    .send(Item::new(1), t1)
+    .expect("send 1");
+  let (t3, s3) = Ticket::new(3, &log);
+  producer
+    .reserve(&Address::new(2_u64), Priority::Interactive)
+    .await
+    .expect("reserve 3")
+    .send(Item::new(3), t3)
+    .expect("send 3");
+  for _ in 0..2 {
+    entered_rx
+      .recv_timeout(Duration::from_secs(10))
+      .expect("member entered turn");
+  }
+
+  let (t2, s2) = Ticket::new(2, &log);
+  producer
+    .reserve(&Address::new(1_u64).ending(), Priority::Batch)
+    .await
+    .expect("reserve 2")
+    .send(Item::new(2), t2)
+    .expect("send 2");
+  let (t4, s4) = Ticket::new(4, &log);
+  producer
+    .reserve(&Address::new(2_u64).ending(), Priority::Interactive)
+    .await
+    .expect("reserve 4")
+    .send(Item::new(4), t4)
+    .expect("send 4");
+
+  let capped = producer
+    .reserve(&Address::new(3_u64), Priority::Batch)
+    .await;
+  assert!(matches!(
+    capped,
+    Err(Refused::Displaced(Displacement::Capped))
+  ));
+
+  producer.live().set_max_streams(Some(nz(3)));
+  let (t5, s5) = Ticket::new(5, &log);
+  producer
+    .reserve(&Address::new(4_u64).ending(), Priority::Batch)
+    .await
+    .expect("reserve key 4")
+    .send(Item::new(5), t5)
+    .expect("send key 4");
+
+  let snap = team.snapshot();
+  assert_eq!(snap.open_streams(), 3);
+  assert_eq!(snap.unassigned(), 1);
+  assert_eq!(snap.tombstones(), 1);
+  assert_eq!(snap.tracked_keys(), 4);
+  assert_eq!(snap.lanes()[Priority::Interactive.index()].queued(), 1);
+  assert_eq!(snap.lanes()[Priority::Batch.index()].queued(), 2);
+
+  guard.open();
+  drop(producer);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+  for (id, stub) in [(1, s1), (2, s2), (3, s3), (4, s4), (5, s5)] {
+    assert_eq!(stub.outcome(), Some(Ok(id)));
+  }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(miri, ignore)]
+async fn task_keyed_live_options_take_effect() {
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(16, &log);
+  let opts = resolve_keyed_opts(
+    team_opts(1, Limit::Unlimited, Limit::Unlimited).with_sample_period(Duration::from_millis(20)),
+    4,
+    Some(1),
+  );
+  let Staffed { team, producer } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(async_answer_build(), below.edge(), EventLog::new()),
+  )
+  .await
+  .expect("keyed task launch succeeds");
+
+  let live = producer.live();
+  let (t1, s1) = Ticket::new(1, &log);
+  producer
+    .reserve(&Address::new(1_u64), Priority::Batch)
+    .await
+    .expect("reserve 1")
+    .send(Item::new(1), t1)
+    .expect("send 1");
+
+  assert!(matches!(
+    producer
+      .reserve(&Address::new(2_u64).ending(), Priority::Batch)
+      .await,
+    Err(Refused::Displaced(Displacement::Capped))
+  ));
+
+  live.set_max_streams(Some(nz(2)));
+  let (t2, s2) = Ticket::new(2, &log);
+  producer
+    .reserve(&Address::new(2_u64), Priority::Batch)
+    .await
+    .expect("reserve 2 after raising cap")
+    .send(Item::new(2), t2)
+    .expect("send 2");
+
+  live.set_max_streams(None);
+  let (t3, s3) = Ticket::new(3, &log);
+  producer
+    .reserve(&Address::new(3_u64).ending(), Priority::Batch)
+    .await
+    .expect("reserve 3 after removing cap")
+    .send(Item::new(3), t3)
+    .expect("send 3");
+
+  live.set_pass_limit(Priority::Batch, Some(NonZeroU32::new(2).unwrap()));
+  live.set_max_wait(Priority::Batch, Some(Duration::from_millis(50)));
+  live.set_stall_timeout(Limit::After(Duration::from_secs(30)));
+  wait_until_async(
+    || team.snapshot().stall_timeout().value() == Limit::After(Duration::from_secs(30)),
+    "live stall timeout reflected in snapshot",
+  )
+  .await;
+
+  drop(producer);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+  assert_eq!(s1.outcome(), Some(Ok(1)));
+  assert_eq!(s2.outcome(), Some(Ok(2)));
+  assert_eq!(s3.outcome(), Some(Ok(3)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(miri, ignore)]
+async fn task_keyed_a_dropped_launch_stops_cleanly() {
+  struct GatedBuild {
+    entered: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+    gate: AsyncGate,
+  }
+
+  impl AsyncBuild for GatedBuild {
+    type State = super::AsyncAnswerWork;
+    type Error = &'static str;
+
+    async fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      if let Some(tx) = lock(&self.entered).take() {
+        let _ = tx.send(());
+      }
+      self.gate.wait().await;
+      Ok(super::AsyncAnswerWork)
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let build_gate = AsyncGate::new();
+  let mut build_guard = OpenAsyncOnDrop::new(build_gate.clone());
+  let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+  let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+  let observer = EventLog::new();
+  let stopped_slot = Arc::new(Mutex::new(Some(stopped_tx)));
+  observer.on_event(move |event| {
+    if matches!(event, Event::Stopped(_))
+      && let Some(tx) = lock(&stopped_slot).take()
+    {
+      let _ = tx.send(());
+    }
+  });
+
+  let opts = resolve_keyed_opts(
+    team_opts(1, Limit::Unlimited, Limit::Unlimited).with_sample_period(Duration::from_millis(20)),
+    4,
+    None,
+  );
+  {
+    let mut pending_launch = pin!(
+      keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+        TokioRuntime,
+        opts,
+        Partitioner::new(),
+        Parts::new(
+          GatedBuild {
+            entered: Arc::new(Mutex::new(Some(entered_tx))),
+            gate: build_gate,
+          },
+          below.edge(),
+          observer.clone(),
+        ),
+      )
+    );
+    let pending = poll_fn(|cx| Poll::Ready(pending_launch.as_mut().poll(cx).is_pending())).await;
+    assert!(pending, "launch stays pending while build waits on gate");
+    entered_rx
+      .recv_timeout(Duration::from_secs(10))
+      .expect("member entered build");
+  }
+
+  build_guard.open();
+  stopped_rx
+    .recv_timeout(Duration::from_secs(10))
+    .expect("dropped keyed task launch stops cleanly");
+  assert!(observer.has_stopped());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(miri, ignore)]
+async fn task_keyed_a_doom_crosses_two_teams_in_order() {
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  enum T2Event {
+    Output(u64),
+    Settled(u64, Fate),
+    Ended(Fate),
+    StateDropped,
+  }
+
+  #[derive(Clone)]
+  struct Team2Downstream {
+    events: Arc<Mutex<Vec<T2Event>>>,
+    ended_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<Fate>>>>,
+  }
+
+  impl Downstream<u64, (u64, u64)> for Team2Downstream {
+    fn poll_ready(
+      &mut self,
+      _cx: &mut Context<'_>,
+      _parent: Parent<'_, u64>,
+    ) -> Poll<Result<(), DownstreamClosed<()>>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn send(
+      &mut self,
+      parent: Parent<'_, u64>,
+      _output: (u64, u64),
+    ) -> Result<(), DownstreamClosed<(u64, u64)>> {
+      lock(&self.events).push(T2Event::Output(*parent.origin()));
+      Ok(())
+    }
+
+    fn settled(&mut self, parent: Parent<'_, u64>, fate: Fate) {
+      lock(&self.events).push(T2Event::Settled(*parent.origin(), fate));
+    }
+
+    fn ended(&mut self, parent: Parent<'_, u64>, fate: Fate) {
+      let _ = parent;
+      lock(&self.events).push(T2Event::Ended(fate));
+      if let Some(tx) = lock(&self.ended_tx).take() {
+        let _ = tx.send(fate);
+      }
+    }
+
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
+      Poll::Ready(())
+    }
+  }
+
+  #[derive(Clone)]
+  struct BridgeDownstream {
+    team2: keyed::Producer<u64, u64, Item, Ticket, Priority, Pull>,
+    gave_up_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<bool>>>>,
+  }
+
+  impl Downstream<u64, (u64, u64)> for BridgeDownstream {
+    fn poll_ready(
+      &mut self,
+      _cx: &mut Context<'_>,
+      _parent: Parent<'_, u64>,
+    ) -> Poll<Result<(), DownstreamClosed<()>>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn send(
+      &mut self,
+      _parent: Parent<'_, u64>,
+      _output: (u64, u64),
+    ) -> Result<(), DownstreamClosed<(u64, u64)>> {
+      Ok(())
+    }
+
+    fn ended(&mut self, _parent: Parent<'_, u64>, fate: Fate) {
+      if !matches!(fate, Fate::Whole) {
+        let found = self.team2.give_up(&Address::new(10_u64).under(1_u64));
+        if let Some(tx) = lock(&self.gave_up_tx).take() {
+          let _ = tx.send(found);
+        }
+      }
+    }
+
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
+      Poll::Ready(())
+    }
+  }
+
+  #[derive(Default)]
+  struct TrackedStream {
+    events: Option<Arc<Mutex<Vec<T2Event>>>>,
+    dropped_tx: Option<std::sync::mpsc::Sender<()>>,
+  }
+
+  impl Drop for TrackedStream {
+    fn drop(&mut self) {
+      if let Some(events) = self.events.take() {
+        lock(&events).push(T2Event::StateDropped);
+      }
+      if let Some(tx) = self.dropped_tx.take() {
+        let _ = tx.send(());
+      }
+    }
+  }
+
+  struct T2Build {
+    gate: AsyncGate,
+    entered: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+    worked: Arc<Mutex<Vec<u64>>>,
+    events: Arc<Mutex<Vec<T2Event>>>,
+    dropped_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+  }
+
+  struct T2Work {
+    gate: AsyncGate,
+    entered: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+    worked: Arc<Mutex<Vec<u64>>>,
+    events: Arc<Mutex<Vec<T2Event>>>,
+    dropped_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+  }
+
+  impl AsyncBuild for T2Build {
+    type State = T2Work;
+    type Error = core::convert::Infallible;
+
+    async fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(T2Work {
+        gate: self.gate.clone(),
+        entered: Arc::clone(&self.entered),
+        worked: Arc::clone(&self.worked),
+        events: Arc::clone(&self.events),
+        dropped_tx: Arc::clone(&self.dropped_tx),
+      })
+    }
+  }
+
+  impl AsyncWork for T2Work {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = TrackedStream;
+
+    async fn work(
+      &mut self,
+      stream: &mut Self::Stream,
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      if stream.events.is_none() {
+        stream.events = Some(Arc::clone(&self.events));
+        stream.dropped_tx = lock(&self.dropped_tx).take();
+      }
+      let id = turn.items()[0].id;
+      lock(&self.worked).push(id);
+      turn.emit(0, (id, 0)).await.expect("t2 emit");
+      if id == 1 {
+        if let Some(tx) = lock(&self.entered).take() {
+          let _ = tx.send(());
+        }
+        self.gate.wait().await;
+      }
+      turn.answer(0, id).expect("t2 answer");
+      Ok(())
+    }
+  }
+
+  struct T1Build;
+  struct T1Work;
+
+  impl AsyncBuild for T1Build {
+    type State = T1Work;
+    type Error = core::convert::Infallible;
+
+    async fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(T1Work)
+    }
+  }
+
+  impl AsyncWork for T1Work {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    async fn work(
+      &mut self,
+      _: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let id = turn.items()[0].id;
+      turn.give_up_stream();
+      let _ = turn.answer(0, id);
+      Ok(())
+    }
+  }
+
+  let log = Log::default();
+  let t2_events = Arc::new(Mutex::new(Vec::new()));
+  let t2_worked = Arc::new(Mutex::new(Vec::new()));
+  let t2_gate = AsyncGate::new();
+  let mut t2_guard = OpenAsyncOnDrop::new(t2_gate.clone());
+  let (t2_entered_tx, t2_entered_rx) = std::sync::mpsc::channel();
+  let (t2_dropped_tx, t2_dropped_rx) = std::sync::mpsc::channel();
+  let (t2_ended_tx, t2_ended_rx) = std::sync::mpsc::channel();
+
+  let opts2 = resolve_keyed_opts(
+    team_opts(1, Limit::Unlimited, Limit::Unlimited).with_sample_period(Duration::from_millis(20)),
+    8,
+    None,
+  );
+  let Staffed {
+    team: team2,
+    producer: prod2,
+  } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts2,
+    Partitioner::new(),
+    Parts::new(
+      T2Build {
+        gate: t2_gate,
+        entered: Arc::new(Mutex::new(Some(t2_entered_tx))),
+        worked: Arc::clone(&t2_worked),
+        events: Arc::clone(&t2_events),
+        dropped_tx: Arc::new(Mutex::new(Some(t2_dropped_tx))),
+      },
+      Team2Downstream {
+        events: Arc::clone(&t2_events),
+        ended_tx: Arc::new(Mutex::new(Some(t2_ended_tx))),
+      },
+      EventLog::new(),
+    ),
+  )
+  .await
+  .expect("team 2 launch");
+
+  let (gave_up_tx, gave_up_rx) = std::sync::mpsc::channel();
+  let opts1 = resolve_keyed_opts(
+    team_opts(1, Limit::Unlimited, Limit::Unlimited).with_sample_period(Duration::from_millis(20)),
+    8,
+    None,
+  );
+  let Staffed {
+    team: team1,
+    producer: prod1,
+  } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts1,
+    Partitioner::new(),
+    Parts::new(
+      T1Build,
+      BridgeDownstream {
+        team2: prod2.clone(),
+        gave_up_tx: Arc::new(Mutex::new(Some(gave_up_tx))),
+      },
+      EventLog::new(),
+    ),
+  )
+  .await
+  .expect("team 1 launch");
+
+  let addr = Address::new(10_u64).under(1_u64);
+  let (t2_1, s2_1) = Ticket::new(1, &log);
+  prod2
+    .reserve(&addr, Priority::Batch)
+    .await
+    .expect("t2 reserve 1")
+    .send(Item::new(1), t2_1)
+    .expect("t2 send 1");
+  t2_entered_rx
+    .recv_timeout(Duration::from_secs(10))
+    .expect("team 2 entered item 1");
+
+  let (t2_2, s2_2) = Ticket::new(2, &log);
+  prod2
+    .reserve(&addr, Priority::Batch)
+    .await
+    .expect("t2 reserve 2")
+    .send(Item::new(2), t2_2)
+    .expect("t2 send 2");
+  let (t2_3, s2_3) = Ticket::new(3, &log);
+  prod2
+    .reserve(&addr, Priority::Batch)
+    .await
+    .expect("t2 reserve 3")
+    .send(Item::new(3), t2_3)
+    .expect("t2 send 3");
+
+  let (t1_1, s1_1) = Ticket::new(101, &log);
+  prod1
+    .reserve(&addr, Priority::Batch)
+    .await
+    .expect("t1 reserve")
+    .send(Item::new(101), t1_1)
+    .expect("t1 send");
+  assert!(
+    gave_up_rx
+      .recv_timeout(Duration::from_secs(10))
+      .expect("team 1's ended gave up team 2's stream"),
+    "team 2's give_up must find the active stream"
+  );
+
+  t2_guard.open();
+  t2_dropped_rx
+    .recv_timeout(Duration::from_secs(10))
+    .expect("team 2's stream state must drop before scope 1 is released");
+  let t2_fate = t2_ended_rx
+    .recv_timeout(Duration::from_secs(10))
+    .expect("team 2's stream emits ended");
+  assert_eq!(t2_fate, Fate::GivenUp(OutcomeKind::Displaced));
+
+  let _ = prod2.release(|&s| s == 1);
+
+  drop(prod1);
+  drop(prod2);
+  let r1 = team1
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  let r2 = team2
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(r1.detached(), 0);
+  assert_eq!(r2.detached(), 0);
+
+  assert_eq!(s1_1.outcome(), Some(Ok(101)));
+  assert_eq!(s2_1.outcome(), Some(Ok(1)));
+  assert_eq!(
+    s2_2.outcome(),
+    Some(Err(Unanswered::Displaced(Displacement::GivenUp)))
+  );
+  assert_eq!(
+    s2_3.outcome(),
+    Some(Err(Unanswered::Displaced(Displacement::GivenUp)))
+  );
+  assert_eq!(
+    *lock(&t2_worked),
+    [1],
+    "team 2 must not work items queued behind the give-up"
+  );
+
+  let evs = lock(&t2_events).clone();
+  let ended_indices: Vec<usize> = evs
+    .iter()
+    .enumerate()
+    .filter_map(|(i, e)| matches!(e, T2Event::Ended(_)).then_some(i))
+    .collect();
+  assert_eq!(
+    ended_indices.len(),
+    1,
+    "team 2 must emit Ended once: {evs:?}"
+  );
+  let ended_idx = ended_indices[0];
+  let last_output_or_mark = evs
+    .iter()
+    .enumerate()
+    .filter_map(|(i, e)| matches!(e, T2Event::Output(_) | T2Event::Settled(..)).then_some(i))
+    .max()
+    .expect("team 2 logged outputs and marks");
+  assert!(
+    ended_idx > last_output_or_mark,
+    "Ended ({ended_idx}) must follow every output and settled mark ({last_output_or_mark}): {evs:?}"
+  );
+  assert!(evs.contains(&T2Event::Output(1)));
+  assert!(evs.contains(&T2Event::StateDropped));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_pinned_streams_state_stays_with_its_task() {
+  static NEXT_STATE: AtomicUsize = AtomicUsize::new(1);
+
+  struct PinnedState {
+    id: usize,
+  }
+
+  impl Default for PinnedState {
+    fn default() -> Self {
+      Self {
+        id: NEXT_STATE.fetch_add(1, Ordering::SeqCst),
+      }
+    }
+  }
+
+  struct PinnedBuild {
+    gate1: AsyncGate,
+    entered1: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+    seen: Arc<Mutex<Vec<(u64, usize, Member)>>>,
+    done_tx: std::sync::mpsc::Sender<u64>,
+  }
+
+  struct PinnedWork {
+    member: Member,
+    gate1: AsyncGate,
+    entered1: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+    seen: Arc<Mutex<Vec<(u64, usize, Member)>>>,
+    done_tx: std::sync::mpsc::Sender<u64>,
+  }
+
+  impl AsyncBuild for PinnedBuild {
+    type State = PinnedWork;
+    type Error = core::convert::Infallible;
+
+    async fn build(&self, member: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(PinnedWork {
+        member,
+        gate1: self.gate1.clone(),
+        entered1: Arc::clone(&self.entered1),
+        seen: Arc::clone(&self.seen),
+        done_tx: self.done_tx.clone(),
+      })
+    }
+  }
+
+  impl AsyncWork for PinnedWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = PinnedState;
+
+    async fn work(
+      &mut self,
+      stream: &mut Self::Stream,
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let id = turn.items()[0].id;
+      lock(&self.seen).push((id, stream.id, self.member));
+      if id == 1 {
+        if let Some(tx) = lock(&self.entered1).take() {
+          let _ = tx.send(());
+        }
+        self.gate1.wait().await;
+      }
+      turn.answer(0, id).expect("answer succeeds");
+      let _ = self.done_tx.send(id);
+      Ok(())
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(16, &log);
+  let gate1 = AsyncGate::new();
+  let mut guard1 = OpenAsyncOnDrop::new(gate1.clone());
+  let (entered1_tx, entered1_rx) = std::sync::mpsc::channel();
+  let (done_tx, done_rx) = std::sync::mpsc::channel();
+  let seen = Arc::new(Mutex::new(Vec::new()));
+
+  let opts = resolve_keyed_opts(
+    team_opts(2, Limit::Unlimited, Limit::Unlimited).with_sample_period(Duration::from_millis(20)),
+    8,
+    None,
+  );
+  let Staffed { team, producer } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Pinned, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new().pinned(),
+    Parts::new(
+      PinnedBuild {
+        gate1,
+        entered1: Arc::new(Mutex::new(Some(entered1_tx))),
+        seen: Arc::clone(&seen),
+        done_tx,
+      },
+      below.edge(),
+      EventLog::new(),
+    ),
+  )
+  .await
+  .expect("pinned keyed task launch succeeds");
+
+  // Hold one task on key 10 item 1 so the other task takes key 20 item 2.
+  let (t1, s1) = Ticket::new(1, &log);
+  producer
+    .reserve(&Address::new(10_u64), Priority::Batch)
+    .await
+    .expect("reserve 1")
+    .send(Item::new(1), t1)
+    .expect("send 1");
+  entered1_rx
+    .recv_timeout(Duration::from_secs(10))
+    .expect("task A entered key 10");
+
+  let (t2, s2) = Ticket::new(2, &log);
+  producer
+    .reserve(&Address::new(20_u64), Priority::Batch)
+    .await
+    .expect("reserve 2")
+    .send(Item::new(2), t2)
+    .expect("send 2");
+  assert_eq!(
+    done_rx
+      .recv_timeout(Duration::from_secs(10))
+      .expect("task B finished key 20 item 2"),
+    2
+  );
+
+  // Release task A, then alternate items across both streams until each ends.
+  guard1.open();
+  assert_eq!(
+    done_rx
+      .recv_timeout(Duration::from_secs(10))
+      .expect("task A finished key 10 item 1"),
+    1
+  );
+
+  let mut stubs = vec![(1, s1), (2, s2)];
+  for &(id, key, ends) in &[
+    (3_u64, 10_u64, false),
+    (4, 20, false),
+    (5, 10, false),
+    (6, 20, false),
+    (7, 10, true),
+    (8, 20, true),
+  ] {
+    let mut addr = Address::new(key);
+    if ends {
+      addr = addr.ending();
+    }
+    let (ticket, stub) = Ticket::new(id, &log);
+    producer
+      .reserve(&addr, Priority::Batch)
+      .await
+      .expect("reserve")
+      .send(Item::new(id), ticket)
+      .expect("send");
+    stubs.push((id, stub));
+    assert_eq!(
+      done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("interleaved item completes"),
+      id
+    );
+  }
+
+  drop(producer);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+  for (id, stub) in stubs {
+    assert_eq!(stub.outcome(), Some(Ok(id)));
+  }
+
+  let recorded = lock(&seen).clone();
+  let s10: Vec<_> = recorded
+    .iter()
+    .copied()
+    .filter(|&(id, ..)| id % 2 == 1)
+    .collect();
+  let s20: Vec<_> = recorded
+    .iter()
+    .copied()
+    .filter(|&(id, ..)| id % 2 == 0)
+    .collect();
+  assert_eq!(
+    s10.iter().map(|&(id, ..)| id).collect::<Vec<_>>(),
+    [1, 3, 5, 7]
+  );
+  assert_eq!(
+    s20.iter().map(|&(id, ..)| id).collect::<Vec<_>>(),
+    [2, 4, 6, 8]
+  );
+
+  let (_, state10, member10) = s10[0];
+  let (_, state20, member20) = s20[0];
+  assert_ne!(state10, state20, "two streams must have distinct states");
+  assert_ne!(member10, member20, "two streams must sit on distinct tasks");
+  assert!(
+    s10.iter().all(|&(_, st, m)| st == state10 && m == member10),
+    "key 10's stream must stay on its task and state: {s10:?}"
+  );
+  assert!(
+    s20.iter().all(|&(_, st, m)| st == state20 && m == member20),
+    "key 20's stream must stay on its task and state: {s20:?}"
+  );
 }

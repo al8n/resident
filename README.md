@@ -225,10 +225,12 @@ async fn run_tasks<R: RuntimeLite>(runtime: R) {
 ### Keyed teams
 
 Where items belong to keyed streams that must be worked one item at a time, in order, on a
-per-stream state, build a keyed team with `keyed::threads`, `keyed::Options`, `keyed::Partitioner`,
+per-stream state, build a keyed team with `keyed::threads` (or `keyed::tasks` for async runtime
+tasks, whose stream state must be `Send` even when pinned), `keyed::Options`, `keyed::Partitioner`,
 and `keyed::Address`. Streams carry an optional scope order so later scopes supersede earlier ones,
 and a producer can end scopes with `release` or abandon one stream with `give_up`, while a body can
-give up its current stream with `Turn::give_up_stream`.
+give up its current stream with `Turn::give_up_stream` (or `AsyncTurn::give_up_stream` for task
+members).
 
 ```rust
 use core::{convert::Infallible, num::NonZeroUsize, time::Duration};

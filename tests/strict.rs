@@ -25,10 +25,11 @@ use agnostic_lite::{
   tokio::TokioRuntime,
 };
 use resident::{
-  AsyncBuild, AsyncTurn, AsyncWork, Deadline, Downstream, DownstreamClosed, Event, Fate, Fault,
-  Grace, Limit, LossKind, Machine, Member, Parent, Parts, Priority, Shutdown, Staffed, TeamOptions,
-  Unanswered, Unbuilt, Width,
-  fairlane::{self, LaneOptions},
+  AsyncBuild, AsyncTurn, AsyncWork, Deadline, Displacement, Downstream, DownstreamClosed, Event,
+  Fate, Fault, Grace, Limit, LossKind, Machine, Member, OutcomeKind, Parent, Parts, Priority,
+  Shutdown, Staffed, TeamOptions, Unanswered, Unbuilt, Width,
+  fairlane::{self, LaneOptions, PerLane},
+  keyed::{self, Address, Movable, Partitioner, Pinned, Pull},
   pooled,
 };
 
@@ -1520,5 +1521,517 @@ fn a_crash_on_a_task_team() {
       stub1.outcome()
     );
     assert_eq!(*lock(&served_by), vec![1]);
+  });
+}
+
+#[test]
+#[ignore = "the strict lane's"]
+#[cfg_attr(miri, ignore)]
+fn a_keyed_teams_handles_are_ended() {
+  struct KeyedSimpleWork {
+    stall_gen0: bool,
+  }
+
+  impl AsyncWork for KeyedSimpleWork {
+    type Item = u64;
+    type Output = Infallible;
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = u64;
+
+    fn work(
+      &mut self,
+      stream: &mut u64,
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<&'static str>>> + Send {
+      let stall = self.stall_gen0;
+      let item = turn.items()[0];
+      *stream = stream.saturating_add(item);
+      let sum = *stream;
+      async move {
+        if stall {
+          pending::<()>().await;
+        }
+        let _ = turn.answer(0, sum);
+        Ok(())
+      }
+    }
+  }
+
+  struct KeyedSimpleBuild {
+    stall_first: bool,
+  }
+
+  impl AsyncBuild for KeyedSimpleBuild {
+    type State = KeyedSimpleWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      member: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      let stall_gen0 = self.stall_first && member.generation().is_first();
+      async move { Ok(KeyedSimpleWork { stall_gen0 }) }
+    }
+  }
+
+  run_strict_sync("a_keyed_teams_handles_are_ended", || {
+    // Part 1: exercises supervisor spawn, keyed member cancel, rebuild, normal serve across a
+    // keyed stream, and graceful finish teardown.
+    {
+      let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .expect("build runtime 1");
+      rt.block_on(async {
+        let team = TeamOptions::new(
+          "strict-keyed-handles-1",
+          Width::Fixed(nz(1)),
+          Limit::After(Duration::from_secs(1)),
+          Limit::Unlimited,
+        )
+        .with_sample_period(Duration::from_millis(200))
+        .with_backoff(Duration::ZERO)
+        .with_restart_limit(5);
+        let depth = PerLane::<NonZeroUsize, Priority>::from_fn(|_| nz(8));
+        let resolved = keyed::Options::new(team, depth)
+          .resolve(&Machine::with_cores(NonZeroUsize::MIN))
+          .expect("resolve 1");
+
+        let Staffed { team, producer } =
+          keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+            StrictRuntime,
+            resolved,
+            Partitioner::new(),
+            Parts::new(KeyedSimpleBuild { stall_first: true }, (), ()),
+          )
+          .await
+          .expect("launch 1");
+
+        let (s1_tx, s1_rx) = mpsc::channel();
+        let (ticket1, stub1) = Ticket::new(1, Some(s1_tx));
+        producer
+          .reserve(&Address::new(10_u64).ending(), Priority::Batch)
+          .await
+          .expect("reserve 1")
+          .send(1, ticket1)
+          .expect("send 1");
+        s1_rx
+          .recv_timeout(Duration::from_secs(10))
+          .expect("item 1 settled by cancel");
+        stub1.assert_settled_once_not_dropped(1);
+
+        let (s2_tx, s2_rx) = mpsc::channel();
+        let (ticket2, stub2) = Ticket::new(2, Some(s2_tx));
+        producer
+          .reserve(&Address::new(20_u64), Priority::Batch)
+          .await
+          .expect("reserve 2")
+          .send(2, ticket2)
+          .expect("send 2");
+        s2_rx
+          .recv_timeout(Duration::from_secs(10))
+          .expect("item 2 answered by gen 1");
+        assert_eq!(stub2.outcome(), Some(Ok(2)));
+
+        let (s3_tx, s3_rx) = mpsc::channel();
+        let (ticket3, stub3) = Ticket::new(3, Some(s3_tx));
+        producer
+          .reserve(&Address::new(20_u64).ending(), Priority::Batch)
+          .await
+          .expect("reserve 3")
+          .send(3, ticket3)
+          .expect("send 3");
+        s3_rx
+          .recv_timeout(Duration::from_secs(10))
+          .expect("item 3 answered by gen 1");
+        assert_eq!(stub3.outcome(), Some(Ok(5)));
+
+        drop(producer);
+        let report = team
+          .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+          .await;
+        assert_eq!(report.detached(), 0);
+      });
+      rt.shutdown_timeout(LIMIT);
+    }
+
+    // Part 2: drops a runtime while a 2-member pinned keyed task team is live so
+    // `FramedDriver::drop` aborts every live member task handle rather than dropping it plainly.
+    {
+      let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .expect("build runtime 2");
+      let (_team, _producer) = rt.block_on(async {
+        let team = TeamOptions::new(
+          "strict-keyed-handles-2",
+          Width::Fixed(nz(2)),
+          Limit::Unlimited,
+          Limit::Unlimited,
+        );
+        let depth = PerLane::<NonZeroUsize, Priority>::from_fn(|_| nz(8));
+        let resolved = keyed::Options::new(team, depth)
+          .resolve(&Machine::with_cores(NonZeroUsize::MIN))
+          .expect("resolve 2");
+
+        let Staffed { team, producer } =
+          keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Pinned, Pull>(
+            StrictRuntime,
+            resolved,
+            Partitioner::new().pinned(),
+            Parts::new(KeyedSimpleBuild { stall_first: false }, (), ()),
+          )
+          .await
+          .expect("launch 2");
+        (team, producer)
+      });
+      rt.shutdown_timeout(LIMIT);
+    }
+  });
+}
+
+/// Over a runtime whose `abort` drops a parked future inside its own call, a pinned keyed task's
+/// cancellation and fatal loss settle every claim once, drop every stream state once strictly
+/// before its body, and tell the downstream one `ended` for each stream.
+#[test]
+#[ignore = "the strict lane's"]
+#[cfg_attr(miri, ignore)]
+fn a_cancelled_keyed_task_dropped_inside_its_abort_leaves_nothing() {
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  enum DropEvent {
+    Stream(u64, u64),
+    Body(u64),
+  }
+
+  struct KeyedItem {
+    id: u64,
+    key: u64,
+  }
+
+  #[derive(Default)]
+  struct TrackedStream {
+    record: Option<(u64, u64, Arc<Mutex<Vec<DropEvent>>>)>,
+  }
+
+  impl Drop for TrackedStream {
+    fn drop(&mut self) {
+      if let Some((generation, key, log)) = self.record.take() {
+        lock(&log).push(DropEvent::Stream(generation, key));
+      }
+    }
+  }
+
+  #[derive(Clone)]
+  struct RecordingDownstream {
+    ended: Arc<Mutex<Vec<(u64, Fate)>>>,
+  }
+
+  impl Downstream<u64, (u64, u64)> for RecordingDownstream {
+    fn poll_ready(
+      &mut self,
+      _cx: &mut Context<'_>,
+      _parent: Parent<'_, u64>,
+    ) -> Poll<Result<(), DownstreamClosed<()>>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn send(
+      &mut self,
+      _parent: Parent<'_, u64>,
+      _output: (u64, u64),
+    ) -> Result<(), DownstreamClosed<(u64, u64)>> {
+      Ok(())
+    }
+
+    fn settled(&mut self, _parent: Parent<'_, u64>, _fate: Fate) {}
+
+    fn ended(&mut self, parent: Parent<'_, u64>, fate: Fate) {
+      lock(&self.ended).push((*parent.origin(), fate));
+    }
+
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
+      Poll::Ready(())
+    }
+  }
+
+  struct KeyedCancelBody {
+    generation: u64,
+    drop_log: Arc<Mutex<Vec<DropEvent>>>,
+  }
+
+  impl Drop for KeyedCancelBody {
+    fn drop(&mut self) {
+      lock(&self.drop_log).push(DropEvent::Body(self.generation));
+    }
+  }
+
+  impl AsyncWork for KeyedCancelBody {
+    type Item = KeyedItem;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = TrackedStream;
+
+    async fn work(
+      &mut self,
+      stream: &mut Self::Stream,
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<&'static str>> {
+      let id = turn.items()[0].id;
+      let key = turn.items()[0].key;
+      if stream.record.is_none() {
+        stream.record = Some((self.generation, key, Arc::clone(&self.drop_log)));
+      }
+      turn.emit(0, (id, 0)).await.expect("emit succeeds");
+      match (self.generation, id) {
+        (0, 10) => {
+          turn.answer(0, id).expect("answer item 10");
+          Ok(())
+        }
+        (0, 1) => {
+          pending::<()>().await;
+          Ok(())
+        }
+        (1, 2) => Err(Fault::Fatal("lose gen 1")),
+        (2, 3) => {
+          turn.answer(0, id).expect("answer item 3");
+          Ok(())
+        }
+        other => panic!("unexpected (generation, id): {other:?}"),
+      }
+    }
+  }
+
+  struct KeyedCancelBuild {
+    drop_log: Arc<Mutex<Vec<DropEvent>>>,
+  }
+
+  impl AsyncBuild for KeyedCancelBuild {
+    type State = KeyedCancelBody;
+    type Error = &'static str;
+
+    async fn build(&self, member: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(KeyedCancelBody {
+        generation: member.generation().get(),
+        drop_log: Arc::clone(&self.drop_log),
+      })
+    }
+  }
+
+  fn wait_built(events_rx: &mpsc::Receiver<Event>, expected_gen: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+      let remaining = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .unwrap_or_else(|| panic!("timed out waiting for gen {expected_gen} to build"));
+      match events_rx.recv_timeout(remaining) {
+        Ok(Event::Built(built)) if built.member().generation().get() == expected_gen => break,
+        Ok(Event::OutOfService(stall)) => {
+          panic!("task must not go OutOfService before gen {expected_gen}: {stall:?}");
+        }
+        Ok(Event::Died(death)) => {
+          panic!("task must not kill the team before gen {expected_gen}: {death:?}");
+        }
+        Ok(_) => {}
+        Err(_) => panic!("timed out waiting for gen {expected_gen} to build"),
+      }
+    }
+  }
+
+  fn assert_dropped_once_before(log: &[DropEvent], stream: DropEvent, body: DropEvent) {
+    let stream_pos: Vec<usize> = log
+      .iter()
+      .enumerate()
+      .filter_map(|(idx, &ev)| (ev == stream).then_some(idx))
+      .collect();
+    let body_pos: Vec<usize> = log
+      .iter()
+      .enumerate()
+      .filter_map(|(idx, &ev)| (ev == body).then_some(idx))
+      .collect();
+    assert_eq!(
+      stream_pos.len(),
+      1,
+      "stream {stream:?} must drop exactly once; log={log:?}"
+    );
+    assert_eq!(
+      body_pos.len(),
+      1,
+      "body {body:?} must drop exactly once; log={log:?}"
+    );
+    assert!(
+      stream_pos[0] < body_pos[0],
+      "stream {stream:?} (at {}) must drop strictly before body {body:?} (at {}); log={log:?}",
+      stream_pos[0],
+      body_pos[0]
+    );
+  }
+
+  let name = "a_cancelled_keyed_task_dropped_inside_its_abort_leaves_nothing";
+  run_strict_async(name, 4, move || async move {
+    INLINE_ABORTS.store(true, Ordering::SeqCst);
+    let (observer, events_rx) = ChannelObserver::new();
+    let drop_log = Arc::new(Mutex::new(Vec::new()));
+    let ended = Arc::new(Mutex::new(Vec::new()));
+
+    let team = TeamOptions::new(
+      "strict-keyed-cancel",
+      Width::Fixed(nz(1)),
+      Limit::After(Duration::from_secs(1)),
+      Limit::Unlimited,
+    )
+    .with_sample_period(Duration::from_millis(200))
+    .with_backoff(Duration::ZERO)
+    .with_restart_limit(5);
+    let depth = PerLane::<NonZeroUsize, Priority>::from_fn(|_| nz(8));
+    let resolved = keyed::Options::new(team, depth)
+      .resolve(&Machine::with_cores(NonZeroUsize::MIN))
+      .expect("options resolve");
+
+    let Staffed { team, producer } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Pinned, Pull>(
+      StrictRuntime,
+      resolved,
+      Partitioner::new().pinned(),
+      Parts::new(
+        KeyedCancelBuild {
+          drop_log: Arc::clone(&drop_log),
+        },
+        RecordingDownstream {
+          ended: Arc::clone(&ended),
+        },
+        observer,
+      ),
+    )
+    .await
+    .expect("launch succeeds");
+
+    // Gen 0: complete item 10 on key 11 (non-ending) so its state rests on Gen 0's pinned shelf,
+    // then stall item 1 on key 10 (non-ending) so the supervisor fences and aborts Gen 0 inline.
+    let (s10_tx, s10_rx) = mpsc::channel();
+    let (ticket10, stub10) = Ticket::new(10, Some(s10_tx));
+    producer
+      .reserve(&Address::new(11_u64), Priority::Batch)
+      .await
+      .expect("reserve 10")
+      .send(KeyedItem { id: 10, key: 11 }, ticket10)
+      .expect("send 10");
+    s10_rx
+      .recv_timeout(Duration::from_secs(10))
+      .expect("item 10 answered by gen 0");
+    stub10.assert_settled_once_not_dropped(10);
+    assert_eq!(stub10.outcome(), Some(Ok(10)));
+
+    let (s1_tx, s1_rx) = mpsc::channel();
+    let (ticket1, stub1) = Ticket::new(1, Some(s1_tx));
+    producer
+      .reserve(&Address::new(10_u64), Priority::Batch)
+      .await
+      .expect("reserve 1")
+      .send(KeyedItem { id: 1, key: 10 }, ticket1)
+      .expect("send 1");
+    s1_rx
+      .recv_timeout(Duration::from_secs(10))
+      .expect("item 1 settled on gen 0 stall");
+    stub1.assert_settled_once_not_dropped(1);
+    assert!(
+      matches!(stub1.outcome(), Some(Err(Unanswered::Blamed(ref loss))) if loss.kind() == LossKind::Stalled),
+      "expected Blamed(Stalled) for item 1, got {:?}",
+      stub1.outcome()
+    );
+
+    wait_built(&events_rx, 1);
+    assert!(
+      INLINE_DROPS.load(Ordering::SeqCst) >= 1,
+      "gen 0 must be dropped inline inside its abort"
+    );
+
+    // Gen 1: enter item 2 on key 20 (non-ending) and lose the member via Fault::Fatal, exercising
+    // stream-before-body teardown on the normal loss path.
+    let (s2_tx, s2_rx) = mpsc::channel();
+    let (ticket2, stub2) = Ticket::new(2, Some(s2_tx));
+    producer
+      .reserve(&Address::new(20_u64), Priority::Batch)
+      .await
+      .expect("reserve 2")
+      .send(KeyedItem { id: 2, key: 20 }, ticket2)
+      .expect("send 2");
+    s2_rx
+      .recv_timeout(Duration::from_secs(10))
+      .expect("item 2 settled on gen 1 fatal fault");
+    stub2.assert_settled_once_not_dropped(2);
+    assert!(
+      matches!(
+        stub2.outcome(),
+        Some(Err(Unanswered::Displaced(Displacement::Lost(ref loss))))
+          if loss.kind() == LossKind::Declared
+      ),
+      "expected Displaced(Lost(Declared)) for item 2, got {:?}",
+      stub2.outcome()
+    );
+
+    wait_built(&events_rx, 2);
+
+    // Gen 2: complete ending item 3 on key 30 cleanly.
+    let (s3_tx, s3_rx) = mpsc::channel();
+    let (ticket3, stub3) = Ticket::new(3, Some(s3_tx));
+    producer
+      .reserve(&Address::new(30_u64).ending(), Priority::Batch)
+      .await
+      .expect("reserve 3")
+      .send(KeyedItem { id: 3, key: 30 }, ticket3)
+      .expect("send 3");
+    s3_rx
+      .recv_timeout(Duration::from_secs(10))
+      .expect("item 3 answered by gen 2");
+    stub3.assert_settled_once_not_dropped(3);
+    assert_eq!(stub3.outcome(), Some(Ok(3)));
+
+    drop(producer);
+    let report = team
+      .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+      .await;
+    assert_eq!(report.detached(), 0);
+
+    let drops = lock(&drop_log).clone();
+    assert_dropped_once_before(&drops, DropEvent::Stream(0, 11), DropEvent::Body(0));
+    assert_dropped_once_before(&drops, DropEvent::Stream(0, 10), DropEvent::Body(0));
+    assert_dropped_once_before(&drops, DropEvent::Stream(1, 20), DropEvent::Body(1));
+    assert_dropped_once_before(&drops, DropEvent::Stream(2, 30), DropEvent::Body(2));
+
+    let ended_events = lock(&ended).clone();
+    let fates_for = |origin: u64| -> Vec<Fate> {
+      ended_events
+        .iter()
+        .filter_map(|&(o, fate)| (o == origin).then_some(fate))
+        .collect()
+    };
+    assert_eq!(
+      ended_events.len(),
+      4,
+      "expected one ended per stream (4 total), got {ended_events:?}"
+    );
+    let f11 = fates_for(10);
+    assert_eq!(f11.len(), 1, "stream 11 must hear one ended: {f11:?}");
+    assert!(
+      matches!(f11[0], Fate::GivenUp(OutcomeKind::Displaced)),
+      "stream 11 fate: {f11:?}"
+    );
+    let f10 = fates_for(1);
+    assert_eq!(f10.len(), 1, "stream 10 must hear one ended: {f10:?}");
+    assert!(
+      matches!(f10[0], Fate::GivenUp(OutcomeKind::Blamed)),
+      "stream 10 fate: {f10:?}"
+    );
+    let f20 = fates_for(2);
+    assert_eq!(f20.len(), 1, "stream 20 must hear one ended: {f20:?}");
+    assert!(
+      matches!(f20[0], Fate::GivenUp(OutcomeKind::Displaced)),
+      "stream 20 fate: {f20:?}"
+    );
+    let f30 = fates_for(3);
+    assert_eq!(f30, vec![Fate::Whole], "stream 30 must end Whole: {f30:?}");
   });
 }
