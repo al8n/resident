@@ -103,7 +103,7 @@ struct DoorPlumbing {
   heartbeat: Heartbeat,
   beat: Beat,
   stop: StopSignal,
-  closed: bool,
+  closed: [bool; 2],
   vacated: AtomicBool,
   dropped: AtomicBool,
   request: crate::requests::GenRequestCell,
@@ -117,7 +117,7 @@ impl DoorPlumbing {
       heartbeat: Heartbeat::new(),
       beat: Beat::new(),
       stop: StopSignal::new(Waker::noop().clone()),
-      closed: false,
+      closed: [false; 2],
       vacated: AtomicBool::new(false),
       dropped: AtomicBool::new(false),
       request: crate::requests::GenRequestCell::new(),
@@ -154,28 +154,32 @@ struct ByHand {
   doors: DoorPlumbing,
 }
 
-fn by_hand(ids: &[u64], log: &Log) -> ByHand {
+fn by_hand_in(items: &[(Priority, u64)], log: &Log) -> ByHand {
   let mut ledger = Ledger::new(Member::new(MemberIndex::new(0), Generation::new(0)));
   let began = handle(
     &mut ledger,
     Input::Began {
       kind: TurnKind::Fresh,
       second: false,
-      entries: vec![None; ids.len()],
+      entries: vec![None; items.len()],
     },
   );
   assert_eq!(began, [Action::Lend]);
   let mut guards = Vec::new();
   let mut filed = Vec::new();
   let mut stubs = Vec::new();
-  for (ordinal, &id) in (0..).zip(ids) {
+  let mut ordinals = [0_u64; 2];
+  for &(lane, id) in items {
+    let lane_index = lane.index();
+    let ordinal = ordinals[lane_index];
+    ordinals[lane_index] += 1;
     let (ticket, stub) = Ticket::new(id, log);
     let (mut guard, origin) = Guarded::with_copy(ticket);
-    guard.receive(Priority::Batch, ordinal);
+    guard.receive(lane, ordinal);
     guards.push(guard);
     filed.push(Filed {
       origin,
-      first: (batch_lane(), ordinal),
+      first: (lane_index, ordinal),
     });
     stubs.push(stub);
   }
@@ -191,6 +195,11 @@ fn by_hand(ids: &[u64], log: &Log) -> ByHand {
     record: record(),
     doors: DoorPlumbing::new(),
   }
+}
+
+fn by_hand(ids: &[u64], log: &Log) -> ByHand {
+  let items: Vec<(Priority, u64)> = ids.iter().map(|&id| (Priority::Batch, id)).collect();
+  by_hand_in(&items, log)
 }
 
 /// The doors of `turn`, over `cell`, raising `flusher`.
@@ -225,6 +234,15 @@ fn filing(id: u64, ordinal: u64) -> Filing {
   Filing {
     origin: id,
     lane: batch_lane(),
+    ordinal,
+  }
+}
+
+/// What the item `id` at `lane`'s ordinal `ordinal` is filed under.
+fn filing_in(id: u64, lane: Priority, ordinal: u64) -> Filing {
+  Filing {
+    origin: id,
+    lane: lane.index(),
     ordinal,
   }
 }
@@ -4839,7 +4857,7 @@ fn stopped_emit_cleans_up_abandoned_readiness_wait_on_pending_body() {
         .set(&beat, Activity::Working, Some(Stage::Work), true, false)
         .is_ok()
     );
-    let mut closed = false;
+    let mut closed = [false; 2];
     let vacated = AtomicBool::new(false);
     let dropped = AtomicBool::new(false);
     let request = crate::requests::GenRequestCell::new();
@@ -4936,7 +4954,7 @@ fn stopped_emit_cleans_up_abandoned_readiness_wait_on_pending_body() {
         .set(&beat, Activity::Working, Some(Stage::Work), true, false)
         .is_ok()
     );
-    let mut closed = false;
+    let mut closed = [false; 2];
     let vacated = AtomicBool::new(false);
     let dropped = AtomicBool::new(false);
     let request = crate::requests::GenRequestCell::new();
@@ -5038,7 +5056,7 @@ fn stopped_emit_cleans_up_abandoned_readiness_wait_on_pending_body() {
         .set(&beat, Activity::Working, Some(Stage::Work), true, false)
         .is_ok()
     );
-    let mut closed = false;
+    let mut closed = [false; 2];
     let vacated = AtomicBool::new(false);
     let dropped = AtomicBool::new(false);
     let request = crate::requests::GenRequestCell::new();
@@ -5135,7 +5153,7 @@ fn repeated_cleanup_clone_panics_forward_without_retaining_payloads() {
       .set(&beat, Activity::Working, Some(Stage::Work), true, false)
       .is_ok()
   );
-  let mut closed = false;
+  let mut closed = [false; 2];
   let vacated = AtomicBool::new(false);
   let dropped = AtomicBool::new(false);
   let request = crate::requests::GenRequestCell::new();
@@ -5630,7 +5648,7 @@ fn a_request_writes_before_it_starts_its_reserve() {
   }
   let services = services_with(&ctrl);
   let request_cell = crate::requests::GenRequestCell::new();
-  let mut closed = false;
+  let mut closed = [false; 2];
   let vacated = AtomicBool::new(false);
   let dropped = AtomicBool::new(false);
   let request_dropped = AtomicBool::new(false);
@@ -5699,7 +5717,7 @@ fn a_stopped_request_gives_back_before_it_drops() {
   let services = services_with(&ctrl);
   let request_cell = Arc::new(crate::requests::GenRequestCell::new());
   let stop = StopSignal::new(Waker::noop().clone());
-  let mut closed = false;
+  let mut closed = [false; 2];
   let vacated = AtomicBool::new(false);
   let dropped = AtomicBool::new(false);
   let request_dropped = AtomicBool::new(false);
@@ -5956,7 +5974,7 @@ fn a_let_go_request_cleans_up_under_requesting_without_door_bit() {
     }
     let services = services_with(&ctrl);
     let request_cell = crate::requests::GenRequestCell::new();
-    let mut closed = false;
+    let mut closed = [false; 2];
     let vacated = AtomicBool::new(false);
     let dropped = AtomicBool::new(false);
     let request_dropped = AtomicBool::new(false);
@@ -6951,7 +6969,7 @@ fn a_same_poll_request_replacement_cleans_stale_under_requesting_without_door_bi
   }
   let services = services_with(&ctrl);
   let request_cell = crate::requests::GenRequestCell::new();
-  let mut closed = false;
+  let mut closed = [false; 2];
   let vacated = AtomicBool::new(false);
   let dropped = AtomicBool::new(false);
   let request_dropped = AtomicBool::new(false);
@@ -7056,7 +7074,7 @@ fn a_stopped_request_writes_requesting_before_stop_take_on_repoll() {
     let services = services_with(&ctrl);
     let request_cell = crate::requests::GenRequestCell::new();
     let stop = StopSignal::new(Waker::noop().clone());
-    let mut closed = false;
+    let mut closed = [false; 2];
     let vacated = AtomicBool::new(false);
     let dropped = AtomicBool::new(false);
     let request_dropped = AtomicBool::new(false);
@@ -7167,7 +7185,7 @@ fn a_stop_during_a_request_act_writes_requesting_without_door_before_stop_take()
     }
     let services = services_with(&ctrl);
     let request_cell = crate::requests::GenRequestCell::new();
-    let mut closed = false;
+    let mut closed = [false; 2];
     let vacated = AtomicBool::new(false);
     let dropped = AtomicBool::new(false);
     let request_dropped = AtomicBool::new(false);
@@ -7232,7 +7250,7 @@ fn cleanup_cleans_waiter_only_emit_under_emitting_without_door_beside_live_reque
     ctrl.ready.store(true, Ordering::SeqCst);
     let services = services_with(&ctrl);
     let request_cell = crate::requests::GenRequestCell::new();
-    let mut closed = false;
+    let mut closed = [false; 2];
     let vacated = AtomicBool::new(false);
     let dropped = AtomicBool::new(false);
     let request_dropped = AtomicBool::new(false);
@@ -7879,7 +7897,7 @@ fn a_door_that_answers_beside_a_leaked_one_leaves_the_poll_to_the_body() {
     }
     let services = services_with(&ctrl);
     let request_cell = crate::requests::GenRequestCell::new();
-    let mut closed = false;
+    let mut closed = [false; 2];
     let vacated = AtomicBool::new(false);
     let dropped = AtomicBool::new(false);
     let request_dropped = AtomicBool::new(false);
@@ -8060,4 +8078,164 @@ fn a_fact_is_sent_before_a_caught_payload_is_let_go() {
   let observer: Arc<dyn Observer> = Arc::new(());
   flush_outbox(&mut outbox, &Held::new(facts_tx), &Held::new(observer));
   assert_eq!(*lock(&seen), Some(Fact::Built(member())));
+}
+
+#[test]
+fn a_member_that_met_a_closed_lane_sends_in_another() {
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  below.close_lane(Priority::Interactive.index());
+  let mut turn = by_hand_in(
+    &[
+      (Priority::Interactive, 7),
+      (Priority::Batch, 8),
+      (Priority::Interactive, 9),
+    ],
+    &log,
+  );
+  let stubs = [
+    Arc::clone(&turn.stubs[0]),
+    Arc::clone(&turn.stubs[1]),
+    Arc::clone(&turn.stubs[2]),
+  ];
+  let cell = filled(&below);
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(matches!(
+      doors.poll_emit(cx, &mut Emit::new(0, 70)),
+      Poll::Ready(Err(EmitError::Closed(70)))
+    ));
+    assert!(matches!(
+      doors.poll_emit(cx, &mut Emit::new(1, 80)),
+      Poll::Ready(Ok(()))
+    ));
+    assert!(matches!(
+      doors.poll_emit(cx, &mut Emit::new(2, 90)),
+      Poll::Ready(Err(EmitError::Closed(90)))
+    ));
+    assert!(Doors::<u64, u64>::answer(&mut doors, 1, 8).is_ok());
+  }
+
+  assert_eq!(below.sent(), [(filing_in(8, Priority::Batch, 0), 80)]);
+  assert_eq!(
+    below.readies(),
+    [
+      (1, filing_in(7, Priority::Interactive, 0)),
+      (1, filing_in(8, Priority::Batch, 0)),
+    ]
+  );
+  assert_eq!(below.clones_made(), 1);
+  assert_eq!(
+    stubs[0].outcome(),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
+  assert_eq!(stubs[1].outcome(), Some(Ok(8)));
+  assert_eq!(
+    stubs[2].outcome(),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
+}
+
+#[test]
+fn a_refused_send_closes_its_lane_alone() {
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  below.refuse_next_send();
+  let mut turn = by_hand_in(
+    &[
+      (Priority::Interactive, 7),
+      (Priority::Batch, 8),
+      (Priority::Interactive, 9),
+    ],
+    &log,
+  );
+  let stubs = [
+    Arc::clone(&turn.stubs[0]),
+    Arc::clone(&turn.stubs[1]),
+    Arc::clone(&turn.stubs[2]),
+  ];
+  let cell = filled(&below);
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    assert!(matches!(
+      doors.poll_emit(cx, &mut Emit::new(0, 70)),
+      Poll::Ready(Err(EmitError::Closed(70)))
+    ));
+    assert!(matches!(
+      doors.poll_emit(cx, &mut Emit::new(1, 80)),
+      Poll::Ready(Ok(()))
+    ));
+    assert!(matches!(
+      doors.poll_emit(cx, &mut Emit::new(2, 90)),
+      Poll::Ready(Err(EmitError::Closed(90)))
+    ));
+    assert!(Doors::<u64, u64>::answer(&mut doors, 1, 8).is_ok());
+  }
+
+  assert_eq!(below.sent(), [(filing_in(8, Priority::Batch, 0), 80)]);
+  assert_eq!(
+    below.readies(),
+    [
+      (1, filing_in(7, Priority::Interactive, 0)),
+      (1, filing_in(8, Priority::Batch, 0)),
+    ]
+  );
+  assert_eq!(below.clones_made(), 1);
+  assert_eq!(
+    stubs[0].outcome(),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
+  assert_eq!(stubs[1].outcome(), Some(Ok(8)));
+  assert_eq!(
+    stubs[2].outcome(),
+    Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+  );
+}
+
+#[test]
+fn a_closed_downstream_is_asked_once_for_each_lane() {
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  below.close();
+  let mut turn = by_hand_in(
+    &[
+      (Priority::Interactive, 7),
+      (Priority::Batch, 8),
+      (Priority::Interactive, 9),
+      (Priority::Batch, 10),
+    ],
+    &log,
+  );
+  let stubs: Vec<_> = turn.stubs.iter().map(Arc::clone).collect();
+  let cell = filled(&below);
+  let cx = &mut Context::from_waker(Waker::noop());
+
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    for (at, output) in [(0, 70), (1, 80), (2, 90), (3, 100)] {
+      assert!(matches!(
+        doors.poll_emit(cx, &mut Emit::new(at, output)),
+        Poll::Ready(Err(EmitError::Closed(back))) if back == output
+      ));
+    }
+  }
+
+  assert!(below.sent().is_empty());
+  for stub in &stubs {
+    assert_eq!(
+      stub.outcome(),
+      Some(Err(Unanswered::Displaced(Displacement::Undelivered)))
+    );
+  }
+  assert_eq!(
+    below.readies(),
+    [
+      (1, filing_in(7, Priority::Interactive, 0)),
+      (1, filing_in(8, Priority::Batch, 0)),
+    ]
+  );
 }

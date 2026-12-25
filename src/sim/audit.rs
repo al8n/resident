@@ -7,7 +7,8 @@ use fairlane::Moment;
 
 use super::{Sim, plan::Act};
 use crate::{
-  Event, Fate, Member, MemberState, OutcomeKind, Priority, RetirementCause, Unanswered,
+  Displacement, Event, Fate, Member, MemberState, OutcomeKind, Priority, RetirementCause,
+  Unanswered,
   cell::Taken,
   fixtures::{Entry, Log},
   member::Mark,
@@ -362,7 +363,8 @@ impl Sim {
   /// an item of its fingerprint read `Blamed`. In a run with no fence, no death of the team, and no
   /// stop before its last item was settled, every item whose caller did not let go, and whose
   /// script is empty or `Emit` alone, reads `Answered`, or `Quarantined`; or `Faulted`, where an
-  /// item of its turn returned `Recoverable`.
+  /// item of its turn returned `Recoverable`; or `Displaced(Undelivered)`, where it emits into a
+  /// lane the node below closed.
   fn isolation(&self) {
     let outcome = |id: u64| self.stubs[&id].outcome();
     let blamed: Vec<u64> = self
@@ -445,6 +447,13 @@ impl Sim {
       let fine = match &reads {
         Some(Ok(_) | Err(Unanswered::Quarantined(_))) => true,
         Some(Err(Unanswered::Faulted(_))) => self.faulted.contains(&id),
+        Some(Err(Unanswered::Displaced(Displacement::Undelivered))) => {
+          self.plan.acts_of(id).contains(&Act::Emit)
+            && self
+              .lanes
+              .get(&id)
+              .is_some_and(|&lane| self.below.is_lane_closed(lane))
+        }
         _ => false,
       };
       assert!(fine, "item {id} reads `Answered`: {reads:?}");

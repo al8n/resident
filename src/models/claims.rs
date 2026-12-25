@@ -127,7 +127,7 @@ fn r1_of_an_answer_and_a_settlement_one_settles() {
         let heartbeat = Heartbeat::new();
         let beat = Beat::new();
         let stop = StopSignal::new(Waker::noop().clone());
-        let mut closed = false;
+        let mut closed = [false; 2];
         let vacated = AtomicBool::new(false);
         let dropped = AtomicBool::new(false);
         let request = crate::requests::GenRequestCell::new();

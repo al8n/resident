@@ -1,0 +1,12 @@
+diff --git a/src/member.rs b/src/member.rs
+index 145dbef..91612ab 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -3997,6 +3997,7 @@ where
+   /// Lends the turn's items and doors for one call into the body, after [`Ask::Call`].
+   pub(crate) fn lend(&mut self) -> Option<Lending<'_, I, G, D>> {
+     let hands = self.hands.as_mut()?;
++    self.closed = Array::default();
+     let state = DoorState {
+       heartbeat: self.words.heartbeat(),
+       beat: &self.beat,

@@ -421,6 +421,7 @@ struct Node<O> {
   next_edge: u64,
   next_grant: u64,
   closed: bool,
+  closed_lanes: Vec<usize>,
   flushes_held: bool,
   panic_next_flush: bool,
   panic_next_mark: bool,
@@ -509,6 +510,7 @@ impl<O> Below<O> {
       next_edge: 0,
       next_grant: 0,
       closed: false,
+      closed_lanes: Vec::new(),
       flushes_held: false,
       panic_next_flush: false,
       panic_next_mark: false,
@@ -584,6 +586,15 @@ impl<O> Below<O> {
         .collect()
     };
     wake.into_iter().for_each(Waker::wake);
+  }
+
+  /// From now on a reserve for `lane` answers `Closed`, and a send for `lane` hands its output
+  /// back. Closing a lane wakes no reserve that waits in the line.
+  pub(crate) fn close_lane(&self, lane: usize) {
+    let mut node = lock(&self.node);
+    if !node.closed_lanes.contains(&lane) {
+      node.closed_lanes.push(lane);
+    }
   }
 
   /// From now on a flush answers `Pending`, until [`flushable`](Self::flushable).
@@ -697,6 +708,11 @@ impl<O> Below<O> {
     lock(&self.node).closed
   }
 
+  /// Whether `lane` was closed through [`close_lane`](Self::close_lane).
+  pub(crate) fn is_lane_closed(&self, lane: usize) -> bool {
+    lock(&self.node).closed_lanes.contains(&lane)
+  }
+
   /// How many edges have been created in total.
   pub(crate) fn clones_made(&self) -> u64 {
     lock(&self.node).next_edge
@@ -797,10 +813,10 @@ impl<O> Edge<O> {
   /// What a `poll_ready` of this edge answers, under the node's lock: a unit where it holds one, or
   /// where one is free and no reserve waits before it; else its place in the line, with `cx`'s
   /// waker.
-  fn reserve(&self, cx: &Context<'_>) -> Poll<Result<(), fairlane::Closed>> {
+  fn reserve(&self, cx: &Context<'_>, lane: usize) -> Poll<Result<(), fairlane::Closed>> {
     let mut guard = lock(&self.node);
     let node = &mut *guard;
-    if node.closed {
+    if node.closed || node.closed_lanes.contains(&lane) {
       return Poll::Ready(Err(fairlane::Closed));
     }
     let hold = node.holds.entry(self.id).or_default();
@@ -884,7 +900,7 @@ impl<O: Send + 'static> Downstream<u64, O> for Edge<O> {
       panic!("a poll_ready that panics");
     }
     lock(&self.node).readies.push((self.id, Filing::of(parent)));
-    let ready = self.reserve(cx);
+    let ready = self.reserve(cx, parent.lane_index());
     // Taken under the lock, and run once it is let go.
     let hook = if ready.is_pending() {
       lock(&self.node).on_pending_ready.take()
@@ -907,7 +923,10 @@ impl<O: Send + 'static> Downstream<u64, O> for Edge<O> {
     let panics = {
       let mut guard = lock(&self.node);
       let node = &mut *guard;
-      if node.closed || mem::take(&mut node.refuse_next_send) {
+      if node.closed
+        || node.closed_lanes.contains(&filing.lane)
+        || mem::take(&mut node.refuse_next_send)
+      {
         return Err(DownstreamClosed(output));
       }
       let hold = node.holds.remove(&self.id);

@@ -1,0 +1,14 @@
+diff --git a/src/member.rs b/src/member.rs
+index 145dbef..9eaea23 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1110,7 +1110,8 @@ fn finish_fenced<O>(emit: &mut Emit<O>) -> Result<(), EmitError<O>> {
+ 
+ /// Whether the downstream closed `lane` to this generation.
+ fn is_lane_closed(closed: &[bool], lane: usize) -> bool {
+-  closed.get(lane).copied().unwrap_or(false)
++  let _ = lane;
++  closed.iter().any(|&closed| closed)
+ }
+ 
+ /// The downstream answered closed for an item of `lane`: this generation asks it for that lane no

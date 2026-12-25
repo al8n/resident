@@ -1,7 +1,7 @@
 use core::time::Duration;
 use std::sync::Arc;
 
-use fairlane::Moment;
+use fairlane::{Lane, Moment};
 use proptest::{prelude::*, test_runner::RngSeed};
 use smol_bytes::Utf8Bytes;
 
@@ -3030,5 +3030,132 @@ fn p32_g_every_declared_service_sees_its_end() {
         &format!("{kind:?} service seed {seed}"),
       );
     }
+  });
+}
+
+#[test]
+fn a_closed_lane_stops_no_other_lane_of_a_team() {
+  both(|kind| {
+    let mut plan = Plan::standing(kind, 1).batch(1);
+    for id in 1..=6 {
+      plan = plan.acts(id, &[Act::Emit]);
+    }
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.below().close_lane(Priority::Interactive.index());
+    let items = [
+      (Priority::Interactive, 1),
+      (Priority::Batch, 2),
+      (Priority::Interactive, 3),
+      (Priority::Batch, 4),
+      (Priority::Interactive, 5),
+      (Priority::Batch, 6),
+    ];
+    for (lane, id) in items {
+      sim.send(lane, id);
+      sim.settle();
+    }
+
+    let sent: Vec<Out> = sim.below().sent().into_iter().map(|(_, out)| out).collect();
+    assert_eq!(sent, [(2, 0), (4, 0), (6, 0)], "{kind:?}");
+    let interactive_readies: Vec<u64> = sim
+      .below()
+      .readies()
+      .into_iter()
+      .filter(|(_, filing)| filing.lane == Priority::Interactive.index())
+      .map(|(_, filing)| filing.origin)
+      .collect();
+    assert_eq!(
+      interactive_readies,
+      [1],
+      "{kind:?}: closed lane is asked once over three turns"
+    );
+    for id in [1, 3, 5] {
+      assert_eq!(
+        sim.outcome(id),
+        Some(Err(Unanswered::Displaced(Displacement::Undelivered))),
+        "{kind:?}: item {id}"
+      );
+      assert_eq!(
+        marks_of(&sim, id),
+        [
+          Mark::Begun,
+          Mark::Settled(Fate::GivenUp(OutcomeKind::Displaced)),
+        ],
+        "{kind:?}: item {id}"
+      );
+    }
+    for id in [2, 4, 6] {
+      assert_eq!(sim.outcome(id), Some(Ok(id)), "{kind:?}: item {id}");
+      assert_eq!(
+        marks_of(&sim, id),
+        [Mark::Begun, Mark::Settled(Fate::Whole)],
+        "{kind:?}: item {id}"
+      );
+    }
+    end(&mut sim);
+  });
+}
+
+#[test]
+fn a_wholly_closed_downstream_ends_no_team() {
+  both(|kind| {
+    let mut plan = Plan::standing(kind, 1).batch(1);
+    for id in 1..=6 {
+      plan = plan.acts(id, &[Act::Emit]);
+    }
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.below().close();
+    let items = [
+      (Priority::Interactive, 1),
+      (Priority::Batch, 2),
+      (Priority::Interactive, 3),
+      (Priority::Batch, 4),
+      (Priority::Interactive, 5),
+      (Priority::Batch, 6),
+    ];
+    for (lane, id) in items {
+      sim.send(lane, id);
+      sim.settle();
+    }
+
+    assert!(sim.below().sent().is_empty(), "{kind:?}");
+    let ready_lanes: Vec<(usize, u64)> = sim
+      .below()
+      .readies()
+      .into_iter()
+      .map(|(_, filing)| (filing.lane, filing.origin))
+      .collect();
+    assert_eq!(
+      ready_lanes,
+      [
+        (Priority::Interactive.index(), 1),
+        (Priority::Batch.index(), 2),
+      ],
+      "{kind:?}: wholly closed downstream is asked once for each lane"
+    );
+    for id in 1..=6 {
+      assert_eq!(
+        sim.outcome(id),
+        Some(Err(Unanswered::Displaced(Displacement::Undelivered))),
+        "{kind:?}: item {id}"
+      );
+      assert_eq!(
+        marks_of(&sim, id),
+        [
+          Mark::Begun,
+          Mark::Settled(Fate::GivenUp(OutcomeKind::Displaced)),
+        ],
+        "{kind:?}: item {id}"
+      );
+    }
+    assert_eq!(
+      sim.state(MemberIndex::new(0)),
+      MemberState::Serving,
+      "{kind:?}: member stays in service"
+    );
+    assert!(losses(&sim).is_empty(), "{kind:?}");
+    end(&mut sim);
   });
 }

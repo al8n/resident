@@ -1,11 +1,11 @@
 diff --git a/src/member.rs b/src/member.rs
-index 41b64f3..b5ece09 100644
+index 145dbef..7f69056 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1337,7 +1337,8 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+@@ -1493,7 +1493,8 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
        Ok(Err(DownstreamClosed(output))) => {
          self.way.record.sent();
-         *self.closed = true;
+         close_lane(self.closed, parent.lane_index());
 -        out.refused(caught);
 +        out.spent(caught);
 +        out.put(caught);

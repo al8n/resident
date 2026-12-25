@@ -220,7 +220,7 @@ fn r17_an_answer_writes_before_it_takes() {
           record: &record,
         };
         let filed = [Filed::new((), (0, 0))];
-        let mut closed = false;
+        let mut closed = [false; 2];
         let vacated = SyncAtomicBool::new(false);
         let dropped = SyncAtomicBool::new(false);
         let request = crate::requests::GenRequestCell::new();
