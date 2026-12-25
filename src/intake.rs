@@ -4,15 +4,20 @@
 //! lends its body beside the items, and what follows a turn, are its [`Intake`]'s: a pooled team's
 //! member takes a batch from its team's channel, and a keyed team's checks out one stream.
 
-use core::task::{Context, Poll};
+use core::{
+  convert::Infallible,
+  task::{Context, Poll},
+};
 
 use fairlane::Policy;
 use hybrid_array::ArraySize;
 
 use crate::{
-  Claim, Displacement, TeamLane,
+  CallbackKind, Claim, Displacement, TeamLane,
   acts::Acts,
   cell::{ReceiverCell, Took},
+  claim::let_go,
+  entry::Kept,
   ledger::TurnKind,
   member::{Caught, Opened},
   pooled::{Band, Banded, Batch, Caps, LiveQuota},
@@ -29,6 +34,9 @@ pub(crate) trait Intake: 'static {
   type Stream;
   /// How many lanes the caller's vocabulary has: what an item is filed under names one of them.
   type Lanes: ArraySize;
+  /// What the body's `prepare` makes of an item, or the fault it ended in, on its way from one
+  /// member to another; `Infallible` where the body has no such stage.
+  type Made: Send;
   /// What the member's thread, or its task, makes its intake from.
   type Seed: Send + 'static;
 
@@ -52,8 +60,38 @@ pub(crate) trait Intake: 'static {
   fn open(&mut self, into: &mut Opened<'_, Self::Item, Self::Claim>) -> TurnKind;
 
   /// The state of the stream in hand, made where there is none yet. `None`: its `Default` panicked,
-  /// which `caught` is told.
+  /// which `caught` is told; or no stream is in hand, as in a `prepare`.
   fn stream(&mut self, caught: &mut Vec<Caught>) -> Option<&mut Self::Stream>;
+
+  /// What the turn's item was prepared to, for the `advance` that is called now. It is answered
+  /// once.
+  fn lent(&mut self) -> Option<Self::Made> {
+    None
+  }
+
+  /// The turn's `prepare` returned `made`, which is kept until its item rests. Whether the body
+  /// said `Ok`.
+  fn keep(&mut self, made: Self::Made) -> bool {
+    let _ = made;
+    debug_assert!(false, "a body of one stage prepares nothing");
+    true
+  }
+
+  /// The turn's item goes back into its stream's window: with what [`keep`](Self::keep) kept, or,
+  /// with `prepared` false, to be prepared once more. A stream that was closed since takes nothing
+  /// in: the item is handed over, and reads what closed the stream.
+  fn rest(
+    &mut self,
+    (item, claim, origin): Kept<Self::Item, Self::Claim>,
+    prepared: bool,
+    acts: &mut dyn Acts<Self::Claim>,
+  ) {
+    let _ = prepared;
+    debug_assert!(false, "an item of a body of one stage rests in no window");
+    let_go(claim, CallbackKind::Drop, acts.caught());
+    let_go(item, CallbackKind::Drop, acts.caught());
+    let_go(origin, CallbackKind::Drop, acts.caught());
+  }
 
   /// The turn has ended: the stream in hand is interrupted where the turn gave a `cause`, and then
   /// checked in.
@@ -91,6 +129,7 @@ impl<I: Send + 'static, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Intake
   type Claim = G;
   type Stream = ();
   type Lanes = L::N;
+  type Made = Infallible;
   type Seed = PooledSeed<I, G, L, Y>;
 
   const STREAMS: bool = false;

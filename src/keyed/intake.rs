@@ -1,7 +1,10 @@
 #![allow(dead_code, reason = "driven from the keyed team's launch")]
 //! A keyed member's turns: one item of one stream at a time, with that stream's state.
 
-use core::task::{Context, Poll};
+use core::{
+  convert::Infallible,
+  task::{Context, Poll},
+};
 use std::{
   collections::BTreeMap,
   mem,
@@ -96,6 +99,7 @@ where
   type Claim = G;
   type Stream = S;
   type Lanes = N;
+  type Made = Infallible;
   type Seed = KeyedSeed<K, C, I, G, S, M, N>;
 
   const STREAMS: bool = true;

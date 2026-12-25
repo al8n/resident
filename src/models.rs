@@ -102,6 +102,7 @@ impl<G: Claim> Intake for Bare<G> {
   type Claim = G;
   type Stream = ();
   type Lanes = U1;
+  type Made = Infallible;
   type Seed = ();
 
   const STREAMS: bool = false;

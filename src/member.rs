@@ -4,6 +4,7 @@
 use core::{
   any::Any,
   cell::RefCell,
+  convert::Infallible,
   fmt,
   future::{Future, poll_fn},
   marker::PhantomData,
@@ -31,7 +32,7 @@ use crate::{
   cell::{Back, DownstreamCell, LateMarks, Looked, Moved, Owed, Taken, Took, clone_waker, keep},
   claim::{Claims, Guarded, LateLends, Owing, Settlement, discard, dispose, let_go, message},
   driver::{Fact, Record, Words, send_end},
-  entry::{After, Ending, Position, Spent},
+  entry::{After, Ending, Kept, Position, Spent},
   event::tell,
   heartbeat::{Beat, Fenced, Heartbeat},
   held::Held,
@@ -2374,6 +2375,7 @@ pub(crate) struct Opened<'h, I, G: Claim> {
   places: &'h mut Vec<Option<Place<I, G::Origin>>>,
   guards: &'h mut Vec<Guarded<G>>,
   lost: &'h mut Option<Arc<LostBatch>>,
+  second: &'h mut bool,
 }
 
 impl<I, G: Claim> Opened<'_, I, G> {
@@ -2398,6 +2400,11 @@ impl<I, G: Claim> Opened<'_, I, G> {
   pub(crate) fn suspect(&mut self, batch: Option<Arc<LostBatch>>) {
     *self.lost = batch;
   }
+
+  /// The turn's one item is prepared for the second time.
+  pub(crate) fn again(&mut self) {
+    *self.second = true;
+  }
 }
 
 /// A member's hands, for one built state: they own its ledger, and run what it answers over the
@@ -2411,6 +2418,8 @@ pub(crate) struct Hands<I, G: Claim, D, O> {
   shares: Shares<I, G, D>,
   /// The kind of the turn in hand.
   kind: TurnKind,
+  /// Whether its one item is prepared for the second time.
+  second: bool,
   /// A suspect's lost batch, which its turn keeps; or a loss's, which its first `Isolate` makes.
   lost: Option<Arc<LostBatch>>,
   /// What the ledger answered and is not run yet, the next action last.
@@ -2483,6 +2492,12 @@ pub(crate) enum Ended<F> {
   Returned(Held<Result<(), Fault<F>>>),
   /// It panicked, with this payload.
   Panicked(Held<Box<dyn Any + Send>>),
+  /// A `prepare` returned, and the state stands: with a value, where `whole`, or with a fault. The
+  /// member's intake has either, for the item's `advance`.
+  Made {
+    /// Whether the body said `Ok`.
+    whole: bool,
+  },
 }
 
 #[allow(dead_code, reason = "driven from step 2")]
@@ -2512,6 +2527,12 @@ pub(crate) enum Ran {
   Report(Unsealed),
   /// The member ends.
   Exit,
+  /// The turn's item goes back into its stream's window: with what its `prepare` made, or, with
+  /// `prepared` false, to be prepared once more.
+  Rest {
+    /// Whether its `prepare` returned.
+    prepared: bool,
+  },
   /// Nothing is left of this turn.
   Done,
   /// A heartbeat write inside the hands met the fence: the member lets go at once.
@@ -2618,6 +2639,7 @@ where
       ledger: Ledger::new(member),
       shares,
       kind: TurnKind::Fresh,
+      second: false,
       lost: None,
       actions: Vec::new(),
       guards: Vec::new(),
@@ -2664,6 +2686,7 @@ where
       places: &mut self.places,
       guards: &mut self.guards,
       lost: &mut self.lost,
+      second: &mut self.second,
     });
     if self.guards.is_empty() {
       return Lent::Nothing;
@@ -2685,11 +2708,17 @@ where
   /// Reads what stands against each entry: whether its caller let go; then, only where the
   /// quarantine is not empty, its fingerprint, and the loss that blamed it, kept in the order of
   /// the entries' places. Then the ledger is told that the turn began.
+  ///
+  /// Nothing is read against an item that a `prepare` began on already: from then on the team works
+  /// it to its end, and its body asks by itself whether its caller let go.
   pub(crate) fn begin(&mut self) {
+    let reads = self.kind != TurnKind::Advance && !self.second;
     let watched = !self.shares.quarantine.is_empty();
     let mut entries = Vec::with_capacity(self.places.len());
     for at in 0..self.places.len() {
-      let against = if withdrawn::<G, O, D>(
+      let against = if !reads {
+        None
+      } else if withdrawn::<G, O, D>(
         &self.shares.claims,
         self.shares.way(self.member),
         at,
@@ -2707,7 +2736,7 @@ where
     }
     self.handle(Input::Began {
       kind: self.kind,
-      second: false,
+      second: self.second,
       entries,
     });
   }
@@ -2746,6 +2775,8 @@ where
         self.quarantine(at);
         Ran::More
       }
+      // The lost item of a `prepare` goes to no lane of suspects: it waits in its stream's window.
+      Action::Isolate(_) if self.kind == TurnKind::Prepare => Ran::Rest { prepared: false },
       Action::Isolate(at) => {
         self.isolate(at);
         Ran::More
@@ -2762,16 +2793,49 @@ where
       }
       Action::Report(fact) => Ran::Report(self.report(fact)),
       Action::Exit => Ran::Exit,
+      Action::Rest => Ran::Rest { prepared: true },
       // The refusal before an `Interrupt` noted its cause, with the loss that quarantined the item:
       // the boundary interrupts the stream.
-      Action::Interrupt(_) | Action::Rest => {
+      Action::Interrupt(_) => {
         debug_assert!(
           self.kind.in_a_stream(),
-          "a pooled turn is never interrupted, and rests nothing"
+          "a pooled turn is never interrupted"
         );
         Ran::More
       }
     }
+  }
+
+  /// The stage of the turn in hand: what a heartbeat names, inside its call and behind a lost one.
+  pub(crate) const fn stage(&self) -> Stage {
+    self.kind.stage()
+  }
+
+  /// The turn's one item leaves these hands unsettled. Its `requeued` is told first, with the claim
+  /// at rest, so that a mark that never returns leaves the claim where the supervisor settles it;
+  /// then the claim is taken.
+  ///
+  /// None: the supervisor has closed the claims, and what stood there reads its outcome. A mark
+  /// that found no clone keeps nobody: a `prepare` has no door that could have taken the clone out,
+  /// so the item's `begun` found none either.
+  pub(crate) fn requeue(&mut self) -> Option<Kept<I, G>> {
+    let place = self.places.first()?.as_ref()?;
+    if !self.shares.claims.holds(0) {
+      return None;
+    }
+    let marked = mark::<G::Origin, O, D>(
+      self.shares.way(self.member),
+      Mark::Requeued,
+      Some(place.filed.first),
+      || place.filed.parent(),
+      &mut self.caught,
+    );
+    if matches!(marked, Marked::Closed) {
+      return None;
+    }
+    let claim = self.shares.claims.take(0)?;
+    let Place { item, filed } = self.places.first_mut().and_then(Option::take)?;
+    Some((item, claim, filed.origin))
   }
 
   /// The turn's items, and its doors, for one call into the body. What a caller's code panicked
@@ -2857,16 +2921,21 @@ where
   ) -> (Option<Displacement>, OnMember<'a, G, D, O>) {
     let cause = self.cause.take();
     let after = mem::take(&mut self.after);
-    let mut acts = OnMember {
+    let mut acts = self.acts(heartbeat, beat);
+    after.finish::<G>(&mut acts);
+    (cause, acts)
+  }
+
+  /// How this member finishes what an act of its team's table leaves.
+  fn acts<'a>(&'a mut self, heartbeat: &'a Heartbeat, beat: &'a Beat) -> OnMember<'a, G, D, O> {
+    OnMember {
       way: self.shares.way(self.member),
       lends: &self.shares.lends,
       heartbeat,
       beat,
       caught: &mut self.caught,
       output: PhantomData,
-    };
-    after.finish::<G>(&mut acts);
-    (cause, acts)
+    }
   }
 
   /// Leaves what the settles of this turn left to the team, as a member does that lets go: the
@@ -2893,6 +2962,16 @@ where
     let ended = match ended {
       Ended::Returned(returned) => Ok(returned.into_inner()),
       Ended::Panicked(payload) => Err(payload),
+      Ended::Made { whole } => {
+        // The fault is the item's `advance`'s to read: no claim takes a share of it.
+        let returned = if whole {
+          Ok(())
+        } else {
+          Err(Fault::Recoverable(()))
+        };
+        self.handle(Input::CallReturned(returned));
+        return;
+      }
     };
     let input = match ended {
       Ok(None | Some(Ok(()))) => Input::CallReturned(Ok(())),
@@ -3313,6 +3392,7 @@ where
     self.explain = false;
     self.lost = None;
     self.kind = TurnKind::Fresh;
+    self.second = false;
     if fenced { Ran::Fenced } else { Ran::Done }
   }
 
@@ -3540,9 +3620,11 @@ pub(crate) enum BuildEnd {
   dead_code,
   reason = "driven from the member's thread and the supervisor's driver"
 )]
-pub(crate) enum CallEnd<F> {
+pub(crate) enum CallEnd<F, M = Infallible> {
   /// The call returned, or panicked, with this end.
   Ended(Ended<F>),
+  /// A `prepare` returned this, and the state stands: what it made of the item, or a fault.
+  Made(M),
   /// On a task, a write inside a poll of the call met the fence: the body's future was let go, and
   /// the machine goes straight to letting go.
   Fenced,
@@ -3641,22 +3723,24 @@ impl<'a, D, Origin> Cleanup<'a, D, Origin> {
   }
 }
 
-/// The items and doors of one turn, lent out by [`Loop::lend`]. Its drop hands back to the
-/// machine what the doors caught, what their settles left, and why they gave the turn's stream up,
-/// an unwind out of the body's call too.
+/// The items and doors of one turn, lent out by [`Loop::lend`], and what its intake holds for it.
+/// Its drop hands back to the machine what the doors caught, what their settles left, and why they
+/// gave the turn's stream up, an unwind out of the body's call too.
 #[allow(
   dead_code,
   reason = "driven from the member's thread and the supervisor's driver"
 )]
-pub(crate) struct Lending<'a, I, G: Claim, D, S> {
-  items: &'a [I],
-  /// The state of the turn's stream; `()` where the team has none.
-  stream: &'a mut S,
+pub(crate) struct Lending<'a, N: Intake, D> {
+  items: &'a [N::Item],
+  /// It has the state of the turn's stream, and what the turn's item was prepared to.
+  intake: &'a mut N,
+  /// Which of the body's calls this turn is.
+  stage: Stage,
   /// Whether the turn's one item ends its stream.
   last: bool,
-  doors: MemberDoors<'a, G, D>,
+  doors: MemberDoors<'a, N::Claim, D>,
   caught: &'a mut Vec<Caught>,
-  after: &'a mut After<G::Origin>,
+  after: &'a mut After<<N::Claim as Claim>::Origin>,
   cause: &'a mut Option<Displacement>,
 }
 
@@ -3664,13 +3748,23 @@ pub(crate) struct Lending<'a, I, G: Claim, D, S> {
   dead_code,
   reason = "driven from the member's thread and the supervisor's driver"
 )]
-impl<'a, I, G: Claim, D, S> Lending<'a, I, G, D, S> {
-  pub(crate) const fn items(&self) -> &'a [I] {
+impl<'a, N: Intake, D> Lending<'a, N, D> {
+  pub(crate) const fn items(&self) -> &'a [N::Item] {
     self.items
   }
 
-  pub(crate) fn doors(&mut self) -> &mut MemberDoors<'a, G, D> {
+  pub(crate) fn doors(&mut self) -> &mut MemberDoors<'a, N::Claim, D> {
     &mut self.doors
+  }
+
+  /// Which of the body's calls this turn is.
+  pub(crate) const fn stage(&self) -> Stage {
+    self.stage
+  }
+
+  /// What the turn's item was prepared to. Its caller takes it once, for an `advance`.
+  pub(crate) fn made(&mut self) -> Option<N::Made> {
+    self.intake.lent()
   }
 
   /// Whether the turn's one item ends its stream.
@@ -3679,14 +3773,22 @@ impl<'a, I, G: Claim, D, S> Lending<'a, I, G, D, S> {
   }
 
   /// The turn's items, its stream's state, and a mutable borrow of its doors, for building a
-  /// [`Turn`](crate::Turn).
-  pub(crate) fn split(&mut self) -> (&'a [I], &mut S, &mut MemberDoors<'a, G, D>) {
-    (self.items, &mut *self.stream, &mut self.doors)
+  /// [`Turn`](crate::Turn). The state was made before the call began, where the turn has one: only a
+  /// `prepare` has none.
+  pub(crate) fn split(
+    &mut self,
+  ) -> (
+    &'a [N::Item],
+    Option<&mut N::Stream>,
+    &mut MemberDoors<'a, N::Claim, D>,
+  ) {
+    let stream = self.intake.stream(self.caught);
+    (self.items, stream, &mut self.doors)
   }
 
   /// Shared cleanup handle for [`park::in_call`](crate::park::in_call), copying only shared
   /// references so the borrow of `self` ends at once.
-  pub(crate) const fn cleanup(&self) -> Cleanup<'a, D, G::Origin> {
+  pub(crate) const fn cleanup(&self) -> Cleanup<'a, D, <N::Claim as Claim>::Origin> {
     Cleanup {
       heartbeat: self.doors.heartbeat,
       beat: self.doors.beat,
@@ -3705,7 +3807,7 @@ impl<'a, I, G: Claim, D, S> Lending<'a, I, G, D, S> {
   }
 }
 
-impl<I, G: Claim, D, S> Drop for Lending<'_, I, G, D, S> {
+impl<N: Intake, D> Drop for Lending<'_, N, D> {
   fn drop(&mut self) {
     self.caught.append(&mut self.doors.caught());
     self.after.join(self.doors.after());
@@ -4057,8 +4159,13 @@ where
             self.phase = Phase::Before;
             Ask::Go
           }
-          Ran::Call if N::STREAMS && self.intake.stream(&mut out.caught).is_none() => {
+          Ran::Call
+            if N::STREAMS
+              && hands.stage() != Stage::Prepare
+              && self.intake.stream(&mut out.caught).is_none() =>
+          {
             // The stream's state could not be made: the body is not called, and its item reads so.
+            // A `prepare` has no state of its item's stream, and asks for none.
             hands.unopened();
             drain_hands(hands, out);
             self.lost = false;
@@ -4083,16 +4190,11 @@ where
         }
       }
       Phase::CallBegin => {
+        let stage = self.stage();
         if self
           .words
           .heartbeat()
-          .set(
-            &self.beat,
-            Activity::Working,
-            Some(Stage::Work),
-            true,
-            false,
-          )
+          .set(&self.beat, Activity::Working, stage, true, false)
           .is_err()
         {
           self.phase = Phase::LetGo;
@@ -4108,7 +4210,7 @@ where
         Ask::Call
       }
       Phase::CallEnd => {
-        let stage = self.lost.then_some(Stage::Work);
+        let stage = self.stage().filter(|_| self.lost);
         self.write(Activity::Working, stage, false, false, Phase::Conclude)
       }
       Phase::Conclude => {
@@ -4294,11 +4396,9 @@ where
   }
 
   /// Lends the turn's items and doors for one call into the body, after [`Ask::Call`].
-  pub(crate) fn lend(&mut self) -> Option<Lending<'_, N::Item, N::Claim, D, N::Stream>> {
+  pub(crate) fn lend(&mut self) -> Option<Lending<'_, N, D>> {
     let hands = self.hands.as_mut()?;
-    // Made before the call began: this makes none.
-    let stream = self.intake.stream(&mut hands.caught)?;
-    let last = hands.is_last();
+    let (stage, last) = (hands.stage(), hands.is_last());
     let state = DoorState {
       heartbeat: self.words.heartbeat(),
       beat: &self.beat,
@@ -4312,7 +4412,8 @@ where
     };
     Some(Lending {
       items: hands.items.as_slice(),
-      stream,
+      intake: &mut self.intake,
+      stage,
       last,
       doors: MemberDoors::new(
         &mut hands.ledger,
@@ -4328,13 +4429,21 @@ where
   }
 
   /// Reports how the body's call ended after [`Ask::Call`].
-  pub(crate) fn called(&mut self, ended: CallEnd<<N::Claim as Claim>::Fault>) {
+  pub(crate) fn called(&mut self, ended: CallEnd<<N::Claim as Claim>::Fault, N::Made>) {
     match ended {
       CallEnd::Fenced => self.phase = Phase::LetGo,
+      CallEnd::Made(made) => {
+        // It rests in the intake from here on: nothing of it is in this frame.
+        let whole = self.intake.keep(made);
+        self.lost = false;
+        self.ended = Some(Ended::Made { whole });
+        self.phase = Phase::CallEnd;
+      }
       CallEnd::Ended(ended) => {
         self.lost = match &ended {
           Ended::Panicked(_) => true,
           Ended::Returned(returned) => matches!(returned.get(), Some(Err(Fault::Fatal(_)))),
+          Ended::Made { .. } => false,
         };
         self.ended = Some(ended);
         self.phase = Phase::CallEnd;
@@ -4371,6 +4480,11 @@ where
     self.ended = None;
     self.stated_end = None;
     self.hands = None;
+  }
+
+  /// The stage of the turn in hand, as its heartbeat names it.
+  fn stage(&self) -> Option<Stage> {
+    self.hands.as_ref().map(Hands::stage)
   }
 
   /// Writes the heartbeat before moving to `then`; a write that meets the fence moves to letting
@@ -4420,6 +4534,19 @@ where
         self.intake.let_go(&mut out.caught);
         self.phase = Phase::DroppingState;
         Ask::DropState
+      }
+      Ran::Rest { prepared } => {
+        // Out of the claims, and into the window: nothing stands between the two, no phase, no
+        // await and no code of a caller's.
+        if let Some(hands) = self.hands.as_mut() {
+          if let Some(kept) = hands.requeue() {
+            let mut acts = hands.acts(self.words.heartbeat(), &self.beat);
+            self.intake.rest(kept, prepared, &mut acts);
+          }
+          drain_hands(hands, out);
+        }
+        self.phase = Phase::After;
+        Ask::Go
       }
       Ran::Report(unsealed) => {
         if self.lost {
@@ -4997,6 +5124,12 @@ where
             };
             let last = lending.is_last();
             let (items, stream, doors) = lending.split();
+            let Some(stream) = stream else {
+              // No turn of a body of one stage is without one.
+              drop(lending);
+              machine.called(CallEnd::Ended(Ended::returned(Ok(()))));
+              continue;
+            };
             let mut observed = ObservedDoors::new(doors, &observer);
             let mut turn = Turn::<B::State>::new(items, last, &mut observed, &member_waker, &waker);
             // The closure runs the body's work call alone; `lending`'s drop returns caught panics.
@@ -5250,6 +5383,14 @@ where
           let ends = lending.ends();
           let last = lending.is_last();
           let (items, stream, doors) = lending.split();
+          let Some(stream) = stream else {
+            // No turn of a body of one stage is without one.
+            drop(lending);
+            state
+              .machine
+              .called(CallEnd::Ended(Ended::returned(Ok(()))));
+            continue;
+          };
           let mut observed = ObservedDoors::new(doors, &state.observer);
           let mut turn = AsyncTurn::<B::State>::new(items, last, &mut observed, ends);
           let call_args = (body, stream, &mut turn);

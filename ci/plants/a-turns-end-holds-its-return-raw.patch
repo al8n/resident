@@ -1,7 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
+index cb0d3ef..2124574 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -2458,7 +2458,7 @@ pub(crate) enum Lent {
+@@ -2489,7 +2489,7 @@ pub(crate) enum Lent {
  #[allow(dead_code, reason = "driven from step 2")]
  pub(crate) enum Ended<F> {
    /// It returned, with the body's own words.
@@ -9,8 +10,8 @@ diff --git a/src/member.rs b/src/member.rs
 +  Returned(Result<(), Fault<F>>),
    /// It panicked, with this payload.
    Panicked(Held<Box<dyn Any + Send>>),
- }
-@@ -2467,7 +2467,7 @@ pub(crate) enum Ended<F> {
+   /// A `prepare` returned, and the state stands: with a value, where `whole`, or with a fault. The
+@@ -2504,7 +2504,7 @@ pub(crate) enum Ended<F> {
  impl<F> Ended<F> {
    /// The end of a call that returned `returned`.
    pub(crate) const fn returned(returned: Result<(), Fault<F>>) -> Self {
@@ -19,25 +20,25 @@ diff --git a/src/member.rs b/src/member.rs
    }
  
    /// The end of a call that panicked with `payload`.
-@@ -2869,7 +2869,7 @@ where
+@@ -2960,7 +2960,7 @@ where
    pub(crate) fn conclude(&mut self, ended: Ended<G::Fault>) {
      self.back_to_their_places();
      let ended = match ended {
 -      Ended::Returned(returned) => Ok(returned.into_inner()),
 +      Ended::Returned(returned) => Ok(Some(returned)),
        Ended::Panicked(payload) => Err(payload),
-     };
-     let input = match ended {
-@@ -4303,7 +4303,7 @@ where
+       Ended::Made { whole } => {
+         // The fault is the item's `advance`'s to read: no claim takes a share of it.
+@@ -4442,7 +4442,7 @@ where
        CallEnd::Ended(ended) => {
          self.lost = match &ended {
            Ended::Panicked(_) => true,
 -          Ended::Returned(returned) => matches!(returned.get(), Some(Err(Fault::Fatal(_)))),
 +          Ended::Returned(returned) => matches!(returned, Err(Fault::Fatal(_))),
+           Ended::Made { .. } => false,
          };
          self.ended = Some(ended);
-         self.phase = Phase::CallEnd;
-@@ -5236,7 +5236,9 @@ where
+@@ -5409,7 +5409,9 @@ where
                )
                .await;
                match called {
