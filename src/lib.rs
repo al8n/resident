@@ -106,6 +106,7 @@ pub use options::{
 };
 pub use outcome::{Displacement, Outcome, OutcomeKind, Unanswered};
 pub use permit::{OwnedPermit, Permit, Refused, Returned, TryRefused};
+pub use pipelined::body::Pipelined;
 pub use requests::{Calls, Reply, RequestError, Requests, Service};
 pub use team::{
   Activity, BuildFailure, Deadline, Grace, LaneSnapshot, LaunchFailure, LiveOptions, MemberFailure,

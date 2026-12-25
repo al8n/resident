@@ -753,6 +753,8 @@ a-finish-is-not-ready-for-another.patch lists::tests::the_lists_hold_over_random
 a-finish-opens-no-turn.patch entry::tests::a_finish_holds_its_streams_fate
 a-finished-streams-state-rests.patch keyed::ways::tests::a_last_hand_out_lets_its_state_go_behind_its_check_in
 a-finish-does-not-ask-its-window.patch entry::ahead::tests::a_finish_waits_for_what_its_window_holds
+a-prepares-fault-ends-its-call.patch body::tests::a_stage_ends_as_its_body_says
+a-pipelined-turn-gives-up-no-stream.patch pipelined::turn::tests::a_turn_works_through_its_items_doors
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress

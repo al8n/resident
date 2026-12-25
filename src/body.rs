@@ -11,9 +11,11 @@ use core::{
 use std::panic::catch_unwind;
 
 use crate::{
-  Fault, Fingerprint, Turn, Work,
+  Fault, Fingerprint, Pipelined, Turn, Work,
+  claim::discard,
   member::{CallEnd, Ended},
   park::MemberWaker,
+  pipelined,
   work::Doors,
 };
 
@@ -24,7 +26,6 @@ pub(crate) enum Given<'a, S, M> {
   /// `prepare`: nothing.
   Prepare,
   /// `advance`: its stream's state, and what the item's `prepare` made.
-  #[allow(dead_code, reason = "read by a pipelined body")]
   Advance(&'a mut S, M),
 }
 
@@ -72,6 +73,10 @@ pub(crate) trait OnThread: 'static {
 /// A body of one stage, which is `work`: a pooled team's, and a keyed team's.
 pub(crate) struct Works<T>(PhantomData<fn() -> T>);
 
+/// A body of two stages, `prepare` and `advance`: a pipelined team's.
+#[allow(dead_code, reason = "called from `pipelined::threads`")]
+pub(crate) struct Stages<T>(PhantomData<fn() -> T>);
+
 impl<T: Work + 'static> OnThread for Works<T> {
   type Body = T;
   type Item = T::Item;
@@ -103,6 +108,56 @@ impl<T: Work + 'static> OnThread for Works<T> {
   }
 }
 
+impl<T: Pipelined<Fault: Send> + 'static> OnThread for Stages<T> {
+  type Body = T;
+  type Item = T::Item;
+  type Output = T::Output;
+  type Answer = T::Answer;
+  type Fault = T::Fault;
+  type Stream = T::Stream;
+  type Made = Result<T::Prepared, T::Fault>;
+
+  fn fingerprint(item: &T::Item) -> Option<Fingerprint> {
+    T::fingerprint(item)
+  }
+
+  fn call(
+    body: &mut T,
+    call: Call<'_, T::Item, T::Stream, Self::Made>,
+    doors: &mut (dyn Doors<T::Output, T::Answer> + Send),
+    member: &MemberWaker,
+    waker: &Waker,
+  ) -> CallEnd<T::Fault, Self::Made> {
+    match call.given {
+      Given::Work(_) => uncalled(),
+      Given::Prepare => {
+        let [item] = call.items else {
+          return uncalled();
+        };
+        // The closure runs the body's `prepare` alone.
+        match catch_unwind(AssertUnwindSafe(|| body.prepare(item))) {
+          Ok(Ok(prepared)) => CallEnd::Made(Ok(prepared)),
+          // The item's own failure: its `advance` is given it, and nothing of the turn is settled.
+          Ok(Err(Fault::Recoverable(fault))) => CallEnd::Made(Err(fault)),
+          Ok(Err(fatal @ Fault::Fatal(_))) => CallEnd::Ended(Ended::returned(Err(fatal))),
+          Err(payload) => CallEnd::Ended(Ended::panicked(payload)),
+        }
+      }
+      Given::Advance(stream, made) => {
+        let [item] = call.items else {
+          discard(made);
+          return uncalled();
+        };
+        let mut turn = pipelined::Turn::<T>::new(item, call.last, doors, member, waker);
+        // The closure runs the body's `advance` alone.
+        ended(catch_unwind(AssertUnwindSafe(|| {
+          body.advance(stream, made, &mut turn)
+        })))
+      }
+    }
+  }
+}
+
 /// How a call ended that deals with its turn's items itself: `work`, or `advance`.
 fn ended<F, M>(ran: Result<Result<(), Fault<F>>, Box<dyn Any + Send>>) -> CallEnd<F, M> {
   CallEnd::Ended(match ran {
@@ -118,3 +173,6 @@ fn uncalled<F, M>() -> CallEnd<F, M> {
   debug_assert!(false, "a turn calls a stage that its body has");
   CallEnd::Ended(Ended::returned(Ok(())))
 }
+
+#[cfg(test)]
+mod tests;

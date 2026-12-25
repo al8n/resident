@@ -1,0 +1,15 @@
+diff --git a/src/pipelined/turn.rs b/src/pipelined/turn.rs
+index 8bc851a..cb085a0 100644
+--- a/src/pipelined/turn.rs
++++ b/src/pipelined/turn.rs
+@@ -125,9 +125,7 @@ impl<'t, W: Pipelined + ?Sized> Turn<'t, W> {
+   /// what its queue and its window hold reads
+   /// [`Displaced`](crate::Unanswered::Displaced) at the end of this turn, with nothing more of it
+   /// advanced. The item in hand keeps its own answer.
+-  pub fn give_up_stream(&mut self) {
+-    self.inner.give_up_stream();
+-  }
++  pub fn give_up_stream(&mut self) {}
+ }
+ 
+ impl<W: Pipelined + ?Sized> fmt::Debug for Turn<'_, W> {
