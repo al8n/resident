@@ -219,7 +219,14 @@ impl<Q> Team<Q> {
         placed.map(|member| member.index()),
         |opening| {
           let lists = std::sync::Arc::clone(&self.lists);
-          Some(Entry::new(opening, 0, queue(), lists, self.table.clone()))
+          Some(Entry::new(
+            opening,
+            0,
+            queue(),
+            (),
+            lists,
+            self.table.clone(),
+          ))
         },
       )
     };

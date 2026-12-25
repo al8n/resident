@@ -214,8 +214,8 @@ fn r13_a_settle_against_a_dropped_ending_reserve() {
     let member = {
       let (team, stream) = (Arc::clone(&team), Arc::clone(&stream));
       thread::spawn(move || {
-        if let Some(by) = stream.settles(at(0, false), OutcomeKind::Answered, true) {
-          team.settled(&stream, false, by);
+        if let Some((last, by)) = stream.settles(at(0, false), OutcomeKind::Answered, true) {
+          team.settled(&stream, last, by);
         }
       })
     };

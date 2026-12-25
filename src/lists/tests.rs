@@ -624,8 +624,8 @@ impl Play {
         state,
         item: Some(item),
       } => {
-        if let Some(by) = stream.settles(item, OutcomeKind::Answered, true) {
-          let ran = self.team.settled(&stream, item.last, by);
+        if let Some((last, by)) = stream.settles(item, OutcomeKind::Answered, true) {
+          let ran = self.team.settled(&stream, last, by);
           self.ran(&stream, &ran);
         }
         self.mark(&stream, item, true);

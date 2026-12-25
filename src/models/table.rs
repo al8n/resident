@@ -107,6 +107,7 @@ impl Play {
       depth: Array([NonZeroUsize::new(items).expect("a model of at least one item")]),
       policy: TeamPolicy::new(TeamClock::monotonic(), |_| None, |_| None),
       express: Array([false]),
+      plan: (),
     };
     let table = StreamTable::new(shape, Arc::clone(&late), Arc::clone(&lends), flusher);
     wake(table.lists.open(A, Waker::noop().clone()));

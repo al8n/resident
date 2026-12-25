@@ -1,14 +1,16 @@
 diff --git a/src/table.rs b/src/table.rs
-index 4394e9e..42583eb 100644
+index b9874db..e2e5cfa 100644
 --- a/src/table.rs
 +++ b/src/table.rs
-@@ -187,9 +187,10 @@ where
+@@ -200,11 +200,12 @@ where
            if let Some(rests) = rests {
              after.spent.push(One(rests));
            }
 +          let total = stream.queue().total();
            stream.queue().close(caught);
-           let drained = drain(&stream, &outcome, caught);
+           // What rests in front of the stream's turns comes before what is still queued: its order.
+           let mut drained = lifted(&stream, &outcome, &mut after.spent);
+           drained.append(&mut drain(&stream, &outcome, caught));
 -          let (owed, woken) = stream.counted_in(stream.queue().total(), late, &mut after);
 +          let (owed, woken) = stream.counted_in(total, late, &mut after);
            owes |= owed;

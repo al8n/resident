@@ -1,15 +1,22 @@
 diff --git a/src/entry.rs b/src/entry.rs
-index 1daf1fc..454d498 100644
+index 9f636f6..f6a497f 100644
 --- a/src/entry.rs
 +++ b/src/entry.rs
-@@ -655,7 +655,9 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
+@@ -759,6 +759,8 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
          Checked::Skip
        }
-     } else if words.member == Some(me) && !is_out && words.queued > 0 {
--      words.queued -= 1;
+     } else if words.member == Some(me) && !is_out && words.between.is_ready(words.queued) {
 +      drop(words);
 +      words = lock(&self.words);
-+      words.queued = words.queued.saturating_sub(1);
-       words.taken += 1;
+       begin(&mut words);
        words.in_turn = true;
        Checked::Work(words.lend(me))
+@@ -962,7 +964,7 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
+   /// handed off, or listed again since.
+   pub(crate) fn check_out(self: &Arc<Self>, me: Member, ticket: Ticket) -> (Checked<S>, Wakes) {
+     self.take_out(me, ticket, |words| {
+-      words.queued -= 1;
++      words.queued = words.queued.saturating_sub(1);
+       words.taken += 1;
+     })
+   }

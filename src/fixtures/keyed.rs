@@ -175,6 +175,7 @@ pub(crate) fn table_of<G: Claim, M: Mobility<Kept>>(
     depth: Array([at_least_one(DEPTH); 2]),
     policy: TeamPolicy::new(TeamClock::monotonic(), |_| None, |_| None),
     express: Array([false; 2]),
+    plan: (),
   };
   StreamTable::new(shape, Arc::clone(late), Arc::clone(lends), flusher)
 }
