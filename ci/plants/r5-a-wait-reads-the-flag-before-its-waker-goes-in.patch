@@ -1,0 +1,21 @@
+diff --git a/src/stop.rs b/src/stop.rs
+index da3eaf8..3420fe3 100644
+--- a/src/stop.rs
++++ b/src/stop.rs
+@@ -92,6 +92,7 @@ impl StopSignal {
+   /// [`leave`](Self::leave). A clone of `waker` that panics goes on through this poll, with nothing
+   /// changed.
+   pub(crate) fn wait(&self, number: &mut Option<u64>, waker: &Waker) -> bool {
++    let raised = self.is_raised();
+     let fresh = Held::new(clone_waker(waker));
+     let gone = {
+       let mut waits = lock(&self.waits);
+@@ -99,7 +100,7 @@ impl StopSignal {
+       waits.put(number, fresh)
+     };
+     drop(gone);
+-    self.is_raised()
++    raised
+   }
+ 
+   /// The wait `number` is over, or was let go: its waker goes, once the lock is let go. It never

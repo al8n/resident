@@ -1,0 +1,13 @@
+diff --git a/src/stop.rs b/src/stop.rs
+index da3eaf8..018abb3 100644
+--- a/src/stop.rs
++++ b/src/stop.rs
+@@ -181,7 +181,7 @@ impl Future for Wait<'_> {
+ 
+   fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+     let wait = &mut *self;
+-    if wait.ends.stop.wait(&mut wait.number, cx.waker()) || wait.ends.heartbeat.is_fenced() {
++    if wait.ends.stop.wait(&mut wait.number, cx.waker()) {
+       Poll::Ready(())
+     } else {
+       Poll::Pending

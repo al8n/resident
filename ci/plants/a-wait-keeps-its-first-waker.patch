@@ -1,0 +1,20 @@
+diff --git a/src/stop.rs b/src/stop.rs
+index da3eaf8..dbacbd3 100644
+--- a/src/stop.rs
++++ b/src/stop.rs
+@@ -125,13 +125,8 @@ impl Waits {
+       self.wakers.push((number, fresh));
+       return None;
+     };
+-    let same =
+-      matches!((kept.get(), fresh.get()), (Some(kept), Some(fresh)) if kept.will_wake(fresh));
+-    Some(if same {
+-      fresh
+-    } else {
+-      mem::replace(kept, fresh)
+-    })
++    let _ = kept;
++    Some(fresh)
+   }
+ 
+   /// Takes the waker of the wait `number` out, where a raise has not taken it.
