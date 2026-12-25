@@ -270,15 +270,28 @@ pub(super) trait Field: Sized + 'static {
   /// Checks whether any queued item has waited past `bound` beside a free member.
   fn read_items(&self, _now: Moment, _free: bool, _bound: Duration, _label: &str) {}
 
-  /// Steps one waiting pooled producer if this field is pooled.
-  fn step_pooled_producer(
+  /// Steps one waiting producer if it can move.
+  fn step_producer(
     &mut self,
-    _producer: &mut super::run::Producer,
-    _plan: &Plan,
-    _refused: bool,
-  ) -> Option<super::run::Door> {
-    None
-  }
+    producer: &mut super::run::Producer,
+    plan: &Plan,
+    refused: bool,
+  ) -> super::run::Door;
+
+  /// Reserves a permit for `id` on `lane` and stores it until `drop_held` (no-op on pooled).
+  fn reserve_held(&mut self, _plan: &Plan, _lane: Priority, _id: u64, _ticket: Ticket) {}
+
+  /// Drops any held permit for `id` (no-op on pooled).
+  fn drop_held(&mut self, _id: u64) {}
+
+  /// Gives up `key`'s newest stream under `scope` (no-op on pooled).
+  fn give_up_key(&mut self, _key: u64, _scope: Option<u64>) {}
+
+  /// Releases every stream covered by `scope` (no-op on pooled).
+  fn release_scope(&mut self, _scope: u64) {}
+
+  /// Drops all remaining held permits (no-op on pooled).
+  fn drop_all_held(&mut self) {}
 }
 
 /// The bands that carry tickets in a pooled team.
@@ -471,14 +484,14 @@ impl Field for PoolField {
     }
   }
 
-  fn step_pooled_producer(
+  fn step_producer(
     &mut self,
     producer: &mut super::run::Producer,
     plan: &Plan,
     refused: bool,
-  ) -> Option<super::run::Door> {
+  ) -> super::run::Door {
     let tx = self.tx.as_ref().filter(|_| !refused);
-    Some(producer.step_pooled(tx, plan))
+    producer.step_pooled(tx, plan)
   }
 }
 
@@ -507,6 +520,7 @@ pub(super) struct KeyedField<M: Mobility<Trace>> {
   pub(super) producer: KeyedSimProducer,
   pub(super) trace_log: Arc<Mutex<TraceLog>>,
   pub(super) held_permits: BTreeMap<u64, HeldPermit>,
+  unassigned_moments: BTreeMap<crate::lists::Ticket, Moment>,
   was_ended: bool,
   _mobility: PhantomData<fn() -> M>,
 }
@@ -577,6 +591,7 @@ impl<M: Mobility<Trace>> KeyedField<M> {
       producer,
       trace_log: Arc::new(Mutex::new(TraceLog::default())),
       held_permits: BTreeMap::new(),
+      unassigned_moments: BTreeMap::new(),
       was_ended: false,
       _mobility: PhantomData,
     }
@@ -869,6 +884,103 @@ impl<M: Mobility<Trace>> Field for KeyedField<M> {
       .item_streams
       .get(&id)
       .copied()
+  }
+
+  fn note_commits(&mut self, now: Moment) {
+    let current = self.table.lists.unassigned();
+    self
+      .unassigned_moments
+      .retain(|ticket, _| current.contains(ticket));
+    for ticket in current {
+      self.unassigned_moments.entry(ticket).or_insert(now);
+    }
+  }
+
+  fn read_items(&self, now: Moment, free: bool, bound: Duration, label: &str) {
+    if !free {
+      return;
+    }
+    for (&ticket, &since) in &self.unassigned_moments {
+      assert!(
+        now.saturating_since(since) <= bound,
+        "an unassigned listing {ticket:?} queued since {since:?} still waits beside a free member \
+         at {now:?}, in {label}"
+      );
+    }
+  }
+
+  fn step_producer(
+    &mut self,
+    producer: &mut super::run::Producer,
+    plan: &Plan,
+    refused: bool,
+  ) -> super::run::Door {
+    if refused {
+      return super::run::Door::HandedBack;
+    }
+    let id = producer.id();
+    let lane = producer.lane();
+    let (key, _, _) = plan.address_of(id);
+    let address = Self::address_for(plan, id);
+    let outcome = producer.step_keyed(&self.producer, &address, lane, plan);
+    if let super::run::KeyedStep::Sent(stream_id) = outcome {
+      self.note_admitted(id, key, stream_id);
+      self.note_committed(id, stream_id);
+      super::run::Door::Sent
+    } else if matches!(outcome, super::run::KeyedStep::Waits) {
+      super::run::Door::Waits
+    } else {
+      super::run::Door::HandedBack
+    }
+  }
+
+  fn reserve_held(&mut self, plan: &Plan, lane: Priority, id: u64, ticket: Ticket) {
+    let (key, _, _) = plan.address_of(id);
+    let address = Self::address_for(plan, id);
+    if let Ok(permit) = self.producer.try_reserve(&address, lane) {
+      let stream_id = permit
+        .stream_id()
+        .expect("a keyed permit carries its stream id");
+      self.note_admitted(id, key, stream_id);
+      self.held_permits.insert(
+        id,
+        HeldPermit {
+          lane,
+          permit,
+          ticket,
+          stream_id,
+        },
+      );
+    } else {
+      drop(ticket);
+    }
+  }
+
+  fn drop_held(&mut self, id: u64) {
+    if let Some(held) = self.held_permits.remove(&id) {
+      drop(held.permit);
+      drop(held.ticket);
+    }
+  }
+
+  fn give_up_key(&mut self, key: u64, scope: Option<u64>) {
+    let mut address = Address::new(key);
+    if let Some(scope) = scope {
+      address = address.under(scope);
+    }
+    let _ = self.producer.give_up(&address);
+  }
+
+  fn release_scope(&mut self, scope: u64) {
+    let _ = self.producer.release(|&s| s == scope);
+  }
+
+  fn drop_all_held(&mut self) {
+    let held = core::mem::take(&mut self.held_permits);
+    for (_, entry) in held {
+      drop(entry.permit);
+      drop(entry.ticket);
+    }
   }
 }
 
