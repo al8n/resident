@@ -642,6 +642,15 @@ reorder-a-wake-is-made-with-no-catch.patch reorder::lane::tests::a_waker_that_pa
 a-lane-drops-its-buffer-first.patch reorder::lane::tests::the_last_drop_lets_every_inner_go_before_any_output
 the-lanes-go-with-their-fields.patch reorder::lane::tests::the_last_drop_lets_every_inner_go_before_any_output
 the-inners-flush-is-forgotten.patch reorder::lane::tests::the_inners_own_flush_is_polled
+a-deadline-forgets-its-grace.patch supervisor::tests::t4_a_deadline_with_a_grace_leaves_its_members_that_long
+a-deadline-forgets-its-grace.patch sim::tests::a_deadlines_grace_lets_a_turn_return
+a-deadline-forgets-its-grace.patch supervisor::tests::t10_the_earlier_deadline_stands_with_its_own_grace
+a-later-deadline-lends-its-grace.patch supervisor::tests::t10_the_earlier_deadline_stands_with_its_own_grace
+a-merge-keeps-the-later-grace.patch driver::tests::two_stops_merge
+an-abort-borrows-a-deadlines-grace.patch supervisor::tests::t5_an_abort_asked_for_in_a_graceful_stop_brings_its_own_grace
+a-dead-teams-deadline-begins-a-grace.patch supervisor::tests::t8_a_dead_teams_deadline_finishes_whatever_its_grace
+a-deadline-forgets-its-grace.patch wiring::tests::a_deadlines_grace_lets_a_turn_return
+a-deadline-forgets-its-grace.patch wiring::tests::task_a_deadlines_grace_lets_a_turn_return
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress
