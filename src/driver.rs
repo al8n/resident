@@ -19,6 +19,8 @@ use futures_channel::{
 };
 use smol_bytes::Utf8Bytes;
 
+#[cfg(feature = "replay")]
+use crate::replay::{Launch, Tape};
 use crate::{
   Activity, AsyncBuild, AsyncWork, Build, BuildFailure, CallbackKind, CallbackPanic, Claim, Defect,
   Downstream, Effective, Event, Fate, Fingerprint, Generation, LaunchFailure, Limit, Loss,
@@ -1722,6 +1724,8 @@ pub(crate) struct DriverConfig<
   pub(crate) observer: std::sync::Arc<dyn Observer>,
   #[cfg(all(feature = "test-util", not(loom)))]
   pub(crate) stepper: Option<std::sync::Arc<crate::stepper::Core>>,
+  #[cfg(feature = "replay")]
+  pub(crate) tape: Option<Tape>,
   pub(crate) mode: PhantomData<fn() -> M>,
 }
 
@@ -1865,6 +1869,8 @@ pub(crate) struct Driver<
   finished: bool,
   #[cfg(all(feature = "test-util", not(loom)))]
   stepper: Option<std::sync::Arc<crate::stepper::Core>>,
+  #[cfg(feature = "replay")]
+  tape: Option<Tape>,
   _mode: PhantomData<fn() -> M>,
 }
 
@@ -1986,6 +1992,10 @@ where
   Y: Policy<Band<L>>,
 {
   pub(crate) fn new(config: DriverConfig<R, M, G, D, L, Y>) -> Self {
+    #[cfg(feature = "replay")]
+    if let Some(tape) = &config.tape {
+      tape.launched(Launch::of(config.supervisor.taped()));
+    }
     let width = config.supervisor.width();
     let places = (0..width).map(|_| None).collect();
     let totals = (0..width).map(|_| MemberTotals::default()).collect();
@@ -2026,6 +2036,8 @@ where
       finished: false,
       #[cfg(all(feature = "test-util", not(loom)))]
       stepper: config.stepper,
+      #[cfg(feature = "replay")]
+      tape: config.tape,
       _mode: config.mode,
     }
   }
@@ -2409,13 +2421,23 @@ where
     }
   }
 
+  /// The supervisor's answer to `input`; where the team was handed a tape, `input` is written to
+  /// it first.
+  fn decide(&mut self, now: Moment, input: Input) -> Vec<Action> {
+    #[cfg(feature = "replay")]
+    if let Some(tape) = &self.tape {
+      tape.heard(now, &input);
+    }
+    self.supervisor.handle(now, input)
+  }
+
   /// Feeds one input to the supervisor, runs all resulting actions, drains any owed `Fenced` and
   /// immediate inputs in order, and publishes the updated snapshot rows.
   fn feed(&mut self, now: Moment, input: Input, frame: &mut DriverFrame<M, G, L, Y, R>) {
     if self.finished {
       return;
     }
-    let actions = self.supervisor.handle(now, input);
+    let actions = self.decide(now, input);
     self.run_actions(now, actions, frame);
     self.drain_owed_and_immediate(now, frame);
     if !self.finished {
@@ -2428,12 +2450,12 @@ where
   fn drain_owed_and_immediate(&mut self, now: Moment, frame: &mut DriverFrame<M, G, L, Y, R>) {
     while !self.finished {
       if let Some(member) = self.owed_fences.pop_front() {
-        let actions = self.supervisor.handle(now, Input::Fenced(member));
+        let actions = self.decide(now, Input::Fenced(member));
         self.run_actions(now, actions, frame);
         continue;
       }
       if let Some(input) = self.immediate_inputs.pop_front() {
-        let actions = self.supervisor.handle(now, input);
+        let actions = self.decide(now, input);
         self.run_actions(now, actions, frame);
         continue;
       }

@@ -1776,6 +1776,8 @@ where
     observer,
     #[cfg(all(feature = "test-util", not(loom)))]
     stepper: parts.stepper.take(),
+    #[cfg(feature = "replay")]
+    tape: parts.tape.take(),
     mode: PhantomData,
   });
 

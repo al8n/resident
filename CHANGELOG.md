@@ -55,3 +55,6 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   `BuildAct`, `ScriptedBuild`, `Recorder`, `Recorded`, `Record`, `Settlement`, `Passage`,
   `Parts::with_clock`, and `Parts::with_stepper` for deterministic tests over resident threads and
   tasks.
+- `replay::Tape`, `replay::Replay`, and `Parts::with_tape` (behind the `replay` feature): record a
+  team's supervisor launch and inputs, serialize and deserialize them as a versioned document, and
+  replay them through the supervisor to reproduce its events and a trace of its actions.

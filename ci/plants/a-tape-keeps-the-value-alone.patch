@@ -1,0 +1,19 @@
+diff --git a/src/replay.rs b/src/replay.rs
+index 05aa24a..c0a45ae 100644
+--- a/src/replay.rs
++++ b/src/replay.rs
+@@ -428,10 +428,10 @@ impl Launch {
+ /// Encodes all four tiers of a [`Tiered<Limit>`].
+ fn tape_tiered(tiered: &Tiered<Limit>) -> [Option<TapedLimit>; 4] {
+   [
+-    tiered.written(Tier::Default).map(TapedLimit::from),
+-    tiered.written(Tier::Declaration).map(TapedLimit::from),
+-    tiered.written(Tier::Document).map(TapedLimit::from),
+-    tiered.written(Tier::Live).map(TapedLimit::from),
++    Some(TapedLimit::from(tiered.effective().value())),
++    None,
++    None,
++    None,
+   ]
+ }
+ 

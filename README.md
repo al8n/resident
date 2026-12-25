@@ -399,7 +399,7 @@ progress. The crate's documentation has the whole contract, under *Caller code*.
 | --- | --- | --- |
 | `tokio` | no | The runtime 0.1 is tested on: `resident::runtime::TokioRuntime` |
 | `serde` | no | `Serialize` and `Deserialize` for the options, `TeamOptions` and each kind's `Options`, in JSON, YAML or TOML. A `Limit` is its one string: `unlimited`, or a duration in `jiff`'s friendly format |
-| `replay` | no | The `Tape`: a recorded run of one team's supervisor, played again |
+| `replay` | no | `replay::Tape` and `replay::Replay`, attached through `Parts::with_tape`: records one team's supervisor launch and inputs, serializes them with `serde`, and replays them through the supervisor |
 | `test-util` | no | The `test_util` module (`Gate`, `Stepper`, `Script`, `Scripted`, `ScriptedBuild`, `Recorder`), `Parts::with_clock`, and `Parts::with_stepper`. It turns on `tokio` |
 | `loom` | no | Builds `fairlane` on loom, for the models. It takes effect only under `--cfg loom` |
 
