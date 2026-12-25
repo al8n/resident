@@ -1,14 +1,18 @@
-use core::time::Duration;
+use core::{cell::Cell, time::Duration};
+use std::{rc::Rc, sync::Arc};
 
 use super::super::{
   Sim,
   field::{KeyedField, Trace},
-  plan::{Act, Gate, Plan},
+  plan::{Act, DropAct, Gate, Plan},
   run::Draw,
 };
 use crate::{
-  Displacement, Fate, MemberIndex, OutcomeKind, Priority, Refused, Unanswered,
+  Displacement, Event, Fate, MemberIndex, OutcomeKind, Priority, Refused, Stopping, Unanswered,
+  entry::tests::at_the_count,
+  fixtures::Entry as Logged,
   keyed::{Mobility, Movable, Pinned},
+  member::Mark,
   supervisor::MemberKind,
 };
 
@@ -1050,5 +1054,1075 @@ fn road_m_prime_starved_members_three_streams_go_to_three() {
   for id in [4, 5, 6] {
     assert_eq!(sim.outcome(id), Some(Ok(id)));
   }
+  end(&mut sim);
+}
+
+/// Resets the `at_the_count` thread-local hook on drop so panics never leak it across tests.
+struct ResetCountHook;
+
+impl Drop for ResetCountHook {
+  fn drop(&mut self) {
+    at_the_count(|| {});
+  }
+}
+
+/// Asserts that `stream` (whose items are `items`) heard `Ended` exactly once, with a fate
+/// matching `expected`, and after every output and mark of any item in `items`.
+fn assert_ended_once_after_all(
+  log: &[Logged],
+  items: &[u64],
+  check_fate: impl FnOnce(Fate) -> bool,
+) {
+  let mut last_activity = None;
+  let mut ended_positions = Vec::new();
+  for (idx, entry) in log.iter().enumerate() {
+    match *entry {
+      Logged::Sent(filing) | Logged::Mark(_, filing) if items.contains(&filing.origin) => {
+        last_activity = Some(idx);
+      }
+      Logged::Ended(fate, filing) if items.contains(&filing.origin) => {
+        ended_positions.push((idx, fate));
+      }
+      _ => {}
+    }
+  }
+  assert_eq!(
+    ended_positions.len(),
+    1,
+    "stream items {items:?} must hear Ended once: {ended_positions:?}"
+  );
+  let (ended_idx, fate) = ended_positions[0];
+  assert!(
+    check_fate(fate),
+    "stream items {items:?} heard unexpected fate {fate:?}"
+  );
+  let last = last_activity.expect("stream must have at least one mark or output before Ended");
+  assert!(
+    ended_idx > last,
+    "Ended at {ended_idx} must come after last output/mark at {last} for items {items:?}"
+  );
+}
+
+pub(super) fn run_a_stream_given_up_is_told_once_after_its_last_output(kind: MemberKind) {
+  // 1. Loss mid-stream (item 1 emits & answers, item 2 emits & panics while item 3 is queued).
+  {
+    let g1 = Gate(1);
+    let plan = Plan::standing(kind, 2)
+      .address(1, 10, None, false)
+      .address(2, 10, None, false)
+      .address(3, 10, None, true)
+      .acts(1, &[Act::Emit])
+      .acts(2, &[Act::Emit, Act::Stall(g1), Act::Panic]);
+    let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+    sim.launch();
+    sim.send(Priority::Batch, 1);
+    sim.settle();
+    sim.send(Priority::Batch, 2);
+    sim.settle();
+    sim.send(Priority::Batch, 3);
+    sim.open(g1);
+    sim.settle();
+    let log = sim.log_entries();
+    assert_ended_once_after_all(&log, &[1, 2, 3], |f| {
+      matches!(f, Fate::GivenUp(OutcomeKind::Blamed))
+    });
+    end(&mut sim);
+  }
+
+  // 2. Refusal (item 2 withdrawn while item 3 is queued).
+  {
+    let g1 = Gate(2);
+    let plan = Plan::standing(kind, 2)
+      .address(1, 10, None, false)
+      .address(2, 10, None, false)
+      .address(3, 10, None, true)
+      .acts(1, &[Act::Emit, Act::Stall(g1)])
+      .let_go_before_send(2);
+    let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+    sim.launch();
+    sim.send(Priority::Batch, 1);
+    sim.settle();
+    sim.send(Priority::Batch, 2);
+    sim.send(Priority::Batch, 3);
+    sim.open(g1);
+    sim.settle();
+    let log = sim.log_entries();
+    assert_ended_once_after_all(&log, &[1, 2, 3], |f| matches!(f, Fate::GivenUp(_)));
+    end(&mut sim);
+  }
+
+  // 3. Release while stream is at rest with a queued item (catches r36-the-fate-counts-no-marks).
+  {
+    let plan = Plan::standing(kind, 2)
+      .address(1, 10, Some(1), false)
+      .address(2, 10, Some(1), false)
+      .acts(1, &[Act::Emit]);
+    let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+    sim.launch();
+    sim.send(Priority::Batch, 1);
+    sim.settle();
+    let m0 = MemberIndex::new(0);
+    let m1 = MemberIndex::new(1);
+    sim.hold(m0);
+    sim.hold(m1);
+    sim.send(Priority::Batch, 2);
+    assert_eq!(sim.release_scopes(|&s| s == 1), 1);
+    sim.release(m0);
+    sim.release(m1);
+    sim.settle();
+    let log = sim.log_entries();
+    assert_ended_once_after_all(&log, &[1, 2], |f| {
+      matches!(f, Fate::GivenUp(OutcomeKind::Displaced))
+    });
+    end(&mut sim);
+  }
+
+  // 4. Later scope while stream is at rest with a queued item.
+  {
+    let plan = Plan::standing(kind, 2)
+      .address(1, 10, Some(1), false)
+      .address(2, 10, Some(1), false)
+      .address(3, 10, Some(2), true)
+      .acts(1, &[Act::Emit]);
+    let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+    sim.launch();
+    sim.send(Priority::Batch, 1);
+    sim.settle();
+    let m0 = MemberIndex::new(0);
+    let m1 = MemberIndex::new(1);
+    sim.hold(m0);
+    sim.hold(m1);
+    sim.send(Priority::Batch, 2);
+    sim.send(Priority::Batch, 3);
+    sim.release(m0);
+    sim.release(m1);
+    sim.settle();
+    let log = sim.log_entries();
+    assert_ended_once_after_all(&log, &[1, 2], |f| {
+      matches!(f, Fate::GivenUp(OutcomeKind::Displaced))
+    });
+    end(&mut sim);
+  }
+
+  // 5. Caller's give_up door while stream is at rest with a queued item.
+  {
+    let plan = Plan::standing(kind, 2)
+      .address(1, 10, Some(1), false)
+      .address(2, 10, Some(1), false)
+      .acts(1, &[Act::Emit]);
+    let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+    sim.launch();
+    sim.send(Priority::Batch, 1);
+    sim.settle();
+    let m0 = MemberIndex::new(0);
+    let m1 = MemberIndex::new(1);
+    sim.hold(m0);
+    sim.hold(m1);
+    sim.send(Priority::Batch, 2);
+    assert!(sim.give_up(10, Some(1)));
+    sim.release(m0);
+    sim.release(m1);
+    sim.settle();
+    let log = sim.log_entries();
+    assert_ended_once_after_all(&log, &[1, 2], |f| {
+      matches!(f, Fate::GivenUp(OutcomeKind::Displaced))
+    });
+    end(&mut sim);
+  }
+
+  // 6. Body's give_up_stream while item 3 is queued.
+  {
+    let g1 = Gate(6);
+    let plan = Plan::standing(kind, 2)
+      .address(1, 10, None, false)
+      .address(2, 10, None, false)
+      .address(3, 10, None, true)
+      .acts(1, &[Act::Emit])
+      .acts(2, &[Act::Emit, Act::Stall(g1), Act::GiveUpStream]);
+    let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+    sim.launch();
+    sim.send(Priority::Batch, 1);
+    sim.settle();
+    sim.send(Priority::Batch, 2);
+    sim.settle();
+    sim.send(Priority::Batch, 3);
+    sim.open(g1);
+    sim.settle();
+    let log = sim.log_entries();
+    assert_ended_once_after_all(&log, &[1, 2, 3], |f| {
+      matches!(f, Fate::GivenUp(OutcomeKind::Displaced))
+    });
+    end(&mut sim);
+  }
+}
+
+#[test]
+fn a_stream_given_up_is_told_once_after_its_last_output() {
+  run_a_stream_given_up_is_told_once_after_its_last_output(MemberKind::Thread);
+}
+
+/// Runs `door` against a resting keyed stream whose item 1 was answered and marked, verifying
+/// that `counted_in`'s hold already sees one `Ended` in `late` and the log then records one
+/// `ended`.
+fn check_callers_door_owes_in_hold(
+  setup: impl FnOnce(Plan) -> Plan,
+  prepare: impl FnOnce(&mut Sim<KeyedField<Movable>>),
+  door: impl FnOnce(&mut Sim<KeyedField<Movable>>),
+  cleanup: impl FnOnce(&mut Sim<KeyedField<Movable>>),
+) {
+  let plan = setup(
+    Plan::standing(MemberKind::Thread, 2)
+      .address(1, 10, Some(1), false)
+      .address(2, 10, Some(2), true),
+  );
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+  prepare(&mut sim);
+  sim.send(Priority::Batch, 1);
+  sim.settle();
+  assert_eq!(sim.outcome(1), Some(Ok(1)));
+  assert_eq!(sim.late().waiting(), 0);
+  let s1 = sim.stream_of(1).expect("stream 1");
+
+  let seen = Rc::new(Cell::new(None));
+  {
+    let _reset = ResetCountHook;
+    let late = Arc::clone(sim.late());
+    let seen_hook = Rc::clone(&seen);
+    at_the_count(move || {
+      if seen_hook.get().is_none() {
+        seen_hook.set(Some(late.waiting()));
+      }
+    });
+    door(&mut sim);
+  }
+  assert_eq!(
+    seen.get(),
+    Some(1),
+    "caller's door must owe the completed fate to late marks inside counted_in's hold"
+  );
+  cleanup(&mut sim);
+  sim.settle();
+  assert!(
+    matches!(sim.ended_fate(s1), Some((Fate::GivenUp(_), _))),
+    "log must have one ended for the closed stream"
+  );
+  end(&mut sim);
+}
+
+#[test]
+fn every_callers_door_owes_its_fate_in_its_hold() {
+  // 1. A later scope's reserve.
+  check_callers_door_owes_in_hold(
+    |p| p,
+    |_| {},
+    |sim| {
+      sim
+        .reserve(Priority::Batch, 2)
+        .expect("later scope reserve");
+    },
+    |sim| {
+      sim.drop_reserve(2);
+    },
+  );
+
+  // 2. `give_up`.
+  check_callers_door_owes_in_hold(
+    |p| p,
+    |_| {},
+    |sim| {
+      assert!(sim.give_up(10, Some(1)));
+    },
+    |_| {},
+  );
+
+  // 3. `release` (catches a-releases-fate-waits-for-its-after).
+  check_callers_door_owes_in_hold(
+    |p| p,
+    |_| {},
+    |sim| {
+      assert_eq!(sim.release_scopes(|&s| s == 1), 1);
+    },
+    |_| {},
+  );
+
+  // 4. An ending reserve dropped behind the key's next stream.
+  {
+    let plan = Plan::standing(MemberKind::Thread, 2)
+      .address(1, 10, Some(1), false)
+      .address(2, 10, Some(1), true)
+      .address(3, 10, Some(1), true);
+    let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+    sim.launch();
+    sim.send(Priority::Batch, 1);
+    sim.settle();
+    assert_eq!(sim.outcome(1), Some(Ok(1)));
+    let s1 = sim.stream_of(1).expect("s1");
+    sim.reserve(Priority::Batch, 2).expect("ending reserve 2");
+    sim.reserve(Priority::Batch, 3).expect("next stream 3");
+    assert_eq!(sim.late().waiting(), 0);
+
+    let seen = Rc::new(Cell::new(None));
+    {
+      let _reset = ResetCountHook;
+      let late = Arc::clone(sim.late());
+      let seen_hook = Rc::clone(&seen);
+      at_the_count(move || {
+        if seen_hook.get().is_none() {
+          seen_hook.set(Some(late.waiting()));
+        }
+      });
+      sim.drop_reserve(2);
+    }
+    assert_eq!(
+      seen.get(),
+      Some(1),
+      "dropped ending reserve behind next stream must owe fate in hold"
+    );
+    sim.drop_reserve(3);
+    sim.settle();
+    assert!(matches!(sim.ended_fate(s1), Some((Fate::GivenUp(_), _))));
+    end(&mut sim);
+  }
+
+  // 5. A send whose fingerprint was blamed.
+  {
+    let plan = Plan::standing(MemberKind::Thread, 2)
+      .address(99, 99, None, true)
+      .acts(99, &[Act::Panic])
+      .fingerprint(99, 7)
+      .address(1, 10, Some(1), false)
+      .address(2, 10, Some(1), false)
+      .fingerprint(2, 7);
+    let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+    sim.launch();
+    sim.send(Priority::Batch, 99);
+    sim.settle();
+    assert!(matches!(sim.outcome(99), Some(Err(Unanswered::Blamed(_)))));
+    sim.advance(SECOND);
+
+    sim.send(Priority::Batch, 1);
+    sim.settle();
+    assert_eq!(sim.outcome(1), Some(Ok(1)));
+    let s1 = sim.stream_of(1).expect("s1");
+    sim.reserve(Priority::Batch, 2).expect("reserve blamed 2");
+    assert_eq!(sim.late().waiting(), 0);
+
+    let seen = Rc::new(Cell::new(None));
+    {
+      let _reset = ResetCountHook;
+      let late = Arc::clone(sim.late());
+      let seen_hook = Rc::clone(&seen);
+      at_the_count(move || {
+        if seen_hook.get().is_none() {
+          seen_hook.set(Some(late.waiting()));
+        }
+      });
+      let err = sim.send_reserved(2).expect_err("blamed send refused");
+      assert!(matches!(err.refused, Refused::Quarantined(_)));
+    }
+    assert_eq!(
+      seen.get(),
+      Some(1),
+      "blamed send must owe fate in counted_in's hold"
+    );
+    sim.settle();
+    assert!(matches!(sim.ended_fate(s1), Some((Fate::GivenUp(_), _))));
+    end(&mut sim);
+  }
+}
+
+pub(super) fn run_a_hole_in_a_stream_ends_it_given_up(kind: MemberKind) {
+  let plan = Plan::standing(kind, 2)
+    .address(1, 10, None, false)
+    .address(2, 10, None, true)
+    .acts(1, &[Act::Fail]);
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+  sim.send(Priority::Batch, 1);
+  sim.send(Priority::Batch, 2);
+  sim.settle();
+
+  assert!(matches!(sim.outcome(1), Some(Err(Unanswered::Faulted(_)))));
+  assert_eq!(sim.outcome(2), Some(Ok(2)));
+  let s1 = sim.stream_of(1).expect("s1");
+  assert_eq!(
+    sim.ended_fate(s1).map(|(f, _)| f),
+    Some(Fate::GivenUp(OutcomeKind::Faulted))
+  );
+  end(&mut sim);
+}
+
+#[test]
+fn a_hole_in_a_stream_ends_it_given_up() {
+  run_a_hole_in_a_stream_ends_it_given_up(MemberKind::Thread);
+}
+
+pub(super) fn run_the_last_item_given_up_ends_its_stream_given_up(kind: MemberKind) {
+  let plan = Plan::standing(kind, 2)
+    .address(1, 10, None, false)
+    .address(2, 10, None, true)
+    .acts(2, &[Act::Forget])
+    .address(3, 20, None, false)
+    .address(4, 20, None, true)
+    .acts(4, &[Act::Fail]);
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+  sim.send(Priority::Batch, 1);
+  sim.send(Priority::Batch, 2);
+  sim.send(Priority::Batch, 3);
+  sim.send(Priority::Batch, 4);
+  sim.settle();
+
+  assert_eq!(sim.outcome(1), Some(Ok(1)));
+  assert_eq!(sim.outcome(2), Some(Err(Unanswered::Forgotten)));
+  assert_eq!(sim.outcome(3), Some(Ok(3)));
+  assert!(matches!(sim.outcome(4), Some(Err(Unanswered::Faulted(_)))));
+  let s1 = sim.stream_of(1).expect("s1");
+  let s2 = sim.stream_of(3).expect("s2");
+  assert_eq!(
+    sim.ended_fate(s1).map(|(f, _)| f),
+    Some(Fate::GivenUp(OutcomeKind::Forgotten))
+  );
+  assert_eq!(
+    sim.ended_fate(s2).map(|(f, _)| f),
+    Some(Fate::GivenUp(OutcomeKind::Faulted))
+  );
+  end(&mut sim);
+}
+
+#[test]
+fn the_last_item_given_up_ends_its_stream_given_up() {
+  run_the_last_item_given_up_ends_its_stream_given_up(MemberKind::Thread);
+}
+
+pub(super) fn run_a_stream_answered_to_its_end_is_whole(kind: MemberKind) {
+  let plan = Plan::standing(kind, 2)
+    .address(1, 10, None, false)
+    .address(2, 10, None, true)
+    .acts(1, &[Act::Emit])
+    .acts(2, &[Act::Emit]);
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+  sim.send(Priority::Batch, 1);
+  sim.send(Priority::Batch, 2);
+  sim.settle();
+
+  assert_eq!(sim.outcome(1), Some(Ok(1)));
+  assert_eq!(sim.outcome(2), Some(Ok(2)));
+  let s1 = sim.stream_of(1).expect("s1");
+  let (fate, filing) = sim.ended_fate(s1).expect("stream ended");
+  assert_eq!(fate, Fate::Whole);
+  assert_eq!(filing.origin, 2, "Whole must be filed under the last item");
+  assert_eq!(filing.ordinal, 1);
+  assert_eq!(
+    sim.seen_by_stream(s1).last().map(|&(_, last, ..)| last),
+    Some(true)
+  );
+  end(&mut sim);
+}
+
+#[test]
+fn a_stream_answered_to_its_end_is_whole() {
+  run_a_stream_answered_to_its_end_is_whole(MemberKind::Thread);
+}
+
+pub(super) fn run_a_body_gives_up_its_stream_and_keeps_its_state(kind: MemberKind) {
+  let g1 = Gate(1);
+  let plan = Plan::standing(kind, 1)
+    .address(1, 10, None, false)
+    .address(2, 10, None, false)
+    .address(3, 10, None, true)
+    .address(4, 20, None, true)
+    .acts(1, &[Act::Stall(g1), Act::GiveUpStream]);
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+
+  sim.send(Priority::Batch, 1);
+  sim.settle();
+  sim.send(Priority::Batch, 2);
+  sim.send(Priority::Batch, 3);
+  sim.open(g1);
+  sim.settle();
+
+  assert_eq!(sim.outcome(1), Some(Ok(1)));
+  assert_eq!(
+    sim.outcome(2),
+    Some(Err(Unanswered::Displaced(Displacement::GivenUp)))
+  );
+  assert_eq!(
+    sim.outcome(3),
+    Some(Err(Unanswered::Displaced(Displacement::GivenUp)))
+  );
+  let s1 = sim.stream_of(1).expect("s1");
+  assert_eq!(
+    sim.ended_fate(s1).map(|(f, _)| f),
+    Some(Fate::GivenUp(OutcomeKind::Displaced))
+  );
+  let seen = sim.seen_by_stream(s1);
+  assert_eq!(seen.len(), 1);
+  assert!(!seen[0].1, "nothing read is_last");
+  assert!(
+    !sim
+      .events()
+      .iter()
+      .any(|(_, event)| matches!(event, Event::Lost(_))),
+    "give_up_stream must count no member loss"
+  );
+
+  // The same generation serves on without rebuild.
+  sim.send(Priority::Batch, 4);
+  sim.settle();
+  assert_eq!(sim.outcome(4), Some(Ok(4)));
+  let w1 = sim.worker(1).expect("worker 1");
+  let w4 = sim.worker(4).expect("worker 4");
+  assert_eq!(w1, w4);
+  assert!(w4.generation().is_first());
+  end(&mut sim);
+}
+
+#[test]
+fn a_body_gives_up_its_stream_and_keeps_its_state() {
+  run_a_body_gives_up_its_stream_and_keeps_its_state(MemberKind::Thread);
+}
+
+pub(super) fn run_a_body_that_gives_up_on_the_last_item_ends_no_stream_whole(kind: MemberKind) {
+  for acts in [
+    [Act::AnswerNow, Act::GiveUpStream],
+    [Act::GiveUpStream, Act::AnswerNow],
+  ] {
+    let plan = Plan::standing(kind, 1)
+      .address(1, 10, None, true)
+      .acts(1, &acts);
+    let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+    sim.launch();
+    sim.send(Priority::Batch, 1);
+    sim.settle();
+
+    assert_eq!(sim.outcome(1), Some(Ok(1)));
+    let s1 = sim.stream_of(1).expect("s1");
+    assert_eq!(
+      sim.ended_fate(s1).map(|(f, _)| f),
+      Some(Fate::GivenUp(OutcomeKind::Displaced)),
+      "giving up on the last item ({acts:?}) must never end Whole"
+    );
+    end(&mut sim);
+  }
+}
+
+#[test]
+fn a_body_that_gives_up_on_the_last_item_ends_no_stream_whole() {
+  run_a_body_that_gives_up_on_the_last_item_ends_no_stream_whole(MemberKind::Thread);
+}
+
+pub(super) fn run_a_loss_mid_stream_then_a_later_scope_starts_fresh(kind: MemberKind) {
+  let plan = Plan::standing(kind, 2)
+    .address(1, 10, Some(1), false)
+    .address(2, 10, Some(1), false)
+    .address(3, 10, Some(2), true)
+    .acts(2, &[Act::Panic]);
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+
+  sim.send(Priority::Batch, 1);
+  sim.settle();
+  assert_eq!(sim.outcome(1), Some(Ok(1)));
+  let s1 = sim.stream_of(1).expect("s1");
+
+  sim.send(Priority::Batch, 2);
+  sim.settle();
+  assert!(matches!(sim.outcome(2), Some(Err(Unanswered::Blamed(_)))));
+  assert_eq!(
+    sim.ended_fate(s1).map(|(f, _)| f),
+    Some(Fate::GivenUp(OutcomeKind::Blamed))
+  );
+  assert_eq!(sim.table().readings().tombstones, 1);
+
+  // Later scope's first item removes the tombstone and runs on a fresh state.
+  sim.send(Priority::Batch, 3);
+  sim.settle();
+  assert_eq!(sim.table().readings().tombstones, 0);
+  assert_eq!(sim.outcome(3), Some(Ok(3)));
+  let s2 = sim.stream_of(3).expect("s2");
+  assert_ne!(s1, s2);
+  assert_ne!(sim.seen_by_stream(s1)[0].2, sim.seen_by_stream(s2)[0].2);
+  assert_eq!(sim.ended_fate(s2).map(|(f, _)| f), Some(Fate::Whole));
+  end(&mut sim);
+}
+
+#[test]
+fn a_loss_mid_stream_then_a_later_scope_starts_fresh() {
+  run_a_loss_mid_stream_then_a_later_scope_starts_fresh(MemberKind::Thread);
+}
+
+pub(super) fn run_a_later_scope_interrupts_the_earlier_stream(kind: MemberKind) {
+  let g1 = Gate(1);
+  let plan = Plan::standing(kind, 2)
+    .address(1, 10, Some(1), false)
+    .address(2, 10, Some(1), false)
+    .address(3, 10, Some(2), true)
+    .acts(1, &[Act::Stall(g1)]);
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+
+  sim.send(Priority::Batch, 1);
+  sim.settle();
+  sim.send(Priority::Batch, 2);
+  sim.send(Priority::Batch, 3);
+  sim.settle();
+
+  // Queued item 2 reads Superseded at once; item 1 still runs; item 3 waits behind it.
+  assert_eq!(
+    sim.outcome(2),
+    Some(Err(Unanswered::Displaced(Displacement::Superseded)))
+  );
+  assert_eq!(sim.outcome(1), None);
+  assert_eq!(sim.outcome(3), None);
+  let s1 = sim.stream_of(1).expect("s1");
+  let s2 = sim.stream_of(3).expect("s2");
+  assert!(sim.seen_by_stream(s2).is_empty());
+
+  sim.open(g1);
+  sim.settle();
+  assert_eq!(sim.outcome(1), Some(Ok(1)));
+  assert_eq!(sim.outcome(3), Some(Ok(3)));
+  assert_ne!(sim.seen_by_stream(s1)[0].2, sim.seen_by_stream(s2)[0].2);
+  end(&mut sim);
+}
+
+#[test]
+fn a_later_scope_interrupts_the_earlier_stream() {
+  run_a_later_scope_interrupts_the_earlier_stream(MemberKind::Thread);
+}
+
+pub(super) fn run_a_later_scope_waits_for_a_stream_that_is_ending(kind: MemberKind) {
+  let g1 = Gate(1);
+  let plan = Plan::standing(kind, 2)
+    .address(1, 10, Some(1), false)
+    .address(2, 10, Some(1), true)
+    .address(3, 10, Some(2), true)
+    .acts(1, &[Act::Stall(g1)]);
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+
+  sim.send(Priority::Batch, 1);
+  sim.settle();
+  sim.send(Priority::Batch, 2);
+  sim.send(Priority::Batch, 3);
+  sim.settle();
+
+  // Earlier stream is sealed Last: item 2 is NOT superseded, and item 3 waits.
+  assert_eq!(sim.outcome(2), None);
+  assert_eq!(sim.outcome(3), None);
+
+  sim.open(g1);
+  sim.settle();
+  assert_eq!(sim.outcome(1), Some(Ok(1)));
+  assert_eq!(sim.outcome(2), Some(Ok(2)));
+  assert_eq!(sim.outcome(3), Some(Ok(3)));
+  let s1 = sim.stream_of(1).expect("s1");
+  let s2 = sim.stream_of(3).expect("s2");
+  assert_eq!(sim.ended_fate(s1).map(|(f, _)| f), Some(Fate::Whole));
+  assert_eq!(sim.ended_fate(s2).map(|(f, _)| f), Some(Fate::Whole));
+  assert_ne!(sim.seen_by_stream(s1)[0].2, sim.seen_by_stream(s2)[0].2);
+
+  // Item 3's Begun came strictly after stream 1's Ended.
+  let log = sim.log_entries();
+  let s1_ended = log
+    .iter()
+    .position(|e| matches!(e, Logged::Ended(Fate::Whole, f) if f.origin == 2))
+    .expect("stream 1 Whole ended");
+  let i3_begun = log
+    .iter()
+    .position(|e| matches!(e, Logged::Mark(Mark::Begun, f) if f.origin == 3))
+    .expect("item 3 Begun");
+  assert!(
+    i3_begun > s1_ended,
+    "later scope's first item ({i3_begun}) must begin after ending stream's Ended ({s1_ended})"
+  );
+  end(&mut sim);
+}
+
+#[test]
+fn a_later_scope_waits_for_a_stream_that_is_ending() {
+  run_a_later_scope_waits_for_a_stream_that_is_ending(MemberKind::Thread);
+}
+
+pub(super) fn run_a_keyed_members_work_ends_with_its_teams(kind: MemberKind) {
+  // Subcase 1: graceful stop; m1 has nothing when its turn ends under closing, stays, and the
+  // next stream waiting behind m0 is served.
+  {
+    let g0 = Gate(10);
+    let g1 = Gate(1);
+    let plan = Plan::standing(kind, 2)
+      .address(99, 20, None, true)
+      .address(1, 10, None, true)
+      .address(2, 10, None, true)
+      .acts(99, &[Act::Stall(g0)])
+      .acts(1, &[Act::Stall(g1)]);
+    let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+    sim.launch();
+
+    sim.send(Priority::Batch, 99);
+    sim.send(Priority::Batch, 1);
+    sim.settle();
+    // Queue stream 2 behind stream 1 while both members are in turns.
+    sim.send(Priority::Batch, 2);
+
+    // Begin graceful stop: lists enter closing (not ended, since streams 1 and 2 are busy).
+    sim.end_input();
+    sim.advance(SECOND);
+    // Open g0 so the idle member looks under closing: it must stay waiting, not exit!
+    sim.open(g0);
+    sim.settle();
+    assert_eq!(sim.outcome(99), Some(Ok(99)));
+    assert_eq!(sim.outcome(2), None);
+
+    sim.open(g1);
+    sim.advance(Duration::from_secs(2));
+    assert_eq!(sim.outcome(1), Some(Ok(1)));
+    assert_eq!(sim.outcome(2), Some(Ok(2)));
+    sim.finished();
+  }
+
+  // Subcase 2: with m0 lost in the graceful stop, m1 (which stayed after looking under closing)
+  // serves the promoted next stream (catches a-look-ends-once-the-lists-are-closing).
+  {
+    let g0 = Gate(20);
+    let g1 = Gate(2);
+    let plan = Plan::standing(kind, 2)
+      .address(99, 20, None, true)
+      .address(1, 10, None, true)
+      .address(2, 10, None, true)
+      .acts(99, &[Act::Stall(g0)])
+      .acts(1, &[Act::Stall(g1), Act::Panic]);
+    let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+    sim.launch();
+
+    sim.send(Priority::Batch, 99);
+    sim.send(Priority::Batch, 1);
+    sim.settle();
+    sim.send(Priority::Batch, 2);
+
+    sim.end_input();
+    sim.advance(SECOND);
+    // Free the other member so it executes `Lists::look` while `board.closing == true`.
+    sim.open(g0);
+    sim.settle();
+    assert_eq!(sim.outcome(99), Some(Ok(99)));
+    let survivor = sim.worker(99).expect("survivor worked 99");
+
+    // Lose the member holding stream 1: stream 2 is promoted and served by the survivor.
+    sim.open(g1);
+    sim.advance(Duration::from_secs(2));
+    assert!(matches!(sim.outcome(1), Some(Err(Unanswered::Blamed(_)))));
+    assert_eq!(sim.outcome(2), Some(Ok(2)));
+    assert_eq!(sim.worker(2).map(|m| m.index()), Some(survivor.index()));
+    sim.finished();
+  }
+}
+
+#[test]
+fn a_keyed_members_work_ends_with_its_teams() {
+  run_a_keyed_members_work_ends_with_its_teams(MemberKind::Thread);
+}
+
+pub(super) fn run_a_member_lost_in_a_graceful_stop_leaves_its_streams_to_others(kind: MemberKind) {
+  let g0 = Gate(10);
+  let g1 = Gate(1);
+  let plan = Plan::standing(kind, 2)
+    .address(99, 30, None, true)
+    .address(1, 10, None, false)
+    .address(2, 20, None, false)
+    .address(3, 10, None, true)
+    .address(4, 20, None, true)
+    .acts(99, &[Act::Stall(g0)])
+    .acts(3, &[Act::Stall(g1), Act::Panic]);
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+
+  // Occupy one member on g0 so `owner` takes both key 10 and key 20.
+  sim.send(Priority::Batch, 99);
+  sim.settle();
+  sim.send(Priority::Batch, 1);
+  sim.send(Priority::Batch, 2);
+  sim.settle();
+  assert_eq!(sim.outcome(1), Some(Ok(1)));
+  assert_eq!(sim.outcome(2), Some(Ok(2)));
+  let owner = sim.worker(1).expect("owner");
+  assert_eq!(sim.worker(2), Some(owner));
+
+  // Stall `owner` on key 10 item 3, then free the other member by opening g0.
+  sim.send(Priority::Batch, 3);
+  sim.settle();
+  sim.open(g0);
+  sim.settle();
+  let other = sim.worker(99).expect("other");
+  assert_ne!(other.index(), owner.index());
+
+  // Queue item 4 on key 20 (owned by `owner`) and start graceful stop.
+  sim.send(Priority::Batch, 4);
+  sim.end_input();
+  sim.advance(SECOND);
+  assert_eq!(sim.outcome(4), None);
+
+  // `owner` panics during graceful stop; key 20 is handed off and answered by `other`.
+  sim.open(g1);
+  sim.advance(Duration::from_secs(2));
+  assert!(matches!(sim.outcome(3), Some(Err(Unanswered::Blamed(_)))));
+  assert_eq!(sim.outcome(4), Some(Ok(4)));
+  assert_eq!(sim.worker(4).map(|m| m.index()), Some(other.index()));
+  sim.finished();
+}
+
+#[test]
+fn a_member_lost_in_a_graceful_stop_leaves_its_streams_to_others() {
+  run_a_member_lost_in_a_graceful_stop_leaves_its_streams_to_others(MemberKind::Thread);
+}
+
+pub(super) fn run_a_late_check_in_after_a_sweep(kind: MemberKind) {
+  let g1 = Gate(1);
+  let plan = Plan::standing(kind, 1)
+    .address(1, 10, None, false)
+    .address(2, 10, None, false)
+    .acts(1, &[Act::Stall(g1)]);
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+
+  // Member 0 enters item 1's call and creates stream 1's state.
+  sim.send(Priority::Batch, 1);
+  sim.settle();
+  // Hold a permit on stream 1 so its Entry stays alive past the sweep (needed to detect
+  // r10-a-late-check-in-reads-no-close where check_in puts the state back into the closed Entry).
+  sim.reserve(Priority::Batch, 2).expect("hold stream handle");
+  assert!(sim.trace_drops().is_empty());
+
+  // Abort with short grace that expires inside item 1's call -> sweep runs while state is out.
+  sim.stop(Stopping::Aborting, Some(Duration::from_secs(2)));
+  sim.advance(Duration::from_secs(5));
+  assert!(sim.is_done());
+  assert!(
+    sim.trace_drops().is_empty(),
+    "state is out with the stalled member during the sweep"
+  );
+
+  // Open g1 so the late member returns and checks in against the closed stream.
+  sim.open(g1);
+  sim.settle();
+  let drops = sim.trace_drops();
+  assert_eq!(
+    drops.len(),
+    1,
+    "late check-in against a swept stream must drop its state at once"
+  );
+  assert_eq!(drops[0].maker.index(), MemberIndex::new(0));
+
+  // Dropping the held permit after late check-in must not drop the state a second time.
+  sim.drop_reserve(2);
+  assert_eq!(sim.trace_drops().len(), 1);
+  sim.finished();
+}
+
+#[test]
+fn a_late_check_in_after_a_sweep() {
+  run_a_late_check_in_after_a_sweep(MemberKind::Thread);
+}
+
+pub(super) fn run_a_pinned_streams_end_waits_for_its_members_turn(kind: MemberKind) {
+  // Half 1: while pinned member is in another stream's turn on g1, key 10's next stream waits
+  // until g1 opens (catches k14-a-pinned-streams-end-waits-for-nobody).
+  {
+    let g0 = Gate(10);
+    let g1 = Gate(1);
+    let plan = Plan::standing(kind, 2)
+      .address(99, 30, None, true)
+      .address(1, 10, Some(1), false)
+      .address(2, 20, None, true)
+      .address(3, 10, Some(2), true)
+      .acts(99, &[Act::Stall(g0)])
+      .acts(2, &[Act::Stall(g1)]);
+    let mut sim = Sim::<KeyedField<Pinned>>::keyed(plan);
+    sim.launch();
+
+    sim.send(Priority::Batch, 99);
+    sim.settle();
+    sim.send(Priority::Batch, 1);
+    sim.settle();
+    assert_eq!(sim.outcome(1), Some(Ok(1)));
+    let owner = sim.worker(1).expect("owner");
+
+    // Stall `owner` on key 20, then free the other member.
+    sim.send(Priority::Batch, 2);
+    sim.settle();
+    assert_eq!(sim.claims(owner.index()).in_hand(), 1);
+    sim.open(g0);
+    sim.settle();
+    assert_eq!(sim.outcome(99), Some(Ok(99)));
+
+    // Release scope 1 and send key 10 scope 2 while `owner` is still on g1.
+    assert_eq!(sim.release_scopes(|&s| s == 1), 1);
+    sim.send(Priority::Batch, 3);
+    sim.settle();
+    assert_eq!(
+      sim.outcome(3),
+      None,
+      "pinned stream's next stream must not run before its owner finishes its turn"
+    );
+
+    // Open g1: `owner` finishes item 2, drops stream 1's shelf state, and stream 2 runs.
+    sim.open(g1);
+    sim.settle();
+    assert_eq!(sim.outcome(2), Some(Ok(2)));
+    assert_eq!(sim.outcome(3), Some(Ok(3)));
+    end(&mut sim);
+  }
+
+  // Half 2: with `owner` lost on g1, stream 1 leaves at the fence and stream 2 runs at once.
+  {
+    let g0 = Gate(20);
+    let g1 = Gate(2);
+    let mut plan = Plan::standing(kind, 2)
+      .address(99, 30, None, true)
+      .address(1, 10, Some(1), false)
+      .address(2, 20, None, true)
+      .address(3, 10, Some(2), true)
+      .acts(99, &[Act::Stall(g0)])
+      .acts(2, &[Act::Stall(g1)]);
+    plan.stall_timeout = Duration::from_secs(3);
+    let mut sim = Sim::<KeyedField<Pinned>>::keyed(plan);
+    sim.launch();
+
+    sim.send(Priority::Batch, 99);
+    sim.settle();
+    sim.send(Priority::Batch, 1);
+    sim.settle();
+    let owner = sim.worker(1).expect("owner");
+
+    sim.send(Priority::Batch, 2);
+    sim.settle();
+    sim.open(g0);
+    sim.settle();
+    assert_eq!(sim.outcome(99), Some(Ok(99)));
+
+    assert_eq!(sim.release_scopes(|&s| s == 1), 1);
+    sim.send(Priority::Batch, 3);
+    sim.settle();
+    assert_eq!(sim.outcome(3), None);
+
+    // Fence `owner`: stream 1 leaves at once and the other member works item 3.
+    sim.advance(Duration::from_secs(6));
+    assert!(matches!(sim.outcome(2), Some(Err(Unanswered::Blamed(_)))));
+    assert_eq!(sim.outcome(3), Some(Ok(3)));
+    assert_ne!(sim.worker(3).map(|m| m.index()), Some(owner.index()));
+    sim.open(g1);
+    end(&mut sim);
+  }
+}
+
+#[test]
+fn a_pinned_streams_end_waits_for_its_members_turn() {
+  run_a_pinned_streams_end_waits_for_its_members_turn(MemberKind::Thread);
+}
+
+pub(super) fn run_a_streams_state_that_hangs_in_its_drop_is_fenced(kind: MemberKind) {
+  let g1 = Gate(1);
+  let mut plan = Plan::standing(kind, 2)
+    .address(1, 10, Some(1), false)
+    .address(2, 10, Some(2), true)
+    .stream_drop(10, DropAct::Stall(g1));
+  plan.stall_timeout = Duration::from_secs(3);
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+
+  // Stream 1 creates a movable state whose Drop hangs on g1, then rests in its entry.
+  sim.send(Priority::Batch, 1);
+  sim.settle();
+  assert_eq!(sim.outcome(1), Some(Ok(1)));
+
+  // Release scope 1 (schedules state drop via `Took::State` under `Working`) and queue stream 2.
+  assert_eq!(sim.release_scopes(|&s| s == 1), 1);
+  sim.send(Priority::Batch, 2);
+  sim.settle();
+  // One member is now stalled dropping stream 1's state; stream 2 waits behind it.
+  assert_eq!(sim.outcome(2), None);
+
+  // Advance past stall_timeout: the member dropping stream 1's state is fenced (under Working),
+  // nobody is blamed, and the other member works stream 2 (catches a-state-goes-under-idle).
+  sim.advance(Duration::from_secs(6));
+  assert_eq!(sim.outcome(2), Some(Ok(2)));
+  assert!(!matches!(sim.outcome(1), Some(Err(Unanswered::Blamed(_)))));
+  assert!(!matches!(sim.outcome(2), Some(Err(Unanswered::Blamed(_)))));
+  sim.open(g1);
+  end(&mut sim);
+}
+
+#[test]
+fn a_streams_state_that_hangs_in_its_drop_is_fenced() {
+  run_a_streams_state_that_hangs_in_its_drop_is_fenced(MemberKind::Thread);
+}
+
+#[test]
+fn a_keyed_team_bounds_what_it_queues() {
+  const CAP: usize = 4;
+  let plan = Plan::standing(MemberKind::Thread, 2).max_streams(Some(CAP));
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+
+  let mut draw = Draw::new(0x5EED_CAFE);
+  let mut next_id = 1_u64;
+  let mut saw_capped = 0_usize;
+
+  for step in 0..80 {
+    let key = u64::try_from(draw.below(16)).unwrap() + 1;
+    let scope = match draw.below(4) {
+      0 => None,
+      s => Some(u64::try_from(s).unwrap()),
+    };
+    let ends = draw.below(3) == 0;
+    let id = next_id;
+    next_id += 1;
+    sim.plan.set_address(id, key, scope, ends);
+
+    let before_calls = sim.table().opener_calls();
+    sim.send(Priority::Batch, id);
+    assert!(
+      sim.open_streams() <= CAP,
+      "step {step}: open streams ({}) exceeded max_streams ({CAP})",
+      sim.open_streams()
+    );
+    if matches!(
+      sim.refusal(id),
+      Some(Refused::Displaced(Displacement::Capped))
+    ) {
+      saw_capped += 1;
+      assert_eq!(
+        sim.table().opener_calls(),
+        before_calls,
+        "step {step}: capped lookup must not invoke the stream opener"
+      );
+    }
+
+    match draw.below(5) {
+      0 => {
+        let _ = sim.give_up(key, scope);
+      }
+      1 => {
+        let target = u64::try_from(draw.below(3)).unwrap() + 1;
+        let _ = sim.release_scopes(|&s| s == target);
+      }
+      2 => {
+        sim.settle();
+      }
+      _ => {}
+    }
+    assert!(
+      sim.open_streams() <= CAP,
+      "step {step} post-act: open streams ({}) exceeded max_streams ({CAP})",
+      sim.open_streams()
+    );
+  }
+  assert!(saw_capped > 0, "random workload must exercise the cap");
+  sim.settle();
+  assert!(sim.open_streams() <= CAP);
   end(&mut sim);
 }

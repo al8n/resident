@@ -467,6 +467,11 @@ impl<M: Mobility<Trace>> Sim<KeyedField<M>> {
   fn ended_fate(&self, stream: StreamId) -> Option<(Fate, Filing)> {
     self.ended_streams.get(&stream).copied()
   }
+
+  /// Snapshot of all entries logged by the simulated downstream and tickets so far.
+  fn log_entries(&self) -> Vec<crate::fixtures::Entry> {
+    self.log.entries()
+  }
 }
 
 impl<F: Field> Sim<F> {

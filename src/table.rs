@@ -122,6 +122,9 @@ pub(crate) struct StreamTable<K, C, I, G: Claim, S, N: ArraySize, B: Between = S
   /// Optional test hook that makes the opener return `None` for matching keys.
   #[cfg(all(test, not(loom)))]
   refuse_open: std::sync::Mutex<Option<Box<dyn Fn(&K) -> bool + Send + Sync>>>,
+  /// Count of calls into the stream opener, for verifying the cap skips opening.
+  #[cfg(all(test, not(loom)))]
+  opener_calls: std::sync::Mutex<usize>,
 }
 
 impl<K, C, I, G, S, N, B> StreamTable<K, C, I, G, S, N, B>
@@ -164,6 +167,8 @@ where
       me: Weak::clone(me),
       #[cfg(all(test, not(loom)))]
       refuse_open: std::sync::Mutex::new(None),
+      #[cfg(all(test, not(loom)))]
+      opener_calls: std::sync::Mutex::new(0),
     })
   }
 
@@ -350,8 +355,14 @@ where
       .is_some_and(|pred| pred(key));
     let mut open = |opening: Opening| {
       #[cfg(all(test, not(loom)))]
-      if refuse {
-        return None;
+      {
+        *self
+          .opener_calls
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        if refuse {
+          return None;
+        }
       }
       let queue = Queue::new(depth)?;
       let team: Weak<dyn Hears<G::Origin>> = self.me.clone();
@@ -721,6 +732,14 @@ where
   /// Current `max_streams` cap, if any.
   pub(crate) fn max_streams(&self) -> Option<NonZeroUsize> {
     lock(&self.streams).max_streams()
+  }
+
+  /// Total number of times the stream opener closure was invoked.
+  pub(crate) fn opener_calls(&self) -> usize {
+    *self
+      .opener_calls
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
   }
 }
 

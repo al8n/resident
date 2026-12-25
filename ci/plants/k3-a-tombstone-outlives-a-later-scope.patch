@@ -1,0 +1,13 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 57eed48..6c582da 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -1559,7 +1559,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+   /// The newest entry alone is judged: each entry before it is sealed, or ended.
+   fn overtake(&mut self, id: StreamId, deferred: &mut Deferred<K, C, E>) {
+     match self.entries.get(&id).map(|record| &record.kind) {
+-      Some(Kind::Tombstone { .. }) => self.end_tombstone(id, deferred),
++      Some(Kind::Tombstone { .. }) => {}
+       Some(Kind::Stream {
+         seal: None | Some(Seal::Closing),
+         ..
