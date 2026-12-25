@@ -120,6 +120,7 @@ pub mod runtime;
 #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
 pub mod test_util;
 
+mod acts;
 mod build;
 mod cell;
 mod claim;
@@ -130,6 +131,7 @@ mod event;
 mod flusher;
 mod heartbeat;
 mod held;
+mod intake;
 mod ledger;
 mod lists;
 mod member;
@@ -147,7 +149,9 @@ mod stop;
 mod streams;
 mod supervisor;
 mod sync;
+mod table;
 mod team;
+mod ways;
 mod work;
 
 #[cfg(test)]

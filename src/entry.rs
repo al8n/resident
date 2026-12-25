@@ -28,6 +28,14 @@
 //! what was drained, handed over; and [`swept`](Entry::swept). At a graceful stop the queue closes
 //! first, and is then counted in. The queue's total is read only after its close has returned: from
 //! then on it is final.
+//!
+//! # A fate that a caller's thread completes
+//!
+//! No end of the team waits for a caller's thread. So a fate that such a thread completes is owed
+//! to the team's late marks inside the very hold that completed it: the team's own count of that
+//! stream comes before the hold, and has the fate; or after it, and the last flush, which comes
+//! later still, finds the fate in that list. Hence the late marks' lock is taken under a stream's
+//! words too. It is the last that any door takes.
 
 use core::{convert::Infallible, mem, num::NonZeroUsize, panic::AssertUnwindSafe, task::Waker};
 use std::{
@@ -40,6 +48,7 @@ use hybrid_array::ArraySize;
 
 use crate::{
   CallbackKind, Claim, Displacement, Fate, Member, OutcomeKind, Unanswered,
+  cell::{LateMarks, Owed},
   claim::{discard, dispose, let_go, wake_caught},
   held::Held,
   lists::{Lists, Ticket},
@@ -50,7 +59,7 @@ use crate::{
 };
 
 /// Where an item was first received, and how it stands to its stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Position {
   /// Its lane's index, in the caller's vocabulary.
   pub(crate) lane: usize,
@@ -60,6 +69,18 @@ pub(crate) struct Position {
   pub(crate) last: bool,
   /// Whether it has a stream.
   pub(crate) streamed: bool,
+}
+
+impl Position {
+  /// The place of an item that has no stream: `ordinal` of the lane at `lane`.
+  pub(crate) const fn in_lane(lane: usize, ordinal: u64) -> Self {
+    Self {
+      lane,
+      ordinal,
+      last: false,
+      streamed: false,
+    }
+  }
 }
 
 /// A stream's fate, to be told once: under the origin and the place of the item that names it.
@@ -135,6 +156,26 @@ impl<T: Send> Goes for One<T> {
   fn go(self: Box<Self>, caught: &mut Vec<Caught>) {
     let Self(value) = *self;
     let_go(value, CallbackKind::Drop, caught);
+  }
+}
+
+/// Values of one kind, each of which is let go under a catch of its own, as a `Drop`.
+pub(crate) struct Each<T>(pub(crate) Vec<T>);
+
+impl<T: Send> Goes for Each<T> {
+  fn go(self: Box<Self>, caught: &mut Vec<Caught>) {
+    let Self(values) = *self;
+    for value in values {
+      let_go(value, CallbackKind::Drop, caught);
+    }
+  }
+}
+
+/// A mark that nobody tells: what it holds goes, each under a catch of its own.
+impl<O: Send> Goes for Owed<O> {
+  fn go(self: Box<Self>, caught: &mut Vec<Caught>) {
+    let owed = *self;
+    owed.let_go(caught);
   }
 }
 
@@ -497,6 +538,31 @@ impl<O, S> Words<O, S> {
   }
 }
 
+impl<O: Send + 'static, S> Words<O, S> {
+  /// Owes the stream's fate, where this hold completed it: to `late`, inside the hold; or, where
+  /// none is given, to `after`, whose runner has a clone of the downstream, and tells it. Whether
+  /// the flusher is owed a wake.
+  ///
+  /// Late marks that are closed hand it back: the team has finished. It moves to what goes last, and
+  /// nothing of a caller's is dropped in the hold.
+  fn owe(&mut self, late: Option<&LateMarks<O>>, after: &mut After<O>) -> bool {
+    let Some(ending) = self.fate() else {
+      return false;
+    };
+    let Some(late) = late else {
+      after.endings.push(ending);
+      return false;
+    };
+    match late.push(Owed::Ended(ending)) {
+      Ok(()) => true,
+      Err(owed) => {
+        after.spent.push(owed);
+        false
+      }
+    }
+  }
+}
+
 /// What a check-out answers. `Drop` and `Work` bring the stream's state: none where it has none yet.
 pub(crate) enum Checked<S> {
   /// The ticket is not the stream's listing any more: nothing was read or written.
@@ -570,6 +636,11 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
   /// The stream's id.
   pub(crate) const fn id(&self) -> StreamId {
     self.id
+  }
+
+  /// Its lane's index.
+  pub(crate) const fn lane(&self) -> usize {
+    self.lane
   }
 
   /// The stream's queue.
@@ -805,24 +876,6 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
     (rests, wakes)
   }
 
-  /// The stream's queue is closed, and took `total` items in its life. Of an open stream, which a
-  /// graceful stop closes the queue of, what is queued is what no check-out took: an item that was
-  /// committed, and is not counted yet, is in it. The stream's fate comes, where this completes it.
-  #[must_use = "its fate is told, and its wakes are owed"]
-  pub(crate) fn counted_in(self: &Arc<Self>, total: u64) -> (Option<Ending<O>>, Wakes) {
-    let mut wakes = Wakes::none();
-    let mut words = lock(&self.words);
-    words.total = Some(total);
-    words.started |= total > 0;
-    if !words.closed {
-      // A queue's depth is a `usize`, so what it still holds is one too.
-      words.queued = usize::try_from(total.saturating_sub(words.taken)).unwrap_or(usize::MAX);
-    }
-    let ending = words.fate();
-    self.publish(&mut words, &mut wakes);
-    (ending, wakes)
-  }
-
   /// The stream's close has run: what its queue held is settled, or handed over. Whoever drops its
   /// state may look for it from now on.
   pub(crate) fn swept(self: &Arc<Self>) -> Wakes {
@@ -832,14 +885,53 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
     self.publish(&mut words, &mut wakes);
     wakes
   }
+}
 
-  /// The stream left the table: its state was dropped, or nobody drops it.
-  pub(crate) fn gone(self: &Arc<Self>) -> Wakes {
+impl<Q, O: Send + 'static, S, N: ArraySize> Entry<Q, O, S, N> {
+  /// The stream's queue is closed, and took `total` items in its life. Of an open stream, which a
+  /// graceful stop closes the queue of, what is queued is what no check-out took: an item that was
+  /// committed, and is not counted yet, is in it.
+  ///
+  /// Where this completes the stream's fate, it is owed in this hold: to `late`, where a caller's
+  /// thread counts; else to `after`. It answers whether the flusher is owed a wake.
+  #[must_use = "the flusher's wake, and the others, are owed"]
+  pub(crate) fn counted_in(
+    self: &Arc<Self>,
+    total: u64,
+    late: Option<&LateMarks<O>>,
+    after: &mut After<O>,
+  ) -> (bool, Wakes) {
+    let mut wakes = Wakes::none();
+    let mut words = lock(&self.words);
+    words.total = Some(total);
+    words.started |= total > 0;
+    if !words.closed {
+      // A queue's depth is a `usize`, so what it still holds is one too.
+      words.queued = usize::try_from(total.saturating_sub(words.taken)).unwrap_or(usize::MAX);
+    }
+    let owes = words.owe(late, after);
+    self.publish(&mut words, &mut wakes);
+    #[cfg(all(test, not(loom)))]
+    tests::counting_in();
+    (owes, wakes)
+  }
+
+  /// The stream left the table: its state was dropped, or nobody drops it. No sweep finds it from
+  /// now on, so a fate that is complete, and that nobody took, is owed here, as
+  /// [`counted_in`](Self::counted_in) owes one: that of a stream which a graceful stop counted in
+  /// while it was open. It answers whether the flusher is owed a wake.
+  #[must_use = "the flusher's wake, and the others, are owed"]
+  pub(crate) fn gone(
+    self: &Arc<Self>,
+    late: Option<&LateMarks<O>>,
+    after: &mut After<O>,
+  ) -> (bool, Wakes) {
     let mut wakes = Wakes::none();
     let mut words = lock(&self.words);
     words.owes = Owes::Done;
+    let owes = words.owe(late, after);
     self.publish(&mut words, &mut wakes);
-    wakes
+    (owes, wakes)
   }
 }
 
@@ -994,4 +1086,4 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
 }
 
 #[cfg(all(test, not(loom)))]
-mod tests;
+pub(crate) mod tests;
