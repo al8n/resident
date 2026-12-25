@@ -718,6 +718,22 @@ lookup-calls-its-opener-at-the-cap.patch sim::keyed::tests::a_keyed_team_bounds_
 a-lines-key-goes-under-the-tables-lock.patch wiring::tests::keyed_a_keys_drop_runs_outside_the_tables_lock
 a-launch-tries-no-lanes-queue.patch wiring::tests::keyed_an_unbuildable_queue_refuses_launch
 k12-a-give-up-seals-and-drains.patch wiring::tests::keyed_a_doom_crosses_two_teams_in_order
+k17-a-departed-members-streams-stay-its-own.patch sim::keyed::tests::a_cancelled_task_leaves_its_other_streams_to_others
+k17-an-ended-stream-waits-for-the-member-that-left.patch sim::keyed::tests::task_road_k_ended_stream_lent_to_hung_member_promotes_at_fence
+k17-an-ended-stream-waits-for-the-member-that-left.patch sim::keyed::tests::task_road_k_prime_pinned_stream_of_lost_member_promotes_at_fence
+k14-an-ended-stream-waits-for-its-own-member.patch sim::keyed::tests::task_road_k_double_prime_movable_released_stream_dropped_by_free_member
+r36-the-fate-counts-no-marks.patch sim::keyed::tests::task_a_stream_given_up_is_told_once_after_its_last_output
+the-fate-reads-the-ending-item-alone.patch sim::keyed::tests::task_a_hole_in_a_stream_ends_it_given_up
+a-body-that-gives-up-goes-on.patch sim::keyed::tests::task_a_body_gives_up_its_stream_and_keeps_its_state
+a-fate-goes-out-in-mid-turn.patch sim::keyed::tests::task_a_body_that_gives_up_on_the_last_item_ends_no_stream_whole
+k3-a-tombstone-outlives-a-later-scope.patch sim::keyed::tests::task_a_loss_mid_stream_then_a_later_scope_starts_fresh
+k3-a-later-scope-seals-and-drains.patch sim::keyed::tests::task_a_later_scope_interrupts_the_earlier_stream
+k3-a-later-scope-interrupts-whatever-the-seal.patch sim::keyed::tests::task_a_later_scope_waits_for_a_stream_that_is_ending
+a-look-ends-once-the-lists-are-closing.patch sim::keyed::tests::task_a_keyed_members_work_ends_with_its_teams
+k17-a-departed-members-streams-stay-its-own.patch sim::keyed::tests::task_a_member_lost_in_a_graceful_stop_leaves_its_streams_to_others
+r10-a-late-check-in-reads-no-close.patch sim::keyed::tests::task_a_late_check_in_after_a_sweep
+k14-a-pinned-streams-end-waits-for-nobody.patch sim::keyed::tests::task_a_pinned_streams_end_waits_for_its_members_turn
+a-state-goes-under-idle.patch sim::keyed::tests::task_a_streams_state_that_hangs_in_its_drop_is_fenced
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress

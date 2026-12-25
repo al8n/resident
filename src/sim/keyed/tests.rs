@@ -683,10 +683,9 @@ fn road_j_next_stream_runs_when_earlier_leaves() {
   end(&mut sim);
 }
 
-#[test]
-fn road_k_ended_stream_lent_to_hung_member_promotes_at_fence() {
+fn run_road_k_ended_stream_lent_to_hung_member_promotes_at_fence(kind: MemberKind) {
   let g1 = Gate(1);
-  let mut plan = Plan::standing(MemberKind::Thread, 2)
+  let mut plan = Plan::standing(kind, 2)
     .address(1, 10, None, true)
     .address(2, 10, None, true)
     .acts(1, &[Act::Stall(g1)]);
@@ -711,10 +710,14 @@ fn road_k_ended_stream_lent_to_hung_member_promotes_at_fence() {
 }
 
 #[test]
-fn road_k_prime_pinned_stream_of_lost_member_promotes_at_fence() {
+fn road_k_ended_stream_lent_to_hung_member_promotes_at_fence() {
+  run_road_k_ended_stream_lent_to_hung_member_promotes_at_fence(MemberKind::Thread);
+}
+
+fn run_road_k_prime_pinned_stream_of_lost_member_promotes_at_fence(kind: MemberKind) {
   let g0 = Gate(10);
   let g1 = Gate(1);
-  let mut plan = Plan::standing(MemberKind::Thread, 2)
+  let mut plan = Plan::standing(kind, 2)
     .address(99, 30, None, true)
     .address(1, 10, None, false)
     .address(2, 20, None, true)
@@ -763,10 +766,14 @@ fn road_k_prime_pinned_stream_of_lost_member_promotes_at_fence() {
 }
 
 #[test]
-fn road_k_double_prime_movable_released_stream_dropped_by_free_member() {
+fn road_k_prime_pinned_stream_of_lost_member_promotes_at_fence() {
+  run_road_k_prime_pinned_stream_of_lost_member_promotes_at_fence(MemberKind::Thread);
+}
+
+fn run_road_k_double_prime_movable_released_stream_dropped_by_free_member(kind: MemberKind) {
   let g0 = Gate(10);
   let g1 = Gate(1);
-  let plan = Plan::standing(MemberKind::Thread, 2)
+  let plan = Plan::standing(kind, 2)
     .address(99, 30, None, true)
     .address(1, 10, Some(1), false)
     .address(2, 20, None, true)
@@ -805,6 +812,11 @@ fn road_k_double_prime_movable_released_stream_dropped_by_free_member() {
   sim.settle();
   assert_eq!(sim.outcome(2), Some(Ok(2)));
   end(&mut sim);
+}
+
+#[test]
+fn road_k_double_prime_movable_released_stream_dropped_by_free_member() {
+  run_road_k_double_prime_movable_released_stream_dropped_by_free_member(MemberKind::Thread);
 }
 
 #[test]
@@ -2534,4 +2546,229 @@ proptest! {
     let width = u32::try_from(drawn.width).expect("width fits in u32");
     run_drawn_keyed(&drawn, MemberKind::Thread, Some((MemberIndex::new(member % width), count)));
   }
+
+  #[test]
+  fn task_keyed_every_schedule_ends_on_its_oracles(drawn in drawn_keyed(true, true)) {
+    run_drawn_keyed(&drawn, MemberKind::Task, None);
+  }
+
+  #[test]
+  fn task_keyed_freeze_holds_over_random_schedules(
+    drawn in drawn_keyed(false, false),
+    member in 0..3_u32,
+    count in 1..400_u64,
+  ) {
+    let width = u32::try_from(drawn.width).expect("width fits in u32");
+    run_drawn_keyed(&drawn, MemberKind::Task, Some((MemberIndex::new(member % width), count)));
+  }
+}
+
+#[test]
+fn a_cancelled_task_leaves_its_other_streams_to_others() {
+  let g0 = Gate(10);
+  let g1 = Gate(1);
+  let mut plan = Plan::standing(MemberKind::Task, 2)
+    .address(99, 30, None, true)
+    .address(1, 10, None, false)
+    .address(2, 20, None, false)
+    .address(3, 10, None, true)
+    .address(4, 20, None, false)
+    .address(5, 20, None, true)
+    .address(6, 40, None, true)
+    .acts(99, &[Act::Stall(g0)])
+    .acts(3, &[Act::Stall(g1)]);
+  plan.stall_timeout = Duration::from_secs(3);
+  plan.backoff = Duration::ZERO;
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+
+  // Occupy one member on g0 so `owner` takes both key 10 and key 20.
+  sim.send(Priority::Batch, 99);
+  sim.settle();
+  sim.send(Priority::Batch, 1);
+  sim.send(Priority::Batch, 2);
+  sim.settle();
+  assert_eq!(sim.outcome(1), Some(Ok(1)));
+  assert_eq!(sim.outcome(2), Some(Ok(2)));
+  let owner = sim.worker(1).expect("owner");
+  assert_eq!(sim.worker(2), Some(owner));
+  let owner_g = sim.current(owner.index());
+  let s2 = sim.stream_of(2).expect("stream 2");
+
+  // Stall `owner` mid-poll on key 10 item 3, then release the other member from g0.
+  sim.send(Priority::Batch, 3);
+  sim.settle();
+  assert!(!sim.gens[owner_g].is_parked());
+  sim.open(g0);
+  sim.settle();
+  let other = sim.worker(99).expect("other");
+  assert_ne!(other.index(), owner.index());
+
+  // Queue items 4 and 5 on key 20 (owned by `owner`), which wait while `owner` stands.
+  sim.send(Priority::Batch, 4);
+  sim.send(Priority::Batch, 5);
+  sim.settle();
+  assert_eq!(sim.outcome(4), None);
+  assert_eq!(sim.outcome(5), None);
+
+  // Fence, reclaim, and cancel `owner`: its second stream (key 20) is handed off and worked by
+  // `other` from where item 2 left off, while `owner` is still stalled inside its poll.
+  sim.advance(Duration::from_secs(6));
+  assert!(matches!(sim.outcome(3), Some(Err(Unanswered::Blamed(_)))));
+  assert!(sim.gens[owner_g].cancelled);
+  assert!(!sim.gens[owner_g].ended);
+  assert_eq!(sim.outcome(4), Some(Ok(4)));
+  assert_eq!(sim.outcome(5), Some(Ok(5)));
+  assert_eq!(sim.worker(4).map(|m| m.index()), Some(other.index()));
+  assert_eq!(sim.worker(5).map(|m| m.index()), Some(other.index()));
+
+  let seen = sim.seen_by_stream(s2);
+  let ids: Vec<u64> = seen.iter().map(|&(id, ..)| id).collect();
+  assert_eq!(ids, [2, 4, 5]);
+  assert_eq!(seen[0].2, seen[1].2);
+  assert_eq!(seen[1].2, seen[2].2);
+  assert_eq!(sim.ended_fate(s2).map(|(f, _)| f), Some(Fate::Whole));
+
+  // Queue item 6 on key 40 while `other` is held, then let `owner`'s cancelled poll finish: it
+  // must take nothing after the fence and drop to its end.
+  sim.hold(other.index());
+  let turns_before = sim.gens[owner_g].turns();
+  sim.send(Priority::Batch, 6);
+  sim.open(g1);
+  while sim.can_move(owner_g) {
+    sim.member_step(owner_g);
+    sim.audit("a member");
+  }
+  assert!(sim.gens[owner_g].ended);
+  assert_eq!(
+    sim.gens[owner_g].turns(),
+    turns_before,
+    "cancelled task must take nothing after its fence"
+  );
+  assert_eq!(sim.outcome(6), None);
+
+  sim.release(other.index());
+  sim.advance(Duration::from_secs(7));
+  assert_eq!(sim.outcome(6), Some(Ok(6)));
+  end(&mut sim);
+}
+
+#[test]
+fn task_road_k_ended_stream_lent_to_hung_member_promotes_at_fence() {
+  run_road_k_ended_stream_lent_to_hung_member_promotes_at_fence(MemberKind::Task);
+}
+
+#[test]
+fn task_road_k_prime_pinned_stream_of_lost_member_promotes_at_fence() {
+  run_road_k_prime_pinned_stream_of_lost_member_promotes_at_fence(MemberKind::Task);
+}
+
+#[test]
+fn task_road_k_double_prime_movable_released_stream_dropped_by_free_member() {
+  run_road_k_double_prime_movable_released_stream_dropped_by_free_member(MemberKind::Task);
+}
+
+#[test]
+fn task_a_stream_given_up_is_told_once_after_its_last_output() {
+  run_a_stream_given_up_is_told_once_after_its_last_output(MemberKind::Task);
+}
+
+#[test]
+fn task_a_hole_in_a_stream_ends_it_given_up() {
+  run_a_hole_in_a_stream_ends_it_given_up(MemberKind::Task);
+}
+
+#[test]
+fn task_the_last_item_given_up_ends_its_stream_given_up() {
+  run_the_last_item_given_up_ends_its_stream_given_up(MemberKind::Task);
+}
+
+#[test]
+fn task_a_stream_answered_to_its_end_is_whole() {
+  run_a_stream_answered_to_its_end_is_whole(MemberKind::Task);
+}
+
+#[test]
+fn task_a_body_gives_up_its_stream_and_keeps_its_state() {
+  run_a_body_gives_up_its_stream_and_keeps_its_state(MemberKind::Task);
+}
+
+#[test]
+fn task_a_body_that_gives_up_on_the_last_item_ends_no_stream_whole() {
+  run_a_body_that_gives_up_on_the_last_item_ends_no_stream_whole(MemberKind::Task);
+}
+
+#[test]
+fn task_a_loss_mid_stream_then_a_later_scope_starts_fresh() {
+  run_a_loss_mid_stream_then_a_later_scope_starts_fresh(MemberKind::Task);
+}
+
+#[test]
+fn task_a_later_scope_interrupts_the_earlier_stream() {
+  run_a_later_scope_interrupts_the_earlier_stream(MemberKind::Task);
+}
+
+#[test]
+fn task_a_later_scope_waits_for_a_stream_that_is_ending() {
+  run_a_later_scope_waits_for_a_stream_that_is_ending(MemberKind::Task);
+}
+
+#[test]
+fn task_a_keyed_members_work_ends_with_its_teams() {
+  run_a_keyed_members_work_ends_with_its_teams(MemberKind::Task);
+}
+
+#[test]
+fn task_a_member_lost_in_a_graceful_stop_leaves_its_streams_to_others() {
+  run_a_member_lost_in_a_graceful_stop_leaves_its_streams_to_others(MemberKind::Task);
+}
+
+#[test]
+fn task_a_late_check_in_after_a_sweep() {
+  run_a_late_check_in_after_a_sweep(MemberKind::Task);
+}
+
+#[test]
+fn task_a_pinned_streams_end_waits_for_its_members_turn() {
+  run_a_pinned_streams_end_waits_for_its_members_turn(MemberKind::Task);
+}
+
+#[test]
+fn task_a_streams_state_that_hangs_in_its_drop_is_fenced() {
+  run_a_streams_state_that_hangs_in_its_drop_is_fenced(MemberKind::Task);
+}
+
+#[test]
+fn task_keyed_same_seed_gives_the_same_run() {
+  let seeds: &[u64] = if cfg!(miri) {
+    &[7]
+  } else {
+    &[7, 1_234_567, u64::MAX]
+  };
+  for &seed in seeds {
+    let label = format!("Task Movable seed {seed}");
+    let (p1, s1) = keyed_reference(MemberKind::Task);
+    let (p2, s2) = keyed_reference(MemberKind::Task);
+    let first = Sim::<KeyedField<Movable>>::run_keyed(p1, s1, seed, &label);
+    let second = Sim::<KeyedField<Movable>>::run_keyed(p2, s2, seed, &label);
+    assert_eq!(first.events(), second.events(), "{label}");
+    assert_eq!(first.below().sent(), second.below().sent(), "{label}");
+    for id in [1, 2, 3, 5, 6, 7, 8] {
+      assert_eq!(first.outcome(id), second.outcome(id), "{label} item {id}");
+    }
+
+    let label = format!("Task Pinned seed {seed}");
+    let (p1, s1) = keyed_reference(MemberKind::Task);
+    let (p2, s2) = keyed_reference(MemberKind::Task);
+    let first = Sim::<KeyedField<Pinned>>::run_keyed(p1, s1, seed, &label);
+    let second = Sim::<KeyedField<Pinned>>::run_keyed(p2, s2, seed, &label);
+    assert_eq!(first.events(), second.events(), "{label}");
+    assert_eq!(first.below().sent(), second.below().sent(), "{label}");
+  }
+}
+
+#[test]
+fn task_keyed_one_member_frozen_at_each_instant_of_a_run() {
+  keyed_freeze_sweep::<Movable>(MemberKind::Task, "Movable");
+  keyed_freeze_sweep::<Pinned>(MemberKind::Task, "Pinned");
 }
