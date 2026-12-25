@@ -1,8 +1,7 @@
 diff --git a/src/member.rs b/src/member.rs
-index 1aa5051..b5b5ed9 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1873,13 +1873,23 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+@@ -1917,6 +1917,15 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
        return Err(AlreadySettled::new(answer));
      };
      let caught = self.caught.get_mut();
@@ -17,9 +16,10 @@ index 1aa5051..b5b5ed9 100644
 +    }
      let Settlement {
        mark, own, after, ..
-     } = self
-       .claims
-       .settle_taken(at, claim, answer, Outcome::Answered, |_| {}, caught);
+     } = self.claims.settle_taken(
+@@ -1929,7 +1938,8 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+       caught,
+     );
      self.after.get_mut().join(after);
 -    if settled_mark::<G, O, D>(self.way, self.claims, at, mark, caught) {
 +    if let Owing::InPlace(_) = mark {

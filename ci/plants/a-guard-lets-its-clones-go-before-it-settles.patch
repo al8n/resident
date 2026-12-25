@@ -1,16 +1,15 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 56b6395..f0d0d06 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -1301,14 +1301,14 @@ impl<G: Claim, D, E, B> Drop for Guard<G, D, E, B> {
-   /// Never unwinds: every claim left is settled; then every downstream clone goes, before any other
-   /// value of a caller's; then the rest, each under a catch of its own; the observer goes last.
+@@ -1322,14 +1322,14 @@ impl<G: Claim, D, E, B> Drop for Guard<G, D, E, B> {
+   /// value of a caller's; then the rest, each under a catch of its own; the observer goes last. The
+   /// stop's report was made before, so what is settled here is counted for nobody.
    fn drop(&mut self) {
 +    for clone in self.letting.clones.drain(..) {
 +      drop_telling(clone, &self.observer);
 +    }
      let mut caught = Vec::new();
-     self.letting.settle(&mut caught);
+     self.letting.settle(&Tally::new(), &mut caught);
      for item in caught {
        tell_guard_caught(&self.observer, item);
      }

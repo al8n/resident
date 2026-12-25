@@ -1,14 +1,13 @@
 diff --git a/src/member.rs b/src/member.rs
-index 1b02707..b7ba67f 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -3396,10 +3396,7 @@ impl<G: Claim, D: Downstream<G::Origin, O>, O> Acts<G> for OnMember<'_, G, D, O>
+@@ -3518,10 +3518,7 @@ impl<G: Claim, D: Downstream<G::Origin, O>, O> Acts<G> for OnMember<'_, G, D, O>
      held_mark::<G::Origin, O, D>(self.way, owed, self.caught);
    }
  
 -  fn help(&mut self, handed: usize) {
--    let lends = self.lends;
--    work_off(self, lends, handed);
+-    let (lends, record) = (self.lends, self.way.record);
+-    work_off(self, lends, &record.tally, handed);
 -  }
 +  fn help(&mut self, _handed: usize) {}
  

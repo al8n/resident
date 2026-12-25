@@ -1,12 +1,11 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 9fdf498..4adf845 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -2991,7 +2991,6 @@ where
+@@ -3104,7 +3104,6 @@ where
      // Settled here, with every other claim that the driver settles: a reply waits for no thread of
      // the blocking pool, and for no destructor that a guard runs there.
      self.letting.lends.extend(self.lends.close());
--    self.letting.settle(&mut caught);
+-    self.letting.settle(&self.record.tally, &mut caught);
      self.tell_caught(caught);
      if let Some(clone) = self.driver_clone.take() {
        self.letting.clones.push(clone);

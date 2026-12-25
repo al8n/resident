@@ -2001,7 +2001,6 @@ fn framed_driver_drop_releases_parked_reserves_before_flusher_clone_drops() {
     active: true,
     services: Arc::clone(&services),
     record: Arc::clone(&record),
-    finished: Arc::new(crate::team::Finished::new()),
     stops: vec![None, None],
     member_handles: vec![None, None],
     flusher_handle: None,
@@ -2030,7 +2029,7 @@ fn framed_driver_drop_releases_parked_reserves_before_flusher_clone_drops() {
     initial_actions,
     facts_tx,
     facts_rx,
-    way: crate::ways::Pool::new(tx, rx, caps, inlet),
+    way: crate::ways::Pool::new(tx, rx, caps, inlet, Arc::clone(&record)),
     quarantine,
     record,
     late,
@@ -2290,7 +2289,6 @@ fn framed_driver_drop_reports_cancel_wakes_and_defers_observer_panics() {
     active: true,
     services: Arc::clone(&services),
     record: Arc::clone(&record),
-    finished: Arc::new(crate::team::Finished::new()),
     stops: vec![None],
     member_handles: vec![None],
     flusher_handle: None,
@@ -2316,7 +2314,7 @@ fn framed_driver_drop_reports_cancel_wakes_and_defers_observer_panics() {
     initial_actions,
     facts_tx,
     facts_rx,
-    way: crate::ways::Pool::new(tx, rx, caps, inlet),
+    way: crate::ways::Pool::new(tx, rx, caps, inlet, Arc::clone(&record)),
     quarantine,
     record,
     late,
@@ -2479,7 +2477,6 @@ where
     active: true,
     services: Arc::clone(&services),
     record: Arc::clone(&shared.record),
-    finished: Arc::new(Finished::new()),
     stops: vec![None],
     member_handles: vec![None],
     flusher_handle: None,
@@ -2547,7 +2544,13 @@ impl Rig {
       |_| None,
       std::sync::Arc::clone(&shared.observer),
     ));
-    let way = crate::ways::Pool::new(tx, rx, Arc::new(crate::pooled::Caps::new(&resolved)), inlet);
+    let way = crate::ways::Pool::new(
+      tx,
+      rx,
+      Arc::new(crate::pooled::Caps::new(&resolved)),
+      inlet,
+      Arc::clone(&shared.record),
+    );
     let (framed, shutdown) = framed(way, &shared, below.edge(), IdleBuild);
     Self {
       framed,
@@ -2895,7 +2898,8 @@ impl KeyedRig {
 
 /// `claim` is answered, and its mark told.
 fn answer_and_tell(claim: Guarded<Traced>) {
-  let (owed, after) = claim.settle_for_mark(Outcome::Answered(1), true, &mut Vec::new());
+  let (owed, after) =
+    claim.settle_for_mark(Outcome::Answered(1), &Tally::new(), true, &mut Vec::new());
   let Owed::Settled {
     origin,
     at,

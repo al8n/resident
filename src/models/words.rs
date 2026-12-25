@@ -73,7 +73,11 @@ fn r17(write: fn(&Heartbeat, &Beat) -> Result<(), Fenced>) {
         let beat = Beat::new();
         let wrote = write(&heartbeat, &beat).is_ok();
         if wrote && let Some(claim) = claims.take(0) {
-          claim.settle(Outcome::Answered(()), &mut Vec::new());
+          claim.settle(
+            Outcome::Answered(()),
+            &crate::team::Tally::new(),
+            &mut Vec::new(),
+          );
         }
         wrote
       })
@@ -86,7 +90,11 @@ fn r17(write: fn(&Heartbeat, &Beat) -> Result<(), Fenced>) {
         if fenced {
           let stopped = Unanswered::Stopped(Stopping::Aborting);
           for claim in claims.close(stopped.clone(), &mut Vec::new()) {
-            claim.settle(Outcome::Unanswered(stopped.clone().cast()), &mut Vec::new());
+            claim.settle(
+              Outcome::Unanswered(stopped.clone().cast()),
+              &crate::team::Tally::new(),
+              &mut Vec::new(),
+            );
           }
         }
         fenced
@@ -251,7 +259,11 @@ fn r17_an_answer_writes_before_it_takes() {
         if fenced {
           let stopped = Unanswered::Stopped(Stopping::Aborting);
           for claim in claims.close(stopped.clone(), &mut Vec::new()) {
-            claim.settle(Outcome::Unanswered(stopped.clone().cast()), &mut Vec::new());
+            claim.settle(
+              Outcome::Unanswered(stopped.clone().cast()),
+              &crate::team::Tally::new(),
+              &mut Vec::new(),
+            );
           }
         }
         fenced

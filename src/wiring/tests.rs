@@ -27,11 +27,11 @@ use crate::{
   Calls, Claim, Deadline, DeathCause, Displacement, Downstream, DownstreamClosed, EmitError, Event,
   Fate, Fault, Generation, Grace, LaunchFailure, Limit, LossKind, Member, MemberIndex, MemberState,
   Outcome, OutcomeKind, Parent, Parts, Phase, Priority, Refused, Reply, RequestError, Requests,
-  RetirementCause, Service, Shutdown, Staffed, Stopping, Team, TeamOptions, Tier, TryRefused, Turn,
-  Unanswered, Unbuilt, Width, Work,
+  RetirementCause, Service, Shutdown, ShutdownReport, Staffed, Stopping, Team, TeamOptions, Tier,
+  TryRefused, Turn, Unanswered, Unbuilt, Width, Work,
   driver::{Guard, Letting},
   entry::{One, Spent},
-  fixtures::{Below, Edge, Entry, Item, LABEL, Log, Ticket},
+  fixtures::{Below, Edge, Entry, Item, KINDS, LABEL, Log, Ticket},
   keyed::{self, Address, Members, Movable, Partitioner, Pinned, Placer, Pull},
   member::Mark,
   pooled,
@@ -1467,6 +1467,61 @@ async fn a_deadlines_grace_lets_a_turn_return() {
   );
 }
 
+/// The report counts one item answered, one of a call that failed, and one that was withdrawn, and
+/// none of any other outcome.
+fn counts_one_of_each(report: &ShutdownReport) {
+  for kind in KINDS {
+    let one = matches!(
+      kind,
+      OutcomeKind::Answered | OutcomeKind::Faulted | OutcomeKind::Withdrawn
+    );
+    assert_eq!(report.count(kind), usize::from(one), "{kind:?}");
+  }
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn a_stops_report_counts_each_outcome() {
+  let stepper = Stepper::install(40);
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let build = FnBuild::new(move |_| {
+    Ok(FnWork::<(u64, u64)>::new(move |turn| {
+      let id = turn.items()[0].id;
+      if id == 2 {
+        return Err(Fault::Recoverable("the call fails, and its state is kept"));
+      }
+      let _ = turn.answer(0, id);
+      Ok(())
+    }))
+  });
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
+  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+  settle().await;
+
+  stepper.hold(member(0, 0));
+  let answered = send_item(&producer, Priority::Batch, 1, &log).await;
+  let faulted = send_item(&producer, Priority::Batch, 2, &log).await;
+  let withdrawn = send_item(&producer, Priority::Batch, 3, &log).await;
+  withdrawn.let_go();
+  stepper.let_run(member(0, 0));
+  settle().await;
+
+  let report = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
+  assert_eq!(answered.outcome(), Some(Ok(1)));
+  assert!(matches!(
+    faulted.outcome(),
+    Some(Err(Unanswered::Faulted(_)))
+  ));
+  assert_eq!(withdrawn.outcome(), Some(Err(Unanswered::Withdrawn)));
+  counts_one_of_each(&report);
+}
+
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_dropped_team_is_detached() {
@@ -2323,7 +2378,6 @@ async fn unpolled_driver_future_drops_clones_before_observer_without_unwinding()
       })
       .is_ok()
   );
-  let finished = Arc::new(crate::team::Finished::new());
   let (facts_tx, facts_rx) = futures_channel::mpsc::unbounded();
   let (launch_tx, mut launch_rx) = futures_channel::oneshot::channel();
   let (shutdown_tx, mut shutdown_rx) = futures_channel::oneshot::channel();
@@ -2338,7 +2392,6 @@ async fn unpolled_driver_future_drops_clones_before_observer_without_unwinding()
     active: true,
     services: Arc::new(crate::requests::ServiceCell::empty()),
     record: Arc::clone(&record),
-    finished,
     stops: vec![None],
     member_handles: vec![None],
     flusher_handle: None,
@@ -3083,7 +3136,6 @@ async fn flusher_sync_drop_does_not_trap_driver_in_one_poll() {
   let late = Arc::new(crate::cell::LateMarks::new());
   let lends = Arc::new(crate::claim::LateLends::new());
   let flusher = Arc::new(crate::flusher::Flusher::new());
-  let finished = Arc::new(crate::team::Finished::new());
   let (facts_tx, facts_rx) = futures_channel::mpsc::unbounded();
   let (launch_tx, _launch_rx) = futures_channel::oneshot::channel();
   let (shutdown_tx, _shutdown_rx) = futures_channel::oneshot::channel();
@@ -3107,7 +3159,6 @@ async fn flusher_sync_drop_does_not_trap_driver_in_one_poll() {
     active: true,
     services: Arc::new(crate::requests::ServiceCell::empty()),
     record: Arc::clone(&record),
-    finished,
     stops: vec![None],
     member_handles: vec![None],
     flusher_handle: None,
@@ -4958,6 +5009,77 @@ async fn task_a_deadlines_grace_lets_a_turn_return() {
     s1.outcome(),
     Some(Err(Unanswered::Stopped(Stopping::Aborting)))
   );
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_stops_report_counts_each_outcome() {
+  struct FailsTheSecond(AsyncGate);
+  impl AsyncWork for FailsTheSecond {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let gate = self.0.clone();
+      async move {
+        let id = turn.items()[0].id;
+        if id == 2 {
+          return Err(Fault::Recoverable("the call fails, and its state is kept"));
+        }
+        gate.wait().await;
+        let _ = turn.answer(0, id);
+        Ok(())
+      }
+    }
+  }
+  struct FailsTheSecondBuild(AsyncGate);
+  impl AsyncBuild for FailsTheSecondBuild {
+    type State = FailsTheSecond;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(FailsTheSecond(self.0.clone())))
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let gate = AsyncGate::new();
+  let mut gate_guard = OpenAsyncOnDrop::new(gate.clone());
+
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(FailsTheSecondBuild(gate), below.edge(), observer);
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+  settle().await;
+
+  let answered = send_item(&producer, Priority::Batch, 1, &log).await;
+  let faulted = send_item(&producer, Priority::Batch, 2, &log).await;
+  let withdrawn = send_item(&producer, Priority::Batch, 3, &log).await;
+  withdrawn.let_go();
+  gate_guard.open();
+  settle().await;
+
+  let report = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
+  assert_eq!(answered.outcome(), Some(Ok(1)));
+  assert!(matches!(
+    faulted.outcome(),
+    Some(Err(Unanswered::Faulted(_)))
+  ));
+  assert_eq!(withdrawn.outcome(), Some(Err(Unanswered::Withdrawn)));
+  counts_one_of_each(&report);
 }
 
 #[tokio::test(start_paused = true)]

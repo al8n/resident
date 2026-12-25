@@ -1,0 +1,12 @@
+diff --git a/src/outcome.rs b/src/outcome.rs
+--- a/src/outcome.rs
++++ b/src/outcome.rs
+@@ -112,7 +112,7 @@ impl OutcomeKind {
+       Self::Forgotten => 5,
+       Self::Withdrawn => 6,
+       Self::Stranded => 7,
+-      Self::Stopped => 8,
++      Self::Stopped => 9,
+       Self::Dropped => 9,
+     }
+   }

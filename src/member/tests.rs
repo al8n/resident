@@ -27,6 +27,7 @@ use crate::{
   intake::{PooledIntake, PooledSeed, open_batch},
   pooled::{self, Band, Banded, Batch, Caps, Resolved},
   supervisor::{self, MemberKind, Supervisor},
+  team::Tally,
 };
 
 /// A law's hooks, each with the instant it runs at.
@@ -1084,7 +1085,11 @@ fn the_claims_are_lent_before_any_code_of_a_callers_runs() {
   let closed = bench.claims.close(outcome.clone(), &mut Vec::new());
   assert_eq!(closed.len(), 3);
   for claim in closed {
-    claim.settle(Outcome::Unanswered(outcome.cast()), &mut Vec::new());
+    claim.settle(
+      Outcome::Unanswered(outcome.cast()),
+      &Tally::new(),
+      &mut Vec::new(),
+    );
   }
   for stub in &stubs {
     assert_eq!(stub.outcome(), displaced(&lost));
@@ -1637,7 +1642,11 @@ fn a_suspect_settled_first_by_its_supervisor_leaves_the_explanation_to_one_that_
   ));
   let aborting: Unanswered<Infallible> = Unanswered::Stopped(Stopping::Aborting);
   for claim in bench.claims.close(aborting.clone(), &mut Vec::new()) {
-    claim.settle(Outcome::Unanswered(aborting.cast()), &mut Vec::new());
+    claim.settle(
+      Outcome::Unanswered(aborting.cast()),
+      &Tally::new(),
+      &mut Vec::new(),
+    );
   }
   let (ran, first) = finish(&mut hands);
   assert_eq!(ran, ["More", "DropState", "More", "Report", "Exit"]);
@@ -1712,7 +1721,11 @@ fn a_blame_whose_claim_was_settled_first_quarantines_nothing() {
   let stalled = loss(LossKind::Stalled, 1, "");
   let outcome: Unanswered<Infallible> = Unanswered::Displaced(Displacement::Lost(stalled.clone()));
   for claim in bench.claims.close(outcome.clone(), &mut Vec::new()) {
-    claim.settle(Outcome::Unanswered(outcome.cast()), &mut Vec::new());
+    claim.settle(
+      Outcome::Unanswered(outcome.cast()),
+      &Tally::new(),
+      &mut Vec::new(),
+    );
   }
   let (ran, _) = finish(&mut hands);
   assert_eq!(ran, ["More", "DropState", "Report", "Exit"]);
@@ -1775,7 +1788,7 @@ fn a_lend_into_closed_claims_hands_them_to_the_team_unsettled() {
   // round that holds its clone.
   let (mut told, mut caught) = (Vec::new(), Vec::new());
   while let Some(Lend::Claim(unlent)) = bench.lends.next() {
-    let settled = unlent.settle(&mut caught);
+    let settled = unlent.settle(&Tally::new(), &mut caught);
     told.extend(settled.map(|(owed, ..)| owed));
   }
   for stub in &stubs {
@@ -2361,8 +2374,12 @@ fn a_mark_left_for_the_act_in_flight_comes_back_with_its_clone_and_is_owed() {
     );
     let stopped: Unanswered<Infallible> = Unanswered::Stopped(Stopping::Aborting);
     for claim in closing_claims.close(stopped.clone(), &mut Vec::new()) {
-      let (owed, _) =
-        claim.settle_for_mark(Outcome::Unanswered(stopped.cast()), true, &mut Vec::new());
+      let (owed, _) = claim.settle_for_mark(
+        Outcome::Unanswered(stopped.cast()),
+        &Tally::new(),
+        true,
+        &mut Vec::new(),
+      );
       assert_eq!(owed.fate(), Fate::GivenUp(OutcomeKind::Stopped));
       assert!(closing.withhold(owed).is_ok());
     }
@@ -2593,7 +2610,11 @@ fn an_item_is_asked_again_only_where_requeued_was_told() {
   let closed = bench.claims.close(stopped.clone(), &mut Vec::new());
   assert_eq!(closed.len(), 2);
   for claim in closed {
-    claim.settle(Outcome::Unanswered(stopped.clone().cast()), &mut Vec::new());
+    claim.settle(
+      Outcome::Unanswered(stopped.clone().cast()),
+      &Tally::new(),
+      &mut Vec::new(),
+    );
   }
   for stub in &stubs {
     assert_eq!(stub.outcome(), Some(Err(stopped.clone().cast())));
@@ -2865,7 +2886,12 @@ fn reclaim(cell: &DownstreamCell<Edge<u64>, u64>, claims: &Claims<Ticket>) -> Re
   let rested = claims.close(stopped.clone(), &mut owed);
   let found = owed.len();
   for claim in rested {
-    let (mark, _) = claim.settle_for_mark(Outcome::Unanswered(stopped.cast()), true, &mut caught);
+    let (mark, _) = claim.settle_for_mark(
+      Outcome::Unanswered(stopped.cast()),
+      &Tally::new(),
+      true,
+      &mut caught,
+    );
     owed.push(mark);
   }
   let mut told = Vec::new();
@@ -3867,6 +3893,7 @@ fn a_refused_door_writes_no_heartbeat_and_tells_answered_from_given_up() {
   let claim = turn.claims.take(1).expect("item 1 still held");
   claim.settle(
     Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+    &Tally::new(),
     &mut Vec::new(),
   );
   let before = turn.doors.heartbeat.read().count;

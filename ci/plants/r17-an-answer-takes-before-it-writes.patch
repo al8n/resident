@@ -1,8 +1,7 @@
 diff --git a/src/member.rs b/src/member.rs
-index 1aa5051..206386b 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1866,9 +1866,6 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+@@ -1910,24 +1910,16 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
      if !self.claims.holds(at) {
        return Err(AlreadySettled::new(answer));
      }
@@ -12,10 +11,21 @@ index 1aa5051..206386b 100644
      let Some(claim) = self.claims.take(at) else {
        return Err(AlreadySettled::new(answer));
      };
-@@ -1878,6 +1875,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
-     } = self
-       .claims
-       .settle_taken(at, claim, answer, Outcome::Answered, |_| {}, caught);
+     let caught = self.caught.get_mut();
+     let Settlement {
+       mark, own, after, ..
+-    } = self.claims.settle_taken(
+-      at,
+-      claim,
+-      answer,
+-      Outcome::Answered,
+-      |_| {},
+-      &self.way.record.tally,
+-      caught,
+-    );
++    } = self
++      .claims
++      .settle_taken(at, claim, answer, Outcome::Answered, |_| {}, &self.way.record.tally, caught);
 +    let _ = self.heartbeat.progress(self.beat);
      self.after.get_mut().join(after);
      if settled_mark::<G, O, D>(self.way, self.claims, at, mark, caught) {

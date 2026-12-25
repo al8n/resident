@@ -285,7 +285,11 @@ fn a_close_hands_out_a_window_in_its_streams_order() {
     assert_eq!(stub.outcome(), displaced(Displacement::GivenUp));
   }
   assert_eq!(zeroth.outcome(), None);
-  zero.settle(crate::Outcome::Answered(10), &mut Vec::new());
+  zero.settle(
+    crate::Outcome::Answered(10),
+    &crate::team::Tally::new(),
+    &mut Vec::new(),
+  );
   assert_eq!(zeroth.outcome(), Some(Ok(10)));
 }
 

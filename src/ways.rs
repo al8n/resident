@@ -13,6 +13,7 @@ use crate::{
   Claim, Member, Outcome, Reassignment, TeamLane, Unanswered,
   acts::Acts,
   cell::ReceiverCell,
+  driver::Record,
   entry::{Each, One, Spent},
   intake::{Intake, PooledIntake, PooledSeed},
   member::Caught,
@@ -100,22 +101,26 @@ pub(crate) struct Pool<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
   rx: PoolReceiver<I, G, L, Y>,
   caps: Arc<Caps<L>>,
   inlet: Arc<Inlet<I, G, L, Y>>,
+  /// Counts what a sweep settles.
+  record: Arc<Record>,
 }
 
 impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Pool<I, G, L, Y> {
   /// The ways of a team whose channel's halves are `tx` and `rx`, whose live batch caps are `caps`,
-  /// and whose producers send through `inlet`.
+  /// whose producers send through `inlet`, and whose words are `record`'s.
   pub(crate) const fn new(
     tx: InletSender<I, G, L, Y>,
     rx: PoolReceiver<I, G, L, Y>,
     caps: Arc<Caps<L>>,
     inlet: Arc<Inlet<I, G, L, Y>>,
+    record: Arc<Record>,
   ) -> Self {
     Self {
       tx,
       rx,
       caps,
       inlet,
+      record,
     }
   }
 }
@@ -199,7 +204,7 @@ impl<I: Send + 'static, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Ways for Pool
         claim.receive(lane, ordinal);
       }
       let outcome = Outcome::Unanswered(outcome.cast());
-      let (owed, after) = claim.settle_for_mark(outcome, true, acts.caught());
+      let (owed, after) = claim.settle_for_mark(outcome, &self.record.tally, true, acts.caught());
       acts.tell(owed);
       after.finish(acts);
       origins.push(origin);
@@ -222,6 +227,7 @@ impl<I: Send + 'static, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Ways for Pool
       rx,
       caps: _,
       inlet,
+      record: _,
     } = self;
     let mut channel = Spent::default();
     channel.push(One(tx));

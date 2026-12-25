@@ -13,7 +13,7 @@ use super::{
 use crate::{
   Displacement, Event, Fate, Member, MemberState, OutcomeKind, RetirementCause, Unanswered,
   cell::Taken,
-  fixtures::{Entry, Filing, Log},
+  fixtures::{Entry, Filing, KINDS, Log},
   member::Mark,
   streams::StreamId,
 };
@@ -576,7 +576,8 @@ impl<F: Field> Sim<F> {
 
   /// No member retired before its consecutive losses reached the restart limit, as each loss's
   /// report read them; the team died once at most; and the stop's report reads the hooks that
-  /// returned, and the threads told `Detached`.
+  /// returned, the threads told `Detached`, and, of each outcome, the tickets that had read it as
+  /// the report was made.
   fn the_counts_hold(&self) {
     let limit = self.plan.restart_limit;
     for (at, (_, event)) in self.events.iter().enumerate() {
@@ -627,5 +628,28 @@ impl<F: Field> Sim<F> {
       detached,
       "the stop's report counts the threads told `Detached`"
     );
+    for kind in KINDS {
+      // A claim that is dropped with what held it reads `Dropped`, and nobody counts it.
+      if kind != OutcomeKind::Dropped {
+        assert_eq!(
+          report.count(kind),
+          self.read_at_finish[kind.index()],
+          "the stop's report counts each ticket that read {kind:?}"
+        );
+      }
+    }
+  }
+
+  /// How many tickets have read each outcome so far, each at its kind's index.
+  pub(super) fn outcomes_so_far(&self) -> [usize; OutcomeKind::COUNT] {
+    let mut read = [0; OutcomeKind::COUNT];
+    for outcome in self.stubs.values().flat_map(|stub| stub.outcomes()) {
+      let kind = match outcome {
+        Ok(_) => OutcomeKind::Answered,
+        Err(why) => why.kind(),
+      };
+      read[kind.index()] += 1;
+    }
+    read
   }
 }

@@ -23,7 +23,7 @@ use crate::{
   requests::ServiceCell,
   supervisor::Supervisor,
   sync::Arc,
-  team::{ChannelSnapshot, Finished},
+  team::ChannelSnapshot,
   ways::Ways,
 };
 
@@ -138,7 +138,6 @@ where
   };
 
   let services = Arc::new(mem::take(&mut parts.services).build());
-  let finished = Arc::new(Finished::new());
   let (facts_tx, facts_rx) = mpsc::unbounded();
   let (launch_tx, launch_rx) = oneshot::channel();
   // Held: dropped while the launch is pending, it lets this caller's waker go under a catch.
@@ -166,7 +165,6 @@ where
     active: true,
     services: Arc::clone(&services),
     record: Arc::clone(&record),
-    finished,
     stops: (0..width.get()).map(|_| None).collect(),
     member_handles: (0..width.get()).map(|_| None).collect(),
     flusher_handle: None,

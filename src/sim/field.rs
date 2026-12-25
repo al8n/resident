@@ -331,7 +331,13 @@ impl PoolField {
       |_| None,
       Arc::new(()),
     );
-    let way = Pool::new(tx.clone(), rx.clone(), caps, Arc::new(inlet));
+    let way = Pool::new(
+      tx.clone(),
+      rx.clone(),
+      caps,
+      Arc::new(inlet),
+      Arc::clone(&record),
+    );
     Self {
       way: Some(way),
       tx: Some(tx),

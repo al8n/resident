@@ -1,8 +1,7 @@
 diff --git a/src/flusher.rs b/src/flusher.rs
-index eb7713e..a6cae59 100644
 --- a/src/flusher.rs
 +++ b/src/flusher.rs
-@@ -720,7 +720,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+@@ -719,7 +719,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
    // The late lends, one at a time: a claim is settled, and the cell read after its `settle`; open,
    // its mark is told before the next settle. Closed, what is left is settled with no mark, as a
    // finish settles what it finds.
@@ -10,4 +9,4 @@ index eb7713e..a6cae59 100644
 +  for _ in 0..0 {
      match lends.next() {
        Some(Lend::Claim(unlent)) => {
-         if let Some((owed, after, left)) = unlent.settle(acts.caught) {
+         if let Some((owed, after, left)) = unlent.settle(&record.tally, acts.caught) {

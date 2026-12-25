@@ -1249,9 +1249,15 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
     let caught = self.caught.get_mut();
     let Settlement {
       mark, own, after, ..
-    } = self
-      .claims
-      .settle_taken(at, claim, outcome, Outcome::Unanswered, |_| {}, caught);
+    } = self.claims.settle_taken(
+      at,
+      claim,
+      outcome,
+      Outcome::Unanswered,
+      |_| {},
+      &self.way.record.tally,
+      caught,
+    );
     self.after.get_mut().join(after);
     if settled_mark::<G, O, D>(self.way, self.claims, at, mark, caught) {
       let _ = flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);
@@ -1913,9 +1919,15 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
     let caught = self.caught.get_mut();
     let Settlement {
       mark, own, after, ..
-    } = self
-      .claims
-      .settle_taken(at, claim, answer, Outcome::Answered, |_| {}, caught);
+    } = self.claims.settle_taken(
+      at,
+      claim,
+      answer,
+      Outcome::Answered,
+      |_| {},
+      &self.way.record.tally,
+      caught,
+    );
     self.after.get_mut().join(after);
     if settled_mark::<G, O, D>(self.way, self.claims, at, mark, caught) {
       let _ = flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);
@@ -2353,7 +2365,10 @@ pub(crate) fn hand_back<G: Claim, D>(
     // Every claim is settled before the first origin is let go.
     let untold: Vec<_> = guards
       .drain(..)
-      .map(|guard| guard.settle_for_mark(Outcome::Unanswered(outcome.cast()), true, caught))
+      .map(|guard| {
+        let outcome = Outcome::Unanswered(outcome.cast());
+        guard.settle_for_mark(outcome, &way.record.tally, true, caught)
+      })
       .collect();
     for (owed, after) in untold {
       owed.let_go(caught);
@@ -2591,6 +2606,7 @@ fn withdrawn<G: Claim, O, D: Downstream<G::Origin, O>>(
   let read = catch_unwind(AssertUnwindSafe(|| {
     claims.read(
       at,
+      &way.record.tally,
       caught,
       |owed, after, caught| {
         owes(after);
@@ -2876,6 +2892,7 @@ where
         Unanswered::Displaced(Displacement::Unopened),
         Outcome::Unanswered,
         |_| {},
+        &self.shares.record.tally,
         &mut self.caught,
       );
       self.after.join(after);
@@ -3116,6 +3133,7 @@ where
         outcome,
         Outcome::Unanswered,
         |_| {},
+        &self.shares.record.tally,
         &mut self.caught,
       );
       self.after.join(after);
@@ -3232,6 +3250,7 @@ where
           }
         }
       },
+      &self.shares.record.tally,
       &mut self.caught,
     );
     self.after.join(after);
@@ -3330,6 +3349,7 @@ where
         displaced,
         Outcome::Unanswered,
         |_| {},
+        &self.shares.record.tally,
         &mut self.caught,
       );
       self.after.join(after);
@@ -3499,8 +3519,8 @@ impl<G: Claim, D: Downstream<G::Origin, O>, O> Acts<G> for OnMember<'_, G, D, O>
   }
 
   fn help(&mut self, handed: usize) {
-    let lends = self.lends;
-    work_off(self, lends, handed);
+    let (lends, record) = (self.lends, self.way.record);
+    work_off(self, lends, &record.tally, handed);
   }
 
   fn spend(&mut self, spent: Spent) {

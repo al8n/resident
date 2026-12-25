@@ -142,7 +142,12 @@ impl Play {
     };
     let mut acts = Finishes::new(self);
     if let Some(claim) = claim {
-      let (owed, after) = claim.settle_for_mark(Outcome::Answered(()), true, &mut acts.caught);
+      let (owed, after) = claim.settle_for_mark(
+        Outcome::Answered(()),
+        &crate::team::Tally::new(),
+        true,
+        &mut acts.caught,
+      );
       acts.tell(owed);
       after.finish::<Tally>(&mut acts);
     }
@@ -251,7 +256,12 @@ impl<B: Lifts<(), Tally> + 'static> Play<B> {
   /// What waits in the late lends is worked off, as a round of the flusher does it.
   pub(super) fn works_off(&self) {
     let mut acts = Finishes::new(self);
-    work_off(&mut acts, &self.lends, usize::MAX);
+    work_off(
+      &mut acts,
+      &self.lends,
+      &crate::team::Tally::new(),
+      usize::MAX,
+    );
     assert!(acts.caught.is_empty());
   }
 
@@ -328,7 +338,7 @@ impl<B: Lifts<(), Tally> + 'static> Acts<Tally> for Finishes<'_, B> {
 
   fn help(&mut self, handed: usize) {
     let play = self.play;
-    work_off(self, &play.lends, handed);
+    work_off(self, &play.lends, &crate::team::Tally::new(), handed);
   }
 
   fn spend(&mut self, spent: Spent) {

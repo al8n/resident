@@ -23,6 +23,7 @@ use crate::{
   member::{DoorState, Downward, MemberDoors, settled_mark},
   park::MemberWaker,
   stop::StopSignal,
+  team::Tally,
   work::{AlreadySettled, Doors},
 };
 
@@ -85,6 +86,7 @@ fn settle_in_hand(claims: &Claims<Counted>) -> usize {
   for claim in taken {
     claim.settle(
       Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+      &Tally::new(),
       &mut Vec::new(),
     );
   }
@@ -213,7 +215,11 @@ fn r19_a_lend_against_a_settlement_settles_each_claim_once() {
         ];
         if let Some(outcome) = claims.lend(&mut lent) {
           for claim in lent {
-            claim.settle(Outcome::Unanswered(outcome.cast()), &mut Vec::new());
+            claim.settle(
+              Outcome::Unanswered(outcome.cast()),
+              &Tally::new(),
+              &mut Vec::new(),
+            );
           }
         }
       })
@@ -255,7 +261,11 @@ fn lent(settlements: &Arc<Settlements>) -> Arc<Claims<Counted>> {
 fn displace(claims: &Claims<Counted>, closed: &AtomicBool) {
   let closing = Unanswered::Displaced(Displacement::Lost(lost()));
   for claim in claims.close(closing.clone(), &mut Vec::new()) {
-    claim.settle(Outcome::Unanswered(closing.clone().cast()), &mut Vec::new());
+    claim.settle(
+      Outcome::Unanswered(closing.clone().cast()),
+      &Tally::new(),
+      &mut Vec::new(),
+    );
   }
   closed.store(true, Ordering::SeqCst);
 }
@@ -273,8 +283,15 @@ fn r19_a_late_answer_reads_the_closing_outcome() {
       thread::spawn(move || {
         let claim = claims.take(0)?;
         let read = closed.load(Ordering::SeqCst);
-        let settlement =
-          claims.settle_taken(0, claim, ANSWER, Outcome::Answered, |_| {}, &mut Vec::new());
+        let settlement = claims.settle_taken(
+          0,
+          claim,
+          ANSWER,
+          Outcome::Answered,
+          |_| {},
+          &Tally::new(),
+          &mut Vec::new(),
+        );
         Some((read, settlement.own))
       })
     };
@@ -324,6 +341,7 @@ fn r19_a_blame_stands_only_beside_its_outcome() {
             Unanswered::Blamed(lost()),
             Outcome::Unanswered,
             |_| blamed.store(true, Ordering::SeqCst),
+            &Tally::new(),
             &mut Vec::new(),
           );
         }
@@ -399,7 +417,15 @@ fn r19_a_settled_mark_against_a_reclaim_is_told_once() {
     assert!(claims.lend(&mut lent).is_none());
     // The member settled X: its mark is owed in its place.
     let claim = claims.take(0).expect("the claim rests at its place");
-    let settled = claims.settle_taken(0, claim, ANSWER, Outcome::Answered, |_| {}, &mut Vec::new());
+    let settled = claims.settle_taken(
+      0,
+      claim,
+      ANSWER,
+      Outcome::Answered,
+      |_| {},
+      &Tally::new(),
+      &mut Vec::new(),
+    );
     let Owing::InPlace(first) = settled.mark else {
       panic!("the claims are open: the mark waits in its place");
     };

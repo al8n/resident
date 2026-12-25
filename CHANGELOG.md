@@ -50,6 +50,8 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   `LiveOptions`, and `pooled::LiveOptions`: inspect snapshots, tune live options, and stop a
   running team gracefully or by abort. `Deadline::with_grace` gives the calls that still run at a
   graceful stop's deadline a time to return in; without it they have none.
+- `ShutdownReport::count`: how many of a team's items were settled with each outcome, from its
+  launch to its stop.
 - `Reply`, `Requests` (`over`, `call`, `call_blocking`), `Parts::with_service`, `Turn::request`,
   `AsyncTurn::request`, and `RequestError::Undeclared`: send requests between teams. A request is
   withdrawn on a stop, or once its member is given up; its wait counts as the service's time; and a

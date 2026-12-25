@@ -42,8 +42,8 @@ use self::{
 };
 use crate::{
   CallbackKind, CallbackPanic, DeathCause, Defect, Downstream, EmitError, Event, Fate, Member,
-  MemberIndex, MemberState, Outcome, Parent, Priority, Refused, RequestError, Returned,
-  ShutdownReport, Stopping, TryRefused, Unanswered,
+  MemberIndex, MemberState, Outcome, OutcomeKind, Parent, Priority, Refused, RequestError,
+  Returned, Stopping, TryRefused, Unanswered,
   cell::{LateMarks, Owed},
   claim::{Claims, LateLends, Lend, let_go, wake_caught},
   driver::{self, Counted, Enlisted, Fact, OnDriver, Raised, Reclaimed, Record, TeamWords},
@@ -58,7 +58,7 @@ use crate::{
   requests::{ServiceCell, ServiceCellBuilder},
   streams::StreamId,
   supervisor::{Action, Input, Supervisor, Timer},
-  team::Finished,
+  team::Tally,
   ways::{Pool, Ways},
 };
 
@@ -158,7 +158,6 @@ struct Sim<F: Field = PoolField> {
   flusher_last_clone_panicked: bool,
   guard: VecDeque<GuardBatch>,
   gates: BTreeSet<Gate>,
-  finished: Finished,
   hooks: usize,
   faulted: BTreeSet<u64>,
   emit_replies: BTreeMap<u64, Vec<Result<(), EmitError<Out>>>>,
@@ -191,6 +190,8 @@ struct Sim<F: Field = PoolField> {
   stop_at: Option<u64>,
   last_settled_at: u64,
   told_at_finish: Option<usize>,
+  /// How many tickets had read each outcome as the stop's report was made.
+  read_at_finish: [usize; OutcomeKind::COUNT],
   /// Whether each `Lost` fact the driver took explains another loss, in order.
   explained: Vec<bool>,
   // The freeze law.
@@ -256,8 +257,12 @@ impl Sim<PoolField> {
       drop(closing.rested);
       let mut owed = Vec::new();
       for claim in claims.close(outcome.clone(), &mut owed) {
-        let (mark, _) =
-          claim.settle_for_mark(Outcome::Unanswered(outcome.cast()), true, &mut caught);
+        let (mark, _) = claim.settle_for_mark(
+          Outcome::Unanswered(outcome.cast()),
+          &record.tally,
+          true,
+          &mut caught,
+        );
         owed.push(mark);
       }
       let mut driver = below.edge();
@@ -545,7 +550,6 @@ impl<F: Field> Sim<F> {
       flusher_last_clone_panicked: false,
       guard: VecDeque::new(),
       gates: BTreeSet::new(),
-      finished: Finished::new(),
       hooks: 0,
       faulted: BTreeSet::new(),
       emit_replies: BTreeMap::new(),
@@ -573,6 +577,7 @@ impl<F: Field> Sim<F> {
       stop_at: None,
       last_settled_at: 0,
       told_at_finish: None,
+      read_at_finish: [0; OutcomeKind::COUNT],
       explained: Vec::new(),
       clauses: None,
       label: String::new(),
@@ -1491,7 +1496,7 @@ impl<F: Field> Sim<F> {
     let lends = self.lends.close();
     self.letting.letting.lends.extend(lends);
     let mut caught = Vec::new();
-    self.letting.letting.settle(&mut caught);
+    self.letting.letting.settle(&self.record.tally, &mut caught);
     self.tell_caught(caught);
     if let Some(clone) = self.driver.take() {
       self.letting.letting.clones.push(clone);
@@ -1502,7 +1507,8 @@ impl<F: Field> Sim<F> {
     self.pending_enlist.clear();
     self.way = None;
     self.field.finish();
-    let report = ShutdownReport::new(self.finished.read(), detached);
+    self.read_at_finish = self.outcomes_so_far();
+    let report = self.record.report(detached);
     self.tell(Event::Stopped(report));
     let mut caught = Vec::new();
     for clone in mem::take(&mut self.letting.letting.clones) {
@@ -1570,7 +1576,7 @@ impl<F: Field> Sim<F> {
         trace_log: self.field.trace_log(),
         facts: &mut self.facts,
         told: &mut told,
-        finished: &self.finished,
+        finished: &self.record.finished,
         hooks: &mut self.hooks,
         faulted: &mut self.faulted,
         emit_replies: &mut self.emit_replies,
@@ -1704,7 +1710,8 @@ impl<F: Field> Sim<F> {
     for lend in batch.letting.lends.drain(..) {
       match lend {
         Lend::Claim(unlent) => {
-          if let Some((owed, after, rest)) = unlent.settle(&mut caught) {
+          // The report was made, as the guard's own claims are settled: counted for nobody.
+          if let Some((owed, after, rest)) = unlent.settle(&Tally::new(), &mut caught) {
             owed.let_go(&mut caught);
             after.let_go(&mut caught);
             rest.let_go(&mut caught);
@@ -1733,7 +1740,7 @@ impl<F: Field> Sim<F> {
           trace_log: self.field.trace_log(),
           facts: &mut self.facts,
           told: &mut told,
-          finished: &self.finished,
+          finished: &self.record.finished,
           hooks: &mut self.hooks,
           faulted: &mut self.faulted,
           emit_replies: &mut self.emit_replies,

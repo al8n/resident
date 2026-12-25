@@ -1672,7 +1672,7 @@ where
         std::sync::Arc::new(observer_slot.take().expect(PART_TAKEN));
       let inlet = Arc::new(Inlet::new(
         tx.clone(),
-        shared.record,
+        Arc::clone(&shared.record),
         shared.quarantine,
         M::fingerprint,
         std::sync::Arc::clone(&observer),
@@ -1680,7 +1680,7 @@ where
       let snapshot: std::sync::Arc<dyn ChannelSnapshot> = std::sync::Arc::new(PooledChannelView {
         tx: Held::new(tx.clone()),
       });
-      let way = Pool::new(tx, rx, Arc::clone(&caps), Arc::clone(&inlet));
+      let way = Pool::new(tx, rx, Arc::clone(&caps), Arc::clone(&inlet), shared.record);
       let producer = Producer {
         inlet,
         token: shared.token,

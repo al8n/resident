@@ -26,6 +26,7 @@ use crate::{
   park::{MemberWaker, park, park_on},
   pooled::{Band, Caps, Inlet, LiveQuota},
   quarantine::Quarantine,
+  team::Tally,
   ways::Ways as _,
 };
 
@@ -206,7 +207,11 @@ fn r6_an_abort_through_the_inlets_doors() {
           for received in batch.drain(..) {
             if let crate::pooled::Banded::Work(_, envelope) = received.into_item() {
               let (_item, claim, _origin) = envelope.open();
-              claim.settle(Outcome::Unanswered(stopped.clone().cast()), &mut Vec::new());
+              claim.settle(
+                Outcome::Unanswered(stopped.clone().cast()),
+                &Tally::new(),
+                &mut Vec::new(),
+              );
             }
           }
         }
