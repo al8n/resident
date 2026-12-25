@@ -133,6 +133,7 @@ mod park;
 mod permit;
 mod policy;
 mod quarantine;
+mod reorder;
 mod requests;
 #[cfg(all(feature = "test-util", not(loom)))]
 mod stepper;
