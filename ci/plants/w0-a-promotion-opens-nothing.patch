@@ -1,0 +1,15 @@
+diff --git a/src/pipelined/window.rs b/src/pipelined/window.rs
+index 5e506d3..0611ab0 100644
+--- a/src/pipelined/window.rs
++++ b/src/pipelined/window.rs
+@@ -227,9 +227,7 @@ impl<T, R> Window<T, R> {
+       }
+     } else {
+       match input {
+-        Input::Promoted => {
+-          self.open = true;
+-        }
++        Input::Promoted => {}
+         Input::Offered => {
+           self.dry = false;
+           if let Some(take) = &mut self.take {

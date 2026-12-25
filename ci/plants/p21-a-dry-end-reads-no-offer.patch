@@ -1,0 +1,17 @@
+diff --git a/src/pipelined/window.rs b/src/pipelined/window.rs
+index 5e506d3..9cb5c9a 100644
+--- a/src/pipelined/window.rs
++++ b/src/pipelined/window.rs
+@@ -289,10 +289,8 @@ impl<T, R> Window<T, R> {
+             take.is_some(),
+             "a take ends dry only for the member whose take is in flight"
+           );
+-          if let Some(take) = take {
+-            if !take.offered {
+-              self.dry = true;
+-            }
++          if take.is_some() {
++            self.dry = true;
+             self.take = None;
+           }
+         }

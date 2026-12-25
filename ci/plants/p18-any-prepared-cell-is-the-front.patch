@@ -1,0 +1,49 @@
+diff --git a/src/pipelined/window.rs b/src/pipelined/window.rs
+index 5e506d3..332151b 100644
+--- a/src/pipelined/window.rs
++++ b/src/pipelined/window.rs
+@@ -304,9 +304,7 @@ impl<T, R> Window<T, R> {
+           );
+           if let Some(cell) = cell {
+             *cell = Cell::Prepared(rest);
+-            if ordinal == self.front {
+-              actions.push(Action::Ready);
+-            }
++            actions.push(Action::Ready);
+           } else {
+             actions.push(Action::Discard(Discarded::Prepared(rest)));
+           }
+@@ -324,23 +322,17 @@ impl<T, R> Window<T, R> {
+           }
+         }
+         Input::Advancing(_) => {
+-          let front_prepared = matches!(self.cells.front(), Some(Cell::Prepared(_)));
+-          debug_assert!(
+-            front_prepared,
+-            "the front is advanced only while it is prepared"
+-          );
+-          if front_prepared {
+-            let front = self
+-              .cells
+-              .front_mut()
+-              .expect("the front cell was just matched as `Prepared`");
+-            let Cell::Prepared(rest) = mem::replace(front, Cell::Advancing) else {
+-              unreachable!("the front cell was just matched as `Prepared`");
++          if let Some((offset, cell)) = self
++            .cells
++            .iter_mut()
++            .enumerate()
++            .find(|(_, cell)| matches!(cell, Cell::Prepared(_)))
++          {
++            let ordinal = self.front + offset as u64;
++            let Cell::Prepared(rest) = mem::replace(cell, Cell::Advancing) else {
++              unreachable!("the cell was just matched as `Prepared`");
+             };
+-            actions.push(Action::Lend(Lent::Front {
+-              ordinal: self.front,
+-              rest,
+-            }));
++            actions.push(Action::Lend(Lent::Front { ordinal, rest }));
+           }
+         }
+         Input::Advanced => {

@@ -1,0 +1,14 @@
+diff --git a/src/pipelined/window.rs b/src/pipelined/window.rs
+index 5e506d3..24bb499 100644
+--- a/src/pipelined/window.rs
++++ b/src/pipelined/window.rs
+@@ -353,9 +353,6 @@ impl<T, R> Window<T, R> {
+             self.cells.pop_front();
+             // An ordinal is below 2^63 in a team's life, so `front + 1` does not wrap.
+             self.front += 1;
+-            if matches!(self.cells.front(), Some(Cell::Prepared(_))) {
+-              actions.push(Action::Ready);
+-            }
+           }
+         }
+         Input::Interrupted(why) => {

@@ -1,0 +1,12 @@
+diff --git a/src/pipelined/window.rs b/src/pipelined/window.rs
+index 5e506d3..0089ef8 100644
+--- a/src/pipelined/window.rs
++++ b/src/pipelined/window.rs
+@@ -294,6 +294,7 @@ impl<T, R> Window<T, R> {
+               self.dry = true;
+             }
+             self.take = None;
++            return;
+           }
+         }
+         Input::Prepared { by, ordinal, rest } => {

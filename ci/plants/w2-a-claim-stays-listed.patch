@@ -1,0 +1,12 @@
+diff --git a/src/pipelined/window.rs b/src/pipelined/window.rs
+index 5e506d3..d59fb78 100644
+--- a/src/pipelined/window.rs
++++ b/src/pipelined/window.rs
+@@ -239,7 +239,6 @@ impl<T, R> Window<T, R> {
+         Input::Claimed(by) => {
+           debug_assert!(self.listed, "a stream is claimed only while it is listed");
+           if self.listed {
+-            self.listed = false;
+             if let Some((offset, cell)) = self
+               .cells
+               .iter_mut()

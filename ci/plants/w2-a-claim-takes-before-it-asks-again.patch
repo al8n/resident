@@ -1,0 +1,29 @@
+diff --git a/src/pipelined/window.rs b/src/pipelined/window.rs
+index 5e506d3..a6450b2 100644
+--- a/src/pipelined/window.rs
++++ b/src/pipelined/window.rs
+@@ -240,22 +240,8 @@ impl<T, R> Window<T, R> {
+           debug_assert!(self.listed, "a stream is claimed only while it is listed");
+           if self.listed {
+             self.listed = false;
+-            if let Some((offset, cell)) = self
+-              .cells
+-              .iter_mut()
+-              .enumerate()
+-              .find(|(_, cell)| matches!(cell, Cell::Waiting(_)))
+-            {
+-              // An ordinal is below 2^63 in a team's life, so `front + offset` does not wrap.
+-              let ordinal = self.front + offset as u64;
+-              let Cell::Waiting(rest) = mem::replace(cell, Cell::Preparing(by)) else {
+-                unreachable!("the cell was just matched as `Waiting`");
+-              };
+-              actions.push(Action::Lend(Lent::Again { ordinal, rest }));
+-            } else {
+-              self.take = Some(Take { by, offered: false });
+-              actions.push(Action::Take);
+-            }
++            self.take = Some(Take { by, offered: false });
++            actions.push(Action::Take);
+           }
+         }
+         Input::Taken { by, ordinal, last } => {

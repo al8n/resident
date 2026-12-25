@@ -1,0 +1,13 @@
+diff --git a/src/pipelined/window.rs b/src/pipelined/window.rs
+index 5e506d3..9fc2713 100644
+--- a/src/pipelined/window.rs
++++ b/src/pipelined/window.rs
+@@ -423,7 +423,7 @@ impl<T, R> Window<T, R> {
+       && self.cause.is_none()
+       && !self.listed
+       && self.take.is_none()
+-      && (waiting || (self.cells.len() < self.capacity.get() && !self.ended && !self.dry))
++      && (waiting || (self.cells.len() <= self.capacity.get() && !self.ended && !self.dry))
+   }
+ 
+   /// The cell at `ordinal`, where it stands in the window and `by` is preparing it.
