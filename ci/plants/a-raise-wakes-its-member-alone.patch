@@ -1,0 +1,14 @@
+diff --git a/src/stop.rs b/src/stop.rs
+index da3eaf8..2aadace 100644
+--- a/src/stop.rs
++++ b/src/stop.rs
+@@ -68,9 +68,6 @@ impl StopSignal {
+     self.raised.store(true, Ordering::SeqCst);
+     let waits = mem::take(&mut lock(&self.waits).wakers);
+     wake_caught(&self.member, caught);
+-    for waker in waits.iter().filter_map(|(_, waker)| waker.get()) {
+-      wake_caught(waker, caught);
+-    }
+     for waker in waits
+       .into_iter()
+       .filter_map(|(_, waker)| waker.into_inner())

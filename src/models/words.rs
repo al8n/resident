@@ -498,6 +498,49 @@ fn r5_a_stop_reaches_a_member_that_waits_for_room_below() {
   });
 }
 
+#[test]
+fn r5_a_bodys_wait_for_the_stop_against_its_raise() {
+  struct Woken(Arc<AtomicBool>);
+
+  impl std::task::Wake for Woken {
+    fn wake(self: std::sync::Arc<Self>) {
+      self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+      self.0.store(true, Ordering::SeqCst);
+    }
+  }
+
+  model(|| {
+    let stop = Arc::new(StopSignal::new(Waker::noop().clone()));
+    let woken = Arc::new(AtomicBool::new(false));
+    let waker = Waker::from(std::sync::Arc::new(Woken(Arc::clone(&woken))));
+    let body = {
+      let stop = Arc::clone(&stop);
+      thread::spawn(move || {
+        let mut number = None;
+        let over = stop.wait(&mut number, &waker);
+        (over, number)
+      })
+    };
+    let driver = {
+      let stop = Arc::clone(&stop);
+      thread::spawn(move || stop.raise(&mut Vec::new()))
+    };
+
+    let (over, number) = body.join().unwrap();
+    driver.join().unwrap();
+    assert!(
+      over || woken.load(Ordering::SeqCst),
+      "the stop is raised, and its wait is neither over nor woken"
+    );
+    if let Some(number) = number {
+      stop.leave(number);
+    }
+  });
+}
+
 /// The member's exit guard, of a task's, told by `tell`, is dropped while the driver's fence
 /// races it. Answers whether the fence won, and the facts that the guard sent.
 fn r7(tell: fn(&mut ExitGuard)) -> (bool, Vec<Fact>) {

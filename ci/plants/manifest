@@ -503,6 +503,12 @@ a-pass-keeps-its-members-count.patch streams::tests::a_places_count_is_its_membe
 an-enlistment-keeps-the-count-before-it.patch streams::tests::a_places_count_is_its_members_open_streams
 a-sweep-keeps-each-members-count.patch streams::tests::a_places_count_is_its_members_open_streams
 removed-drops-a-handle-outside-its-catch.patch streams::tests::removed_lets_each_value_go_into_a_list
+a-raise-wakes-its-member-alone.patch stop::tests::a_raise_wakes_every_wait_and_then_lets_their_wakers_go
+a-raise-lets-each-waker-go-before-the-next-wake.patch stop::tests::a_raise_wakes_every_wait_and_then_lets_their_wakers_go
+a-wait-that-ends-keeps-its-waker.patch stop::tests::a_wait_that_ends_leaves_no_waker_behind
+a-wait-keeps-its-first-waker.patch stop::tests::a_waits_next_poll_brings_its_waker
+an-awaited-stop-reads-no-fence.patch work::tests::an_awaited_stop_reads_the_fence
+a-raise-wakes-its-member-alone.patch wiring::tests::task_a_body_that_waits_for_the_stop_ends_at_an_abort
 a-listing-for-a-member-passes-no-wake-on.patch lists::tests::a_woken_member_that_takes_its_own_passes_its_wake_on
 one-wake-for-a-list-whatever-it-holds.patch lists::tests::two_listings_wake_two_members
 a-woken-owner-counts-as-free.patch lists::tests::a_place_woken_for_its_own_stream_stands_for_no_other
@@ -595,6 +601,7 @@ a-door-whose-output-left-takes-nothing.patch models::cell::r22_a_door_at_a_close
 r27-a-reserve-is-parked-again-in-a-closed-cell.patch models::requests::r27_a_requests_reserve_against_a_reclaim loom
 r28-a-door-starts-its-reserve-from-a-clone-of-the-handle.patch models::requests::r28_the_service_cells_close_against_a_door loom
 a-pass-leaves-the-request-cell.patch models::requests::r26_a_grant_that_a_starved_member_keeps loom
+r5-a-wait-reads-the-flag-before-its-waker-goes-in.patch models::words::r5_a_bodys_wait_for_the_stop_against_its_raise loom
 r2-a-handoff-keeps-the-listing.patch models::entry::r2_a_commit_against_the_handing_off_of_a_ready_stream loom
 k21-the-readiness-is-read-before-the-member-is-cleared.patch models::entry::r2_a_commit_against_the_handing_off_of_an_idle_stream loom
 r2-a-departure-keeps-the-listing.patch models::entry::r2_a_commit_against_the_departure_of_the_streams_member loom

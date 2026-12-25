@@ -89,6 +89,7 @@ fn public_futures_are_send() {
     assert_send(&call);
     let stop = team.shutdown(Shutdown::Graceful(Deadline::unlimited()));
     assert_send(&stop);
+    assert_send(&turn.stopping());
     let emit = turn.emit(0, (0, 0));
     assert_send(&emit);
     drop(emit);
@@ -7828,4 +7829,122 @@ async fn cancelled_and_refused_launches_release_service_producers_immediately() 
   let _ = svc_team_cancel
     .shutdown(Shutdown::Graceful(Deadline::unlimited()))
     .await;
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_a_body_that_waits_for_the_stop_ends_at_an_abort() {
+  struct Own {
+    woken: AtomicBool,
+    task: Mutex<Option<Waker>>,
+  }
+
+  impl std::task::Wake for Own {
+    fn wake(self: Arc<Self>) {
+      self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.woken.store(true, Ordering::SeqCst);
+      let task = lock(&self.task).take();
+      if let Some(task) = task {
+        task.wake();
+      }
+    }
+  }
+
+  struct WaitingBuild(Arc<AtomicBool>);
+  struct WaitingWork(Arc<AtomicBool>);
+
+  impl AsyncBuild for WaitingBuild {
+    type State = WaitingWork;
+    type Error = core::convert::Infallible;
+
+    fn build(
+      &self,
+      _: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(WaitingWork(Arc::clone(&self.0))))
+    }
+  }
+
+  impl AsyncWork for WaitingWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    async fn work(
+      &mut self,
+      _: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let waiting = Arc::clone(&self.0);
+      let own = Arc::new(Own {
+        woken: AtomicBool::new(true),
+        task: Mutex::new(None),
+      });
+      let mut stopping = pin!(turn.stopping());
+      poll_fn(|cx| {
+        *lock(&own.task) = Some(cx.waker().clone());
+        if !own.woken.swap(false, Ordering::SeqCst) {
+          return Poll::Pending;
+        }
+        let polled = stopping
+          .as_mut()
+          .poll(&mut Context::from_waker(&Waker::from(Arc::clone(&own))));
+        if polled.is_pending() {
+          waiting.store(true, Ordering::SeqCst);
+        }
+        polled
+      })
+      .await;
+      let id = turn.items()[0].id;
+      let _ = turn.answer(0, id);
+      Ok(())
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let waiting = Arc::new(AtomicBool::new(false));
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 4);
+  let Staffed { team, producer } = pooled::tasks::<_, _, Ticket, _, _, _>(
+    TokioRuntime,
+    resolved,
+    Parts::new(
+      WaitingBuild(Arc::clone(&waiting)),
+      below.edge(),
+      EventLog::new(),
+    ),
+  )
+  .await
+  .expect("launch succeeds");
+
+  let stub = send_item(&producer, Priority::Batch, 42, &log).await;
+  settle().await;
+  assert!(
+    waiting.load(Ordering::SeqCst),
+    "the body must park in its wait for the stop before the abort begins"
+  );
+
+  let mut stop = pin!(team.shutdown(Shutdown::Abort(Grace::after(Duration::from_secs(10)))));
+  let answered = match poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await {
+    Poll::Ready(report) => Some(report),
+    Poll::Pending => {
+      advance_secs(1).await;
+      match poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await {
+        Poll::Ready(report) => Some(report),
+        Poll::Pending => None,
+      }
+    }
+  };
+  let Some(report) = answered else {
+    advance_secs(10).await;
+    let _ = stop.await;
+    panic!("the stop has not answered after one second");
+  };
+  assert_eq!(report.detached(), 0);
+  assert_eq!(stub.outcome(), Some(Ok(42)));
 }

@@ -1,0 +1,14 @@
+diff --git a/src/stop.rs b/src/stop.rs
+index da3eaf8..700da98 100644
+--- a/src/stop.rs
++++ b/src/stop.rs
+@@ -105,8 +105,7 @@ impl StopSignal {
+   /// The wait `number` is over, or was let go: its waker goes, once the lock is let go. It never
+   /// unwinds.
+   pub(crate) fn leave(&self, number: u64) {
+-    let gone = lock(&self.waits).take(number);
+-    drop(gone);
++    let _ = number;
+   }
+ }
+ 
