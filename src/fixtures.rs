@@ -1061,5 +1061,6 @@ pub(crate) fn channel(resolved: &Resolved<Priority>) -> (Tx, Rx) {
   fairlane::channel(resolved.bands().clone()).expect("a resolved team's channel is made")
 }
 
+pub(crate) mod table;
 #[cfg(not(loom))]
 mod tests;
