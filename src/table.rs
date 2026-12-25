@@ -36,6 +36,12 @@ use crate::{
   entry::{
     After, Each, Entry, Goes, Handle, Hears, Kept, One, Position, Queue, Spent, Streamed, Wakes,
   },
+  held::Held,
+  keyed::{
+    Address,
+    partitioner::Roster,
+    producer::{Directory, Joining, MaxStreams, OpenStream},
+  },
   lists::{Lists, Row},
   member::Caught,
   policy::TeamPolicy,
@@ -44,6 +50,7 @@ use crate::{
     Action, Covered, Deferred, Lookup, MobilityKind, Opening, Removed, Scopes, StreamId, Streams,
   },
   sync::{Arc, Mutex, lock},
+  team::StreamReadings,
 };
 
 /// An open stream of a keyed team: `S` is what its entry keeps of its state between two items, and
@@ -374,6 +381,111 @@ where
   /// streams it ended. It is a caller's door.
   pub(crate) fn release(&self, covered: &Covered<StdArc<C>>, caught: &mut Vec<Caught>) -> usize {
     self.act_as_caller(|streams| streams.release(covered), caught)
+  }
+
+  /// Current stream-table readings under one short lock hold.
+  pub(crate) fn readings(&self) -> StreamReadings {
+    let streams = lock(&self.streams);
+    StreamReadings {
+      open: streams.open_streams(),
+      unassigned: streams.unassigned(),
+      tombstones: streams.tombstones(),
+      tracked_keys: streams.tracked_keys(),
+    }
+  }
+
+  /// Updates the live stream cap for future openings.
+  pub(crate) fn set_max_streams(&self, most: Option<NonZeroUsize>) {
+    lock(&self.streams).set_max_streams(most);
+  }
+}
+
+impl<K, C, I, G, S, N, B> Roster for StreamTable<K, C, I, G, S, N, B>
+where
+  K: Eq + Send + Sync + 'static,
+  C: Ord + Send + Sync + 'static,
+  I: Send + 'static,
+  G: Claim,
+  S: Send + 'static,
+  N: ArraySize,
+  B: Lifts<I, G> + 'static,
+{
+  fn standing(&self) -> Vec<MemberIndex> {
+    lock(&self.streams).standing()
+  }
+
+  fn open_streams_of(&self, index: MemberIndex) -> Option<usize> {
+    lock(&self.streams).open_streams_of(index)
+  }
+}
+
+impl<K, C, I, G, S, N, B> MaxStreams for StreamTable<K, C, I, G, S, N, B>
+where
+  K: Eq + Send + Sync + 'static,
+  C: Ord + Send + Sync + 'static,
+  I: Send + 'static,
+  G: Claim,
+  S: Send + 'static,
+  N: ArraySize,
+  B: Lifts<I, G> + 'static,
+{
+  fn set_max_streams(&self, most: Option<NonZeroUsize>) {
+    StreamTable::set_max_streams(self, most);
+  }
+}
+
+impl<K, C, I, G, S, N, B> Directory<K, C, I, G> for StreamTable<K, C, I, G, S, N, B>
+where
+  K: Eq + Hash + Send + Sync + 'static,
+  C: Ord + Send + Sync + 'static,
+  I: Send + 'static,
+  G: Claim,
+  S: Send + 'static,
+  N: ArraySize,
+  B: Lifts<I, G> + 'static,
+{
+  fn join(
+    &self,
+    address: &Address<K, C>,
+    lane: usize,
+    placed: Option<MemberIndex>,
+    caught: &mut Vec<Caught>,
+  ) -> Result<Joining<I, G>, Unanswered<Infallible>> {
+    let stream = self.lookup(
+      address.key(),
+      address.scope(),
+      lane,
+      address.ends(),
+      placed,
+      caught,
+    )?;
+    let reserve = stream.queue().reserve();
+    let open: StdArc<dyn OpenStream> = stream;
+    Ok(Joining {
+      reserve: Held::new(reserve),
+      stream: Some(open),
+      ends: address.ends(),
+    })
+  }
+
+  fn give_up(&self, address: &Address<K, C>, caught: &mut Vec<Caught>) -> bool {
+    StreamTable::give_up(self, address.key(), address.scope(), caught)
+  }
+
+  fn scopes(&self) -> Scopes<StdArc<C>> {
+    StreamTable::scopes(self)
+  }
+
+  fn release(&self, covered: &Covered<StdArc<C>>, caught: &mut Vec<Caught>) -> usize {
+    StreamTable::release(self, covered, caught)
+  }
+
+  fn readings(&self) -> StreamReadings {
+    StreamTable::readings(self)
+  }
+
+  fn set_max_streams(&self, most: Option<NonZeroUsize>) {
+    StreamTable::set_max_streams(self, most);
   }
 }
 

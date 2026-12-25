@@ -232,6 +232,15 @@ impl Default for Finished {
   }
 }
 
+/// Stream-table readings for a team snapshot (all zeroes in a pooled team).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct StreamReadings {
+  pub(crate) open: usize,
+  pub(crate) unassigned: usize,
+  pub(crate) tombstones: usize,
+  pub(crate) tracked_keys: usize,
+}
+
 /// One lane's readings taken from the team's channel snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LaneReading {

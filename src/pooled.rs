@@ -1026,20 +1026,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
       refusal.is_some(),
       "a team refuses a producer only once its refusal is recorded"
     );
-    match refusal {
-      Some(Unanswered::Stranded(death)) => Refused::Stranded(death),
-      Some(Unanswered::Stopped(stopping)) => Refused::Stopped(stopping),
-      Some(Unanswered::Displaced(displacement)) => Refused::Displaced(displacement),
-      Some(Unanswered::Quarantined(loss)) => Refused::Quarantined(loss),
-      Some(
-        Unanswered::Blamed(_)
-        | Unanswered::Faulted(_)
-        | Unanswered::Forgotten
-        | Unanswered::Withdrawn
-        | Unanswered::Dropped,
-      )
-      | None => Refused::Stopped(Stopping::Aborting),
-    }
+    refusal.map_or(Refused::Stopped(Stopping::Aborting), Refused::of)
   }
 
   /// The driver's `Refuse`, as a law makes it: every producer answers `outcome` from now on.
@@ -1088,7 +1075,9 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
 /// still holding the waker it registered before: the reserve, and that waker with it, are let go
 /// once the catch is left, with no unwind in progress, and then the poll answers that panic. Its
 /// caller lets go of what it holds itself, and only then sends the panic on.
-fn reserved<F: Future>(reserve: F) -> impl Future<Output = Result<F::Output, Box<dyn Any + Send>>> {
+pub(crate) fn reserved<F: Future>(
+  reserve: F,
+) -> impl Future<Output = Result<F::Output, Box<dyn Any + Send>>> {
   let reserve = Held::new(reserve);
   async move {
     let reserve = pin!(reserve.into_inner());

@@ -68,7 +68,6 @@ pub struct Members<'a>(&'a dyn Roster);
 
 impl<'a> Members<'a> {
   /// A view over `roster`, for one call of [`Placer::place`].
-  #[allow(dead_code, reason = "constructed by the keyed producer")]
   pub(crate) const fn of(roster: &'a dyn Roster) -> Self {
     Self(roster)
   }

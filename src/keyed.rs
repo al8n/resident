@@ -11,10 +11,12 @@ use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions};
 
 pub use address::Address;
 pub use partitioner::{Members, Mobility, Movable, Partitioner, Pinned, Placer, Pull};
+pub use producer::Producer;
 
 mod address;
 pub(crate) mod intake;
-mod partitioner;
+pub(crate) mod partitioner;
+pub(crate) mod producer;
 pub(crate) mod ways;
 
 /// A keyed team's options: what every team has, how many items one stream may hold in each lane,

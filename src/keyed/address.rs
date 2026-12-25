@@ -61,19 +61,16 @@ impl<K, C> Address<K, C> {
   }
 
   /// The key whose stream this item belongs to.
-  #[allow(dead_code, reason = "read by the keyed producer")]
   pub(crate) const fn key(&self) -> &Arc<K> {
     &self.key
   }
 
   /// The scope of the stream, where this item names one.
-  #[allow(dead_code, reason = "read by the keyed producer")]
   pub(crate) const fn scope(&self) -> Option<&Arc<C>> {
     self.scope.as_ref()
   }
 
   /// Whether this item ends its stream.
-  #[allow(dead_code, reason = "read by the keyed producer")]
   pub(crate) const fn ends(&self) -> bool {
     self.ends
   }

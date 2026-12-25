@@ -1326,6 +1326,17 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     self.open
   }
 
+  /// How many open streams have no member assigned yet. O(w).
+  pub(crate) fn unassigned(&self) -> usize {
+    let assigned: usize = self
+      .roster
+      .values()
+      .filter(|place| place.standing.is_some())
+      .map(|place| place.open)
+      .sum();
+    self.open.saturating_sub(assigned)
+  }
+
   /// The places where a generation stands, in order.
   pub(crate) fn standing(&self) -> Vec<MemberIndex> {
     self

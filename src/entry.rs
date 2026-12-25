@@ -668,6 +668,11 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
     &self.queue
   }
 
+  /// The team's stream table, where it still lives.
+  pub(crate) fn team(&self) -> Option<Arc<dyn Hears<O>>> {
+    self.team.upgrade()
+  }
+
   /// The last line of every door that answers wakes, in the same hold: the stream is listed where
   /// it has work and is not listed yet; it asks for a member where an item is to be prepared and it
   /// does not ask yet; and it is counted. [`close_with`](Self::close_with) counts alone.
