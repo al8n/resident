@@ -15,16 +15,18 @@ use loom::{
   thread,
 };
 
-use super::model;
+use super::{Below, model};
 use crate::{
   Generation, Member, MemberIndex, Outcome, Priority, Stopping, Unanswered,
   cell::{Looked, Took},
-  driver::{Enlisted, Letting, Raised, Reach, Record, Stop},
-  fixtures::{self, Item, Log, Message, Ticket},
+  claim::LateLends,
+  driver::{Enlisted, Letting, OnDriver, Raised, Reach, Record, Stop, TeamWords},
+  fixtures::{self, Item, Log, Ticket},
   flusher::FlusherCell,
   park::{MemberWaker, park, park_on},
   pooled::{Band, Caps, Inlet, LiveQuota},
   quarantine::Quarantine,
+  ways::Ways as _,
 };
 
 /// A team's inlet over a channel of the tests'.
@@ -222,20 +224,17 @@ fn r6_an_abort_through_the_inlets_doors() {
 fn r23_an_enlistment_against_a_member_that_waits_for_it() {
   model(|| {
     let member = MemberWaker::thread();
-    let reach = Arc::new(Reach::<
-      Message,
-      Band<Priority>,
-      DefaultPolicy<Band<Priority>>,
-      Ticket,
-      u8,
-    >::new(
+    let resolved = fixtures::resolved(1, 1);
+    let (tx, rx) = fixtures::channel(&resolved);
+    let (record, _input) = Record::new();
+    let way = fixtures::pool(tx, rx, &resolved, &record);
+    let reach = Arc::new(Reach::<_, Ticket, Below>::new(
       Member::new(MemberIndex::new(0), Generation::new(0)),
       std::sync::Arc::clone(&member),
+      Arc::new(way.cells()),
     ));
     let flusher = Arc::new(FlusherCell::new());
-    assert!(flusher.fill(0).is_ok());
-    let resolved = fixtures::resolved(1, 1);
-    let (_tx, rx) = fixtures::channel(&resolved);
+    assert!(flusher.fill(Below).is_ok());
     let unfilled = Arc::new(AtomicBool::new(false));
     let ended = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
@@ -255,7 +254,7 @@ fn r23_an_enlistment_against_a_member_that_waits_for_it() {
             ) {
               // Both cells are filled: its receiver cell is never read unfilled.
               let mut batch = Vec::new();
-              let took = reach.receiver().poll_take(
+              let took = reach.cells().poll_take(
                 &mut Context::from_waker(Waker::noop()),
                 &mut batch,
                 &Quota::up_to(1),
@@ -281,13 +280,29 @@ fn r23_an_enlistment_against_a_member_that_waits_for_it() {
       let flusher = Arc::clone(&flusher);
       thread::spawn(move || {
         let mut letting = Letting::default();
-        let enlisted = reach.enlist(&flusher, 1, rx, &mut letting, &mut Vec::new());
+        let enlisted = reach.enlist(
+          &way,
+          &flusher,
+          Below,
+          &mut OnDriver::<_, _, ()>::new(
+            None,
+            TeamWords {
+              flusher: Waker::noop(),
+              record: &record,
+              lends: &LateLends::new(),
+            },
+            &mut letting,
+            &mut Vec::new(),
+          ),
+        );
         assert!(matches!(enlisted, Enlisted::Done));
         reach.signal(&mut Vec::new());
+        way
       })
     };
 
-    driver.join().unwrap();
+    // The team's channel stays open until the member has ended.
+    let _way = driver.join().unwrap();
     let run = member.run().read();
     assert!(
       ended.load(Ordering::SeqCst) || run.woken || run.in_poll,

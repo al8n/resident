@@ -17,13 +17,14 @@ use loom::{
   thread,
 };
 
-use super::model;
+use super::{Bare, model};
 use crate::{
   Claim, Downstream, DownstreamClosed, EmitError, Fate, Generation, Member, MemberIndex, Outcome,
   Parent, Stopping, Unanswered,
   cell::{Back, DownstreamCell, LateMarks, Moved, ReceiverCell, Slot, Taken},
-  claim::Guarded,
-  driver::{Letting, Reach, Record, TeamWords},
+  claim::{Guarded, LateLends},
+  driver::{Letting, OnDriver, Reach, Record, TeamWords},
+  entry::Position,
   heartbeat::{Beat, Heartbeat, Standing},
   ledger::{Input as LedgerInput, Ledger, TurnKind},
   member::{DoorState, Downward, Filed, MemberDoors},
@@ -117,30 +118,35 @@ fn r22_a_clone_against_the_close_of_its_downstream_cell() {
 }
 
 /// A generation of the models' whose downstream is `D`, with the real cells, claims and words.
-type Gen<D> = Reach<u8, Single, DefaultPolicy<Single>, TicketCell, D>;
+type Gen<D> = Reach<(), TicketCell, D>;
 
 /// A generation of a thread member, with its cells empty.
 fn generation<D>() -> Arc<Gen<D>> {
   Arc::new(Reach::new(
     Member::new(MemberIndex::new(0), Generation::new(0)),
     MemberWaker::thread(),
+    Arc::new(()),
   ))
 }
 
 /// The reclaim of `reach` at an aborting stop, whole, as the driver makes it: its marks are told on
 /// `driver`.
 fn reclaim<D: Downstream<(), u8>>(reach: &Gen<D>, driver: &mut D, record: &Record) {
-  let defect = reach.reclaim::<u8>(
+  let reclaimed = reach.reclaim(
+    &Bare::new(),
     Some(Unanswered::Stopped(Stopping::Aborting)),
-    driver,
-    TeamWords {
-      flusher: Waker::noop(),
-      record,
-    },
-    &mut Letting::default(),
-    &mut Vec::new(),
+    &mut OnDriver::<_, _, u8>::new(
+      Some(driver),
+      TeamWords {
+        flusher: Waker::noop(),
+        record,
+        lends: &LateLends::new(),
+      },
+      &mut Letting::default(),
+      &mut Vec::new(),
+    ),
   );
-  assert_eq!(defect, None);
+  assert_eq!(reclaimed.defect, None);
 }
 
 /// A downstream whose `settled` marks are logged.
@@ -165,7 +171,7 @@ impl Downstream<(), u8> for LogsMarks {
 #[test]
 fn r22_a_mark_follows_the_act_in_flight() {
   model(|| {
-    let x = (0, 7);
+    let x = Position::in_lane(0, 7);
     let log = Arc::new(Mutex::new(Vec::new()));
     let reach = generation::<LogsMarks>();
     assert!(
@@ -179,7 +185,7 @@ fn r22_a_mark_follows_the_act_in_flight() {
       count: Arc::clone(&count),
       kind: Arc::new(AtomicUsize::new(CELL_UNSETTLED)),
     });
-    claim.receive(Single, x.1);
+    claim.receive(Single, x.ordinal);
     assert!(reach.claims().lend(&mut vec![claim]).is_none());
     let (record, _input) = Record::new();
 
@@ -318,8 +324,9 @@ fn r22_closed_cell_door(output_left: bool) {
           late: &late,
           flusher: &flusher,
           record: &record,
+          by: None,
         };
-        let filed = [Filed::new((), (0, 0))];
+        let filed = [Filed::new((), Position::default())];
         let mut closed = [false; 2];
         let vacated = SyncAtomicBool::new(false);
         let dropped = SyncAtomicBool::new(false);
@@ -554,7 +561,7 @@ fn ready(cell: &DownstreamCell<Unit, ()>, member: &std::sync::Arc<MemberWaker>) 
     return false;
   };
   let waker = Waker::from(std::sync::Arc::clone(member));
-  let parent = Parent::filed(&(), (0, 0));
+  let parent = Parent::filed(&(), Position::default(), None);
   let polled = clone.poll_ready(&mut Context::from_waker(&waker), parent);
   let parked = polled.is_pending().then_some(waker);
   let _ = cell.put(clone, parked, &LateMarks::new());
@@ -574,9 +581,10 @@ fn r26_a_starved_reserve_is_passed_on() {
     let a_reach = Arc::new(Gen::<Unit>::new(
       Member::new(MemberIndex::new(0), Generation::new(0)),
       std::sync::Arc::clone(&a),
+      Arc::new(()),
     ));
     let b_cell = Arc::new(DownstreamCell::<Unit, ()>::new());
-    let (_team_tx, team_rx) = fairlane::bounded::<u8>(NonZeroUsize::MIN).unwrap();
+
     let (record, _input) = Record::new();
     assert!(
       a_reach
@@ -600,15 +608,19 @@ fn r26_a_starved_reserve_is_passed_on() {
       thread::spawn(move || {
         let mut letting = Letting::default();
         a_reach.pass_on(
+          &Bare::new(),
           Standing::Parked,
-          || team_rx,
-          || Unit::new(&tx),
-          TeamWords {
-            flusher: Waker::noop(),
-            record: &record,
-          },
-          &mut letting,
-          &mut Vec::new(),
+          Unit::clone,
+          &mut OnDriver::<_, _, ()>::new(
+            Some(&mut Unit::new(&tx)),
+            TeamWords {
+              flusher: Waker::noop(),
+              record: &record,
+              lends: &LateLends::new(),
+            },
+            &mut letting,
+            &mut Vec::new(),
+          ),
         );
       })
     };
