@@ -195,14 +195,14 @@ pub(crate) struct Supervisor {
 
 /// The team's live numbers, each limit as its tiers wrote it.
 #[derive(Debug, Clone)]
-struct Numbers {
-  restart_limit: u32,
-  backoff: Duration,
-  max_backoff: Duration,
-  stall_notice: Option<Duration>,
-  stall_timeout: Tiered<Limit>,
-  build_timeout: Tiered<Limit>,
-  sample_period: Duration,
+pub(crate) struct Numbers {
+  pub(crate) restart_limit: u32,
+  pub(crate) backoff: Duration,
+  pub(crate) max_backoff: Duration,
+  pub(crate) stall_notice: Option<Duration>,
+  pub(crate) stall_timeout: Tiered<Limit>,
+  pub(crate) build_timeout: Tiered<Limit>,
+  pub(crate) sample_period: Duration,
 }
 
 impl Numbers {
@@ -247,11 +247,23 @@ impl Supervisor {
       build_timeout: team.build_timeout().clone(),
       sample_period: team.sample_period(),
     };
+    Self::over(team.label().clone(), numbers, width, members, now)
+  }
+
+  /// A team of `width` members, over `label` and `numbers`, launched at `now`, with what the
+  /// launch answers.
+  pub(crate) fn over(
+    label: Utf8Bytes,
+    numbers: Numbers,
+    width: NonZeroUsize,
+    members: MemberKind,
+    now: Moment,
+  ) -> (Self, Vec<Action>) {
     let records = (0..width.get())
       .map(|index| Record::new(MemberIndex::new(index as u32), now))
       .collect();
     let mut supervisor = Self {
-      label: team.label().clone(),
+      label,
       kind: members,
       phase: Phase::Launching,
       builds: true,
@@ -2228,6 +2240,12 @@ impl Supervisor {
 
   pub(crate) fn width(&self) -> usize {
     self.members.len()
+  }
+
+  /// The supervisor's own parts, for recording a launch in a replay tape.
+  #[cfg(feature = "replay")]
+  pub(crate) fn taped(&self) -> (&Utf8Bytes, MemberKind, &Numbers, usize) {
+    (&self.label, self.kind, &self.numbers, self.members.len())
   }
 
   /// Current effective stall timeout and its tier.
