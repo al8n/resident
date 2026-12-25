@@ -3,7 +3,8 @@ use std::sync::mpsc;
 
 use super::*;
 use crate::{
-  Activity, Fate, Generation, Limit, MemberIndex, Stopping,
+  Activity, Fate, Generation, Limit, MemberIndex, Stopping, Work,
+  body::Works,
   cell::{LateMarks, Taken},
   claim::let_go,
   entry::{Checked, CheckedIn, Position},
@@ -1622,7 +1623,7 @@ fn driver_drop_closes_every_generation_before_dropping_parked_replies() {
   });
   let mut driver = Driver::<
     agnostic_lite::tokio::TokioRuntime,
-    ThreadMode<NoopBuild>,
+    ThreadMode<NoopBuild, Works<NoopWork>>,
     crate::ways::Pool<
       crate::fixtures::Message,
       Ticket,
@@ -2014,7 +2015,7 @@ fn framed_driver_drop_releases_parked_reserves_before_flusher_clone_drops() {
 
   let mut driver = Driver::<
     agnostic_lite::tokio::TokioRuntime,
-    ThreadMode<NoopBuild>,
+    ThreadMode<NoopBuild, Works<NoopWork>>,
     crate::ways::Pool<
       crate::fixtures::Message,
       Ticket,
@@ -2299,7 +2300,7 @@ fn framed_driver_drop_reports_cancel_wakes_and_defers_observer_panics() {
 
   let driver = Driver::<
     agnostic_lite::tokio::TokioRuntime,
-    ThreadMode<NoopBuild>,
+    ThreadMode<NoopBuild, Works<NoopWork>>,
     crate::ways::Pool<
       crate::fixtures::Message,
       Ticket,
@@ -2455,13 +2456,17 @@ fn framed<B, W, D>(
   driver_clone: D,
   build: B,
 ) -> (
-  FramedDriver<agnostic_lite::tokio::TokioRuntime, ThreadMode<B>, W, D>,
+  FramedDriver<agnostic_lite::tokio::TokioRuntime, ThreadMode<B, Works<B::State>>, W, D>,
   oneshot::Receiver<ShutdownReport>,
 )
 where
+  B: Build,
   W: Ways,
-  ThreadMode<B>: DriverMode<W, Build = B>,
-  D: Downstream<<W::Claim as Claim>::Origin, <ThreadMode<B> as DriverMode<W>>::Output>,
+  ThreadMode<B, Works<B::State>>: DriverMode<W, Build = B>,
+  D: Downstream<
+      <W::Claim as Claim>::Origin,
+      <ThreadMode<B, Works<B::State>> as DriverMode<W>>::Output,
+    >,
 {
   let resolved = crate::fixtures::resolved(1, 1);
   let services = Arc::new(ServiceCell::empty());
@@ -2515,7 +2520,7 @@ where
 struct Rig {
   framed: FramedDriver<
     agnostic_lite::tokio::TokioRuntime,
-    ThreadMode<IdleBuild>,
+    ThreadMode<IdleBuild, Works<Idle>>,
     crate::ways::Pool<crate::fixtures::Item, Ticket, crate::Priority, IdlePolicy>,
     crate::fixtures::Edge<u64>,
   >,
@@ -2821,7 +2826,7 @@ type TracedStream = Stream<Parcel, Traced, RestedAs<Traced, Kept, Movable>, type
 struct KeyedRig {
   framed: FramedDriver<
     agnostic_lite::tokio::TokioRuntime,
-    ThreadMode<AnswersBuild>,
+    ThreadMode<AnswersBuild, Works<Answers>>,
     KeyedWay<Movable, Traced>,
     TakesAll,
   >,
@@ -3004,7 +3009,7 @@ fn started(
   let (late, lends) = (Arc::clone(&rig.late), Arc::clone(&rig.lends));
   let record = Arc::clone(&rig.record);
   let spawned = rig.drive(|way, _| {
-    <ThreadMode<AnswersBuild> as DriverMode<KeyedWay<Movable>>>::spawn::<
+    <ThreadMode<AnswersBuild, Works<Answers>> as DriverMode<KeyedWay<Movable>>>::spawn::<
       agnostic_lite::tokio::TokioRuntime,
       crate::fixtures::Edge<u64>,
     >(

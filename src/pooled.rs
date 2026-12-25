@@ -24,6 +24,7 @@ use crate::{
   Downstream, Effective, Event, Fingerprint, LaunchFailure, Limit, Loss, Machine, Observer, Parts,
   Refused, ResolveError, Returned, Staffed, Stopping, TeamLane, TeamOptions, TryRefused,
   Unanswered, Unstaffed, Work,
+  body::Works,
   claim::{Guarded, discard, dispose, let_go},
   driver::{Counted, DriverMode, Record, TaskMode, ThreadMode},
   event::{tell, tell_keeping},
@@ -1593,7 +1594,10 @@ where
   <B::State as Work>::Fault: fmt::Display,
   B::Error: fmt::Display + Send + 'static,
 {
-  launch::<R, ThreadMode<B>, <B::State as Work>::Item, G, D, Obs, L>(runtime, options, parts).await
+  launch::<R, ThreadMode<B, Works<B::State>>, <B::State as Work>::Item, G, D, Obs, L>(
+    runtime, options, parts,
+  )
+  .await
 }
 
 /// Launches a pooled team of runtime tasks over one shared multi-lane queue.

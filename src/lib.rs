@@ -128,6 +128,7 @@ pub mod test_util;
 
 mod acts;
 mod between;
+mod body;
 mod build;
 mod cell;
 mod claim;

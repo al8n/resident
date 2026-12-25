@@ -2404,7 +2404,7 @@ async fn unpolled_driver_future_drops_clones_before_observer_without_unwinding()
   });
   let driver = crate::driver::Driver::<
     TokioRuntime,
-    crate::driver::ThreadMode<PanicOnDropBuild>,
+    crate::driver::ThreadMode<PanicOnDropBuild, crate::body::Works<FnWork<(u64, u64)>>>,
     crate::ways::Pool<
       crate::fixtures::Item,
       Ticket,
@@ -3168,7 +3168,7 @@ async fn flusher_sync_drop_does_not_trap_driver_in_one_poll() {
   };
   let driver = crate::driver::Driver::<
     DropSpawnRuntime,
-    crate::driver::ThreadMode<super::AnswerBuild>,
+    crate::driver::ThreadMode<super::AnswerBuild, crate::body::Works<super::AnswerWork>>,
     crate::ways::Pool<
       crate::fixtures::Item,
       Ticket,

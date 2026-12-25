@@ -14,6 +14,7 @@ use hybrid_array::Array;
 use crate::{
   AsyncBuild, AsyncWork, Build, Claim, Downstream, Effective, LaunchFailure, Limit, Machine,
   Observer, Parts, ResolveError, Staffed, TeamLane, TeamOptions, Unstaffed, Work,
+  body::Works,
   driver::{DriverMode, TaskMode, ThreadMode},
   entry::Queue,
   held::Held,
@@ -291,7 +292,7 @@ where
 {
   launch::<
     R,
-    ThreadMode<B>,
+    ThreadMode<B, Works<B::State>>,
     <B::State as Work>::Item,
     G,
     D,
