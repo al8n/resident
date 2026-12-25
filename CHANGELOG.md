@@ -48,3 +48,6 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   the team's supervisor's task: a clone's drop must not block, as `Downstream` says.
 - The crate's documentation states the contract for caller code: what a team guarantees it, which
   panics are caught and told to the observer, and what it must ensure.
+- A downstream that answers closed closes the lane of the item it was asked for, and not every
+  lane: a member goes on sending in its other lanes. A downstream that is wholly closed is asked
+  once for each lane.
