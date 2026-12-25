@@ -1647,8 +1647,10 @@ where
   <B::State as AsyncWork>::Fault: fmt::Display + Send + Sync,
   B::Error: fmt::Display + Send + 'static,
 {
-  launch::<R, TaskMode<B>, <B::State as AsyncWork>::Item, G, D, Obs, L>(runtime, options, parts)
-    .await
+  launch::<R, TaskMode<B, Works<B::State>>, <B::State as AsyncWork>::Item, G, D, Obs, L>(
+    runtime, options, parts,
+  )
+  .await
 }
 
 /// A pooled team's ways, over the crate's own policy.

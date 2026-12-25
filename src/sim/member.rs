@@ -22,6 +22,7 @@ use super::{
 use crate::{
   Activity, AlreadySettled, CallbackKind, CallbackPanic, EmitError, Event, Fault, Member, Priority,
   Unbuilt,
+  body::Given,
   cell::{DownstreamCell, LateMarks},
   claim::{Claims, LateLends, let_go},
   driver::{Fact, Reach, Record},
@@ -742,43 +743,25 @@ impl<F: Field> Gen<F> {
       Ask::Build => Script::Build,
       Ask::Call => {
         let mut lent = self.machine.lend().expect("a call lends its turn's items");
-        match lent.stage() {
-          Stage::Prepare => {
-            let items = lent.items().to_vec();
+        let (call, _) = lent.call().expect("a call lends its turn");
+        let items = call.items.to_vec();
+        match call.given {
+          Given::Prepare => {
             assert_eq!(items.len(), 1, "a prepare turn lends one item");
             let callers = ctx.prepare_callers.entry(items[0].id).or_default();
             let second = !callers.is_empty();
             callers.push(self.member);
             self.call = Some(Call::prepare(items, second));
           }
-          Stage::Advance => {
-            let made = lent.made().expect("an advance call lends what was made");
-            let last = lent.is_last();
-            let (items, stream, _) = lent.split();
-            let items = items.to_vec();
+          Given::Advance(stream, made) => {
             if let Some(note) = field.on_advance_made(items[0].id, &made) {
               ctx.advance_made.insert(items[0].id, note);
             }
-            F::record_call(
-              self.member,
-              stream.expect("an advance call lends its stream state"),
-              &items,
-              last,
-              ctx,
-            );
+            F::record_call(self.member, stream, &items, call.last, ctx);
             self.call = Some(Call::advance(items, made));
           }
-          Stage::Work => {
-            let last = lent.is_last();
-            let (items, stream, _) = lent.split();
-            let items = items.to_vec();
-            F::record_call(
-              self.member,
-              stream.expect("a work call lends its stream state"),
-              &items,
-              last,
-              ctx,
-            );
+          Given::Work(stream) => {
+            F::record_call(self.member, stream, &items, call.last, ctx);
             self.call = Some(Call::work(items));
           }
         }

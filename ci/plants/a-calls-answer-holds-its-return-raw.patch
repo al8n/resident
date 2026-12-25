@@ -1,21 +1,21 @@
-diff --git a/src/member.rs b/src/member.rs
-index 0dec6f0..896a9f1 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -4119,7 +4119,7 @@ where
-               )
-               .await;
-               match called {
--                Called::Returned(returned) => CallEnd::Ended(Ended::Returned(returned)),
-+                Called::Returned(returned) => CallEnd::Ended(Ended::returned(returned)),
-                 Called::Panicked(payload) => CallEnd::Ended(Ended::Panicked(payload)),
-                 Called::Fenced => CallEnd::Fenced,
-               }
+diff --git a/src/body.rs b/src/body.rs
+index 63a7723..3c52e37 100644
+--- a/src/body.rs
++++ b/src/body.rs
+@@ -289,7 +289,7 @@ async fn drive<F: Future, D: Clone, O>(
+ /// How an awaited call ended that deals with its turn's items itself: `work`, or `advance`.
+ fn awaited<F, M>(called: Called<Result<(), Fault<F>>>) -> CallEnd<F, M> {
+   match called {
+-    Called::Returned(returned) => CallEnd::Ended(Ended::Returned(returned)),
++    Called::Returned(returned) => CallEnd::Ended(Ended::returned(returned)),
+     Called::Panicked(payload) => CallEnd::Ended(Ended::Panicked(payload)),
+     Called::Fenced => CallEnd::Fenced,
+   }
 diff --git a/src/park.rs b/src/park.rs
-index 62f5567..1ab8513 100644
+index 1076de0..ea26956 100644
 --- a/src/park.rs
 +++ b/src/park.rs
-@@ -333,7 +333,7 @@ pub(crate) fn attended<F: Future>(
+@@ -352,7 +352,7 @@ pub(crate) fn attended<F: Future>(
  /// caller takes it out, so that an answer dropped with it lets it go under a catch.
  pub(crate) enum Called<T> {
    /// It returned this.
@@ -24,7 +24,7 @@ index 62f5567..1ab8513 100644
    /// A poll of it panicked, with this.
    Panicked(Held<Box<dyn Any + Send>>),
    /// A write that begins a poll met the fence: the call's future was polled no more, and was let
-@@ -346,7 +346,7 @@ impl<T> Called<T> {
+@@ -365,7 +365,7 @@ impl<T> Called<T> {
    /// and what it panicked with is let go under a catch.
    pub(crate) fn into_returned(self) -> Option<T> {
      match self {
@@ -33,7 +33,7 @@ index 62f5567..1ab8513 100644
        Self::Panicked(_) | Self::Fenced => None,
      }
    }
-@@ -403,7 +403,6 @@ pub(crate) fn in_call<F: Future>(
+@@ -422,7 +422,6 @@ pub(crate) fn in_call<F: Future>(
        match polled {
          Ok(Poll::Ready(output)) => {
            // The returned value is held here while the future goes: nothing unwinds beside it.

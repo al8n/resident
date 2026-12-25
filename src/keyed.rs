@@ -372,7 +372,7 @@ where
 {
   launch::<
     R,
-    TaskMode<B>,
+    TaskMode<B, Works<B::State>>,
     <B::State as AsyncWork>::Item,
     G,
     D,

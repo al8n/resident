@@ -6,16 +6,19 @@
 //! that, and decides nothing else.
 
 use core::{
-  any::Any, convert::Infallible, marker::PhantomData, panic::AssertUnwindSafe, task::Waker,
+  any::Any, convert::Infallible, future::Future, marker::PhantomData, panic::AssertUnwindSafe,
+  task::Waker,
 };
 use std::panic::catch_unwind;
 
 use crate::{
-  Fault, Fingerprint, Pipelined, Turn, Work,
+  AsyncTurn, AsyncWork, Fault, Fingerprint, Observer, Pipelined, Turn, Work,
   claim::discard,
-  member::{CallEnd, Ended},
-  park::MemberWaker,
+  held::Held,
+  member::{CallEnd, Cleanup, Ended, catch_once, tell_caught},
+  park::{Called, MemberWaker, in_call},
   pipelined,
+  stop::Ends,
   work::Doors,
 };
 
@@ -171,6 +174,125 @@ fn ended<F, M>(ran: Result<Result<(), Fault<F>>, Box<dyn Any + Send>>) -> CallEn
 fn uncalled<F, M>() -> CallEnd<F, M> {
   debug_assert!(false, "a turn calls a stage that its body has");
   CallEnd::Ended(Ended::returned(Ok(())))
+}
+
+/// What stands around one call of a task's: the cleanup of the doors that it lets go, what tells it
+/// that its member is to end, and who hears what was caught.
+pub(crate) struct Around<'a, D, O> {
+  pub(crate) cleanup: Cleanup<'a, D, O>,
+  pub(crate) ends: Ends<'a>,
+  pub(crate) observer: &'a Held<std::sync::Arc<dyn Observer>>,
+}
+
+/// A task's body, by its stages: as [`OnThread`], awaited.
+pub(crate) trait OnTask: 'static {
+  /// The member's state, as its build makes it.
+  type Body: Send;
+  /// What a turn lends the body.
+  type Item: Send + Sync + 'static;
+  /// What the body sends downstream.
+  type Output;
+  /// What settles an item.
+  type Answer;
+  /// A failure that is not one item's.
+  type Fault: Send + Sync;
+  /// What a stream keeps between its items.
+  type Stream: Default + Send;
+  /// What an item's `prepare` made, on its way to its `advance`. A body of one stage has none.
+  type Made: Send;
+
+  /// What `item` asks, as content, by the body's own word.
+  fn fingerprint(item: &Self::Item) -> Option<Fingerprint>;
+
+  /// Makes `call` on `body`, and awaits it: its one method that the call names. Nothing is awaited
+  /// here once that method's future has answered.
+  fn call<D, O>(
+    body: &mut Self::Body,
+    call: Call<'_, Self::Item, Self::Stream, Self::Made>,
+    doors: &mut (dyn Doors<Self::Output, Self::Answer> + Send),
+    around: Around<'_, D, O>,
+  ) -> impl Future<Output = CallEnd<Self::Fault, Self::Made>> + Send
+  where
+    D: Clone + Send + 'static,
+    O: Clone + Send + Sync + 'static;
+}
+
+impl<T> OnTask for Works<T>
+where
+  T: AsyncWork<Item: Send + Sync + 'static, Fault: Send + Sync, Stream: Send> + Send + 'static,
+{
+  type Body = T;
+  type Item = T::Item;
+  type Output = T::Output;
+  type Answer = T::Answer;
+  type Fault = T::Fault;
+  type Stream = T::Stream;
+  type Made = Infallible;
+
+  fn fingerprint(item: &T::Item) -> Option<Fingerprint> {
+    T::fingerprint(item)
+  }
+
+  async fn call<D, O>(
+    body: &mut T,
+    call: Call<'_, T::Item, T::Stream, Infallible>,
+    doors: &mut (dyn Doors<T::Output, T::Answer> + Send),
+    around: Around<'_, D, O>,
+  ) -> CallEnd<T::Fault>
+  where
+    D: Clone + Send + 'static,
+    O: Clone + Send + Sync + 'static,
+  {
+    let Given::Work(stream) = call.given else {
+      return uncalled();
+    };
+    let mut turn = AsyncTurn::<T>::new(call.items, call.last, doors, around.ends);
+    let given = (body, stream, &mut turn);
+    // The closure makes the call's future alone.
+    let future = catch_once(move || {
+      let (body, stream, turn) = given;
+      body.work(stream, turn)
+    });
+    awaited(drive(future, around).await)
+  }
+}
+
+/// Drives the future of one call to its end, inside the wrapper of a task's call. `future`: what the
+/// body's method answered, or what it panicked with.
+///
+/// It is the body's own future, with nothing around it. [`in_call`] keeps it in a place of its own:
+/// a poll that unwinds leaves it there whole, and it is let go under a catch of its own; so is one
+/// that answered, beside an answer that is held. A block or an adapter around it would let it go
+/// inside its own poll: a panic of that drop would take the answer with it, and one beside another
+/// panic would end the process.
+async fn drive<F: Future, D: Clone, O>(
+  future: Result<F, Box<dyn Any + Send>>,
+  around: Around<'_, D, O>,
+) -> Called<F::Output> {
+  match future {
+    Ok(future) => {
+      let Around {
+        cleanup, observer, ..
+      } = around;
+      in_call(
+        cleanup.heartbeat(),
+        cleanup.beat(),
+        || cleanup.run(|caught| tell_caught(observer, caught)),
+        future,
+      )
+      .await
+    }
+    Err(payload) => Called::Panicked(Held::new(payload)),
+  }
+}
+
+/// How an awaited call ended that deals with its turn's items itself: `work`, or `advance`.
+fn awaited<F, M>(called: Called<Result<(), Fault<F>>>) -> CallEnd<F, M> {
+  match called {
+    Called::Returned(returned) => CallEnd::Ended(Ended::Returned(returned)),
+    Called::Panicked(payload) => CallEnd::Ended(Ended::Panicked(payload)),
+    Called::Fenced => CallEnd::Fenced,
+  }
 }
 
 #[cfg(test)]

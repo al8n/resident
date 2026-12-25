@@ -115,6 +115,23 @@ impl Doors<Infallible, u32> for EmptyDoors {
   }
 }
 
+/// What an `Ended::Returned` holds, whether wrapped in `Held` or held raw.
+trait Returned<F> {
+  fn into_result(self) -> Option<Result<(), Fault<F>>>;
+}
+
+impl<F> Returned<F> for Result<(), Fault<F>> {
+  fn into_result(self) -> Option<Result<(), Fault<F>>> {
+    Some(self)
+  }
+}
+
+impl<F> Returned<F> for crate::held::Held<Result<(), Fault<F>>> {
+  fn into_result(self) -> Option<Result<(), Fault<F>>> {
+    self.into_inner()
+  }
+}
+
 #[test]
 fn a_stage_ends_as_its_body_says() {
   let member = MemberWaker::thread();
@@ -189,8 +206,8 @@ fn a_stage_ends_as_its_body_says() {
       &waker,
     );
     match end {
-      CallEnd::Ended(Ended::Returned(mut returned)) => {
-        assert!(matches!(returned.take(), Some(Err(Fault::Fatal(2)))));
+      CallEnd::Ended(Ended::Returned(returned)) => {
+        assert!(matches!(returned.into_result(), Some(Err(Fault::Fatal(2)))));
       }
       _ => panic!("fatal prepare must return Ended::Returned(Err(Fault::Fatal(2)))"),
     }
@@ -241,8 +258,8 @@ fn a_stage_ends_as_its_body_says() {
       &waker,
     );
     match end {
-      CallEnd::Ended(Ended::Returned(mut returned)) => {
-        assert!(matches!(returned.take(), Some(Ok(()))));
+      CallEnd::Ended(Ended::Returned(returned)) => {
+        assert!(matches!(returned.into_result(), Some(Ok(()))));
       }
       _ => panic!("Ok advance must return Ended::Returned(Ok(()))"),
     }
@@ -274,8 +291,11 @@ fn a_stage_ends_as_its_body_says() {
       &waker,
     );
     match end {
-      CallEnd::Ended(Ended::Returned(mut returned)) => {
-        assert!(matches!(returned.take(), Some(Err(Fault::Recoverable(3)))));
+      CallEnd::Ended(Ended::Returned(returned)) => {
+        assert!(matches!(
+          returned.into_result(),
+          Some(Err(Fault::Recoverable(3)))
+        ));
       }
       _ => panic!("Recoverable advance must return Ended::Returned(Err(Fault::Recoverable(3)))"),
     }
@@ -305,8 +325,8 @@ fn a_stage_ends_as_its_body_says() {
       &waker,
     );
     match end {
-      CallEnd::Ended(Ended::Returned(mut returned)) => {
-        assert!(matches!(returned.take(), Some(Err(Fault::Fatal(4)))));
+      CallEnd::Ended(Ended::Returned(returned)) => {
+        assert!(matches!(returned.into_result(), Some(Err(Fault::Fatal(4)))));
       }
       _ => panic!("Fatal advance must return Ended::Returned(Err(Fault::Fatal(4)))"),
     }

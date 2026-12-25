@@ -147,7 +147,8 @@ fn public_futures_are_send() {
       keyed_pinned_async_parts,
     );
     assert_send(&keyed_pinned_task_launch);
-    let member = crate::member::task_loop::<TokioRuntime, _, _, _>(task_args);
+    let member =
+      crate::member::task_loop::<TokioRuntime, _, crate::body::Works<_>, _, _>(task_args);
     assert_send(&member);
   }
 
