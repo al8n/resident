@@ -1,0 +1,83 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..02477b4 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -619,7 +619,7 @@ enum Start<S, Origin, O> {
+   /// Nothing may leave; this waker left the waiters.
+   Ready(Vec<Waker>, Option<Waker>),
+   /// This poll took the inner downstream and one step out.
+-  Work(Option<S>, Leaving<Origin>, Step<O>, Option<Waker>),
++  Work(Option<S>, Leaving<Origin>, Step<O>, Option<Waker>, bool),
+ }
+ 
+ /// How one step against the inner downstream ended.
+@@ -652,7 +652,7 @@ where
+   O: Send + 'static,
+ {
+   let mut cached_waker: Option<Waker> = None;
+-  let (mut hands, mut leaving, mut step) = loop {
++  let (mut hands, mut leaving, mut step, mut more) = loop {
+     let start = {
+       let mut state = lock(&lane.state);
+       match &state.inner {
+@@ -682,7 +682,8 @@ where
+               Inner::Missing => None,
+               Inner::Out => unreachable!("inner was checked not to be Out"),
+             };
+-            Start::Work(hands, leaving, step, duplicate)
++            let more = state.ordinals.may_leave();
++            Start::Work(hands, leaving, step, duplicate, more)
+           } else {
+             let mut dropped = Vec::new();
+             state.leave(cx.waker(), &mut dropped);
+@@ -708,11 +709,11 @@ where
+         }
+         return Poll::Ready(());
+       }
+-      Start::Work(hands, leaving, step, duplicate) => {
++      Start::Work(hands, leaving, step, duplicate, more) => {
+         if let Some(waker) = duplicate {
+           thrown.drop_val(waker);
+         }
+-        break (hands, leaving, step);
++        break (hands, leaving, step, more);
+       }
+     }
+   };
+@@ -769,7 +770,7 @@ where
+ 
+     enum After<S, Origin, O> {
+       Pending(Vec<Waker>),
+-      Next(Leaving<Origin>, Step<O>, Vec<Waker>, Option<S>),
++      Next(Leaving<Origin>, Step<O>, bool, Vec<Waker>, Option<S>),
+       Done(Vec<Waker>, Vec<Waker>, Option<S>),
+     }
+ 
+@@ -837,8 +838,9 @@ where
+               hands.take()
+             }
+           };
+-          if let Some((next_leaving, next_step)) = state.ordinals.leave() {
+-            After::Next(next_leaving, next_step, wakes, old_inner)
++          if more && let Some((next_leaving, next_step)) = state.ordinals.leave() {
++            let next_more = state.ordinals.may_leave();
++            After::Next(next_leaving, next_step, next_more, wakes, old_inner)
+           } else {
+             state.inner = match hands.take() {
+               Some(inner) => Inner::In(inner),
+@@ -861,13 +863,14 @@ where
+         }
+         return Poll::Pending;
+       }
+-      After::Next(next_leaving, next_step, wakes, old_inner) => {
++      After::Next(next_leaving, next_step, next_more, wakes, old_inner) => {
+         thrown.wake_all(wakes);
+         if let Some(old_inner) = old_inner {
+           thrown.drop_val(old_inner);
+         }
+         leaving = next_leaving;
+         step = next_step;
++        more = next_more;
+       }
+       After::Done(wakes, dropped, old_inner) => {
+         thrown.wake_all(wakes);

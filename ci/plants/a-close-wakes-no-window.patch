@@ -1,0 +1,12 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..8ce578b 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -809,7 +809,6 @@ where
+               }
+               spent.push(Spent::Output(output));
+               state.ordinals.close(&mut spent);
+-              state.take(&[For::Window], None, &mut wakes);
+               None
+             }
+             Finished::CloneFailed(output) => {

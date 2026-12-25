@@ -1,0 +1,14 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..678ea93 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -579,6 +579,9 @@ where
+     if matches!(thrown.catch(|| own.poll_flush(cx)), Some(Poll::Pending)) {
+       pending = true;
+     }
++    if let Some(payload) = thrown.take() {
++      resume_unwind(payload);
++    }
+     if pending {
+       if let Some(payload) = thrown.take() {
+         let displaced = {

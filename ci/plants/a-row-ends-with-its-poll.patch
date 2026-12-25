@@ -1,0 +1,12 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..60d86f3 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -677,6 +677,7 @@ where
+             let duplicate = cached_waker
+               .take()
+               .and_then(|waker| state.join(waker, For::Room));
++            state.panics = 0;
+             let hands = match mem::replace(&mut state.inner, Inner::Out) {
+               Inner::In(inner) => Some(inner),
+               Inner::Missing => None,

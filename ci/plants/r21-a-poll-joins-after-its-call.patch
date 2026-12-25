@@ -1,0 +1,60 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..be48afc 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -671,12 +671,8 @@ where
+             let mut dropped = Vec::new();
+             state.leave(cx.waker(), &mut dropped);
+             Start::Ready(dropped, cached_waker.take())
+-          } else if cached_waker.is_none() && !state.has_waiter(cx.waker(), For::Room) {
+-            Start::NeedWaker
+           } else if let Some((leaving, step)) = state.ordinals.leave() {
+-            let duplicate = cached_waker
+-              .take()
+-              .and_then(|waker| state.join(waker, For::Room));
++            let duplicate = cached_waker.take();
+             let hands = match mem::replace(&mut state.inner, Inner::Out) {
+               Inner::In(inner) => Some(inner),
+               Inner::Missing => None,
+@@ -768,11 +764,12 @@ where
+     };
+ 
+     enum After<S, Origin, O> {
+-      Pending(Vec<Waker>),
++      Pending(Vec<Waker>, Option<Waker>),
+       Next(Leaving<Origin>, Step<O>, Vec<Waker>, Option<S>),
+       Done(Vec<Waker>, Vec<Waker>, Option<S>),
+     }
+ 
++    let pending_waker = matches!(outcome, StepOutcome::Pending(_)).then(|| cx.waker().clone());
+     let after = {
+       let mut state = lock(&lane.state);
+       let mut wakes = Vec::new();
+@@ -781,12 +778,13 @@ where
+           if let Some(origin) = state.ordinals.returned(leaving, Returned::Unsent(output)) {
+             spent.push(Spent::Origin(origin));
+           }
++          let duplicate = pending_waker.and_then(|waker| state.join(waker, For::Room));
+           state.inner = match hands.take() {
+             Some(inner) => Inner::In(inner),
+             None => Inner::Missing,
+           };
+           state.take(&[For::Turn], None, &mut wakes);
+-          After::Pending(wakes)
++          After::Pending(wakes, duplicate)
+         }
+         StepOutcome::Done(finished) => {
+           let old_inner = match finished {
+@@ -854,8 +852,11 @@ where
+     };
+ 
+     match after {
+-      After::Pending(wakes) => {
++      After::Pending(wakes, duplicate) => {
+         thrown.wake_all(wakes);
++        if let Some(waker) = duplicate {
++          thrown.drop_val(waker);
++        }
+         for entry in spent {
+           thrown.drop_val(entry);
+         }

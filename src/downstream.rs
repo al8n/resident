@@ -278,6 +278,13 @@ impl<'a, Origin> Parent<'a, Origin> {
       streamed: first.streamed,
     }
   }
+
+  /// The same parent, marked as a tail sent after the stream's last item.
+  #[allow(dead_code, reason = "driven from the lane")]
+  pub(crate) const fn after_the_last(mut self) -> Self {
+    self.tail = true;
+    self
+  }
 }
 
 #[cfg(test)]

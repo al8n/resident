@@ -1,0 +1,12 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..90e1a1e 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -794,7 +794,6 @@ where
+               if let Some(origin) = state.ordinals.returned(leaving, Returned::Done) {
+                 spent.push(Spent::Origin(origin));
+               }
+-              state.panics = 0;
+               None
+             }
+             Finished::Marked => {

@@ -1,0 +1,13 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..9c56605 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -130,7 +130,7 @@ impl Thrown {
+       self.catch(|| waker.wake_by_ref());
+     }
+     for waker in wakers {
+-      self.drop_val(waker);
++      drop(waker);
+     }
+   }
+ 
