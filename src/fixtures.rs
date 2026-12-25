@@ -907,11 +907,11 @@ impl<O> Edge<O> {
   /// What a `poll_ready` of this edge answers, under the node's lock: a unit where it holds one, or
   /// where one is free and no reserve waits before it; else its place in the line, with `cx`'s
   /// waker.
-  fn reserve(&self, cx: &Context<'_>, lane: usize) -> Poll<Result<(), fairlane::Closed>> {
+  fn reserve(&self, cx: &Context<'_>, lane: usize) -> Poll<Result<(), DownstreamClosed<()>>> {
     let mut guard = lock(&self.node);
     let node = &mut *guard;
     if node.closed || node.closed_lanes.contains(&lane) {
-      return Poll::Ready(Err(fairlane::Closed));
+      return Poll::Ready(Err(DownstreamClosed(())));
     }
     let hold = node.holds.entry(self.id).or_default();
     hold.permit = true;
@@ -989,7 +989,7 @@ impl<O: Send + 'static> Downstream<u64, O> for Edge<O> {
     &mut self,
     cx: &mut Context<'_>,
     parent: Parent<'_, u64>,
-  ) -> Poll<Result<(), fairlane::Closed>> {
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
     if mem::take(&mut lock(&self.node).panic_next_ready) {
       panic!("a poll_ready that panics");
     }

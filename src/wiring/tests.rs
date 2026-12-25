@@ -2218,7 +2218,7 @@ async fn unpolled_driver_future_drops_clones_before_observer_without_unwinding()
       &mut self,
       _cx: &mut Context<'_>,
       _parent: crate::Parent<'_, u64>,
-    ) -> Poll<Result<(), fairlane::Closed>> {
+    ) -> Poll<Result<(), crate::DownstreamClosed<()>>> {
       Poll::Ready(Ok(()))
     }
 
@@ -2512,7 +2512,7 @@ impl crate::Downstream<u64, (u64, u64)> for Shatter {
     &mut self,
     _cx: &mut Context<'_>,
     _parent: crate::Parent<'_, u64>,
-  ) -> Poll<Result<(), fairlane::Closed>> {
+  ) -> Poll<Result<(), crate::DownstreamClosed<()>>> {
     Poll::Ready(Ok(()))
   }
 
@@ -6202,7 +6202,7 @@ async fn task_a_pending_async_call_bounds_panic_payload_retention() {
       &mut self,
       _cx: &mut Context<'_>,
       _parent: Parent<'_, u64>,
-    ) -> Poll<Result<(), fairlane::Closed>> {
+    ) -> Poll<Result<(), DownstreamClosed<()>>> {
       Poll::Ready(Ok(()))
     }
 

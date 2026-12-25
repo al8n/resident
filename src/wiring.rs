@@ -643,7 +643,7 @@ impl<O: Send + 'static, D: Downstream<u64, O>> Downstream<u64, O> for Controlled
     &mut self,
     cx: &mut Context<'_>,
     parent: Parent<'_, u64>,
-  ) -> Poll<Result<(), fairlane::Closed>> {
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
     self.inner.poll_ready(cx, parent)
   }
 

@@ -47,7 +47,7 @@ impl Downstream<(), ()> for Below {
     &mut self,
     _: &mut Context<'_>,
     _: Parent<'_, ()>,
-  ) -> Poll<Result<(), fairlane::Closed>> {
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
     Poll::Ready(Ok(()))
   }
 
@@ -323,7 +323,7 @@ impl Downstream<(), ()> for Raising {
     &mut self,
     _: &mut Context<'_>,
     _: Parent<'_, ()>,
-  ) -> Poll<Result<(), fairlane::Closed>> {
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
     Poll::Ready(Ok(()))
   }
 

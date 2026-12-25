@@ -51,7 +51,7 @@ pub trait Downstream<Origin, O>: Clone + Send + 'static {
   ///
   /// # Errors
   ///
-  /// [`fairlane::Closed`], where the downstream takes nothing more in for the lane of `parent`
+  /// [`DownstreamClosed`], where the downstream takes nothing more in for the lane of `parent`
   /// ([`Parent::lane_index`]). It is said of that lane, and not of the item nor of its stream:
   /// this member sends nothing more in that lane until it is built again. Its other lanes go on,
   /// so this door may be called again, for a `parent` of another lane. A closed answer ends the
@@ -62,7 +62,7 @@ pub trait Downstream<Origin, O>: Clone + Send + 'static {
     &mut self,
     cx: &mut Context<'_>,
     parent: Parent<'_, Origin>,
-  ) -> Poll<Result<(), fairlane::Closed>>;
+  ) -> Poll<Result<(), DownstreamClosed<()>>>;
 
   /// Sends `output`, filed under `parent`. It never waits: `poll_ready` answered `Ready` for
   /// `parent` just before, with no call between.
@@ -137,7 +137,7 @@ impl<Origin> Downstream<Origin, Infallible> for () {
     &mut self,
     _: &mut Context<'_>,
     _: Parent<'_, Origin>,
-  ) -> Poll<Result<(), fairlane::Closed>> {
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
     Poll::Ready(Ok(()))
   }
 
@@ -308,8 +308,15 @@ impl<Origin> Copy for Parent<'_, Origin> {}
 /// The downstream takes nothing more in for the item's lane: the output that was not sent, handed
 /// back.
 ///
-/// A downstream's [`send`](Downstream::send) answers `Err(DownstreamClosed(output))`.
+/// A downstream's [`poll_ready`](Downstream::poll_ready) answers `Err(DownstreamClosed(()))`, and
+/// its [`send`](Downstream::send) answers `Err(DownstreamClosed(output))`.
 pub struct DownstreamClosed<O>(pub O);
+
+impl From<fairlane::Closed> for DownstreamClosed<()> {
+  fn from(_: fairlane::Closed) -> Self {
+    Self(())
+  }
+}
 
 impl<O> DownstreamClosed<O> {
   /// The output that was not sent.

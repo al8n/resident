@@ -1879,7 +1879,7 @@ fn framed_driver_drop_releases_parked_reserves_before_flusher_clone_drops() {
       &mut self,
       _: &mut core::task::Context<'_>,
       _: Parent<'_, u64>,
-    ) -> core::task::Poll<Result<(), fairlane::Closed>> {
+    ) -> core::task::Poll<Result<(), DownstreamClosed<()>>> {
       core::task::Poll::Ready(Ok(()))
     }
 
@@ -2174,7 +2174,7 @@ fn framed_driver_drop_reports_cancel_wakes_and_defers_observer_panics() {
       &mut self,
       _: &mut core::task::Context<'_>,
       _: Parent<'_, u64>,
-    ) -> core::task::Poll<Result<(), fairlane::Closed>> {
+    ) -> core::task::Poll<Result<(), DownstreamClosed<()>>> {
       core::task::Poll::Ready(Ok(()))
     }
 
@@ -2797,7 +2797,7 @@ impl Downstream<std::sync::Arc<()>, u64> for TakesAll {
     &mut self,
     _: &mut core::task::Context<'_>,
     _: crate::Parent<'_, std::sync::Arc<()>>,
-  ) -> core::task::Poll<Result<(), fairlane::Closed>> {
+  ) -> core::task::Poll<Result<(), crate::DownstreamClosed<()>>> {
     core::task::Poll::Ready(Ok(()))
   }
 

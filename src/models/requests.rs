@@ -7,7 +7,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use fairlane::{Closed, DefaultPolicy, OwnedPermit, ReserveOwned, Single};
+use fairlane::{DefaultPolicy, OwnedPermit, ReserveOwned, Single};
 use loom::{
   sync::{
     Arc,
@@ -356,7 +356,11 @@ impl Claim for DummyClaim {
 struct DummyDownstream;
 
 impl Downstream<(), ()> for DummyDownstream {
-  fn poll_ready(&mut self, _: &mut Context<'_>, _: Parent<'_, ()>) -> Poll<Result<(), Closed>> {
+  fn poll_ready(
+    &mut self,
+    _: &mut Context<'_>,
+    _: Parent<'_, ()>,
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
     Poll::Ready(Ok(()))
   }
 

@@ -142,7 +142,7 @@ impl<Origin, O> Downstream<Origin, O> for Below {
     &mut self,
     _: &mut Context<'_>,
     _: Parent<'_, Origin>,
-  ) -> Poll<Result<(), fairlane::Closed>> {
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
     Poll::Ready(Ok(()))
   }
 

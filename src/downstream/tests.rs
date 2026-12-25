@@ -34,3 +34,9 @@ fn a_fate_names_every_outcome() {
     assert!(!fate.is_whole());
   }
 }
+
+#[test]
+fn a_closed_channel_becomes_downstream_closed() {
+  let closed: DownstreamClosed<()> = fairlane::Closed.into();
+  assert_eq!(closed.into_inner(), ());
+}

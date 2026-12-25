@@ -1150,7 +1150,7 @@ impl Downstream<Gate, ()> for Counting {
     &mut self,
     _: &mut Context<'_>,
     _: Parent<'_, Gate>,
-  ) -> Poll<Result<(), fairlane::Closed>> {
+  ) -> Poll<Result<(), crate::DownstreamClosed<()>>> {
     Poll::Ready(Ok(()))
   }
 

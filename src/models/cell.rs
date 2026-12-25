@@ -8,7 +8,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use fairlane::{Closed, DefaultPolicy, OwnedPermit, Quota, ReserveOwned, Sender, Single};
+use fairlane::{DefaultPolicy, OwnedPermit, Quota, ReserveOwned, Sender, Single};
 use loom::{
   sync::{
     Arc, Mutex,
@@ -154,7 +154,11 @@ fn reclaim<D: Downstream<(), u8>>(reach: &Gen<D>, driver: &mut D, record: &Recor
 struct LogsMarks(Arc<Mutex<Vec<&'static str>>>);
 
 impl Downstream<(), u8> for LogsMarks {
-  fn poll_ready(&mut self, _: &mut Context<'_>, _: Parent<'_, ()>) -> Poll<Result<(), Closed>> {
+  fn poll_ready(
+    &mut self,
+    _: &mut Context<'_>,
+    _: Parent<'_, ()>,
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
     Poll::Ready(Ok(()))
   }
 
@@ -228,7 +232,11 @@ fn r22_a_mark_follows_the_act_in_flight() {
 struct CountsMarks(Arc<AtomicUsize>);
 
 impl Downstream<(), u8> for CountsMarks {
-  fn poll_ready(&mut self, _: &mut Context<'_>, _: Parent<'_, ()>) -> Poll<Result<(), Closed>> {
+  fn poll_ready(
+    &mut self,
+    _: &mut Context<'_>,
+    _: Parent<'_, ()>,
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
     Poll::Ready(Ok(()))
   }
 
@@ -530,7 +538,11 @@ impl Clone for Unit {
 }
 
 impl Downstream<(), ()> for Unit {
-  fn poll_ready(&mut self, cx: &mut Context<'_>, _: Parent<'_, ()>) -> Poll<Result<(), Closed>> {
+  fn poll_ready(
+    &mut self,
+    cx: &mut Context<'_>,
+    _: Parent<'_, ()>,
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
     if self.permit.is_some() {
       return Poll::Ready(Ok(()));
     }
@@ -539,7 +551,11 @@ impl Downstream<(), ()> for Unit {
     match Pin::new(reserve).poll(cx) {
       Poll::Ready(granted) => {
         self.reserve = None;
-        Poll::Ready(granted.map(|permit| self.permit = Some(permit)))
+        Poll::Ready(
+          granted
+            .map(|permit| self.permit = Some(permit))
+            .map_err(Into::into),
+        )
       }
       Poll::Pending => Poll::Pending,
     }

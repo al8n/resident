@@ -187,7 +187,7 @@ mod run {
       &mut self,
       _cx: &mut Context<'_>,
       _parent: Parent<'_, u64>,
-    ) -> Poll<Result<(), fairlane::Closed>> {
+    ) -> Poll<Result<(), DownstreamClosed<()>>> {
       Poll::Ready(Ok(()))
     }
 

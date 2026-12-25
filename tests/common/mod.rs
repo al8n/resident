@@ -294,7 +294,7 @@ impl Downstream<u64, u64> for Edge {
     &mut self,
     cx: &mut Context<'_>,
     _parent: Parent<'_, u64>,
-  ) -> Poll<Result<(), fairlane::Closed>> {
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
     let (ready, hook) = {
       let mut state = lock(&self.state);
       if state.permits.get(&self.id) == Some(&true) {
