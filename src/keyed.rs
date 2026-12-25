@@ -12,9 +12,9 @@ use fairlane::{Lane, LaneOptions, Malformed, PerLane};
 use hybrid_array::Array;
 
 use crate::{
-  Build, Claim, Downstream, Effective, LaunchFailure, Limit, Machine, Observer, Parts,
-  ResolveError, Staffed, TeamLane, TeamOptions, Unstaffed, Work,
-  driver::{DriverMode, ThreadMode},
+  AsyncBuild, AsyncWork, Build, Claim, Downstream, Effective, LaunchFailure, Limit, Machine,
+  Observer, Parts, ResolveError, Staffed, TeamLane, TeamOptions, Unstaffed, Work,
+  driver::{DriverMode, TaskMode, ThreadMode},
   entry::Queue,
   held::Held,
   launch::{BuiltChannel, LaunchParts, PART_TAKEN},
@@ -300,6 +300,74 @@ where
     K,
     C,
     <B::State as Work>::Stream,
+    M,
+    U,
+  >(runtime, options, partitioner, parts)
+  .await
+}
+
+/// Launches a keyed team of runtime tasks whose items of one key's stream are worked one at a
+/// time, in order, on one stream state.
+///
+/// Resolves once every member's first state stands, or the launch is refused. Where the build
+/// timeout is [`Limit::Unlimited`], a first build that never returns means this future never
+/// resolves. A launch whose runtime drops the team's supervisor before the launch completes is
+/// refused as well.
+///
+/// A body that computes without awaiting holds its runtime's worker; on a runtime of one thread it
+/// holds the team's supervisor too, and a member that never yields is then never named.
+///
+/// A member that is given up is cancelled by its runtime's `abort`, on the team's supervisor's
+/// task: a runtime that drops a parked future there at once runs that member's destructors on it.
+///
+/// The stream's state must be `Send` even under [`Pinned`], because a task's future holds its
+/// shelf across polls.
+///
+/// Dropping the future while the launch is in flight raises an aborting stop with no grace, which
+/// the team reads at its next sample. Until that sample a first build goes on; at that sample its
+/// task is aborted. What the future still holds of the caller's is let go under a catch: `parts`,
+/// where it was never polled; a refusal that nobody took, with its build's error; and the waker it
+/// was last polled with. A panic there has nobody to tell, and is disposed of.
+///
+/// # Errors
+///
+/// [`Unstaffed`], carrying [`LaunchFailure::Queue`] if any lane's stream queue could not be made
+/// for the real item type, or [`LaunchFailure::Member`] naming the lowest member whose first state
+/// did not stand.
+pub async fn tasks<R, B, G, D, Obs, L, K, C, M, U>(
+  runtime: R,
+  options: Resolved<L>,
+  partitioner: Partitioner<K, C, M, U>,
+  parts: Parts<B, D, Obs>,
+) -> Result<Staffed<Producer<K, C, <B::State as AsyncWork>::Item, G, L, U>>, Unstaffed<B::Error>>
+where
+  R: RuntimeLite,
+  B: AsyncBuild,
+  B::State: AsyncWork,
+  G: Claim<Answer = <B::State as AsyncWork>::Answer, Fault = <B::State as AsyncWork>::Fault>,
+  D: Downstream<G::Origin, <B::State as AsyncWork>::Output>,
+  Obs: Observer,
+  L: TeamLane,
+  K: Eq + Hash + Send + Sync + 'static,
+  C: Ord + Send + Sync + 'static,
+  M: Mobility<<B::State as AsyncWork>::Stream>,
+  U: Placer<K> + Send + Sync + 'static,
+  <B::State as AsyncWork>::Item: Send + Sync + 'static,
+  <B::State as AsyncWork>::Fault: fmt::Display + Send + Sync,
+  <B::State as AsyncWork>::Stream: Send,
+  B::Error: fmt::Display + Send + 'static,
+{
+  launch::<
+    R,
+    TaskMode<B>,
+    <B::State as AsyncWork>::Item,
+    G,
+    D,
+    Obs,
+    L,
+    K,
+    C,
+    <B::State as AsyncWork>::Stream,
     M,
     U,
   >(runtime, options, partitioner, parts)
