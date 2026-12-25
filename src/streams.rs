@@ -653,11 +653,12 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// does not unwind.
   ///
   /// An address with no scope is the same as whatever the key's line has seen, and a scope is
-  /// later than no scope. A later scope ends the key's newest entry, and opens the next stream
-  /// behind it. An earlier one is refused as superseded, and the line remembers it. The same scope
-  /// is refused where a release has covered it; otherwise it joins the newest stream where that
-  /// stream has no seal, it is refused for a tombstone's cause, and it opens the next stream behind
-  /// any other entry.
+  /// later than no scope. A later scope interrupts the key's newest stream as superseded, unless
+  /// that stream's last item is on its way; a tombstone there has come to its own end; and the next
+  /// stream opens behind whatever stays. An earlier one is refused as superseded, and the line
+  /// remembers it. The same scope is refused where a release has covered it; otherwise it joins the
+  /// newest stream where that stream has no seal, it is refused for a tombstone's cause, and it
+  /// opens the next stream behind any other entry.
   ///
   /// An item refused as released that does not end its stream changes nothing. One that ends it
   /// is still its stream's own end, whatever it is answered: it ends the key's newest entry as
@@ -691,7 +692,9 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     let newest = line.last;
     let lookup = match scope_order(scope, line.latest.as_ref()) {
       Ordering::Greater => {
-        // The line first: it has seen this scope from now on, so it stays whatever leaves it.
+        // `see` comes first: it compares, and nothing is written yet. The line has seen this scope
+        // from now on, so it stays whatever leaves it.
+        line.see(scope);
         let before = mem::replace(&mut line.latest, scope.cloned());
         deferred.removed.scopes.extend(before);
         // A later scope opens the line's next epoch. Past the last epoch it can number, the epoch
@@ -699,9 +702,8 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         // for stream ids.
         line.epoch = line.epoch.and_then(|epoch| epoch.checked_add(1));
         line.released = false;
-        line.see(scope);
         if let Some(newest) = newest {
-          self.end_entry(newest, &mut deferred);
+          self.overtake(newest, &mut deferred);
         }
         self.opening(key, hash, scope, ends, placed, open)
       }
@@ -1438,6 +1440,36 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       })
     });
     newest.is_some_and(|id| self.end_entry(id, deferred))
+  }
+
+  /// A later scope has come to the line whose newest entry is `id`. A stream there is interrupted:
+  /// what it holds reads superseded at once, the item in a member's hands runs to its turn's end,
+  /// and the entry stays until its state is dropped. It leaves no tombstone: the line refuses an
+  /// earlier scope by itself. A stream sealed `Last` completes, since its last item is on its way;
+  /// one sealed `Closing` lost an item, and cannot end whole. A tombstone has come to its own end.
+  ///
+  /// The newest entry alone is judged: each entry before it is sealed, or ended.
+  fn overtake(&mut self, id: StreamId, deferred: &mut Deferred<K, C, E>) {
+    match self.entries.get(&id).map(|record| &record.kind) {
+      Some(Kind::Tombstone { .. }) => self.end_tombstone(id, deferred),
+      Some(Kind::Stream {
+        seal: None | Some(Seal::Closing),
+        ..
+      }) => self.conclude(
+        id,
+        Unanswered::Displaced(Displacement::Superseded),
+        None,
+        deferred,
+      ),
+      Some(
+        Kind::Stream {
+          seal: Some(Seal::Last),
+          ..
+        }
+        | Kind::Ended { .. },
+      )
+      | None => {}
+    }
   }
 
   /// The key's newest entry, `id`, ends: where it is a stream with no seal, it is sealed `Closing`,
