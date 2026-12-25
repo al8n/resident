@@ -807,6 +807,53 @@ fn an_aborting_stop_settles_what_is_queued_and_what_is_in_hand() {
 }
 
 #[test]
+fn a_deadlines_grace_lets_a_turn_return() {
+  // When the team stopped, and how many threads it left behind.
+  let ended = |sim: &Sim| stopped(sim).map(|(when, report)| (when, report.detached()));
+  both(|kind| {
+    // The gate opens inside the grace, or not at all.
+    for opens in [true, false] {
+      let (x, y) = (1, 2);
+      let gate = Gate(1);
+      let plan = Plan::standing(kind, 1)
+        .batch(1)
+        .acts(x, &[Act::Stall(gate)]);
+      let mut sim = Sim::new(plan);
+      sim.launch();
+      sim.send(Priority::Batch, x);
+      sim.settle();
+      sim.send(Priority::Batch, y);
+      sim.settle();
+
+      // Read at 1 s: its deadline is at 3 s, and its grace is over at 5 s.
+      sim.stop_by(secs(2), secs(2));
+      sim.advance(secs(2));
+      assert_eq!((sim.outcome(x), sim.outcome(y)), (None, None), "{kind:?}");
+      sim.advance(secs(3));
+      // What is queued is let go at the deadline, and the call that runs is not.
+      let aborted = Some(Err(Unanswered::Stopped(Stopping::Aborting)));
+      assert_eq!(sim.outcome(y), aborted, "{kind:?}");
+      assert_eq!(sim.outcome(x), None, "{kind:?}");
+      assert_eq!(ended(&sim), None, "{kind:?}");
+
+      sim.advance(secs(4));
+      if opens {
+        sim.open(gate);
+        sim.settle();
+        assert_eq!(sim.outcome(x), Some(Ok(x)), "{kind:?}");
+        assert_eq!(ended(&sim), Some((at(4), 0)), "{kind:?}");
+      } else {
+        sim.advance(secs(5));
+        assert_eq!(sim.outcome(x), aborted, "{kind:?}");
+        let left = usize::from(kind == MemberKind::Thread);
+        assert_eq!(ended(&sim), Some((at(5), left)), "{kind:?}");
+      }
+      sim.finished();
+    }
+  });
+}
+
+#[test]
 fn a_graceful_stop_serves_what_is_queued() {
   both(|kind| {
     let (a, b, c) = (1, 2, 3);

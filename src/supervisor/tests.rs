@@ -171,10 +171,24 @@ const fn generation(number: u64) -> Generation {
 const fn stop(stopping: Stopping, limit: Option<u64>) -> Input {
   Input::Stop {
     stopping,
-    limit: match limit {
-      Some(seconds) => Some(Duration::from_secs(seconds)),
-      None => None,
-    },
+    limit: seconds(limit),
+    grace: None,
+  }
+}
+
+/// A graceful stop whose deadline comes after `deadline` seconds, with a grace of `grace`.
+const fn stop_by(deadline: u64, grace: Option<u64>) -> Input {
+  Input::Stop {
+    stopping: Stopping::Graceful,
+    limit: seconds(Some(deadline)),
+    grace: seconds(grace),
+  }
+}
+
+const fn seconds(seconds: Option<u64>) -> Option<Duration> {
+  match seconds {
+    Some(seconds) => Some(Duration::from_secs(seconds)),
+    None => None,
   }
 }
 
@@ -565,6 +579,7 @@ fn l4_a_stop_in_launching_signals_every_member_and_finishes() {
   let stop = Input::Stop {
     stopping: Stopping::Graceful,
     limit: None,
+    grace: None,
   };
   assert_eq!(
     supervisor.handle(secs(2), stop),
@@ -1297,6 +1312,59 @@ fn t4_a_deadline_that_fires_aborts_the_stop_with_no_grace_left() {
 }
 
 #[test]
+fn t4_a_deadline_with_a_grace_leaves_its_members_that_long() {
+  let mut supervisor = running(&team(), 2, MemberKind::Task);
+  supervisor.handle(secs(5), stop_by(10, Some(3)));
+  // The deadline takes nobody out: the members are told, and the grace begins there.
+  assert_eq!(
+    supervisor.handle(secs(15), fired(Timer::Deadline)),
+    [
+      Action::Refuse(Unanswered::Stopped(Stopping::Aborting)),
+      Action::Close,
+      Action::Sweep(Unanswered::Stopped(Stopping::Aborting)),
+      Action::Signal(member(0, 0)),
+      Action::Signal(member(1, 0)),
+      Action::Arm(Timer::Grace, secs(18)),
+    ]
+  );
+  assert_eq!(supervisor.phase(), Phase::Aborting);
+  // One returns inside it; the other is taken out at its end.
+  assert_eq!(
+    supervisor.handle(secs(16), exited(member(0, 0))),
+    [stopped(member(0, 0), Stopping::Aborting)]
+  );
+  assert_eq!(
+    supervisor.handle(secs(18), fired(Timer::Grace)),
+    [
+      stopped(member(1, 0), Stopping::Aborting),
+      Action::Cancel(member(1, 0)),
+      Action::Disarm(Timer::Sample),
+      finish(0),
+    ]
+  );
+}
+
+#[test]
+fn t4_a_deadlines_grace_waits_for_no_last_flush() {
+  let mut supervisor = running(&team(), 1, MemberKind::Task);
+  supervisor.handle(secs(5), stop_by(10, Some(3)));
+  // Its one member has left: the last flush is asked for, and has not returned.
+  supervisor.handle(secs(6), exited(member(0, 0)));
+  assert_eq!(
+    supervisor.handle(secs(15), fired(Timer::Deadline)),
+    [
+      Action::Refuse(Unanswered::Stopped(Stopping::Aborting)),
+      Action::Close,
+      Action::Sweep(Unanswered::Stopped(Stopping::Aborting)),
+      Action::Arm(Timer::Grace, secs(18)),
+      Action::Disarm(Timer::Sample),
+      Action::Disarm(Timer::Grace),
+      finish(0),
+    ]
+  );
+}
+
+#[test]
 fn t5_an_aborting_stop_lets_go_of_what_is_queued_and_arms_its_grace() {
   let mut supervisor = running(&team(), 2, MemberKind::Thread);
   assert_eq!(
@@ -1312,6 +1380,28 @@ fn t5_an_aborting_stop_lets_go_of_what_is_queued_and_arms_its_grace() {
   );
   assert_eq!(supervisor.phase(), Phase::Aborting);
   assert_eq!(supervisor.state(MemberIndex::new(1)), MemberState::Leaving);
+}
+
+#[test]
+fn t5_an_abort_asked_for_in_a_graceful_stop_brings_its_own_grace() {
+  // The abort's grace; and the last action of its answer.
+  let table = [
+    (Some(2), Action::Arm(Timer::Grace, secs(13))),
+    (None, finish(0)),
+  ];
+  for (grace, last) in table {
+    let mut supervisor = running(&team(), 1, MemberKind::Task);
+    supervisor.handle(secs(10), stop_by(60, Some(30)));
+    let begun = supervisor.handle(secs(11), stop(Stopping::Aborting, grace));
+    assert_eq!(begun.last(), Some(&last), "{grace:?}");
+    // The deadline begins nothing after it.
+    assert!(
+      supervisor
+        .handle(secs(12), fired(Timer::Deadline))
+        .is_empty(),
+      "{grace:?}"
+    );
+  }
 }
 
 #[test]
@@ -1519,6 +1609,16 @@ fn t8_a_graceful_stop_of_a_dead_team_asks_for_the_last_flush() {
 }
 
 #[test]
+fn t8_a_dead_teams_deadline_finishes_whatever_its_grace() {
+  let mut supervisor = dead();
+  supervisor.handle(secs(20), stop_by(10, Some(5)));
+  assert_eq!(
+    supervisor.handle(secs(30), fired(Timer::Deadline)),
+    [Action::Disarm(Timer::Sample), finish(0)]
+  );
+}
+
+#[test]
 fn t8_an_aborting_stop_of_a_dead_team_finishes() {
   let mut supervisor = dead();
   assert_eq!(
@@ -1551,6 +1651,48 @@ fn t10_a_second_graceful_stop_arms_only_an_earlier_deadline() {
     supervisor.handle(secs(12), stop(Stopping::Graceful, Some(10))),
     [Action::Arm(Timer::Deadline, secs(22))]
   );
+}
+
+#[test]
+fn t10_the_earlier_deadline_stands_with_its_own_grace() {
+  // The deadline and the grace of the first stop, and of a second one a second later; and what
+  // stands: the deadline's moment, and its grace.
+  let table = [
+    ((60, Some(5)), (29, Some(9)), (40, Some(9))),
+    ((30, Some(5)), (59, Some(1)), (40, Some(5))),
+    ((30, Some(5)), (59, None), (40, Some(5))),
+    ((60, Some(5)), (29, None), (40, None)),
+    ((30, None), (59, Some(5)), (40, None)),
+    // At one moment, the shorter grace, and none is the shortest.
+    ((30, Some(5)), (29, Some(2)), (40, Some(2))),
+    ((30, Some(2)), (29, Some(5)), (40, Some(2))),
+    ((30, Some(5)), (29, None), (40, None)),
+    ((30, None), (29, Some(5)), (40, None)),
+  ];
+  for (first, second, (due, grace)) in table {
+    let mut supervisor = running(&team(), 1, MemberKind::Task);
+    let mut armed: Vec<Action> = Vec::new();
+    for (now, (deadline, grace)) in [(10, first), (11, second)] {
+      armed.extend(supervisor.handle(secs(now), stop_by(deadline, grace)));
+    }
+    let last = armed
+      .iter()
+      .rfind(|action| matches!(action, Action::Arm(Timer::Deadline, _)));
+    assert_eq!(
+      last,
+      Some(&Action::Arm(Timer::Deadline, secs(due))),
+      "{first:?}, then {second:?}"
+    );
+    let begun = supervisor
+      .handle(secs(due), fired(Timer::Deadline))
+      .into_iter()
+      .find(|action| matches!(action, Action::Arm(Timer::Grace, _)));
+    assert_eq!(
+      begun,
+      grace.map(|grace| Action::Arm(Timer::Grace, secs(due + grace))),
+      "{first:?}, then {second:?}"
+    );
+  }
 }
 
 #[test]
@@ -3920,6 +4062,9 @@ fn drawn(draw: Draw) -> Input {
     30 => Input::Stop {
       stopping,
       limit: (!number.is_multiple_of(3)).then(|| Duration::from_millis(number % 5_000)),
+      grace: number
+        .is_multiple_of(4)
+        .then(|| Duration::from_millis(number % 3_000)),
     },
     _ => Input::Changed(match number % 6 {
       0 => Change::RestartLimit(u32::try_from(number % 4).unwrap_or(0) + 1),

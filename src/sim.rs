@@ -650,7 +650,24 @@ impl Sim {
   /// Raises the stop's flag. Two stops raised before one sample merge in it: an abort over a
   /// graceful stop, the shortest grace, the earliest deadline.
   fn stop(&mut self, stopping: Stopping, limit: Option<Duration>) {
-    self.record.stop.raise(Raised { stopping, limit });
+    self.raise(Raised {
+      stopping,
+      limit,
+      grace: None,
+    });
+  }
+
+  /// Raises a graceful stop whose deadline comes after `deadline`, with `grace`.
+  fn stop_by(&mut self, deadline: Duration, grace: Duration) {
+    self.raise(Raised {
+      stopping: Stopping::Graceful,
+      limit: Some(deadline),
+      grace: Some(grace),
+    });
+  }
+
+  fn raise(&mut self, raised: Raised) {
+    self.record.stop.raise(raised);
     self.stop_at.get_or_insert(self.steps);
   }
 
@@ -823,9 +840,13 @@ impl Sim {
     while let Some(link) = self.chain.pop_front() {
       match link {
         Link::Stop => {
-          if let Some(Raised { stopping, limit }) = self.record.stop.take() {
+          if let Some(raised) = self.record.stop.take() {
             self.stop_read_at.get_or_insert(self.now);
-            return Some(Input::Stop { stopping, limit });
+            return Some(Input::Stop {
+              stopping: raised.stopping,
+              limit: raised.limit,
+              grace: raised.grace,
+            });
           }
         }
         Link::Sampled => return Some(self.sampled()),

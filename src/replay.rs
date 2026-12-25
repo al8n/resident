@@ -972,6 +972,7 @@ enum Taped {
   Stop {
     stopping: TapedStopping,
     limit: Option<u64>,
+    grace: Option<u64>,
   },
   Changed(TapedChange),
 }
@@ -1030,9 +1031,14 @@ impl From<&Input> for Taped {
       },
       Input::Fenced(member) => Self::Fenced(tape_member(*member)),
       Input::Fired(timer) => Self::Fired(TapedTimer::from(*timer)),
-      Input::Stop { stopping, limit } => Self::Stop {
+      Input::Stop {
+        stopping,
+        limit,
+        grace,
+      } => Self::Stop {
         stopping: TapedStopping::from(*stopping),
         limit: limit.map(nanos),
+        grace: grace.map(nanos),
       },
       Input::Changed(change) => Self::Changed(TapedChange::from(*change)),
     }
@@ -1090,9 +1096,14 @@ impl From<Taped> for Input {
       },
       Taped::Fenced(member) => Self::Fenced(untape_member(member)),
       Taped::Fired(timer) => Self::Fired(Timer::from(timer)),
-      Taped::Stop { stopping, limit } => Self::Stop {
+      Taped::Stop {
+        stopping,
+        limit,
+        grace,
+      } => Self::Stop {
         stopping: Stopping::from(stopping),
         limit: limit.map(Duration::from_nanos),
+        grace: grace.map(Duration::from_nanos),
       },
       Taped::Changed(change) => Self::Changed(Change::from(change)),
     }

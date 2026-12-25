@@ -1011,6 +1011,7 @@ fn a_last_flush_whose_flusher_ends_is_asked_of_the_next_one() {
     Input::Stop {
       stopping: Stopping::Graceful,
       limit: None,
+      grace: None,
     },
   );
   let exited = Input::Fact(Fact::Exited {

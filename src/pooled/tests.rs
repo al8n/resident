@@ -801,6 +801,7 @@ fn an_owned_permit_sends_and_then_lets_its_token_go() {
     Some(crate::driver::Raised {
       stopping: Stopping::Graceful,
       limit: None,
+      grace: None,
     })
   );
 }

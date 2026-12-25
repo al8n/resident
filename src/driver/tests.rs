@@ -57,6 +57,16 @@ const fn graceful(deadline: Option<u64>) -> Raised {
   Raised {
     stopping: Stopping::Graceful,
     limit: secs(deadline),
+    grace: None,
+  }
+}
+
+/// A graceful stop whose deadline comes after `deadline` seconds, with a grace of `grace`.
+const fn graceful_by(deadline: u64, grace: u64) -> Raised {
+  Raised {
+    stopping: Stopping::Graceful,
+    limit: secs(Some(deadline)),
+    grace: secs(Some(grace)),
   }
 }
 
@@ -64,6 +74,7 @@ const fn aborting(grace: Option<u64>) -> Raised {
   Raised {
     stopping: Stopping::Aborting,
     limit: secs(grace),
+    grace: None,
   }
 }
 
@@ -84,7 +95,19 @@ fn two_stops_merge() {
     (graceful(Some(2)), graceful(None), graceful(Some(2))),
     (graceful(Some(1)), graceful(Some(2)), graceful(Some(1))),
     (graceful(Some(2)), graceful(Some(1)), graceful(Some(1))),
+    // It stands with its own grace, or with none; and at one moment the shorter grace does.
+    (graceful_by(1, 9), graceful_by(2, 3), graceful_by(1, 9)),
+    (graceful_by(2, 3), graceful_by(1, 9), graceful_by(1, 9)),
+    (graceful_by(1, 9), graceful(Some(2)), graceful_by(1, 9)),
+    (graceful_by(2, 9), graceful(Some(1)), graceful(Some(1))),
+    (graceful_by(1, 9), graceful(None), graceful_by(1, 9)),
+    (graceful(None), graceful_by(1, 9), graceful_by(1, 9)),
+    (graceful_by(1, 9), graceful_by(1, 3), graceful_by(1, 3)),
+    (graceful_by(1, 3), graceful_by(1, 9), graceful_by(1, 3)),
+    (graceful_by(1, 9), graceful(Some(1)), graceful(Some(1))),
     // An aborting stop stands over a graceful one, with its own grace, in either order.
+    (graceful_by(1, 9), aborting(Some(2)), aborting(Some(2))),
+    (aborting(None), graceful_by(1, 9), aborting(None)),
     (graceful(Some(1)), aborting(Some(2)), aborting(Some(2))),
     (graceful(None), aborting(None), aborting(None)),
     (aborting(Some(2)), graceful(Some(1)), aborting(Some(2))),

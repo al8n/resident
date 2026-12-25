@@ -164,18 +164,27 @@ fn table_inputs() -> Vec<Input> {
     Input::Stop {
       stopping: Stopping::Graceful,
       limit: None,
+      grace: None,
     },
     Input::Stop {
       stopping: Stopping::Graceful,
       limit: Some(Duration::from_millis(250)),
+      grace: None,
+    },
+    Input::Stop {
+      stopping: Stopping::Graceful,
+      limit: Some(Duration::from_millis(250)),
+      grace: Some(Duration::from_secs(2)),
     },
     Input::Stop {
       stopping: Stopping::Aborting,
       limit: None,
+      grace: None,
     },
     Input::Stop {
       stopping: Stopping::Aborting,
       limit: Some(Duration::from_secs(3)),
+      grace: None,
     },
     Input::Changed(Change::RestartLimit(4)),
     Input::Changed(Change::Backoff(Duration::from_millis(500))),
@@ -332,6 +341,9 @@ fn drawn_input(draw: (u8, u32, u64, u64)) -> Input {
     30 => Input::Stop {
       stopping,
       limit: (!number.is_multiple_of(3)).then(|| Duration::from_millis(number % 5_000)),
+      grace: number
+        .is_multiple_of(4)
+        .then(|| Duration::from_millis(number % 3_000)),
     },
     _ => Input::Changed(match number % 6 {
       0 => Change::RestartLimit(u32::try_from(number % 4).unwrap_or(0) + 1),

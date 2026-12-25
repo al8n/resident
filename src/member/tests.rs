@@ -2734,6 +2734,7 @@ fn an_aborting_stops_finish_leaves_a_late_mark_untold() {
       supervisor::Input::Stop {
         stopping: Stopping::Aborting,
         limit: Some(Duration::from_secs(5)),
+        grace: None,
       }
     ),
     [
