@@ -13,7 +13,7 @@
 //!   origin, a member's state, an error, a fault, a panic's payload, a request, a response, a clone
 //!   of the downstream, the build and the observer;
 //! - a [`Waker`](core::task::Waker)'s `wake`, `wake_by_ref`, `clone` and `drop`: that of a task
-//!   that waits on a team, and that of a body that polls an awaited door;
+//!   that waits on a team, and that of a body that polls an awaited door, or waits for a stop;
 //! - the doors of the [`runtime`] that a team runs on: `spawn`, `spawn_blocking`,
 //!   `abort`, `detach`, and its timers.
 //!
@@ -59,7 +59,9 @@
 //! stop, room or event of a team that runs it, whose thread or task it holds meanwhile. That
 //! includes the very operation that runs it: another value's drop, or a later wake, that the team
 //! is still to run there. No order that a team could choose makes such a wait safe in general: it
-//! may never end.
+//! may never end. A turn's own doors are no such wait: an awaited door, and
+//! [`AsyncTurn::stopping`], which ends as an aborting stop begins. No stop waits for that wait
+//! itself; a graceful stop waits for the turn that holds it.
 //!
 //! Four kinds of caller code are bound more tightly. A waker calls into no team and no channel, as
 //! [`pooled::Producer`] says. A [`Claim::settle`] and an [`Observer::observe`] do not block.

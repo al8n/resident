@@ -44,7 +44,7 @@ use crate::{
     GenRequestCell, ParkError, ParkedRequest, PolledReserve, ReleaseReserve, RequestDrive,
     RequestStep, ServiceCell,
   },
-  stop::StopSignal,
+  stop::{Ends, StopSignal},
   supervisor::MemberKind,
   sync::{Arc, AtomicBool, Mutex, Ordering, lock},
   work::{Doors, Emit, EmitStep},
@@ -1797,7 +1797,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
   }
 
   fn is_stopping(&self) -> bool {
-    self.stop.is_raised() || self.heartbeat.is_fenced()
+    Ends::new(self.stop, self.heartbeat).is_stopping()
   }
 
   fn door_dropped(&self) {
@@ -3413,6 +3413,12 @@ impl<'a, I, G: Claim, D> Lending<'a, I, G, D> {
       request_dropped: self.doors.request_dropped,
     }
   }
+
+  /// What tells the body that its member is to end, copying only shared references so the borrow of
+  /// `self` ends at once.
+  pub(crate) const fn ends(&self) -> Ends<'a> {
+    Ends::new(self.doors.stop, self.doors.heartbeat)
+  }
 }
 
 impl<I, G: Claim, D> Drop for Lending<'_, I, G, D> {
@@ -4921,10 +4927,11 @@ where
             continue;
           };
           let cleanup = lending.cleanup();
+          let ends = lending.ends();
           let (items, doors) = lending.split();
           let mut observed = ObservedDoors::new(doors, &state.observer);
           let mut unit = ();
-          let mut turn = AsyncTurn::<B::State>::new(items, false, &mut observed);
+          let mut turn = AsyncTurn::<B::State>::new(items, false, &mut observed, ends);
           let call_args = (body, &mut unit, &mut turn);
           // The closure constructs the body's call future alone; no crate state is mutated.
           match catch_once(move || {

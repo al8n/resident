@@ -567,7 +567,8 @@ pub(crate) fn sample<D, Origin, G: Claim, Res, Rep>(
 /// A generation's words that its member and its driver share, in ONE allocation: its heartbeat,
 /// its stop signal, and its turn and item counts. Its waker, which holds its run word, is the
 /// generation's one other allocation of a fixed size: a clone of it may wait in a line or a cell
-/// after the generation, and it holds nothing else.
+/// after the generation, and it holds nothing else. The stop signal's list of a body's waits
+/// allocates apart, at a body's first wait, and holds those waits' wakers alone.
 pub(crate) struct Words {
   heartbeat: Heartbeat,
   stop: StopSignal,

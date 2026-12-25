@@ -18,6 +18,7 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - `AsyncTurn::emit`, `AsyncTurn::is_stopping`, `AsyncTurn::is_given_up`, and `AsyncTurn::answer`:
   awaited turn doors that are safe to drop while pending. A door that its body leaves unpolled loses
   its place in line, and blames nobody; a body that hangs beside its door is fenced as stalled.
+- `AsyncTurn::stopping`: a body awaits an aborting stop beside its other work.
 - `EmitError::GivenUp`: the team gave the item up before this output, or at this output where the
   team took this member's downstream away. An output handed back at a stop, a closed downstream, or
   a closed cell gives its item up at that door, so a later answer for it is refused.

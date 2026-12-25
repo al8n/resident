@@ -13,6 +13,7 @@ use crate::{
   member::Stepped,
   park::{MemberWaker, park},
   requests::{Request, RequestDrive},
+  stop::Ends,
 };
 
 /// The body's contract, on a resident thread: a member's state, which works one turn of items at
@@ -718,17 +719,21 @@ impl<W: Work + ?Sized> fmt::Debug for Turn<'_, W> {
 /// ```
 pub struct AsyncTurn<'t, W: AsyncWork + ?Sized> {
   inner: TurnDoors<'t, W::Item, W::Output, W::Answer>,
+  ends: Ends<'t>,
 }
 
 impl<'t, W: AsyncWork + ?Sized> AsyncTurn<'t, W> {
-  /// The awaited turn that lends `items` through `doors`. `last`: its one item ends its stream.
+  /// The awaited turn that lends `items` through `doors`, of the member that `ends` tells of its
+  /// end. `last`: its one item ends its stream.
   pub(crate) fn new(
     items: &'t [W::Item],
     last: bool,
     doors: &'t mut (dyn Doors<W::Output, W::Answer> + Send),
+    ends: Ends<'t>,
   ) -> Self {
     Self {
       inner: TurnDoors::new(items, last, doors),
+      ends,
     }
   }
 
@@ -781,6 +786,52 @@ impl<'t, W: AsyncWork + ?Sized> AsyncTurn<'t, W> {
   /// Whether an aborting stop has begun, or this member was taken out of service.
   pub fn is_stopping(&self) -> bool {
     self.inner.is_stopping()
+  }
+
+  /// Waits until an aborting stop begins: one that was asked for, or a graceful stop whose deadline
+  /// passed.
+  ///
+  /// It is no door, and it borrows no turn. So a body holds it beside a door, or beside a future of
+  /// its own, and lets that one go once the stop has come; what the turn then leaves unanswered is
+  /// settled for it. It is safe to drop at any time, and answers again at once where it is polled
+  /// again.
+  ///
+  /// ```
+  /// use core::{
+  ///   future::{Future, poll_fn},
+  ///   pin::pin,
+  ///   task::Poll,
+  /// };
+  ///
+  /// use resident::{AsyncTurn, AsyncWork};
+  ///
+  /// /// Emits what `ready`, a future of the body's own, answers; or lets it go at a stop.
+  /// async fn emit_when_ready<W: AsyncWork<Output = u64>>(
+  ///   turn: &mut AsyncTurn<'_, W>,
+  ///   ready: impl Future<Output = u64>,
+  /// ) {
+  ///   let mut stopping = pin!(turn.stopping());
+  ///   let mut ready = pin!(ready);
+  ///   let answer = poll_fn(|cx| {
+  ///     if stopping.as_mut().poll(cx).is_ready() {
+  ///       return Poll::Ready(None);
+  ///     }
+  ///     ready.as_mut().poll(cx).map(Some)
+  ///   })
+  ///   .await;
+  ///   if let Some(answer) = answer {
+  ///     let _ = turn.emit(0, answer).await;
+  ///   }
+  /// }
+  /// ```
+  ///
+  /// Its time is the body's own: a body that awaits nothing else is fenced at its stall timeout.
+  /// Such a body also keeps a graceful stop waiting, until that stop's deadline, where it has one:
+  /// hold this wait beside something that ends.
+  /// Where this member is taken out of service, nothing wakes this wait, since its task is
+  /// cancelled; a poll of it then answers, as [`is_stopping`](Self::is_stopping) does.
+  pub fn stopping(&self) -> impl Future<Output = ()> + Send + use<'t, W> {
+    self.ends.wait()
   }
 
   /// Sends `output` downstream, filed under the item at `at`, waiting asynchronously for room

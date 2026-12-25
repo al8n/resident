@@ -8,7 +8,7 @@ use core::{
 };
 use std::{
   panic::catch_unwind,
-  sync::{Arc, Weak, mpsc},
+  sync::{Arc, LazyLock, Weak, mpsc},
   thread,
 };
 
@@ -21,7 +21,7 @@ use crate::{
   heartbeat::{Beat, Heartbeat},
   ledger::{Action, Input, Ledger, TurnKind},
   member::{Caught, DoorState, Downward, MemberDoors, Stepped},
-  stop::StopSignal,
+  stop::{Ends, StopSignal},
   sync::AtomicBool,
 };
 
@@ -818,6 +818,13 @@ impl AsyncWork for AsyncPlainEmitting {
   }
 }
 
+fn never() -> Ends<'static> {
+  static NEVER: LazyLock<(StopSignal, Heartbeat)> =
+    LazyLock::new(|| (StopSignal::new(Waker::noop().clone()), Heartbeat::new()));
+  let (stop, heartbeat) = &*NEVER;
+  Ends::new(stop, heartbeat)
+}
+
 #[test]
 fn async_turn_predicates_and_answer_match_doors() {
   let (first, first_log) = kept(Kept::default());
@@ -830,7 +837,7 @@ fn async_turn_predicates_and_answer_match_doors() {
   {
     let mut harness = Harness::new();
     let mut doors = harness.doors(&mut ledger, &claims);
-    let mut turn = AsyncTurn::<AsyncBody>::new(&items, false, &mut doors);
+    let mut turn = AsyncTurn::<AsyncBody>::new(&items, false, &mut doors, never());
     assert_eq!(turn.items(), &[10, 20]);
     assert!(!turn.is_last(0));
     assert!(!turn.is_stopping());
@@ -854,7 +861,7 @@ fn async_turn_predicates_and_answer_match_doors() {
   }
   let mut harness = Harness::new();
   let mut doors = harness.doors(&mut ledger, &claims);
-  let mut turn = AsyncTurn::<AsyncBody>::new(&items, true, &mut doors);
+  let mut turn = AsyncTurn::<AsyncBody>::new(&items, true, &mut doors, never());
   assert!(turn.is_last(1));
   assert!(turn.is_answered(1));
   assert!(turn.is_given_up(1));
@@ -869,7 +876,7 @@ fn async_turn_predicates_and_answer_match_doors() {
 fn async_turn_out_of_bounds_discards_before_panicking() {
   let items = [1_u32];
   let mut doors = Unreached;
-  let mut turn = AsyncTurn::<AsyncBreaking>::new(&items, false, &mut doors);
+  let mut turn = AsyncTurn::<AsyncBreaking>::new(&items, false, &mut doors, never());
   assert!(catch_unwind(AssertUnwindSafe(|| turn.is_answered(1))).is_err());
   assert!(catch_unwind(AssertUnwindSafe(|| turn.is_given_up(1))).is_err());
   assert!(catch_unwind(AssertUnwindSafe(|| turn.is_withdrawn(1))).is_err());
@@ -893,7 +900,7 @@ fn async_turn_out_of_bounds_discards_before_panicking() {
     waker,
     steps: 0,
   };
-  let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors);
+  let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors, never());
   assert!(turn.is_stopping());
   let unwinding = Arc::new(std::sync::atomic::AtomicBool::new(true));
   let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
@@ -933,7 +940,7 @@ fn async_turn_emit_steps_through_pending_and_panics_after_ready() {
     received: Vec::new(),
   };
   {
-    let mut turn = AsyncTurn::<AsyncPlainEmitting>::new(&items, false, &mut doors);
+    let mut turn = AsyncTurn::<AsyncPlainEmitting>::new(&items, false, &mut doors, never());
     let mut fut = pin!(turn.emit(0, 42));
     assert_send_val(&fut);
     let mut cx = Context::from_waker(&waker);
@@ -958,7 +965,7 @@ fn async_turn_unpolled_emit_discards_output_safely() {
   };
   let unwinding = Arc::new(std::sync::atomic::AtomicBool::new(true));
   {
-    let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors);
+    let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors, never());
     let fut = turn.emit(0, Breaks(Arc::clone(&unwinding)));
     drop(fut);
   }
@@ -1035,7 +1042,7 @@ fn async_turn_emit_notes_drop_only_when_polled_and_pending() {
   };
   let unwinding = Arc::new(std::sync::atomic::AtomicBool::new(true));
   {
-    let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors);
+    let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors, never());
     let fut = turn.emit(0, Breaks(Arc::clone(&unwinding)));
     drop(fut);
   }
@@ -1053,7 +1060,7 @@ fn async_turn_emit_notes_drop_only_when_polled_and_pending() {
   };
   let unwinding = Arc::new(std::sync::atomic::AtomicBool::new(true));
   {
-    let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors);
+    let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors, never());
     let mut fut = pin!(turn.emit(0, Breaks(Arc::clone(&unwinding))));
     let mut cx = Context::from_waker(&waker);
     assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
@@ -1072,7 +1079,7 @@ fn async_turn_emit_notes_drop_only_when_polled_and_pending() {
   };
   let unwinding = Arc::new(std::sync::atomic::AtomicBool::new(true));
   {
-    let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors);
+    let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors, never());
     let mut fut = pin!(turn.emit(0, Breaks(Arc::clone(&unwinding))));
     let mut cx = Context::from_waker(&waker);
     assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
@@ -1225,7 +1232,7 @@ fn async_turn_request_is_send_and_steps_to_ready() {
     request_drops: std::sync::atomic::AtomicUsize::new(0),
   };
   {
-    let mut turn = AsyncTurn::<AsyncPlainEmitting>::new(&items, false, &mut doors);
+    let mut turn = AsyncTurn::<AsyncPlainEmitting>::new(&items, false, &mut doors, never());
     let mut fut = pin!(turn.request(PlainSvc, crate::Priority::Batch, 9));
     assert_send_val(&fut);
     let mut cx = Context::from_waker(&waker);
@@ -1314,7 +1321,7 @@ fn async_turn_request_notes_drop_only_when_polled_and_pending() {
   };
   let unwinding = Arc::new(std::sync::atomic::AtomicBool::new(true));
   {
-    let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors);
+    let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors, never());
     let fut = turn.request(
       TestSvc,
       crate::Priority::Batch,
@@ -1338,7 +1345,7 @@ fn async_turn_request_notes_drop_only_when_polled_and_pending() {
   };
   let unwinding = Arc::new(std::sync::atomic::AtomicBool::new(true));
   {
-    let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors);
+    let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors, never());
     let mut fut = pin!(turn.request(
       TestSvc,
       crate::Priority::Batch,
@@ -1363,7 +1370,7 @@ fn async_turn_request_notes_drop_only_when_polled_and_pending() {
   };
   let unwinding = Arc::new(std::sync::atomic::AtomicBool::new(true));
   {
-    let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors);
+    let mut turn = AsyncTurn::<AsyncEmitting>::new(&items, false, &mut doors, never());
     let mut fut = pin!(turn.request(
       TestSvc,
       crate::Priority::Batch,
@@ -1383,4 +1390,24 @@ fn async_turn_request_notes_drop_only_when_polled_and_pending() {
     0
   );
   assert!(!unwinding.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn an_awaited_stop_reads_the_fence() {
+  let (only, _) = kept(Kept::default());
+  let (mut ledger, claims) = lent(vec![only]);
+  let items = [1_u32];
+  let mut harness = Harness::new();
+  let stop = StopSignal::new(Waker::noop().clone());
+  let heartbeat = Heartbeat::new();
+  let mut doors = harness.doors(&mut ledger, &claims);
+  let turn = AsyncTurn::<AsyncBody>::new(&items, false, &mut doors, Ends::new(&stop, &heartbeat));
+
+  let mut stopping = pin!(turn.stopping());
+  let mut cx = Context::from_waker(Waker::noop());
+  assert_eq!(stopping.as_mut().poll(&mut cx), Poll::Pending);
+
+  assert!(heartbeat.fence(heartbeat.read()));
+  assert!(!stop.is_raised());
+  assert_eq!(stopping.as_mut().poll(&mut cx), Poll::Ready(()));
 }
