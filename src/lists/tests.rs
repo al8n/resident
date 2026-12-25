@@ -418,7 +418,8 @@ enum Doing {
     ticket: Ticket,
     own: bool,
   },
-  /// It works a stream's item, or found none to pop; or it drops a closed stream's state.
+  /// It works a stream's item, or found none to pop; or it drops a closed stream's state; or it
+  /// finishes a stream, whose state goes before the check-in here.
   Holding {
     stream: Stream<()>,
     state: Option<Marble>,
@@ -437,6 +438,8 @@ struct Played {
   told: u64,
   /// How many times its fate came.
   fates: usize,
+  /// How many times its state came out for its `finish`.
+  finished: usize,
 }
 
 /// The random law's team, and the parties that drive it: the producers, two members, each with its
@@ -536,6 +539,7 @@ impl Play {
         committed: 0,
         told: 0,
         fates: 0,
+        finished: 0,
       });
     }
     self.reserves.push((stream, ends));
@@ -615,6 +619,21 @@ impl Play {
               stream,
               state: state.or_else(|| Some(Marble::new().0)),
               item,
+            }
+          }
+          Checked::Finish(state) => {
+            assert!(
+              self.stopping,
+              "a stream is finished at a graceful stop alone"
+            );
+            let played = self.played(&stream);
+            assert!(played.queue.is_empty(), "each of its items was worked");
+            played.finished += 1;
+            drop(state);
+            Doing::Holding {
+              stream,
+              state: None,
+              item: None,
             }
           }
         }
@@ -725,9 +744,40 @@ impl Play {
     wake(self.team.lists.closing());
   }
 
+  /// The draws are out, and the team stops gracefully: every reserve that is out goes unsent, and
+  /// both members step until neither finds anything. By then the lists have ended; and each open
+  /// stream that an item was worked of was finished once, and no other was.
+  fn wind_down(&mut self) {
+    while !self.reserves.is_empty() {
+      self.send(0, false);
+    }
+    let idle = |play: &Self| {
+      let mut members = play.members.iter();
+      members.all(|(_, doing)| matches!(doing, Doing::Idle))
+    };
+    loop {
+      let before = idle(self);
+      for place in 0..self.members.len() {
+        self.step(place, false);
+        self.drain();
+        self.audit();
+      }
+      if before && idle(self) {
+        break;
+      }
+    }
+    assert!(self.team.lists.has_ended(), "nobody finds anything more");
+    for played in &self.streams {
+      if !played.stream.is_closed() {
+        assert_eq!(played.finished, usize::from(played.committed > 0));
+      }
+    }
+  }
+
   /// Asserts what holds between two doors.
   fn audit(&mut self) {
     let mut listed = Vec::new();
+    let has_ended = self.ended;
     {
       let board = lock(&self.team.lists.board);
       let seats = || board.seats.iter().flatten();
@@ -774,6 +824,15 @@ impl Play {
         );
       }
     }
+    assert!(
+      has_ended
+        || !self.ended
+        || !self
+          .streams
+          .iter()
+          .any(|played| played.stream.wants_a_member()),
+      "the lists ended over a stream that wants a member"
+    );
     let picked: Vec<_> = self
       .members
       .iter()
@@ -794,7 +853,7 @@ impl Play {
           assert!(rows.is_empty(), "a row holds a stale listing: {rows:?}");
           assert!(
             !played.stream.wants_a_member(),
-            "{id:?} has work, or a state to drop, and is listed nowhere"
+            "{id:?} has work, or a state to finish or to drop, and is listed nowhere"
           );
         }
       }
@@ -860,13 +919,17 @@ fn play(draws: &[(u8, u8)]) {
     play.drain();
     play.audit();
   }
+  if play.stopping {
+    play.wind_down();
+  }
   play.finish();
 }
 
 proptest! {
   /// Whatever the producers, two members and the driver do, in whatever order: a woken place stands
-  /// for each listing that anyone may take, a stream is listed once, the lists count what keeps the team, and
-  /// they do not end while a stream does.
+  /// for each listing that anyone may take, a stream is listed once, the lists count what keeps the
+  /// team, and they do not end while a stream does. And a graceful stop hands each open stream that
+  /// worked an item out once more, for its `finish`.
   #[test]
   #[cfg_attr(miri, ignore)]
   fn the_lists_hold_over_random_doors(

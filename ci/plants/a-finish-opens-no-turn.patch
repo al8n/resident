@@ -1,0 +1,12 @@
+diff --git a/src/entry.rs b/src/entry.rs
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -790,8 +790,6 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
+       words.in_turn = true;
+       Checked::Work(words.lend(me))
+     } else if words.member == Some(me) && words.unfinished() {
+-      // It holds the stream's fate until its check-in, as a turn does.
+-      words.in_turn = true;
+       words.lend(me).map_or(Checked::Skip, Checked::Finish)
+     } else {
+       Checked::Skip

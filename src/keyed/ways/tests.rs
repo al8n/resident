@@ -217,6 +217,34 @@ fn a_streams_state_goes_under_working() {
 }
 
 #[test]
+fn a_last_hand_out_lets_its_state_go_behind_its_check_in() {
+  let mut rig = Rig::<Movable>::new();
+  let (place, mut a) = rig.member(A);
+  let (stream, _) = rig.item(of(K).on(A), 10);
+  assert!(a.run(answers).is_none());
+  let seen = Rc::new(RefCell::new(Vec::new()));
+  as_a_state_goes({
+    let (table, place) = (StdArc::clone(&rig.table), Arc::clone(&place));
+    let seen = Rc::clone(&seen);
+    move || {
+      let activity = place.heartbeat().read().activity;
+      seen.borrow_mut().push((activity, table.lists.has_ended()));
+    }
+  });
+  rig.close();
+  assert!(!rig.table.lists.has_ended());
+
+  // The take's write, the take, the write of `Working`, and the boundary.
+  a.steps(4);
+  assert!(!stream.holds_a_state(), "it rests nowhere again");
+  assert_eq!(*seen.borrow(), [(Activity::Working, true)]);
+  as_a_state_goes(|| {});
+  let end = a.run(answers);
+  assert!(matches!(end, Some(End::Stated(Fact::Exited { .. }))));
+  assert_eq!(states_gone(), 1);
+}
+
+#[test]
 fn a_lost_members_stream_goes_before_its_body() {
   let mut rig = Rig::<Movable>::new();
   let (_place, mut a) = rig.member(A);

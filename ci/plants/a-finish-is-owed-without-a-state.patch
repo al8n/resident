@@ -1,0 +1,16 @@
+diff --git a/src/entry.rs b/src/entry.rs
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -510,11 +510,7 @@ impl<O, S, B: Between> Words<O, S, B> {
+   /// its items was worked, and its state rests here. The state goes with its `finish`, so no stream
+   /// is finished twice; and a stream that has none worked no item.
+   fn unfinished(&self) -> bool {
+-    !self.closed
+-      && self.total.is_some()
+-      && self.queued == 0
+-      && !self.between.holds()
+-      && matches!(self.room, Room::Resting(_))
++    !self.closed && self.total.is_some() && self.queued == 0 && !self.between.holds()
+   }
+ }
+ 

@@ -227,7 +227,7 @@ pub(super) trait Field: Sized + 'static {
   ) {
   }
 
-  /// If `intake` is about to drop a closed stream state whose drop act is `Stall(gate)`, returns
+  /// If `intake` is about to drop a stream's state whose drop act is `Stall(gate)`, returns
   /// that gate.
   fn stream_drop_stall(_intake: &<Self::Way as Ways>::Intake, _ctx: &Ctx<'_>) -> Option<Gate> {
     None
@@ -749,7 +749,7 @@ impl<M: Mobility<Trace>> Field for KeyedField<M> {
     intake: &KeyedIntake<u64, u64, Item, Ticket, Trace, M, U2>,
     ctx: &Ctx<'_>,
   ) -> Option<Gate> {
-    if !intake.is_current_closed_with_state() {
+    if !intake.drops_the_state_in_hand() {
       return None;
     }
     let stream_id = intake.current_stream()?.get();

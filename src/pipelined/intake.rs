@@ -239,6 +239,11 @@ where
             }
           }
         }
+        Checked::Finish(rested) => {
+          self.own.hold(stream, Some(rested));
+          self.own.finishing = true;
+          Took::State
+        }
       };
       wakes.wake(caught);
       return Poll::Ready(took);

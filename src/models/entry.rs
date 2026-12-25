@@ -5,14 +5,19 @@ use core::task::Waker;
 use std::sync::Arc;
 
 use hybrid_array::Array;
-use loom::{sync::atomic::Ordering, thread};
+use loom::{
+  sync::{Mutex, atomic::Ordering},
+  thread,
+};
 use typenum::U1;
 
 use super::model;
 use crate::{
   Member, OutcomeKind,
   entry::{Checked, Wakes},
-  fixtures::table::{A, B, Marble, Stream, Team, at, checked_in, wake},
+  fixtures::table::{
+    A, B, Marble, Stream, Team, at, checked_in, counted_in, settle_and_tell, wake,
+  },
   lists::{Lists, Look, Ticket},
   park::MemberWaker,
   policy::{TeamClock, TeamPolicy},
@@ -308,6 +313,100 @@ fn r37_a_look_that_goes_no_further_against_its_members_reclaim() {
 #[test]
 fn r37_a_look_that_takes_its_stream_against_its_members_reclaim() {
   r37_run(true);
+}
+
+#[test]
+fn r39_a_check_in_against_a_graceful_close() {
+  model(|| {
+    let team = Arc::new(Team::new());
+    let stream = worked(&team);
+    let (marble, _) = Marble::new();
+
+    let member = {
+      let stream = Arc::clone(&stream);
+      thread::spawn(move || {
+        let (closed, ..) = checked_in(stream.check_in(A, Some(marble), false));
+        assert!(!closed);
+      })
+    };
+    let driver = {
+      let (team, stream) = (Arc::clone(&team), Arc::clone(&stream));
+      thread::spawn(move || {
+        let (ending, wakes) = counted_in(&stream, 1);
+        assert!(ending.is_none());
+        wake(wakes);
+        wake(team.lists.closing());
+      })
+    };
+
+    member.join().unwrap();
+    driver.join().unwrap();
+    assert!(
+      !team.lists.has_ended(),
+      "the lists ended over a stream that is owed its finish"
+    );
+    // A finds it, and nobody finds it twice.
+    let rows = team.lists.rows_of(A);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(stream.listing(), Some((rows[0], Some(A))));
+    team.finish();
+  });
+}
+
+#[test]
+fn r40_a_finish_against_its_teams_sweep() {
+  model(|| {
+    let team = Arc::new(Team::new());
+    let stream = worked(&team);
+    assert!(settle_and_tell(&stream, at(0, false), OutcomeKind::Answered, true).is_none());
+    let (marble, drops) = Marble::new();
+    let (closed, ..) = checked_in(stream.check_in(A, Some(marble), false));
+    assert!(!closed);
+    let (_, wakes) = counted_in(&stream, 1);
+    wake(wakes);
+    wake(team.lists.closing());
+    let (_, ticket, own) = team.look(A).expect("A's stream is listed for its finish");
+    assert!(own);
+
+    // What goes below, in order: the stream's tail, and its end. Its lock is one of loom's: between
+    // the check-out and the tail, and between the sweep and the end, the other thread may run.
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let member = {
+      let (stream, log) = (Arc::clone(&stream), Arc::clone(&log));
+      thread::spawn(move || {
+        let (checked, wakes) = stream.check_out(A, ticket);
+        wake(wakes);
+        let Checked::Finish(state) = checked else {
+          return;
+        };
+        log.lock().unwrap().push("tail");
+        let (_, _, ending) = checked_in(stream.check_in(A, None, false));
+        log.lock().unwrap().extend(ending.map(|_| "ended"));
+        drop(state);
+      })
+    };
+    let driver = {
+      let (team, log) = (Arc::clone(&team), Arc::clone(&log));
+      thread::spawn(move || {
+        let ran = team.sweep();
+        log
+          .lock()
+          .unwrap()
+          .extend(ran.endings.iter().map(|_| "ended"));
+        drop(ran);
+      })
+    };
+
+    member.join().unwrap();
+    driver.join().unwrap();
+    let log = core::mem::take(&mut *log.lock().unwrap());
+    assert!(
+      matches!(log.as_slice(), ["tail", "ended"] | ["ended"]),
+      "the stream's end came before its tail, or twice, or never: {log:?}"
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    team.finish();
+  });
 }
 
 /// A look of A's, which may join the line, against `act`, an act of the driver's that takes A's

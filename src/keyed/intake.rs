@@ -98,6 +98,8 @@ pub(crate) struct KeyedIntake<
   current: Option<InHand<I, G, S, M, N, B>>,
   /// What the stream in hand's last worked item was filed under: it goes with the state.
   tail: Held<Filed<G::Origin>>,
+  /// Whether the stream in hand came for its `finish`: its state rests nowhere again.
+  pub(crate) finishing: bool,
 }
 
 impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize, B: Between>
@@ -113,6 +115,7 @@ impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize, B: Between>
       popped: Vec::new(),
       current: None,
       tail: Held::empty(),
+      finishing: false,
     }
   }
 
@@ -187,6 +190,9 @@ where
 
   /// The turn over the stream in hand has ended, or its state was to be dropped: the stream is
   /// interrupted where the turn gave a `cause`, and then checked in. Nothing, where none is in hand.
+  ///
+  /// What rests nowhere again goes once every wake was made, and every mark told: the state, and
+  /// then what the stream's `finish` was filed under, each under a catch of its own.
   pub(crate) fn check_in(&mut self, cause: Option<Displacement>, acts: &mut dyn Acts<G>) {
     let Some((stream, state)) = self.current.take() else {
       return;
@@ -201,38 +207,49 @@ where
       );
       after.finish(acts);
     }
-    let mut tail = mem::replace(&mut self.tail, Held::empty());
+    let tail = mem::replace(&mut self.tail, Held::empty());
+    let finishing = mem::take(&mut self.finishing);
     // The shelf has no state of this stream here: an id is never given twice, so only this member
     // ever put one there, and the check-out took it from there before the turn. Where the check-out
     // found none, the state in hand is the first that this stream has.
-    let rested = state.map(|state| Rested {
-      rests: M::rest(id.get(), state, &mut self.shelf),
-      tail: mem::replace(&mut tail, Held::empty()),
-    });
-    match stream.check_in(me, rested, gave_up) {
-      CheckedIn::Open(wakes) => wakes.wake(acts.caught()),
+    let (rested, mut goes) = match state {
+      Some(state) if !finishing => {
+        let rests = M::rest(id.get(), state, &mut self.shelf);
+        (Some(Rested { rests, tail }), (None, Held::empty()))
+      }
+      state => (None, (state, tail)),
+    };
+    let closed = match stream.check_in(me, rested, gave_up) {
+      CheckedIn::Open(wakes) => {
+        wakes.wake(acts.caught());
+        false
+      }
       CheckedIn::Closed { rests, ending } => {
         if let Some(ending) = ending {
           acts.tell(Owed::Ended(ending));
         }
-        if let Some(rested) = rests {
-          tail = rested.tail;
-          if let Some(state) = M::take(id.get(), rested.rests, &mut self.shelf) {
-            let_go(state, CallbackKind::Drop, acts.caught());
-          }
+        if let Some(Rested { rests, tail }) = rests {
+          goes = (M::take(id.get(), rests, &mut self.shelf), tail);
         }
-        if let Some(filed) = tail.take() {
-          filed.let_go(acts.caught());
-        }
-        // The table hears of the drop whether there was a state or not: the key's next stream waits
-        // for it.
-        let ((), after) = self.table.act(
-          |streams| ((), streams.ended(id, me)),
-          Fates::Own,
-          acts.caught(),
-        );
-        after.finish(acts);
+        true
       }
+    };
+    let (state, mut tail) = goes;
+    if let Some(state) = state {
+      let_go(state, CallbackKind::Drop, acts.caught());
+    }
+    if let Some(filed) = tail.take() {
+      filed.let_go(acts.caught());
+    }
+    if closed {
+      // The table hears of the drop whether there was a state or not: the key's next stream waits
+      // for it.
+      let ((), after) = self.table.act(
+        |streams| ((), streams.ended(id, me)),
+        Fates::Own,
+        acts.caught(),
+      );
+      after.finish(acts);
     }
     let_go(stream, CallbackKind::Drop, acts.caught());
   }
@@ -310,6 +327,11 @@ where
             Took::Work
           });
         }
+        Checked::Finish(rested) => {
+          self.hold(stream, Some(rested));
+          self.finishing = true;
+          return Poll::Ready(Took::State);
+        }
       }
     }
   }
@@ -385,10 +407,10 @@ impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize> KeyedIntake<K, C, I, G,
     self.current.as_ref().map(|(stream, _)| Arc::clone(stream))
   }
 
-  /// Whether this member currently holds a stream's state that will be dropped at its boundary
-  /// because the stream is closed.
-  pub(crate) fn is_current_closed_with_state(&self) -> bool {
-    matches!(&self.current, Some((stream, Some(_))) if stream.is_closed())
+  /// Whether this member currently holds a stream's state that will be dropped at its boundary:
+  /// because the stream is closed, or because it came for its `finish`.
+  pub(crate) fn drops_the_state_in_hand(&self) -> bool {
+    matches!(&self.current, Some((stream, Some(_))) if self.finishing || stream.is_closed())
   }
 
   /// Stream ids of every state currently held by this member (in hand or on its pinned shelf).

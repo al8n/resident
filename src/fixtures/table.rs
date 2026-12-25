@@ -13,7 +13,7 @@ use smol_bytes::Utf8Bytes;
 use typenum::U1;
 
 use crate::{
-  Displacement, Generation, Loss, LossKind, Member, MemberIndex, OutcomeKind, Unanswered,
+  Displacement, Generation, Loss, LossKind, Member, MemberIndex, OutcomeKind, Stopping, Unanswered,
   entry::{After, CheckedIn, Ending, Entry, Handle, Hears, Position, Wakes},
   lists::{Lists, Look, Ticket},
   member::Caught,
@@ -372,6 +372,12 @@ impl Team<()> {
     ran
   }
 
+  /// The team is stopped with an abort: its table is swept, and what that left is run.
+  pub(crate) fn sweep(&self) -> Ran {
+    let deferred = lock(&self.streams).swept(Unanswered::Stopped(Stopping::Aborting));
+    self.run(deferred, None)
+  }
+
   /// The table hears that an item of `stream` was settled in `by`'s turn; `last`: its last.
   pub(crate) fn settled(&self, stream: &Stream<()>, last: bool, by: Option<Member>) -> Ran {
     let deferred = lock(&self.streams).settled(stream.id(), last, by);
@@ -404,7 +410,9 @@ impl Team<()> {
     wake(wakes);
     match checked {
       Checked::Work(state) => state,
-      Checked::Stale | Checked::Skip | Checked::Drop(_) => panic!("there is no item for it"),
+      Checked::Stale | Checked::Skip | Checked::Drop(_) | Checked::Finish(_) => {
+        panic!("there is no item for it")
+      }
     }
   }
 }

@@ -1,13 +1,16 @@
 diff --git a/src/keyed/intake.rs b/src/keyed/intake.rs
-index 4f23698..efc6080 100644
 --- a/src/keyed/intake.rs
 +++ b/src/keyed/intake.rs
-@@ -207,7 +207,7 @@ where
-     // found none, the state in hand is the first that this stream has.
-     let rested = state.map(|state| Rested {
-       rests: M::rest(id.get(), state, &mut self.shelf),
--      tail: mem::replace(&mut tail, Held::empty()),
-+      tail: Held::empty(),
-     });
-     match stream.check_in(me, rested, gave_up) {
-       CheckedIn::Open(wakes) => wakes.wake(acts.caught()),
+@@ -215,7 +215,11 @@ where
+     let (rested, mut goes) = match state {
+       Some(state) if !finishing => {
+         let rests = M::rest(id.get(), state, &mut self.shelf);
+-        (Some(Rested { rests, tail }), (None, Held::empty()))
++        let rested = Rested {
++          rests,
++          tail: Held::empty(),
++        };
++        (Some(rested), (None, tail))
+       }
+       state => (None, (state, tail)),
+     };
