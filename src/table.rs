@@ -394,6 +394,19 @@ where
     }
   }
 
+  /// Reads the stream-table counts and open stream handles under one short lock hold.
+  pub(crate) fn snapshot_handles(&self) -> (StreamReadings, Vec<Stream<I, G, S, N>>) {
+    let streams = lock(&self.streams);
+    let readings = StreamReadings {
+      open: streams.open_streams(),
+      unassigned: streams.unassigned(),
+      tombstones: streams.tombstones(),
+      tracked_keys: streams.tracked_keys(),
+    };
+    let handles = streams.queues();
+    (readings, handles)
+  }
+
   /// Updates the live stream cap for future openings.
   pub(crate) fn set_max_streams(&self, most: Option<NonZeroUsize>) {
     lock(&self.streams).set_max_streams(most);

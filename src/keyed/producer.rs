@@ -7,10 +7,12 @@ use core::{
   fmt,
   future::Future,
   hash::Hash,
-  num::NonZeroUsize,
+  marker::PhantomData,
+  num::{NonZeroU32, NonZeroUsize},
   panic::AssertUnwindSafe,
   pin::pin,
   task::{Context, Poll, Waker},
+  time::Duration,
 };
 use std::{
   panic::{catch_unwind, resume_unwind},
@@ -22,7 +24,7 @@ use hybrid_array::ArraySize;
 use typenum::Unsigned as _;
 
 use crate::{
-  CallbackKind, CallbackPanic, Claim, Displacement, Event, Fingerprint, Loss, MemberIndex,
+  CallbackKind, CallbackPanic, Claim, Displacement, Event, Fingerprint, Limit, Loss, MemberIndex,
   Observer, OwnedPermit, Refused, Returned, Stopping, TeamLane, TryRefused, Unanswered,
   claim::{discard, dispose, let_go},
   driver::{Counted, Record},
@@ -38,7 +40,7 @@ use crate::{
   streams::{Covered, Scopes},
   sync::Arc,
   table::StreamTable,
-  team::StreamReadings,
+  team::{ChannelReadings, ChannelSnapshot, LaneReading, StreamReadings},
 };
 
 /// The open stream a keyed reserve or permit has joined, with its state and lane count erased.
@@ -600,6 +602,173 @@ where
   /// How many streams currently hold an open queue in this team's stream table.
   pub fn open_streams(&self) -> usize {
     self.dir.readings().open
+  }
+
+  /// Returns a handle for changing this team's live options, including its starvation policy and
+  /// live stream cap.
+  ///
+  /// The returned handle does not hold the team's input open.
+  pub fn live(&self) -> LiveOptions<L> {
+    LiveOptions {
+      live: crate::LiveOptions::new(Arc::clone(&self.checks.record)),
+      policy: self.policy.clone(),
+      limits: StdArc::clone(&self.limits),
+    }
+  }
+}
+
+/// Handle for changing a running keyed team's live options, including its per-lane starvation
+/// policy and live stream cap.
+///
+/// A team's own number is read at its next sample; a pass limit and a longest wait by the lists'
+/// policy, where a choice made during a change may read some lanes' old numbers; and the stream
+/// cap at the next stream opening. This handle is not a producer and does not hold the team's
+/// input open.
+pub struct LiveOptions<L: TeamLane> {
+  live: crate::LiveOptions,
+  policy: TeamPolicy<Row<L::N>>,
+  limits: StdArc<dyn MaxStreams>,
+}
+
+impl<L: TeamLane> LiveOptions<L> {
+  /// Sets the consecutive losses at which a member retires, read at the next sample.
+  pub fn set_restart_limit(&self, limit: u32) {
+    self.live.set_restart_limit(limit);
+  }
+
+  /// Sets the wait before the second rebuild in a row, read at the next sample.
+  pub fn set_backoff(&self, backoff: Duration) {
+    self.live.set_backoff(backoff);
+  }
+
+  /// Sets the longest wait before a rebuild, read at the next sample.
+  pub fn set_max_backoff(&self, max_backoff: Duration) {
+    self.live.set_max_backoff(max_backoff);
+  }
+
+  /// Sets how long a member may be silent before a stall notice is reported, or disables the
+  /// notice with `None`, read at the next sample.
+  pub fn set_stall_notice(&self, notice: Option<Duration>) {
+    self.live.set_stall_notice(notice);
+  }
+
+  /// Writes the live tier's stall timeout, read at the next sample.
+  pub fn set_stall_timeout(&self, timeout: Limit) {
+    self.live.set_stall_timeout(timeout);
+  }
+
+  /// Clears the live tier's stall timeout so the highest lower tier stands again, read at the
+  /// next sample.
+  pub fn clear_stall_timeout(&self) {
+    self.live.clear_stall_timeout();
+  }
+
+  /// Writes the live tier's build timeout, read at the next sample.
+  pub fn set_build_timeout(&self, timeout: Limit) {
+    self.live.set_build_timeout(timeout);
+  }
+
+  /// Clears the live tier's build timeout so the highest lower tier stands again, read at the
+  /// next sample.
+  pub fn clear_build_timeout(&self) {
+    self.live.clear_build_timeout();
+  }
+
+  /// Sets `lane`'s pass limit in the lists' starvation policy (`None` removes the limit).
+  ///
+  /// A choice made during a change may read some lanes' old numbers.
+  pub fn set_pass_limit(&self, lane: L, limit: Option<NonZeroU32>) {
+    self.policy.set_pass_limit(Row::at(lane.index()), limit);
+  }
+
+  /// Sets `lane`'s longest wait in the lists' starvation policy (`None` removes the limit).
+  ///
+  /// A choice made during a change may read some lanes' old numbers.
+  pub fn set_max_wait(&self, lane: L, max_wait: Option<Duration>) {
+    self.policy.set_max_wait(Row::at(lane.index()), max_wait);
+  }
+
+  /// Sets how many streams may hold an open queue at once (`None` sets no cap), read at the next
+  /// stream opening. Does not close streams that are already open.
+  pub fn set_max_streams(&self, most: Option<NonZeroUsize>) {
+    self.limits.set_max_streams(most);
+  }
+}
+
+impl<L: TeamLane> Clone for LiveOptions<L> {
+  fn clone(&self) -> Self {
+    Self {
+      live: self.live.clone(),
+      policy: self.policy.clone(),
+      limits: StdArc::clone(&self.limits),
+    }
+  }
+}
+
+impl<L: TeamLane> fmt::Debug for LiveOptions<L> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("LiveOptions").finish_non_exhaustive()
+  }
+}
+
+/// Type-erased read-only snapshot view over a keyed team's stream table.
+pub(crate) struct KeyedChannelView<K, C, I, G: Claim, S, L: TeamLane> {
+  table: StdArc<StreamTable<K, C, I, G, S, L::N>>,
+  lanes: PhantomData<fn() -> L>,
+}
+
+impl<K, C, I, G: Claim, S, L: TeamLane> KeyedChannelView<K, C, I, G, S, L> {
+  /// Wraps `table` for [`Team::snapshot`](crate::Team::snapshot).
+  pub(crate) const fn new(table: StdArc<StreamTable<K, C, I, G, S, L::N>>) -> Self {
+    Self {
+      table,
+      lanes: PhantomData,
+    }
+  }
+}
+
+impl<K, C, I, G, S, L> ChannelSnapshot for KeyedChannelView<K, C, I, G, S, L>
+where
+  K: Eq + Send + Sync + 'static,
+  C: Ord + Send + Sync + 'static,
+  I: Send + 'static,
+  G: Claim,
+  S: Send + 'static,
+  L: TeamLane,
+{
+  fn snapshot(&self) -> ChannelReadings {
+    let (streams, handles) = self.table.snapshot_handles();
+    let mut lanes = Vec::with_capacity(L::N::USIZE);
+    for index in 0..L::N::USIZE {
+      if let Some(lane) = L::from_index(index) {
+        lanes.push(LaneReading {
+          name: lane.as_str(),
+          index,
+          queued: 0,
+          reserved: 0,
+          remaining: 0,
+          senders_waiting: 0,
+        });
+      }
+    }
+    for stream in handles {
+      let snap = stream.queue().snapshot();
+      let lane_index = stream.lane();
+      if let Some(reading) = lanes.iter_mut().find(|lane| lane.index == lane_index) {
+        reading.queued = reading.queued.saturating_add(snap.queued(Single));
+        reading.reserved = reading.reserved.saturating_add(snap.reserved(Single));
+        reading.remaining = reading.remaining.saturating_add(snap.remaining(Single));
+        reading.senders_waiting = reading
+          .senders_waiting
+          .saturating_add(snap.senders_waiting(Single));
+      }
+      discard(stream);
+    }
+    ChannelReadings {
+      suspects: 0,
+      lanes,
+      streams,
+    }
   }
 }
 

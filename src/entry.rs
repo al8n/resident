@@ -380,6 +380,11 @@ impl<I, G: Claim> Queue<I, G> {
   pub(crate) fn total(&self) -> u64 {
     self.tx().snapshot().committed(Single)
   }
+
+  /// Current snapshot of this stream's single-lane queue.
+  pub(crate) fn snapshot(&self) -> fairlane::Snapshot<Single> {
+    self.tx().snapshot()
+  }
 }
 
 /// A handle on an open stream: what the table, the lists and an item's guard hold of it. Its clone

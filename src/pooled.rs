@@ -36,7 +36,7 @@ use crate::{
   quarantine::Quarantine,
   requests::ReleaseReserve,
   sync::{Arc, AtomicU64, AtomicUsize, Ordering},
-  team::{ChannelSnapshot, LaneReading},
+  team::{ChannelReadings, ChannelSnapshot, LaneReading, StreamReadings},
   ways::Pool,
 };
 
@@ -1288,9 +1288,13 @@ struct PooledChannelView<I, G: Claim, L: TeamLane> {
 }
 
 impl<I: Send + 'static, G: Claim, L: TeamLane> ChannelSnapshot for PooledChannelView<I, G, L> {
-  fn snapshot(&self) -> (usize, Vec<LaneReading>) {
+  fn snapshot(&self) -> ChannelReadings {
     let Some(tx) = self.tx.get() else {
-      return (0, Vec::new());
+      return ChannelReadings {
+        suspects: 0,
+        lanes: Vec::new(),
+        streams: StreamReadings::default(),
+      };
     };
     let snap = tx.snapshot();
     let suspects = snap.queued(Band::Suspect);
@@ -1308,7 +1312,11 @@ impl<I: Send + 'static, G: Claim, L: TeamLane> ChannelSnapshot for PooledChannel
         });
       }
     }
-    (suspects, lanes)
+    ChannelReadings {
+      suspects,
+      lanes,
+      streams: StreamReadings::default(),
+    }
   }
 }
 

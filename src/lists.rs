@@ -45,7 +45,7 @@ pub(crate) struct Row<N>(usize, PhantomData<fn() -> N>);
 
 impl<N> Row<N> {
   /// The row at `index`.
-  const fn at(index: usize) -> Self {
+  pub(crate) const fn at(index: usize) -> Self {
     Self(index, PhantomData)
   }
 }

@@ -11,7 +11,7 @@ use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions};
 
 pub use address::Address;
 pub use partitioner::{Members, Mobility, Movable, Partitioner, Pinned, Placer, Pull};
-pub use producer::Producer;
+pub use producer::{LiveOptions, Producer};
 
 mod address;
 pub(crate) mod intake;
