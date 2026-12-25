@@ -1,0 +1,13 @@
+diff --git a/src/lists.rs b/src/lists.rs
+index d0d1187..d98e5bf 100644
+--- a/src/lists.rs
++++ b/src/lists.rs
+@@ -374,7 +374,7 @@ impl<E, N: ArraySize> Lists<E, N> {
+     let taken = {
+       let mut board = lock(&self.board);
+       match to {
+-        None => board.unassigned.take(lane, ticket),
++        None => None,
+         Some(member) => board.place_of(member).and_then(|at| {
+           board
+             .change(at, |seat| seat.own.take(lane, ticket))

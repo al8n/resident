@@ -1,0 +1,15 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 71e0926..2dec962 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -318,9 +318,7 @@ impl<I, G: Claim> Queue<I, G> {
+   /// taken. It wakes every reserve that waits, under a catch.
+   pub(crate) fn close(&self, caught: &mut Vec<Caught>) {
+     // The closure closes the channel alone, which is closed before a waker of it runs.
+-    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.tx().close())) {
+-      caught.push(Caught::new(CallbackKind::Waker, payload));
+-    }
++    let _ = self.tx().close();
+   }
+ 
+   /// Takes everything that the queue holds into `into`.

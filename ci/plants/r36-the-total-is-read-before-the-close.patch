@@ -1,0 +1,14 @@
+diff --git a/src/models/table.rs b/src/models/table.rs
+index 0337ef2..7d249aa 100644
+--- a/src/models/table.rs
++++ b/src/models/table.rs
+@@ -184,8 +184,8 @@ impl Play {
+       let (rests, mut wakes) = stream.close_with(outcome, state);
+       assert!(rests.is_none());
+       let (mut drained, mut caught) = (Vec::new(), Vec::new());
+-      stream.queue().close(&mut caught);
+       let total = stream.queue().total();
++      stream.queue().close(&mut caught);
+       stream.queue().drain(&mut drained, &mut caught);
+       assert!(caught.is_empty());
+       let (ending, woken) = stream.counted_in(total);

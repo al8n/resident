@@ -1,0 +1,13 @@
+diff --git a/src/lists.rs b/src/lists.rs
+index 879dc6e..2a189d7 100644
+--- a/src/lists.rs
++++ b/src/lists.rs
+@@ -276,7 +276,7 @@ impl<E, N: ArraySize> Board<E, N> {
+   fn place_of(&self, member: Member) -> Option<usize> {
+     let at = place(member.index())?;
+     let seat = self.seats.get(at)?.as_ref()?;
+-    (seat.member == member).then_some(at)
++    (seat.member.index() == member.index()).then_some(at)
+   }
+ 
+   /// The one way to change a seat: the count of the free places follows it. None where nobody has

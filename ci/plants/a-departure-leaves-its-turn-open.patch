@@ -1,0 +1,12 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 1daf1fc..eca8316 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -715,7 +715,6 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
+     let mut wakes = Wakes::none();
+     let mut words = lock(&self.words);
+     let ending = if words.is_out_with(me) {
+-      words.in_turn = false;
+       words.fate()
+     } else {
+       None

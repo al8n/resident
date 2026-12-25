@@ -1,0 +1,13 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 71e0926..fa10a52 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -114,7 +114,7 @@ impl Wakes {
+   /// drop, panicked with goes into `caught`, as a `Waker`. It is called with no lock held.
+   pub(crate) fn wake(self, caught: &mut Vec<Caught>) {
+     for waker in self.one.iter().chain(&self.more) {
+-      wake_caught(waker, caught);
++      waker.wake_by_ref();
+     }
+     for waker in self.one.into_iter().chain(self.more) {
+       let_go(waker, CallbackKind::Waker, caught);

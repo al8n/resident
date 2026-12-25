@@ -1,0 +1,13 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 71e0926..d9fe003 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -117,7 +117,7 @@ impl Wakes {
+       wake_caught(waker, caught);
+     }
+     for waker in self.one.into_iter().chain(self.more) {
+-      let_go(waker, CallbackKind::Waker, caught);
++      drop(waker);
+     }
+   }
+ }

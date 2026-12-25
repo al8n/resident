@@ -1,0 +1,13 @@
+diff --git a/src/lists.rs b/src/lists.rs
+index d0d1187..7c8b6c2 100644
+--- a/src/lists.rs
++++ b/src/lists.rs
+@@ -210,7 +210,7 @@ impl<E, N: ArraySize> Rows<E, N> {
+             view = view.with_lane(row, self.rows[lane].len(), Some(*oldest), passed_over);
+           }
+         }
+-        let served = choice::choose(&view, policy)?;
++        let served = view.lanes().next()?;
+         choice::count(&mut self.passed_over, served, &view);
+         served.index()
+       }

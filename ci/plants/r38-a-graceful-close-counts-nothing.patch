@@ -1,0 +1,14 @@
+diff --git a/src/models/table.rs b/src/models/table.rs
+index cd92b9f..f3cacfa 100644
+--- a/src/models/table.rs
++++ b/src/models/table.rs
+@@ -275,9 +275,6 @@ fn r38_a_send_against_a_graceful_stop() {
+       let (play, stream) = (Arc::clone(&play), Arc::clone(&stream));
+       thread::spawn(move || {
+         stream.queue().close(&mut Vec::new());
+-        let (ending, wakes) = stream.counted_in(stream.queue().total());
+-        assert!(ending.is_none(), "an open stream has no fate");
+-        wake(wakes);
+         wake(play.team.lists.closing());
+       })
+     };

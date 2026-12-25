@@ -1,0 +1,15 @@
+diff --git a/src/lists.rs b/src/lists.rs
+index cfb155a..b776f52 100644
+--- a/src/lists.rs
++++ b/src/lists.rs
+@@ -429,9 +429,7 @@ impl<E, N: ArraySize> Lists<E, N> {
+     };
+     board.wake_free(&mut wakes);
+     drop(board);
+-    if let Some(waker) = waited {
+-      wakes.push(waker);
+-    }
++    drop(waited);
+     let holding = seat.and_then(|mut seat| {
+       seat.own.empty_into(&mut rows);
+       seat.holding

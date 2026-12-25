@@ -1,0 +1,13 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 71e0926..3a795c7 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -829,7 +829,7 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
+     let mut wakes = Wakes::none();
+     let mut words = lock(&self.words);
+     words.swept = true;
+-    self.publish(&mut words, &mut wakes);
++    self.count(&mut words, &mut wakes);
+     wakes
+   }
+ 

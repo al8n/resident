@@ -1,0 +1,14 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 1daf1fc..6458480 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -864,9 +864,6 @@ impl<Q, O, S, N: ArraySize> Cells for Handle<Q, O, S, N> {
+       return;
+     }
+     // A listing among the unassigned stays its new member's to spend: that member picked it.
+-    if words.member.is_some() {
+-      self.unlist(&mut words);
+-    }
+     words.member = member;
+   }
+ 

@@ -1,0 +1,12 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 5b04bec..f6c62e8 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -801,7 +801,6 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
+         words.clear()
+       }
+     };
+-    self.count(&mut words, &mut wakes);
+     (rests, wakes)
+   }
+ 

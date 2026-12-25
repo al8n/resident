@@ -1,0 +1,12 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 1daf1fc..9aa116a 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -875,7 +875,6 @@ impl<Q, O, S, N: ArraySize> Cells for Handle<Q, O, S, N> {
+     if words.member != Some(from) || matches!(words.room, Room::Out(_)) {
+       return false;
+     }
+-    self.unlist(&mut words);
+     words.member = None;
+     true
+   }

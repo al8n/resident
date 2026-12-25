@@ -1,0 +1,15 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 1daf1fc..454d498 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -655,7 +655,9 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
+         Checked::Skip
+       }
+     } else if words.member == Some(me) && !is_out && words.queued > 0 {
+-      words.queued -= 1;
++      drop(words);
++      words = lock(&self.words);
++      words.queued = words.queued.saturating_sub(1);
+       words.taken += 1;
+       words.in_turn = true;
+       Checked::Work(words.lend(me))

@@ -1,0 +1,14 @@
+diff --git a/src/lists.rs b/src/lists.rs
+index d0d1187..4a3491e 100644
+--- a/src/lists.rs
++++ b/src/lists.rs
+@@ -558,9 +558,6 @@ impl<E: Clone, N: ArraySize> Lists<E, N> {
+       } else if board.ended {
+         Look::Ended
+       } else {
+-        let join = board.count();
+-        board.line.insert(join, at);
+-        board.change(at, |seat| seat.place = Place::Queued(join));
+         Look::Waiting
+       };
+     let holding = match &look {

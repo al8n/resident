@@ -1,0 +1,13 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 5b04bec..43b2239 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -798,7 +798,7 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
+       }
+       Dropper::Nobody | Dropper::Sweep => {
+         words.owes = Owes::Done;
+-        words.clear()
++        None
+       }
+     };
+     self.count(&mut words, &mut wakes);

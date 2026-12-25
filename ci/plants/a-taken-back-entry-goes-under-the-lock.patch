@@ -1,0 +1,14 @@
+diff --git a/src/lists.rs b/src/lists.rs
+index 879dc6e..03181df 100644
+--- a/src/lists.rs
++++ b/src/lists.rs
+@@ -386,8 +386,8 @@ impl<E, N: ArraySize> Lists<E, N> {
+   ///
+   /// The entry that leaves is never the last of its stream's: whoever calls holds another.
+   pub(crate) fn take_back(&self, lane: usize, ticket: Ticket, to: Option<Member>) {
++    let mut board = lock(&self.board);
+     let taken = {
+-      let mut board = lock(&self.board);
+       match to {
+         None => board.unassigned.take(lane, ticket),
+         Some(member) => board.place_of(member).and_then(|at| {

@@ -1,0 +1,13 @@
+diff --git a/src/lists.rs b/src/lists.rs
+index d0d1187..a241cf2 100644
+--- a/src/lists.rs
++++ b/src/lists.rs
+@@ -145,7 +145,7 @@ enum Place {
+ impl<E, N: ArraySize> Seat<E, N> {
+   /// Whether the place is free: woken, with no stream of its own to take first.
+   const fn is_free(&self) -> bool {
+-    matches!(self.place, Place::Woken) && self.own.is_empty()
++    matches!(self.place, Place::Woken)
+   }
+ }
+ 

@@ -1,0 +1,13 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 1daf1fc..42a2ef1 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -743,7 +743,7 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
+     counts: bool,
+   ) -> Option<Option<Member>> {
+     let mut words = lock(&self.words);
+-    if counts {
++    {
+       if kind != OutcomeKind::Answered && words.unanswered.is_none() {
+         words.unanswered = Some(kind);
+       }

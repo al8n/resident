@@ -1,0 +1,13 @@
+diff --git a/src/lists.rs b/src/lists.rs
+index 879dc6e..1a32eba 100644
+--- a/src/lists.rs
++++ b/src/lists.rs
+@@ -366,7 +366,7 @@ impl<E, N: ArraySize> Lists<E, N> {
+     if let Some(at) = place(me.index())
+       && let Some(slot) = board.seats.get_mut(at)
+     {
+-      debug_assert!(slot.is_none(), "a place's last generation left its seat");
++
+       if slot.is_none() {
+         *slot = Some(Seat {
+           member: me,

@@ -1,0 +1,13 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 1daf1fc..6619b11 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -930,7 +930,7 @@ impl<Q, O, S, N: ArraySize> Drop for Entry<Q, O, S, N> {
+   fn drop(&mut self) {
+     let words = self.words.get_mut().unwrap_or_else(PoisonError::into_inner);
+     if let Some(state) = words.clear() {
+-      discard(state);
++      drop(state);
+     }
+     if let Some((origin, ..)) = words.last.take() {
+       discard(origin);

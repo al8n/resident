@@ -1,0 +1,15 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 1daf1fc..3444807 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -628,9 +628,7 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
+     let mut wakes = Wakes::none();
+     let mut words = lock(&self.words);
+     words.started = true;
+-    if words.total.is_none() {
+-      words.queued += 1;
+-    }
++    words.queued += 1;
+     self.publish(&mut words, &mut wakes);
+     wakes
+   }

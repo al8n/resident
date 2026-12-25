@@ -1,0 +1,13 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 1daf1fc..9ec580a 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -689,7 +689,7 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
+     if gave_up && words.unanswered.is_none() {
+       words.unanswered = Some(OutcomeKind::Displaced);
+     }
+-    if words.closed {
++    if false {
+       // The room stays out: nobody is to look for a state here again.
+       let ending = words.fate();
+       self.publish(&mut words, &mut wakes);

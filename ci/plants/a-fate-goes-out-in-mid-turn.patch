@@ -1,0 +1,13 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 1daf1fc..4c22821 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -447,7 +447,7 @@ impl<O, S> Words<O, S> {
+   /// open. It is answered once alone, since it takes `last`: none where it is out already, or where
+   /// the node below never heard of the stream.
+   fn fate(&mut self) -> Option<Ending<O>> {
+-    if !self.closed || self.in_turn || self.total != Some(self.told) {
++    if !self.closed || self.total != Some(self.told) {
+       return None;
+     }
+     let (origin, at, _) = self.last.take()?;

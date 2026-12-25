@@ -1,0 +1,18 @@
+diff --git a/src/lists.rs b/src/lists.rs
+index d0d1187..58ea4df 100644
+--- a/src/lists.rs
++++ b/src/lists.rs
+@@ -567,10 +567,11 @@ impl<E: Clone, N: ArraySize> Lists<E, N> {
+       Look::Own(entry, ticket) | Look::Unassigned(entry, ticket) => Some((entry.clone(), *ticket)),
+       Look::Waiting | Look::Ended | Look::Closed => None,
+     };
+-    let let_go = board
++    board.wake_free(&mut wakes);
++    drop(guard);
++    let let_go = lock(&self.board)
+       .change(at, |seat| mem::replace(&mut seat.holding, holding))
+       .flatten();
+-    board.wake_free(&mut wakes);
+     Looked {
+       look,
+       let_go,
