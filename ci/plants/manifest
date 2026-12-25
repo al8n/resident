@@ -761,3 +761,9 @@ r21-a-return-wakes-nobody.patch models::reorder::r21_a_pending_output_is_taken_o
 r21-a-return-wakes-nobody.patch models::reorder::r4_two_marks_beside_two_polls loom
 a-window-wait-joins-without-looking-again.patch models::reorder::a_window_wait_against_a_settle loom
 the-lanes-go-with-their-fields.patch models::reorder::the_last_clone_against_the_bell loom
+r14-a-take-asks-for-no-next.patch models::window::r14_a_take_against_two_commits loom
+r14-a-stream-asks-for-what-is-not-counted.patch models::window::r14_a_take_against_two_commits loom
+r15-a-rest-reads-the-window-apart.patch models::window::r15_a_rest_against_the_close_of_its_stream loom
+r15-a-reclaim-reads-no-item.patch models::window::r15_a_rest_against_the_reclaim_of_its_member loom
+r41-a-reclaim-leaves-the-ask.patch models::window::r41_a_claim_against_its_pickers_reclaim loom
+a-take-out-of-order-has-its-place.patch models::window::a_taken_out_of_order_has_no_place loom

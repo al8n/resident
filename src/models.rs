@@ -11,6 +11,7 @@ mod reorder;
 mod requests;
 mod table;
 mod team;
+mod window;
 mod words;
 
 use core::{

@@ -1,0 +1,13 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 3cbb9c1..c3e9ca4 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -841,8 +841,6 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
+     }
+     if words.is_out_with(me) {
+       Some(Hold::State(self.id))
+-    } else if words.between.is_with(me) {
+-      Some(Hold::Item(self.id))
+     } else {
+       None
+     }
