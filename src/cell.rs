@@ -29,6 +29,7 @@ use fairlane::{Lane, Policy, Quota, Received, Receiver, RecvManyError};
 use crate::{
   CallbackKind, Fate,
   claim::{discard, dispose, let_go, wake_caught},
+  entry::{Ending, One, Position, Spent, Streamed},
   held::Held,
   member::Caught,
   sync::{Arc, AtomicU64, Mutex, Ordering, lock},
@@ -296,7 +297,7 @@ enum Down<D, Origin> {
   /// The clone is out, for one act: with the first place of the item that act is for, where it
   /// names one; and the waker of a member that waited on a flush of it, which stays here while the
   /// clone is out.
-  Out(Option<(usize, u64)>, Option<Waker>),
+  Out(Option<Position>, Option<Waker>),
   /// Closed: no clone rests here again. Where the clone was out for an act that names an item,
   /// that act is still in flight.
   Closed(InFlight<Origin>),
@@ -307,20 +308,144 @@ enum InFlight<Origin> {
   /// Nothing is out, or the clone is out for an act that names no item.
   Nothing,
   /// The clone is out for an act that names the item first received at this place.
-  Act((usize, u64)),
+  Act(Position),
   /// The same, with that item's `settled` mark, which the driver left here.
   Withheld(Owed<Origin>),
 }
 
-/// A `settled` mark that is owed: what the item's outputs are filed under, its first place, and
-/// its fate. Whoever lets one go lets its origin go under a catch.
-pub(crate) struct Owed<Origin> {
-  /// What the item's outputs are filed under.
-  pub(crate) origin: Origin,
-  /// Where the item was first received: its lane's index, and its ordinal there.
-  pub(crate) first: (usize, u64),
-  /// What became of the item.
-  pub(crate) fate: Fate,
+/// A mark that is owed to the node below: an item's `settled`, or a stream's `ended`. Whoever lets
+/// one go untold lets what it holds of a caller's go under catches, by
+/// [`let_go`](Self::let_go) or [`discard`](Self::discard).
+///
+/// A stream's `ended` waits among the team's late marks alone: never in a claim's place, and never
+/// in a closed downstream cell.
+pub(crate) enum Owed<Origin> {
+  /// The item emits nothing more.
+  Settled {
+    /// What the item's outputs are filed under.
+    origin: Origin,
+    /// Where the item was first received.
+    at: Position,
+    /// What became of the item.
+    fate: Fate,
+    /// Whether the item came to a turn: such an item names its stream's fate.
+    counts: bool,
+    /// The item's stream, which hears that the mark was told; none for an item that has none.
+    stream: Option<std::sync::Arc<dyn Streamed<Origin>>>,
+  },
+  /// The stream emits nothing more.
+  Ended(Ending<Origin>),
+}
+
+impl<Origin> Owed<Origin> {
+  /// Where the item that names the mark was first received.
+  pub(crate) const fn at(&self) -> Position {
+    match self {
+      Self::Settled { at, .. } | Self::Ended(Ending { at, .. }) => *at,
+    }
+  }
+
+  /// What is left of the mark once nobody tells it.
+  pub(crate) fn goes(self) -> Left<Origin> {
+    match self {
+      Self::Settled { origin, stream, .. } => Left {
+        origins: [Some(origin), None],
+        stream,
+      },
+      Self::Ended(Ending { origin, .. }) => Left {
+        origins: [Some(origin), None],
+        stream: None,
+      },
+    }
+  }
+
+  /// Lets the mark go, untold: what a caller's drop panicked with goes into `caught`, as a `Drop`.
+  pub(crate) fn let_go(self, caught: &mut Vec<Caught>) {
+    self.goes().let_go(caught);
+  }
+
+  /// Lets the mark go, untold, with nobody to tell. It never unwinds.
+  pub(crate) fn discard(self) {
+    self.goes().discard();
+  }
+}
+
+/// What a law, or a model, builds of a mark, and reads of it.
+#[cfg(test)]
+impl<Origin> Owed<Origin> {
+  /// The `settled` mark of an item that has no stream.
+  pub(crate) const fn settled(origin: Origin, at: Position, fate: Fate) -> Self {
+    Self::Settled {
+      origin,
+      at,
+      fate,
+      counts: true,
+      stream: None,
+    }
+  }
+
+  /// What it is told under.
+  pub(crate) const fn origin(&self) -> &Origin {
+    match self {
+      Self::Settled { origin, .. } | Self::Ended(Ending { origin, .. }) => origin,
+    }
+  }
+
+  /// The fate it tells.
+  pub(crate) const fn fate(&self) -> Fate {
+    match self {
+      Self::Settled { fate, .. } | Self::Ended(Ending { fate, .. }) => *fate,
+    }
+  }
+}
+
+/// What is left of a mark once it was told, or once nobody tells it: the origins that go, and the
+/// handle on the item's stream. Its holder lets it go last, after every wake, reply and mark.
+#[must_use = "it is let go under a catch"]
+pub(crate) struct Left<Origin> {
+  /// The item's origin, and, where the mark completed its stream's fate, the origin that named it.
+  pub(crate) origins: [Option<Origin>; 2],
+  /// The item's stream, where it has one.
+  pub(crate) stream: Option<std::sync::Arc<dyn Streamed<Origin>>>,
+}
+
+impl<Origin> Left<Origin> {
+  /// Lets each go, under a catch of its own: what a drop panicked with goes into `caught`, as a
+  /// `Drop`.
+  pub(crate) fn let_go(self, caught: &mut Vec<Caught>) {
+    let Self { origins, stream } = self;
+    for origin in origins.into_iter().flatten() {
+      let_go(origin, CallbackKind::Drop, caught);
+    }
+    if let Some(stream) = stream {
+      let_go(stream, CallbackKind::Drop, caught);
+    }
+  }
+
+  /// Lets each go, under a catch of its own, with nobody to tell.
+  pub(crate) fn discard(self) {
+    let Self { origins, stream } = self;
+    origins.into_iter().flatten().for_each(discard);
+    if let Some(stream) = stream {
+      discard(stream);
+    }
+  }
+}
+
+impl<Origin: 'static> Left<Origin> {
+  /// Leaves each to a guard: the origins in `origins`, and the stream's handle in `rest`.
+  pub(crate) fn leave_to(self, origins: &mut Vec<Origin>, rest: &mut Vec<Spent>) {
+    let Self {
+      origins: left,
+      stream,
+    } = self;
+    origins.extend(left.into_iter().flatten());
+    if let Some(stream) = stream {
+      let mut spent = Spent::default();
+      spent.push(One(stream));
+      rest.push(spent);
+    }
+  }
 }
 
 /// What a closed downstream cell hands back to whoever brought its clone: the clone, the waker it
@@ -349,8 +474,8 @@ pub(crate) enum Moved<Origin> {
   /// It joined the team's late marks, under the cell's lock: whoever ended the act calls the
   /// flusher's waker after it, before it lets go of anything of a caller's.
   Late,
-  /// The late marks were closed: the team has finished, and whoever ended the act lets the mark's
-  /// origin go, under a catch.
+  /// The late marks were closed: the team has finished, and whoever ended the act lets the mark
+  /// go, untold.
   Finished(Owed<Origin>),
 }
 
@@ -376,7 +501,7 @@ pub(crate) struct Closing<D> {
   /// The clone that rested there: its caller's to let go.
   pub(crate) rested: Option<D>,
   /// The first place of the item that the act in flight names.
-  pub(crate) in_flight: Option<(usize, u64)>,
+  pub(crate) in_flight: Option<Position>,
 }
 
 /// A downstream cell's word, as one sample reads it.
@@ -481,7 +606,7 @@ impl<D, Origin> DownstreamCell<D, Origin> {
   /// `settled` whose mark its member held, name none. It answers the clone with the waker of the
   /// door's wait that is parked in it, where one is. The waker of a member that waits on a flush of
   /// it stays in the cell, where a close finds it.
-  pub(crate) fn take(&self, place: Option<(usize, u64)>) -> Taken<(D, Option<Waker>)> {
+  pub(crate) fn take(&self, place: Option<Position>) -> Taken<(D, Option<Waker>)> {
     let mut state = lock(&self.state);
     match mem::replace(&mut *state, Down::Out(place, None)) {
       Down::Resting(clone, parked, waiter) => {
@@ -768,7 +893,7 @@ impl<D, Origin> DownstreamCell<D, Origin> {
     Origin: Copy,
   {
     match &*lock(&self.state) {
-      Down::Closed(InFlight::Withheld(owed)) => Some(owed.origin),
+      Down::Closed(InFlight::Withheld(owed)) => Some(*owed.origin()),
       _ => None,
     }
   }
@@ -803,7 +928,7 @@ impl<D, Origin> DownstreamCell<D, Origin> {
     let mut state = lock(&self.state);
     match &mut *state {
       Down::Closed(in_flight @ InFlight::Act(_)) => {
-        if matches!(in_flight, InFlight::Act(place) if *place == owed.first) {
+        if matches!(in_flight, InFlight::Act(place) if *place == owed.at()) {
           *in_flight = InFlight::Withheld(owed);
           Ok(())
         } else {
@@ -901,7 +1026,7 @@ impl<D, Origin> Drop for DownstreamCell<D, Origin> {
         waiting: Some(waiting),
         ..
       } => discard(waiting),
-      Down::Closed(InFlight::Withheld(owed)) => discard(owed.origin),
+      Down::Closed(InFlight::Withheld(owed)) => owed.discard(),
       Down::Empty { waiting: None, .. }
       | Down::Out(_, None)
       | Down::Closed(InFlight::Nothing | InFlight::Act(_)) => {}
@@ -910,27 +1035,31 @@ impl<D, Origin> Drop for DownstreamCell<D, Origin> {
 }
 
 /// The team's late marks: each `settled` mark that a generation owes once its downstream cell
-/// holds no clone to tell it on. One lock around a list that is open, or closed.
+/// holds no clone to tell it on; and each `ended` of a stream that no clone is at hand to tell. One
+/// lock around a list that is open, or closed.
 ///
-/// Its lock is the last that any door takes: a downstream cell's door, and the claims' door, may
-/// push a mark while they hold their own lock, and no door takes another lock while it holds this
-/// one.
+/// Its lock is the last that any door takes: a downstream cell's door, the claims' door, and a
+/// stream's own words, may push a mark while they hold their own lock, and no door takes another
+/// lock while it holds this one.
 ///
 /// Whoever pushes a mark calls the team's flusher's waker after it, and the flusher tells each mark
 /// in its next round that has its clone, on that clone, with the fate it was pushed with. So once a
 /// generation's downstream cell is closed, that generation calls the downstream no more: every
 /// `settled` it still owes is the team's to tell. A push that finds the list closed is handed back:
-/// the team has finished, and the pusher lets the mark's origin go under a catch.
+/// the team has finished, and the pusher lets the mark go, untold, under a catch.
 ///
 /// The team's finish closes the list, and what is left in it then is told by nobody; and so is a
 /// mark that the flusher's last round holds untold when the finish closes the flusher's cell. A
-/// mark is left so only on these roads, and no other:
+/// mark is left so only on these roads, and no other; and on each road where an item's mark stays
+/// untold, its stream's `ended` does too:
 /// - the mark that a reclaim withheld for an act still in flight on its member's clone, inside the
 ///   node below's own code, where that act returns after that round;
 /// - the mark of a claim that a member held in its own hands when the team gave that member up,
 ///   where the member comes back after that round;
 /// - a mark owed where the flusher's cell holds no clone at the team's last flush, and the clone
-///   made for that flush panics too: the downstream itself is broken at the team's end;
+///   made for that flush panics too: the downstream itself is broken at the team's end. A pooled
+///   team owes no mark there, since no member of it is enlisted before that cell is filled; a
+///   producer of a keyed team can give an item up before any member is enlisted;
 /// - under an aborting stop, any mark that has not been told when the finish closes the flusher's
 ///   cell: one that reaches the list after the flusher's last round, such as that of a member's
 ///   own settle while its cell is vacated, and one that a round already holds, drained from here
@@ -938,10 +1067,15 @@ impl<D, Origin> Drop for DownstreamCell<D, Origin> {
 ///   waits for no flusher, and a round tells nothing once that cell reads closed. At the node
 ///   below its item stays begun and is never settled, as its producer-end accounting shows; an
 ///   application that needs every item settled offers such items again itself, for example at its
-///   next start.
+///   next start;
+/// - at a stop that waits for no list, an aborting one, or a graceful one whose team lost its last
+///   member or had none: what a producer's call was still closing as the stop made its last flush,
+///   or finished with none. What that call took out of a stream's queue is settled with no mark: by
+///   the finish, where the call handed it over behind the last round; by the call itself, on its
+///   own thread, where it found the list closed. And that stream's `ended` may be told by nobody.
 ///
-/// The node below is told no `settled` for an item on these roads: once its producer has ended, it
-/// reads that item as given up.
+/// The node below is told no `settled` for an item on these roads, and no `ended` for its stream:
+/// once its producer has ended, it reads that item, and that stream, as given up.
 ///
 /// Its count of drains is published beside the lock, and read with no lock: a sample reads it
 /// under a downstream cell's lock, and takes no lock of the team's for it.
@@ -1008,6 +1142,12 @@ impl<Origin> LateMarks<Origin> {
     lock(&self.list).as_ref().map_or(0, Vec::capacity)
   }
 
+  /// How many marks wait in the list, for a law that reads it. None once it is closed.
+  #[cfg(test)]
+  pub(crate) fn waiting(&self) -> usize {
+    lock(&self.list).as_ref().map_or(0, Vec::len)
+  }
+
   /// Closes the list, and answers the marks that are left in it: they are told by nobody. A list
   /// that is closed already answers none.
   pub(crate) fn close(&self) -> Vec<Owed<Origin>> {
@@ -1023,13 +1163,11 @@ impl<Origin> Default for LateMarks<Origin> {
 }
 
 impl<Origin> Drop for LateMarks<Origin> {
-  /// Never unwinds: the origin of each mark that is left is let go under a catch, with nobody to
-  /// tell. Nobody shares the list by now, so it is read with no lock.
+  /// Never unwinds: each mark that is left is let go, untold, under a catch, with nobody to tell.
+  /// Nobody shares the list by now, so it is read with no lock.
   fn drop(&mut self) {
     let list = self.list.get_mut().unwrap_or_else(PoisonError::into_inner);
-    for owed in list.take().into_iter().flatten() {
-      discard(owed.origin);
-    }
+    list.take().into_iter().flatten().for_each(Owed::discard);
   }
 }
 
@@ -1134,6 +1272,10 @@ struct Asks {
 pub(crate) enum Took {
   /// The batch holds what a take brought: nothing, where a panic was caught before any item came.
   Work,
+  /// A stream came with no item to work: its state is dropped, or rests again. A channel's take
+  /// brings none.
+  #[allow(dead_code, reason = "brought by a keyed team's take")]
+  State,
   /// The channel is closed, and empty: the end of the member's work.
   Ended,
   /// The cell is closed: the generation was reclaimed.
@@ -1440,7 +1582,9 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     self.let_go_of(resting, caught);
     match answer {
       Poll::Ready(Took::Work) if !batch.is_empty() => Poll::Ready(Took::Work),
-      Poll::Ready(Took::Work | Took::Ended | Took::Closed | Took::Unfilled | Took::Defect)
+      Poll::Ready(
+        Took::Work | Took::State | Took::Ended | Took::Closed | Took::Unfilled | Took::Defect,
+      )
       | Poll::Pending => Poll::Ready(Took::Closed),
     }
   }

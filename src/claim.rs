@@ -1,13 +1,17 @@
 //! One item's obligation, and how the crate holds the claims it keeps.
 
 use core::{any::Any, convert::Infallible, fmt, mem, panic::AssertUnwindSafe};
-use std::panic::{catch_unwind, resume_unwind};
+use std::{
+  collections::VecDeque,
+  panic::{catch_unwind, resume_unwind},
+};
 
 use smol_bytes::Utf8Bytes;
 
 use crate::{
   CallbackKind, Fate, Outcome, Unanswered,
   cell::{DownstreamCell, LateMarks, Moved, Owed},
+  entry::{After, One, Position, Spent, Streamed},
   member::Caught,
   sync::{AtomicBool, AtomicUsize, Mutex, Ordering, lock},
 };
@@ -128,8 +132,11 @@ pub(crate) struct Guarded<G: Claim> {
   claim: Option<G>,
   /// What its `origin` answered at the send: `None` once the guard was taken apart.
   origin: Option<G::Origin>,
-  /// Where the item was first received: its lane's index, and its ordinal there.
-  first: Option<(usize, u64)>,
+  /// Where the item was first received, and how it stands to its stream, where it has one.
+  first: Option<Position>,
+  /// The item's stream, where it has one: written by whoever takes the item out of its queue, and
+  /// never at the send.
+  stream: Option<std::sync::Arc<dyn Streamed<G::Origin>>>,
 }
 
 #[allow(dead_code, reason = "driven from step 2")]
@@ -142,6 +149,7 @@ impl<G: Claim> Guarded<G> {
       claim: Some(claim),
       origin: Some(origin),
       first: None,
+      stream: None,
     }
   }
 
@@ -167,6 +175,7 @@ impl<G: Claim> Guarded<G> {
       claim: Some(claim),
       origin: Some(origin),
       first: None,
+      stream: None,
     };
     (guarded, copy)
   }
@@ -179,17 +188,24 @@ impl<G: Claim> Guarded<G> {
       .expect("a guard holds its origin until it is taken apart")
   }
 
-  /// Where the item was first received: its lane's index, and its ordinal there. `None` until then.
-  pub(crate) const fn first(&self) -> Option<(usize, u64)> {
+  /// Where the item was first received. `None` until then.
+  pub(crate) const fn first(&self) -> Option<Position> {
     self.first
   }
 
-  /// The item was received at `ordinal` of `lane`, a lane of the caller's. Only its first receive
-  /// is kept.
+  /// The item, which has no stream, was received at `ordinal` of `lane`, a lane of the caller's.
+  /// Only its first receive is kept.
   pub(crate) fn receive<L: fairlane::Lane>(&mut self, lane: L, ordinal: u64) {
     if self.first.is_none() {
-      self.first = Some((lane.index(), ordinal));
+      self.first = Some(Position::in_lane(lane.index(), ordinal));
     }
+  }
+
+  /// The item, one of `stream`'s, came out of its stream's queue, where it stood at `at`.
+  pub(crate) fn place(&mut self, at: Position, stream: std::sync::Arc<dyn Streamed<G::Origin>>) {
+    debug_assert!(self.first.is_none(), "a stream's item is taken once");
+    self.first = Some(at);
+    self.stream = Some(stream);
   }
 
   /// The claim, for a reading: whether its caller let go.
@@ -200,21 +216,33 @@ impl<G: Claim> Guarded<G> {
       .expect("a guarded claim leaves its guard only inside its settle and inside its drop")
   }
 
-  /// Settles the claim with `outcome`, and then lets its origin go, each under a catch: what either
-  /// panicked with goes into `caught`, under the name of its call.
+  /// Settles the claim with `outcome`, and then lets its mark go, untold, each under a catch: what
+  /// either panicked with goes into `caught`, under the name of its call.
   pub(crate) fn settle(self, outcome: Outcome<G::Answer, G::Fault>, caught: &mut Vec<Caught>) {
-    let (origin, _) = self.settle_for_mark(outcome, caught);
-    let_go(origin, CallbackKind::Drop, caught);
+    let (owed, after) = self.settle_for_mark(outcome, true, caught);
+    owed.let_go(caught);
+    after.let_go(caught);
   }
 
   /// Settles the claim with `outcome`, under a catch, as [`settle`](Self::settle) does, and hands
-  /// back what its `settled` mark is told under: its origin, and its first place. Whoever takes the
-  /// origin lets it go, under a catch.
+  /// back its `settled` mark, which carries that outcome's fate: whoever takes it tells it, or lets
+  /// it go. `counts`: the item came to a turn.
+  ///
+  /// The item's stream, where it has one, hears of it BEFORE the claim's `settle`: so a caller that
+  /// is answered finds the stream's place in the table given back. What the table's answer leaves
+  /// is handed back beside the mark, and is finished once the mark is told.
   pub(crate) fn settle_for_mark(
     mut self,
     outcome: Outcome<G::Answer, G::Fault>,
+    counts: bool,
     caught: &mut Vec<Caught>,
-  ) -> (G::Origin, Option<(usize, u64)>) {
+  ) -> (Owed<G::Origin>, After<G::Origin>) {
+    let kind = outcome.kind();
+    let at = self.first.unwrap_or_default();
+    let stream = self.stream.take();
+    let after = stream.as_ref().map_or_else(After::default, |stream| {
+      stream.settling(at, kind, counts, caught)
+    });
     let claim = self.claim.take().expect("a guarded claim is settled once");
     // The closure owns the claim and its outcome alone: an unwind out of the caller's `settle`
     // leaves nothing of the crate's half written.
@@ -225,7 +253,14 @@ impl<G: Claim> Guarded<G> {
       .origin
       .take()
       .expect("a guard holds its origin until it is taken apart");
-    (origin, self.first)
+    let owed = Owed::Settled {
+      origin,
+      at,
+      fate: Fate::of(kind),
+      counts,
+      stream,
+    };
+    (owed, after)
   }
 
   /// The claim, out of its guard, unsettled: nobody settles it here, and its drop reads nothing.
@@ -243,7 +278,8 @@ impl<G: Claim> Guarded<G> {
 }
 
 impl<G: Claim> Drop for Guarded<G> {
-  /// Never unwinds: the claim reads `Dropped`, and its origin is let go, each under a catch.
+  /// Never unwinds: the claim reads `Dropped`, and its origin, and its handle on its stream, are
+  /// let go, each under a catch. The stream hears nothing: its fate is never told.
   fn drop(&mut self) {
     if let Some(claim) = self.claim.take()
       && let Err(caught) = catch_unwind(AssertUnwindSafe(move || {
@@ -254,6 +290,9 @@ impl<G: Claim> Drop for Guarded<G> {
     }
     if let Some(origin) = self.origin.take() {
       discard(origin);
+    }
+    if let Some(stream) = self.stream.take() {
+      discard(stream);
     }
   }
 }
@@ -301,6 +340,8 @@ pub(crate) struct Settlement<Origin, T> {
   /// The member's own word, handed back: the claims were closed by the time it was read, and the
   /// claim was settled with the outcome that closed them.
   pub(crate) own: Option<T>,
+  /// What the item's stream left to be finished, once the mark is told.
+  pub(crate) after: After<Origin>,
 }
 
 /// Where a settled claim's `settled` mark waits to be told.
@@ -309,7 +350,7 @@ pub(crate) enum Owing<Origin> {
   /// In the claim's own place: whoever takes it from there tells it, the member that settled the
   /// claim or the claims' close. This is where the item was first received, which the member's act
   /// names.
-  InPlace((usize, u64)),
+  InPlace(Position),
   /// The claims were closed before the mark found its place: the member that settled the claim
   /// tells it, or owes it to the team.
   Held(Owed<Origin>),
@@ -449,13 +490,13 @@ impl<G: Claim> Claims<G> {
   /// The claim comes back whatever `reading` does. A claim that comes back to a closed cell is
   /// settled at once, by the outcome that closed it, and what that `settle` panicked with goes into
   /// `caught`, under the name of its call; its `settled` mark is owed, and is handed to `owe`, with
-  /// its origin. A panic of `reading` is raised again once the claim is back, and its mark handed
-  /// on.
+  /// what the item's stream left to be finished. A panic of `reading` is raised again once the
+  /// claim is back, and its mark handed on.
   pub(crate) fn read<R>(
     &self,
     at: usize,
     caught: &mut Vec<Caught>,
-    owe: impl FnOnce(Owed<G::Origin>, &mut Vec<Caught>),
+    owe: impl FnOnce(Owed<G::Origin>, After<G::Origin>, &mut Vec<Caught>),
     reading: impl FnOnce(&G) -> R,
   ) -> Option<R> {
     let claim = {
@@ -496,16 +537,8 @@ impl<G: Claim> Claims<G> {
       drop(displaced);
     }
     if let Some((claim, outcome)) = closed {
-      let fate = Fate::of(outcome.kind());
-      let (origin, first) = claim.settle_for_mark(Outcome::Unanswered(outcome.cast()), caught);
-      owe(
-        Owed {
-          origin,
-          first: first.unwrap_or_default(),
-          fate,
-        },
-        caught,
-      );
+      let (owed, after) = claim.settle_for_mark(Outcome::Unanswered(outcome.cast()), true, caught);
+      owe(owed, after, caught);
     }
     match answer {
       Ok(answer) => Some(answer),
@@ -617,28 +650,20 @@ impl<G: Claim> Claims<G> {
       !closed || closing.is_some(),
       "claims that read closed hold the outcome that closed them"
     );
-    let ((origin, first), fate, own) = match closing {
-      Some(closing) => {
-        let fate = Fate::of(closing.kind());
-        let settled = claim.settle_for_mark(Outcome::Unanswered(closing.cast()), caught);
-        (settled, fate, Some(own))
-      }
+    let (outcome, own) = match closing {
+      Some(closing) => (Outcome::Unanswered(closing.cast()), Some(own)),
       None => {
         blame(caught);
-        let outcome = outcome(own);
-        let fate = Fate::of(outcome.kind());
-        (claim.settle_for_mark(outcome, caught), fate, None)
+        (outcome(own), None)
       }
     };
-    let owed = Owed {
-      origin,
-      first: first.unwrap_or_default(),
-      fate,
-    };
+    let fate = Fate::of(outcome.kind());
+    let (owed, after) = claim.settle_for_mark(outcome, true, caught);
     Settlement {
       fate,
       mark: self.owe_in_place(at, owed),
       own,
+      after,
     }
   }
 
@@ -656,7 +681,7 @@ impl<G: Claim> Claims<G> {
     );
     match place {
       Some(spot) if matches!(spot, Spot::Taken) => {
-        let first = owed.first;
+        let first = owed.at();
         *spot = Spot::Owed(owed);
         Owing::InPlace(first)
       }
@@ -737,23 +762,23 @@ fn walk<G: Claim>(spots: &[Spot<G>]) -> core::slice::Iter<'_, Spot<G>> {
 }
 
 /// Lets go of places that a lend, or a compaction, moved out of the claims, once the lock is let
-/// go: a claim that rests there reads `Dropped`, and the origin of a mark that is still owed there
-/// is let go under a catch, each with nobody to tell. Neither is left by a member that settles
-/// every claim it was lent, and tells every mark it owes.
+/// go: a claim that rests there reads `Dropped`, and a mark that is still owed there is let go,
+/// untold, under a catch, each with nobody to tell. Neither is left by a member that settles every
+/// claim it was lent, and tells every mark it owes.
 fn let_go_of_spots<G: Claim>(spots: Vec<Spot<G>>) {
   for spot in spots {
     match spot {
       Spot::Resting(claim) => drop(claim),
-      Spot::Owed(owed) => discard(owed.origin),
+      Spot::Owed(owed) => owed.discard(),
       Spot::Out | Spot::Taken => {}
     }
   }
 }
 
 impl<G: Claim> Drop for Claims<G> {
-  /// Never unwinds: a claim that still rests here reads `Dropped`, and the origin of a mark that is
-  /// still owed here is let go, each under a catch, with nobody to tell. Nobody shares the claims
-  /// by now, so the book is read with no lock.
+  /// Never unwinds: a claim that still rests here reads `Dropped`, and a mark that is still owed
+  /// here is let go, untold, each under a catch, with nobody to tell. Nobody shares the claims by
+  /// now, so the book is read with no lock.
   fn drop(&mut self) {
     let book = self
       .book
@@ -771,37 +796,61 @@ impl<G: Claim> fmt::Debug for Claims<G> {
   }
 }
 
-/// A claim that a lend into closed claims handed to the team, unsettled, with the outcome that
-/// closed those claims. A round of the flusher settles it with that outcome, and tells its
-/// `settled` mark. Let go before any round did, as at the team's finish, it is settled with that
-/// outcome all the same, under a catch, with no mark: its drop never unwinds.
+/// A claim that was handed to the team, unsettled, with its outcome: by a member whose lend found
+/// its claims closed; or by whoever closed a stream, and drained its queue. Whoever works it off
+/// settles it with that outcome, and tells its `settled` mark. Let go before anybody did, as at the
+/// team's finish, it is settled with that outcome all the same, under a catch, with no mark: its
+/// drop never unwinds.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Unlent<G: Claim> {
   /// `None` once it was settled.
   claim: Option<Guarded<G>>,
+  /// What goes once its mark is told: a drained item's payload, and the member's copy of its
+  /// origin. A member lets go of its own: there it holds nothing.
+  rest: Spent,
   outcome: Unanswered<Infallible>,
+  /// Whether the item came to a turn: a member's take did, and a drained item did not.
+  counts: bool,
 }
+
+/// What an item's settle answers: its `settled` mark, to be told; what its stream left, to be
+/// finished once the mark is told; and what goes last.
+pub(crate) type Settled<Origin> = (Owed<Origin>, After<Origin>, Spent);
 
 #[allow(dead_code, reason = "driven from step 2")]
 impl<G: Claim> Unlent<G> {
-  /// Settles the claim with its outcome, under a catch, as [`Guarded::settle_for_mark`] does, and
-  /// answers its `settled` mark: its origin, its first place, and the fate of that outcome.
-  pub(crate) fn settle(mut self, caught: &mut Vec<Caught>) -> Option<Owed<G::Origin>> {
+  /// The item that whoever closed its stream drained from its queue: it came to no turn, and reads
+  /// `outcome`.
+  pub(crate) fn drained<I: Send + 'static>(
+    item: I,
+    claim: Guarded<G>,
+    origin: G::Origin,
+    outcome: Unanswered<Infallible>,
+  ) -> Self {
+    let mut rest = Spent::default();
+    rest.push(One(item));
+    rest.push(One(origin));
+    Self {
+      claim: Some(claim),
+      rest,
+      outcome,
+      counts: false,
+    }
+  }
+
+  /// Settles the claim with its outcome, under a catch, as [`Guarded::settle_for_mark`] does.
+  pub(crate) fn settle(mut self, caught: &mut Vec<Caught>) -> Option<Settled<G::Origin>> {
     let claim = self.claim.take()?;
     let outcome = mem::replace(&mut self.outcome, Unanswered::Dropped);
-    let fate = Fate::of(outcome.kind());
-    let (origin, first) = claim.settle_for_mark(Outcome::Unanswered(outcome.cast()), caught);
-    Some(Owed {
-      origin,
-      first: first.unwrap_or_default(),
-      fate,
-    })
+    let outcome = Outcome::Unanswered(outcome.cast());
+    let (owed, after) = claim.settle_for_mark(outcome, self.counts, caught);
+    Some((owed, after, mem::take(&mut self.rest)))
   }
 }
 
 impl<G: Claim> Drop for Unlent<G> {
   /// Never unwinds: the claim is settled with its outcome, and its origin let go, each under a
-  /// catch, with nobody to tell.
+  /// catch, with nobody to tell; and then its rest goes, as its own drop does.
   fn drop(&mut self) {
     if let Some(claim) = self.claim.take() {
       let outcome = mem::replace(&mut self.outcome, Unanswered::Dropped);
@@ -814,25 +863,38 @@ impl<G: Claim> Drop for Unlent<G> {
   }
 }
 
-/// The team's late lends: each claim that a member's lend brought to its claims once they were
-/// closed, unsettled, with the outcome that closed them. One lock around a list that is open, or
-/// closed; and, beside it, how many claims wait in it.
+/// What waits among the team's late lends.
+#[allow(dead_code, reason = "driven from step 2")]
+pub(crate) enum Lend<G: Claim> {
+  /// A claim, to be settled, and told.
+  Claim(Unlent<G>),
+  /// Values of a caller's that go: what a producer's act of a stream left.
+  Spent(Spent),
+}
+
+/// The team's late lends: each claim that was handed to the team, unsettled, with its outcome; and
+/// what a producer's thread leaves to go elsewhere. One lock around a queue that is open, or
+/// closed; and, beside it, how many lends wait in it.
 ///
 /// A member's receive can take a batch after its generation's claims were closed: it was out of
 /// its cell when the reclaim closed the cell, and takes what was committed after. None of that
 /// batch becomes a claim of the generation that was reclaimed, which may never come back: it waits
-/// here, where the team settles it. A round of the flusher that holds its clone settles each claim
-/// that waits, and tells its `settled` mark on that clone, as it tells the late marks. The team's
-/// finish closes the list, and what waits in it then is settled by whoever lets it go, after the
-/// finish, with no mark. A lend that finds the list closed comes after the finish, and settles what
-/// it brought itself, with no mark. So no claim that the team settles before its finish is left
-/// without its mark by this road.
+/// here, where the team settles it. So does what a stream's close drains from its queue: whoever
+/// ran that close may hang in the first mark that it tells, and what waits here waits for nobody.
+///
+/// They are worked off one at a time, from the front, whoever handed them: by a round of the
+/// flusher that holds its clone, by a member at a boundary, and by the supervisor's driver. Each
+/// claim is settled, and its `settled` mark told, before the next one is taken from here. The
+/// team's finish closes the queue, and what waits in it then is settled by whoever lets it go,
+/// after the finish, with no mark. A lend that finds the queue closed comes after the finish, and
+/// settles what it brought itself, with no mark. So no claim that the team settles before its
+/// finish is left without its mark by this road.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct LateLends<G: Claim> {
   /// `None` once closed.
-  list: Mutex<Option<Vec<Unlent<G>>>>,
-  /// How many claims wait in the list: written under its lock, and read with none, so that a
-  /// round takes that lock only where a claim waits. Every ordering of it is `SeqCst`.
+  list: Mutex<Option<VecDeque<Lend<G>>>>,
+  /// How many lends wait in the queue: written under its lock, and read with none, so that a round
+  /// takes that lock only where a lend waits. Every ordering of it is `SeqCst`.
   waiting: AtomicUsize,
 }
 
@@ -840,15 +902,14 @@ pub(crate) struct LateLends<G: Claim> {
 impl<G: Claim> LateLends<G> {
   pub(crate) fn new() -> Self {
     Self {
-      list: Mutex::new(Some(Vec::new())),
+      list: Mutex::new(Some(VecDeque::new())),
       waiting: AtomicUsize::new(0),
     }
   }
 
-  /// Hands each of `claims` to the team, unsettled, with `outcome`: they wait here for a round of
-  /// the flusher, and `claims` is left empty. Answers `false`, and leaves `claims` as they are,
-  /// where the list is closed: the team has finished. Whoever hands them calls the flusher's waker
-  /// after it.
+  /// Hands each of `claims`, which a member took, to the team, unsettled, with `outcome`: they wait
+  /// here, and `claims` is left empty. Answers `false`, and leaves `claims` as they are, where the
+  /// queue is closed: the team has finished. Whoever hands them calls the flusher's waker after it.
   pub(crate) fn hand(
     &self,
     claims: &mut Vec<Guarded<G>>,
@@ -859,75 +920,92 @@ impl<G: Claim> LateLends<G> {
       return false;
     };
     // Claims and clones of the crate's own outcome move here: no code of a caller's runs.
-    waiting.extend(claims.drain(..).map(|claim| Unlent {
-      claim: Some(claim),
-      outcome: outcome.clone(),
+    waiting.extend(claims.drain(..).map(|claim| {
+      Lend::Claim(Unlent {
+        claim: Some(claim),
+        rest: Spent::default(),
+        outcome: outcome.clone(),
+        counts: true,
+      })
     }));
     self.waiting.store(waiting.len(), Ordering::SeqCst);
     true
   }
 
-  /// How many claims wait here: one load, and no lock.
+  /// Hands each of `drained`, what a stream's close took out of its queue, to the team, and answers
+  /// how many they were. A queue that is closed hands them back: the team has finished, and whoever
+  /// drained them settles each, with no mark. Whoever hands them calls the flusher's waker after
+  /// it.
+  pub(crate) fn hand_drained(&self, drained: Vec<Unlent<G>>) -> Result<usize, Vec<Unlent<G>>> {
+    let mut list = lock(&self.list);
+    let Some(waiting) = list.as_mut() else {
+      return Err(drained);
+    };
+    let handed = drained.len();
+    waiting.extend(drained.into_iter().map(Lend::Claim));
+    self.waiting.store(waiting.len(), Ordering::SeqCst);
+    Ok(handed)
+  }
+
+  /// Leaves `spent` to the team, which lets it go on a thread of its own: a producer's thread, which
+  /// may be inside another team's mark, drops nothing. A queue that is closed hands it back.
+  /// Whoever leaves it calls the flusher's waker after it.
+  pub(crate) fn spend(&self, spent: Spent) -> Result<(), Spent> {
+    let mut list = lock(&self.list);
+    let Some(waiting) = list.as_mut() else {
+      return Err(spent);
+    };
+    waiting.push_back(Lend::Spent(spent));
+    self.waiting.store(waiting.len(), Ordering::SeqCst);
+    Ok(())
+  }
+
+  /// How many lends wait here: one load, and no lock.
   pub(crate) fn waiting(&self) -> usize {
     self.waiting.load(Ordering::SeqCst)
   }
 
-  /// The flusher's, with its clone in hand: settles each claim that waits here with its outcome,
-  /// and puts its `settled` mark into `told`, for the round to tell on that clone. Under its lock,
-  /// the list is swapped with `lent`, which is empty: `lent` takes every claim that waits, and the
-  /// list keeps `lent`'s room, so that both keep their room. Each claim is settled once the lock is
-  /// let go, under a catch: what a `settle` panicked with goes into `caught`; and `lent` is left
-  /// empty. Where none waits: one load, and no lock.
-  pub(crate) fn settle_into(
-    &self,
-    lent: &mut Vec<Unlent<G>>,
-    told: &mut Vec<Owed<G::Origin>>,
-    caught: &mut Vec<Caught>,
-  ) {
-    self.take_into(lent);
-    for unlent in lent.drain(..) {
-      if let Some(owed) = unlent.settle(caught) {
-        told.push(owed);
-      }
-    }
-  }
-
-  /// The flusher's, with its clone in hand: every claim that waits here moves to `lent`, which is
-  /// empty, unsettled, for the round to settle one at a time. Under the list's lock, the list is
-  /// swapped with `lent`, and keeps `lent`'s room, so that both keep their room. Where none
-  /// waits: one load, and no lock.
-  pub(crate) fn take_into(&self, lent: &mut Vec<Unlent<G>>) {
+  /// The lend at the front, whoever handed it, which leaves the queue: its taker settles it, and
+  /// tells its mark, before it takes another. The queue keeps its room. Where none waits: one load,
+  /// and no lock.
+  pub(crate) fn next(&self) -> Option<Lend<G>> {
     if self.waiting() == 0 {
-      return;
+      return None;
     }
-    debug_assert!(
-      lent.is_empty(),
-      "the late lends are swapped with an empty list"
-    );
     let mut list = lock(&self.list);
-    let Some(waiting) = list.as_mut() else {
-      return;
-    };
-    self.waiting.store(0, Ordering::SeqCst);
-    mem::swap(waiting, lent);
+    let waiting = list.as_mut()?;
+    let next = waiting.pop_front();
+    self.waiting.store(waiting.len(), Ordering::SeqCst);
+    next
   }
 
-  /// The room of the list's buffer, for a law that reads that equal batches grow it no more.
+  /// The room of the queue's buffer, for a law that reads that equal batches grow it no more.
   #[cfg(all(test, not(loom)))]
   pub(crate) fn room(&self) -> usize {
-    lock(&self.list).as_ref().map_or(0, Vec::capacity)
+    lock(&self.list).as_ref().map_or(0, VecDeque::capacity)
   }
 
-  /// The team's finish: closes the list, and answers the claims that wait in it, unsettled.
-  /// Whoever lets each go settles it with its outcome, with no mark. A list that is closed already
-  /// answers none.
-  pub(crate) fn close(&self) -> Vec<Unlent<G>> {
+  /// How many claims wait here: a lend that holds values alone counts for none.
+  #[cfg(test)]
+  pub(crate) fn claims_waiting(&self) -> usize {
+    lock(&self.list).as_ref().map_or(0, |waiting| {
+      waiting
+        .iter()
+        .filter(|lend| matches!(lend, Lend::Claim(_)))
+        .count()
+    })
+  }
+
+  /// The team's finish: closes the queue, and answers the lends that wait in it, unsettled.
+  /// Whoever lets a claim go settles it with its outcome, with no mark. A queue that is closed
+  /// already answers none.
+  pub(crate) fn close(&self) -> Vec<Lend<G>> {
     let left = {
       let mut list = lock(&self.list);
       self.waiting.store(0, Ordering::SeqCst);
       list.take()
     };
-    left.unwrap_or_default()
+    left.map(Vec::from).unwrap_or_default()
   }
 }
 
@@ -939,7 +1017,7 @@ impl<G: Claim> Default for LateLends<G> {
 
 impl<G: Claim> Drop for LateLends<G> {
   /// Never unwinds: each claim that still waits here is settled with its outcome, under a catch,
-  /// with nobody to tell. Nobody shares the list by now, so it is read with no lock.
+  /// with nobody to tell. Nobody shares the queue by now, so it is read with no lock.
   fn drop(&mut self) {
     let list = self
       .list
