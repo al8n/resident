@@ -1,0 +1,20 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index ccab9a2..f4ded2d 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -701,7 +701,6 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+       Ordering::Greater => {
+         // `see` comes first: it compares, and nothing is written yet. The line has seen this scope
+         // from now on, so it stays whatever leaves it.
+-        line.see(scope);
+         let before = mem::replace(&mut line.latest, scope.cloned());
+         deferred.removed.scopes.extend(before);
+         // A later scope opens the line's next epoch. Past the last epoch it can number, the epoch
+@@ -709,6 +708,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+         // for stream ids.
+         line.epoch = line.epoch.and_then(|epoch| epoch.checked_add(1));
+         line.released = false;
++        line.see(scope);
+         if let Some(newest) = newest {
+           self.overtake(newest, &mut deferred);
+         }

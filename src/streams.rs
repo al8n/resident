@@ -12,11 +12,12 @@
 //! key: the caller of one that names a key makes its hash with the table's `hasher`, before it
 //! takes the table's lock. A walk (`left`, `passed_over`, `release`, `swept`) visits every entry
 //! once, and does O(log n), and O(log w) in the roster, for each entry it changes or removes.
-//! `release` also visits every line and every scope a line remembers, once, and reads each scope it
-//! meets against the covered list by halves;
-//! `swept` also visits every line and every scope a line remembers, once, to hand each back, and
-//! the sweep is the table's last door; `scopes()` visits every remembered scope once, and clones
-//! each distinct one. No door scans or shifts a line's entries, and none shifts its scopes.
+//! `release` also visits every line and every scope a line remembers, twice, and reads each scope
+//! it meets against the covered list by halves: once before its first write, so that a comparison
+//! that panics leaves the table as it was, and once to forget what is covered; `swept` also visits
+//! every line and every scope a line remembers, once, to hand each back, and the sweep is the
+//! table's last door; `scopes()` visits every remembered scope once, and clones each distinct one.
+//! No door scans or shifts a line's entries, and none shifts its scopes.
 //!
 //! **Memory.** The table's state is the table of lines, bounded as `compact_lines` says and freed
 //! by a sweep, and B-trees: the entries, the roster, and each line's scopes. A B-tree frees its
@@ -373,11 +374,17 @@ pub(crate) trait Cells {
 /// stream's cells through `Cells`: the same doors, with the same answers of the cells, give the
 /// same answers.
 ///
-/// A key's and a scope's `Eq`, `Ord` and `Clone` are pure, and do not panic: they run in the
-/// table's doors, under its lock. A key's `Hash` runs in none. Two scopes that compare equal are
-/// the same scope: nothing that tells them apart may decide a release. The opener that `lookup` is
-/// given does not unwind either, and neither does a stream's handle, as `Cells` says. An unwind out
-/// of any door is a defect of the crate, after which the table promises nothing.
+/// A key's and a scope's `Eq` and `Ord` run in the doors, on the caller's own thread, under the
+/// driver's lock, and they are pure. One may panic, and the panic goes on through the door: no door
+/// compares a key or a scope after its first write, but for `lookup`'s later searches, which repeat
+/// its first comparison, so the panic leaves the table as it was before the call. `Clone` runs there
+/// too, and does not panic: the driver hands shared keys and scopes, whose clone is a count. A key's
+/// `Hash` runs in no door. Two scopes that compare equal are the same scope: nothing that tells them
+/// apart may decide a release.
+///
+/// The opener that `lookup` is given does not unwind, and neither does a stream's handle, as
+/// `Cells` says. An unwind out of a door that no comparison raised is a defect of the crate, after
+/// which the table promises nothing.
 ///
 /// A key's or a scope's drop may panic. No door drops one: what leaves the table is handed back
 /// in a [`Removed`]. That holder, [`Scopes`], [`Covered`] and the table itself each let every key
@@ -661,10 +668,10 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// opens the next stream behind any other entry.
   ///
   /// An item refused as released that does not end its stream changes nothing. One that ends it
-  /// is still its stream's own end, whatever it is answered: it ends the key's newest entry as
-  /// `end` of its address does, where that entry's own scope is the address's, or the address has
-  /// none. A stream with no seal is sealed `Closing`, and checked; a tombstone leaves, or stays as
-  /// an ended entry until its state is dropped.
+  /// is still its stream's own end, whatever it is answered: it ends the key's newest entry, where
+  /// that entry's own scope is the address's, or the address has none. A stream with no seal is
+  /// sealed `Closing`, and checked; a tombstone leaves, or stays as an ended entry until its state
+  /// is dropped.
   ///
   /// Its work: the key's line, found under the key's hash in O(1) expected, names its newest
   /// entry, which is read through the map of entries in O(log n). Seeing a scope costs O(log s),
@@ -819,30 +826,43 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     deferred
   }
 
-  /// Ends the newest stream of `key`, whose hash is `hash`, under `scope`: no later item joins it.
-  /// Whether it found one.
+  /// Gives up the newest stream of `key` under `scope`: it is interrupted as given up, in no
+  /// member's turn. `hash`: the key's, made with `hasher`. Whether it found one.
   ///
-  /// It reads the key's newest entry, where that entry's own scope is `scope`, or `scope` is none.
-  /// A stream with no seal is sealed `Closing`, and checked, also where it waits in its line; a
-  /// tombstone leaves, since its stream's own end has come. Any other entry is left as it is.
+  /// It reads the key's newest entry, where that entry's own scope is `scope`, or `scope` is none. A
+  /// stream there is interrupted, sealed or not, also where it waits in its line: one that is not
+  /// sealed leaves a tombstone, as `interrupt` says. Any other entry is left as it is, a tombstone
+  /// too: its later items are refused already, until its stream's own end.
   ///
   /// Its work: the key's line, found under the key's hash in O(1) expected, names its newest
-  /// entry, which is read and ended through the map of entries in O(log n).
-  pub(crate) fn end(&mut self, key: &K, hash: u64, scope: Option<&C>) -> (bool, Deferred<K, C, E>) {
-    let mut deferred = Deferred::default();
+  /// entry, which is read and interrupted through the map of entries in O(log n).
+  pub(crate) fn give_up(
+    &mut self,
+    key: &K,
+    hash: u64,
+    scope: Option<&C>,
+  ) -> (bool, Deferred<K, C, E>) {
     if self.swept.is_some() {
-      return (false, deferred);
+      return (false, Deferred::default());
     }
     let newest = self
       .lines
       .find(hash, |line| line.key == *key)
       .and_then(|line| line.last);
-    let found = self.end_newest(newest, scope, &mut deferred);
-    (found, deferred)
+    let stream = self.newest_under(newest, scope).filter(|id| {
+      self
+        .entries
+        .get(id)
+        .is_some_and(|record| matches!(record.kind, Kind::Stream { .. }))
+    });
+    match stream {
+      Some(id) => (true, self.interrupt(id, Displacement::GivenUp, None)),
+      None => (false, Deferred::default()),
+    }
   }
 
-  /// The stream is interrupted with `cause`: withdrawn, quarantined, or its state was never made.
-  /// `by`: the member in whose turn it runs.
+  /// The stream is interrupted with `cause`: withdrawn, quarantined, given up, or its state was
+  /// never made. `by`: the member in whose turn it runs.
   ///
   /// Its cells are closed, and its queue is collected with `cause`, and with who drops its state,
   /// as at the stream's end. A sealed stream then ends. One that is not stays as a tombstone, which
@@ -903,10 +923,10 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// Each entry leaves its line as the walk reaches it, and a step reads of its line only the first
   /// entry, and whether the line holds any. So the actions come in the order of the ids, and an
   /// entry that leaves from the front promotes the one behind it in its own step. The walk visits
-  /// every entry once, and every line, and every scope a line remembers, once: it reads each scope
-  /// it meets against `covered` by halves, and does O(log n) for each entry it ends or takes out.
-  /// Each line is visited once, by one pass that forgets its covered scopes, marks it released, and
-  /// takes it out where it holds nothing.
+  /// every entry once: it reads each scope it meets against `covered` by halves, and does O(log n)
+  /// for each entry it ends or takes out. Each line, and each scope a line remembers, is visited
+  /// twice: by a first pass that makes every comparison and writes nothing, and by one pass that
+  /// forgets its covered scopes, marks it released, and takes it out where it holds nothing.
   /// No line's entries are scanned or shifted. The covered scopes are taken out of a line's set
   /// where they stand, and handed back whole: the set frees its nodes as it shrinks, and a line
   /// that forgot none allocates nothing. Where lines leave, the table of lines is compacted, as
@@ -918,6 +938,12 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     }
     // `covered` is a part of what `scopes` answered, in its order, so it is searched by halves.
     let covers = |scope: &C| covered.0.binary_search(scope).is_ok();
+    // Every comparison is made once before the first write: one that panics changes nothing.
+    for line in &self.lines {
+      for scope in line.seen.iter().chain(&line.latest) {
+        let _ = covers(scope);
+      }
+    }
     // Each covered stream and tombstone, and whether it was first in its line when the door began:
     // the walk's own removals bring the entries behind them to the front. An ended entry is left
     // out: no step changes it, and it is not looked up again.
@@ -1422,24 +1448,29 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     stands_in(&self.roster, member)
   }
 
-  /// What `end` does once its key's line is found, and what an ending item refused as released
-  /// does: the key's newest entry, `newest`, ends where its own scope is `scope`, or `scope` is
-  /// none. Whether it ended.
-  fn end_newest(
-    &mut self,
-    newest: Option<StreamId>,
-    scope: Option<&C>,
-    deferred: &mut Deferred<K, C, E>,
-  ) -> bool {
-    let newest = newest.filter(|id| {
+  /// The key's newest entry, `newest`, where its own scope is `scope`, or `scope` is none.
+  fn newest_under(&self, newest: Option<StreamId>, scope: Option<&C>) -> Option<StreamId> {
+    newest.filter(|id| {
       scope.is_none_or(|scope| {
         self
           .entries
           .get(id)
           .is_some_and(|record| record.scope.as_ref() == Some(scope))
       })
-    });
-    newest.is_some_and(|id| self.end_entry(id, deferred))
+    })
+  }
+
+  /// What an ending item that is refused as released does: the key's newest entry, `newest`, ends
+  /// where its own scope is `scope`, or `scope` is none.
+  fn end_newest(
+    &mut self,
+    newest: Option<StreamId>,
+    scope: Option<&C>,
+    deferred: &mut Deferred<K, C, E>,
+  ) {
+    if let Some(id) = self.newest_under(newest, scope) {
+      self.end_entry(id, deferred);
+    }
   }
 
   /// A later scope has come to the line whose newest entry is `id`. A stream there is interrupted:
@@ -1473,20 +1504,16 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   }
 
   /// The key's newest entry, `id`, ends: where it is a stream with no seal, it is sealed `Closing`,
-  /// and checked; where it is a tombstone, the tombstone leaves. Whether it was either.
-  fn end_entry(&mut self, id: StreamId, deferred: &mut Deferred<K, C, E>) -> bool {
+  /// and checked; where it is a tombstone, the tombstone leaves. Any other entry stays as it is.
+  fn end_entry(&mut self, id: StreamId, deferred: &mut Deferred<K, C, E>) {
     match self.entries.get_mut(&id).map(|record| &mut record.kind) {
       Some(Kind::Stream { queue, seal }) if seal.is_none() => {
         // The seal is published before the count is read.
         publish_seal(seal, queue, Some(Seal::Closing));
         self.check(id, None, deferred);
-        true
       }
-      Some(Kind::Tombstone { .. }) => {
-        self.end_tombstone(id, deferred);
-        true
-      }
-      Some(Kind::Stream { .. } | Kind::Ended { .. }) | None => false,
+      Some(Kind::Tombstone { .. }) => self.end_tombstone(id, deferred),
+      Some(Kind::Stream { .. } | Kind::Ended { .. }) | None => {}
     }
   }
 

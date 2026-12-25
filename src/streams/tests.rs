@@ -16,7 +16,9 @@ use super::{
   *,
 };
 use crate::{
-  Displacement::{Capped, Ended, Lost, Quarantined, Released, Superseded, Unopened, Withdrawn},
+  Displacement::{
+    Capped, Ended, GivenUp, Lost, Quarantined, Released, Superseded, Unopened, Withdrawn,
+  },
   Loss, LossKind, Stopping,
   claim::message,
 };
@@ -350,9 +352,9 @@ impl Table {
     self.probe(id).commit();
   }
 
-  fn end(&mut self, key: u64, scope: Option<u64>) -> (bool, Deferred<u64, u64, Probe>) {
+  fn give_up(&mut self, key: u64, scope: Option<u64>) -> (bool, Deferred<u64, u64, Probe>) {
     let hash = self.streams.hasher().hash_one(key);
-    let answer = self.streams.end(&key, hash, scope.as_ref());
+    let answer = self.streams.give_up(&key, hash, scope.as_ref());
     self.streams.audit();
     answer
   }
@@ -602,6 +604,162 @@ impl Hash for Brittle {
   fn hash<H: Hasher>(&self, state: &mut H) {
     self.number.hash(state);
   }
+}
+
+/// A key, or a scope, whose comparison panics where either side is the number that a switch names: it
+/// is disarmed while the switch names none. Its `Hash` writes nothing, so all keys have one hash,
+/// and a search compares its key with each line until it finds it.
+#[derive(Clone)]
+struct Fussy {
+  number: u64,
+  against: Rc<Cell<Option<u64>>>,
+}
+
+impl Fussy {
+  /// Both sides' numbers, where the switch names neither.
+  fn sides(&self, other: &Self) -> (u64, u64) {
+    let against = self.against.get();
+    assert!(
+      against != Some(self.number) && against != Some(other.number),
+      "a comparison that panics"
+    );
+    (self.number, other.number)
+  }
+}
+
+impl PartialEq for Fussy {
+  fn eq(&self, other: &Self) -> bool {
+    let (own, others) = self.sides(other);
+    own == others
+  }
+}
+
+impl Eq for Fussy {}
+
+impl PartialOrd for Fussy {
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl Ord for Fussy {
+  fn cmp(&self, other: &Self) -> Ordering {
+    let (own, others) = self.sides(other);
+    own.cmp(&others)
+  }
+}
+
+impl Hash for Fussy {
+  fn hash<H: Hasher>(&self, _: &mut H) {}
+}
+
+/// A table of `Fussy` keys and scopes, and the switch of each. Its doors answer as text, for a law
+/// to compare with its twin's.
+struct Armed {
+  streams: Streams<Fussy, Fussy, Probe>,
+  keys: Rc<Cell<Option<u64>>>,
+  scopes: Rc<Cell<Option<u64>>>,
+}
+
+impl Armed {
+  /// K's stream under B2, worked by m0, on a line that has seen B1 too; Q's stream of no scope; and
+  /// R's stream under B2. Both switches are disarmed.
+  fn new() -> Self {
+    let mut table = Self {
+      streams: Streams::new(MobilityKind::Movable, width(2), None),
+      keys: Rc::new(Cell::new(None)),
+      scopes: Rc::new(Cell::new(None)),
+    };
+    table.streams.enlisted(M0);
+    for (key, scope) in [(K, Some(B2)), (K, Some(B1)), (Q, None), (R, Some(B2))] {
+      table.lookup(key, scope, false);
+    }
+    assert!(table.streams.assign(S0, M0));
+    table
+  }
+
+  fn key(&self, number: u64) -> Fussy {
+    Fussy {
+      number,
+      against: Rc::clone(&self.keys),
+    }
+  }
+
+  fn scope(&self, number: u64) -> Fussy {
+    Fussy {
+      number,
+      against: Rc::clone(&self.scopes),
+    }
+  }
+
+  fn lookup(&mut self, key: u64, scope: Option<u64>, ends: bool) -> String {
+    let (key, scope) = (self.key(key), scope.map(|scope| self.scope(scope)));
+    let hash = hash_of(&self.streams, &key);
+    let mut open = |opening: Opening| Some(Probe::new(opening));
+    let (lookup, step) = self
+      .streams
+      .lookup(&key, hash, scope.as_ref(), ends, None, &mut open);
+    as_text(lookup, step)
+  }
+
+  fn give_up(&mut self, key: u64, scope: Option<u64>) -> String {
+    let (key, scope) = (self.key(key), scope.map(|scope| self.scope(scope)));
+    let hash = hash_of(&self.streams, &key);
+    let (found, step) = self.streams.give_up(&key, hash, scope.as_ref());
+    as_text(found, step)
+  }
+
+  /// A release of B2, whose comparisons panic against `against` from the door on: what a release
+  /// asks of `scopes` is asked before.
+  fn release(&mut self, against: Option<u64>) -> String {
+    let covered = self.streams.scopes().covered(|scope| scope.number == B2);
+    self.scopes.set(against);
+    let (ended, step) = self.streams.release(&covered);
+    as_text(ended, step)
+  }
+
+  fn known(&self) -> String {
+    let scopes = self.streams.scopes();
+    let numbers: Vec<u64> = scopes.as_slice().iter().map(|scope| scope.number).collect();
+    format!("{numbers:?}")
+  }
+
+  /// What each of a series of later doors answers, the audit's word after each.
+  fn later(&mut self) -> Vec<String> {
+    let mut answers = Vec::new();
+    for (key, scope, ends) in [
+      (K, Some(B2), false),
+      (K, Some(B1), false),
+      (V, None, false),
+      (Q, None, true),
+      (K, Some(B3), false),
+    ] {
+      answers.push(self.lookup(key, scope, ends));
+      self.streams.audit();
+    }
+    answers.push(self.give_up(V, None));
+    self.streams.audit();
+    answers.push(self.known());
+    answers.push(self.release(None));
+    self.streams.audit();
+    answers.push(self.known());
+    answers.push(self.lookup(R, None, false));
+    answers.push(as_text(
+      "a sweep",
+      self.streams.swept(Unanswered::Stopped(Stopping::Aborting)),
+    ));
+    answers
+  }
+}
+
+/// A door's answer, its actions, and how much it removed, as text.
+fn as_text<T: fmt::Debug>(answer: T, step: Deferred<Fussy, Fussy, Probe>) -> String {
+  let removed = (
+    step.removed.keys(),
+    step.removed.scopes(),
+    step.removed.queues(),
+  );
+  format!("{answer:?}, {:?}, {removed:?}", step.actions)
 }
 
 /// The `Brittle` value `number`, which `drops` counts.
@@ -944,83 +1102,123 @@ fn k9_a_dropped_reserve_that_would_not_have_ended_its_stream_moves_no_seal() {
 }
 
 #[test]
-fn k12_end_answers_false_where_its_key_has_no_line() {
+fn a_give_up_interrupts_and_its_tombstone_stays() {
   let mut table = Table::new();
-  let (found, step) = table.end(K, None);
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, None, false), existing(S0));
+  let (found, step) = table.give_up(K, None);
+  assert!(found);
+  assert_eq!(step.actions, [close(S0, GivenUp, Anyone)]);
+  assert_eq!(table.streams.tombstones(), 1);
+  // A later item of the stream is refused so, and a second give-up finds no stream.
+  assert_eq!(table.look(K, None, false), refused(GivenUp));
+  let (found, step) = table.give_up(K, None);
   assert!(!found);
   assert!(step.removed.is_empty());
   quiet(step);
-}
-
-#[test]
-fn k12_end_seals_the_newest_stream_closing_and_checks_it() {
-  let mut table = Table::new();
-  assert_eq!(table.look(K, None, false), opened(S0));
-  let (found, step) = table.end(K, None);
-  assert!(found);
-  quiet(step);
-  assert_eq!(table.probe(S0).told_seal(), Some(Seal::Closing));
-  // It ends once nothing of it is pending: it never started, so it leaves at once.
-  assert_eq!(table.dropped(S0, false).actions, [close(S0, Ended, Nobody)]);
+  assert_eq!(table.streams.tombstones(), 1);
+  // Its state's drop leaves the tombstone, and its own ending item takes the tombstone out.
+  quiet(table.ended(S0, M1));
+  assert_eq!(table.look(K, None, false), refused(GivenUp));
+  assert_eq!(table.look(K, None, true), refused(GivenUp));
+  assert_eq!(table.streams.tombstones(), 0);
   assert_eq!(table.streams.tracked_keys(), 0);
 }
 
 #[test]
-fn k12_end_answers_false_for_a_sealed_stream_and_for_an_ended_entry() {
+fn a_give_up_reads_the_newest_entrys_own_scope() {
   let mut table = Table::new();
-  assert_eq!(table.look(K, None, true), opened(S0));
-  let (found, step) = table.end(K, None);
-  assert!(!found);
-  quiet(step);
+  assert_eq!(table.look(K, Some(B1), true), opened(S0));
+  assert_eq!(table.look(K, Some(B2), false), opened(S1));
+  // Neither a scope of no stream, nor the scope of a stream that is not the newest.
+  for scope in [B3, B1] {
+    let (found, step) = table.give_up(K, Some(scope));
+    assert!(!found, "{scope}");
+    assert!(step.removed.is_empty());
+    quiet(step);
+  }
+  assert!(!table.probe(S0).is_closed());
+  assert!(!table.probe(S1).is_closed());
+  let (found, step) = table.give_up(K, Some(B2));
+  assert!(found);
+  assert_eq!(step.actions, [close(S1, GivenUp, Nobody)]);
+}
+
+#[test]
+fn a_give_up_with_no_scope_takes_the_keys_newest_stream() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), true), opened(S0));
+  assert_eq!(table.look(K, Some(B2), false), opened(S1));
+  assert!(table.probe(S1).opening().waits);
+  let (found, step) = table.give_up(K, None);
+  assert!(found);
+  assert_eq!(step.actions, [close(S1, GivenUp, Nobody)]);
+  assert!(!table.probe(S0).is_closed());
+  assert_eq!(table.look(K, Some(B2), false), refused(GivenUp));
+}
+
+#[test]
+fn a_give_up_interrupts_a_stream_that_is_sealed() {
+  let mut table = Table::new();
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, None, true), existing(S0));
   assert_eq!(table.probe(S0).told_seal(), Some(Seal::Last));
+  assert_eq!(table.probe(S0).pending(), 2);
+  let (found, step) = table.give_up(K, None);
+  assert!(found);
+  assert_eq!(step.actions, [close(S0, GivenUp, Anyone)]);
+  // No later item of it can come, so none is refused for it: the next one opens a stream.
+  assert_eq!(table.streams.tombstones(), 0);
+  assert_eq!(table.look(K, None, false), opened(S1));
+  assert!(table.probe(S1).opening().waits);
+}
+
+#[test]
+fn a_give_up_changes_nothing_where_the_newest_entry_is_no_stream() {
+  let mut table = Table::new();
+  let unfound = |table: &mut Table, key| {
+    let (found, step) = table.give_up(key, None);
+    assert!(!found);
+    assert!(step.removed.is_empty());
+    quiet(step);
+  };
+  // A key with no line.
+  unfound(&mut table, K);
+  // An ended entry, which waits for its state's drop.
+  assert_eq!(table.look(K, None, true), opened(S0));
   table.commit(S0);
   assert!(table.assign(S0, M0));
   assert_eq!(
     table.settled(S0, true, None).actions,
     [close(S0, Ended, Anyone)]
   );
-  let (found, step) = table.end(K, None);
-  assert!(!found);
-  quiet(step);
+  unfound(&mut table, K);
+  assert_eq!(table.streams.entries[&S0].awaits(), Some(Awaits::Anyone));
+  // A tombstone, which keeps its own cause.
+  table.unopened = true;
+  assert_eq!(table.look(Q, None, false), refused(Unopened));
+  unfound(&mut table, Q);
+  assert_eq!(table.look(Q, None, false), refused(Unopened));
+  assert_eq!(table.streams.tombstones(), 1);
 }
 
-#[test]
-fn k12_end_reads_the_newest_entrys_own_scope() {
+/// A table of one line, K's, which refuses an item of its latest scope, B1, or of none: B1 was
+/// released once its stream had left. The line holds S1, a stream of no scope, which m0 took and of
+/// which one reserve is pending; an ending item of K, refused as it is, seals it `Closing`.
+fn on_a_released_line() -> Table {
   let mut table = Table::new();
   assert_eq!(table.look(K, Some(B1), false), opened(S0));
-  let (found, step) = table.end(K, Some(B2));
-  assert!(!found);
-  quiet(step);
-  assert_eq!(table.probe(S0).told_seal(), None);
-  let (found, step) = table.end(K, Some(B1));
-  assert!(found);
-  quiet(step);
-  assert_eq!(table.probe(S0).told_seal(), Some(Seal::Closing));
-}
-
-#[test]
-fn k12_end_takes_out_a_tombstone() {
-  let mut table = Table::new();
-  table.unopened = true;
-  assert_eq!(table.look(K, Some(B1), false), refused(Unopened));
-  let (found, step) = table.end(K, Some(B1));
-  assert!(found);
-  quiet(step);
-  assert_eq!(table.streams.tombstones(), 0);
-  // The line still remembers its scope.
-  assert_eq!(table.streams.tracked_keys(), 1);
-}
-
-#[test]
-fn k12_end_seals_a_stream_that_waits_in_its_line() {
-  let mut table = Table::new();
-  assert_eq!(table.look(K, None, true), opened(S0));
+  assert_eq!(table.dropped(S0, false).actions, [close(S0, Ended, Nobody)]);
   assert_eq!(table.look(K, None, false), opened(S1));
-  let (found, step) = table.end(K, None);
-  assert!(found);
+  assert!(table.assign(S1, M0));
+  let (ended, step) = table.release(&[B1]);
+  assert_eq!(ended, 0);
   quiet(step);
-  assert_eq!(table.probe(S1).told_seal(), Some(Seal::Closing));
-  assert_eq!(table.probe(S0).told_seal(), Some(Seal::Last));
+  table
 }
 
 #[test]
@@ -1039,13 +1237,10 @@ fn k14_nobody_drops_the_state_of_a_stream_that_no_member_has_had() {
 
 #[test]
 fn k14_nobody_drops_the_state_of_a_stream_that_never_started() {
-  let mut table = Table::new();
-  assert_eq!(table.look(K, None, false), opened(S0));
-  assert!(table.assign(S0, M0));
-  let (found, step) = table.end(K, None);
-  assert!(found);
-  quiet(step);
-  assert_eq!(table.dropped(S0, false).actions, [close(S0, Ended, Nobody)]);
+  let mut table = on_a_released_line();
+  assert_eq!(table.look(K, None, true), refused(Released));
+  assert_eq!(table.probe(S1).told_seal(), Some(Seal::Closing));
+  assert_eq!(table.dropped(S1, false).actions, [close(S1, Ended, Nobody)]);
   assert_eq!(table.streams.tracked_keys(), 0);
 }
 
@@ -1071,13 +1266,13 @@ fn k14_a_stream_that_waits_in_its_line_and_ends_leaves_from_the_middle() {
 #[test]
 fn k14_a_pinned_streams_own_member_drops_its_state() {
   let mut table = Table::with(MobilityKind::Pinned, None, &[M0, M1]);
-  assert_eq!(table.look(K, None, false), opened(S0));
+  assert_eq!(table.look(K, None, true), opened(S0));
   table.commit(S0);
   assert!(table.assign(S0, M0));
-  table.settle(S0);
-  let (found, step) = table.end(K, None);
-  assert!(found);
-  assert_eq!(step.actions, [close(S0, Ended, Dropper::Member(M0))]);
+  assert_eq!(
+    table.settled(S0, true, None).actions,
+    [close(S0, Ended, Dropper::Member(M0))]
+  );
   assert_eq!(table.probe(S0).told_member(), Some(M0));
   assert_eq!(table.streams.member(S0), Some(M0));
   assert_eq!(table.look(K, None, false), opened(S1));
@@ -1103,13 +1298,13 @@ fn k3_a_later_scope_ends_a_stream_that_holds_nothing() {
 #[test]
 fn k3_a_later_scope_leaves_an_ended_entry_as_it_is() {
   let mut table = Table::new();
-  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  assert_eq!(table.look(K, Some(B1), true), opened(S0));
   table.commit(S0);
   assert!(table.assign(S0, M0));
-  table.settle(S0);
-  let (found, step) = table.end(K, Some(B1));
-  assert!(found);
-  assert_eq!(step.actions, [close(S0, Ended, Anyone)]);
+  assert_eq!(
+    table.settled(S0, true, None).actions,
+    [close(S0, Ended, Anyone)]
+  );
   table.probe(S0).calls();
   assert_eq!(table.look(K, Some(B2), false), opened(S1));
   assert!(table.probe(S1).opening().waits);
@@ -1260,17 +1455,15 @@ fn p15_a_dropped_ending_reserve_of_the_newest_stream_withdraws_its_seal() {
 
 #[test]
 fn p15_a_seal_ends_a_stream_that_holds_nothing() {
-  let mut table = Table::new();
-  assert_eq!(table.look(K, None, false), opened(S0));
-  table.commit(S0);
-  assert!(table.assign(S0, M0));
-  table.settle(S0);
-  assert_eq!(table.probe(S0).pending(), 0);
-  table.probe(S0).calls();
-  let (found, step) = table.end(K, None);
-  assert!(found);
-  assert_eq!(step.actions, [close(S0, Ended, Anyone)]);
-  let calls = table.probe(S0).calls();
+  let mut table = on_a_released_line();
+  table.commit(S1);
+  table.settle(S1);
+  assert_eq!(table.probe(S1).pending(), 0);
+  table.probe(S1).calls();
+  let (lookup, step) = table.lookup(K, None, true, None);
+  assert_eq!(lookup, refused(Released));
+  assert_eq!(step.actions, [close(S1, Ended, Anyone)]);
+  let calls = table.probe(S1).calls();
   let sealed = calls
     .iter()
     .position(|call| *call == Call::Seal(Some(Seal::Closing)));
@@ -1279,9 +1472,9 @@ fn p15_a_seal_ends_a_stream_that_holds_nothing() {
     matches!((sealed, read), (Some(sealed), Some(read)) if sealed < read),
     "{calls:?}"
   );
-  let (found, step) = table.end(K, None);
-  assert!(!found);
-  quiet(step);
+  // Another ending item leaves the ended entry as it is.
+  assert_eq!(table.look(K, None, true), refused(Released));
+  assert_eq!(table.streams.entries[&S1].awaits(), Some(Awaits::Anyone));
 }
 
 #[test]
@@ -1329,13 +1522,13 @@ fn p23_a_line_remembers_after_its_last_stream_has_left() {
 #[test]
 fn p27_an_ended_stream_at_rest_is_dropped_by_whoever_is_free() {
   let mut table = Table::new();
-  assert_eq!(table.look(K, None, false), opened(S0));
+  assert_eq!(table.look(K, None, true), opened(S0));
   table.commit(S0);
   assert!(table.assign(S0, M0));
-  table.settle(S0);
-  let (found, step) = table.end(K, None);
-  assert!(found);
-  assert_eq!(step.actions, [close(S0, Ended, Anyone)]);
+  assert_eq!(
+    table.settled(S0, true, None).actions,
+    [close(S0, Ended, Anyone)]
+  );
   assert_eq!(table.probe(S0).told_member(), None);
   assert_eq!(table.look(K, None, false), opened(S1));
   assert!(table.probe(S1).opening().waits);
@@ -1629,6 +1822,58 @@ fn a_scope_seen_again_is_neither_cloned_nor_dropped_in_its_door() {
 }
 
 #[test]
+fn a_comparison_that_panics_leaves_the_table_as_it_was() {
+  // Each door, armed against one number for its own call alone.
+  let doors: [(&str, fn(&mut Armed)); 9] = [
+    ("a lookup of a new key", |table| {
+      table.keys.set(Some(K));
+      table.lookup(U, None, false);
+    }),
+    ("a lookup of the same scope", |table| {
+      table.scopes.set(Some(B2));
+      table.lookup(K, Some(B2), false);
+    }),
+    // The scope is later than the line's latest, and the search of what the line has seen panics.
+    ("a lookup of a later scope", |table| {
+      table.scopes.set(Some(B1));
+      table.lookup(K, Some(B3), false);
+    }),
+    ("a lookup of an earlier scope", |table| {
+      table.scopes.set(Some(B1));
+      table.lookup(K, Some(0), false);
+    }),
+    ("a give-up, by its key", |table| {
+      table.keys.set(Some(K));
+      table.give_up(K, None);
+    }),
+    ("a give-up, by its scope", |table| {
+      table.scopes.set(Some(B2));
+      table.give_up(K, Some(B2));
+    }),
+    // No stream was opened under B1: only what K's line has seen compares with it.
+    ("a release, at a scope that no stream has", |table| {
+      table.release(Some(B1));
+    }),
+    ("a release, at a scope it covers", |table| {
+      table.release(Some(B2));
+    }),
+    ("a reading of the scopes", |table| {
+      table.scopes.set(Some(B1));
+      table.known();
+    }),
+  ];
+  for (name, door) in doors {
+    let (mut table, mut twin) = (Armed::new(), Armed::new());
+    let unwound = catch_unwind(AssertUnwindSafe(|| door(&mut table)));
+    table.keys.set(None);
+    table.scopes.set(None);
+    assert!(unwound.is_err(), "{name} compares nothing");
+    table.streams.audit();
+    assert_eq!(table.later(), twin.later(), "after {name}");
+  }
+}
+
+#[test]
 fn a_lookup_hashes_nothing() {
   // Enough keys that the table of lines grows, and is compacted, as they come and go.
   const KEYS: u64 = 32;
@@ -1664,9 +1909,9 @@ fn a_lookup_hashes_nothing() {
   let (lookup, _) = streams.lookup(&q, 1, Some(&B3), true, None, &mut open);
   assert!(matches!(lookup, Lookup::Opened { .. }));
   read("a lookup");
-  let (found, _) = streams.end(&k, 0, Some(&B2));
+  let (found, _) = streams.give_up(&k, 0, Some(&B2));
   assert!(found);
-  read("`end`");
+  read("a give-up");
 
   assert!(streams.assign(S2, M0));
   drop(streams.settled(S2, true, Some(M0)));
@@ -1862,13 +2107,13 @@ fn a_table_lets_each_key_and_scope_go_under_a_catch_of_its_own() {
 #[test]
 fn k16_a_release_counts_what_it_ends_and_leaves_an_ended_entry_as_it_is() {
   let mut table = Table::new();
-  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  assert_eq!(table.look(K, Some(B1), true), opened(S0));
   table.commit(S0);
   assert!(table.assign(S0, M0));
-  table.settle(S0);
-  let (found, step) = table.end(K, Some(B1));
-  assert!(found);
-  assert_eq!(step.actions, [close(S0, Ended, Anyone)]);
+  assert_eq!(
+    table.settled(S0, true, None).actions,
+    [close(S0, Ended, Anyone)]
+  );
   assert_eq!(table.look(Q, Some(B1), false), opened(S1));
   let (ended, step) = table.release(&[B1]);
   assert_eq!(ended, 1);
@@ -2078,13 +2323,13 @@ fn a_release_leaves_many_ended_entries_pending_and_forgets_their_scope() {
   let mut table = Table::new();
   for key in 0..KEYS {
     let id = StreamId(key);
-    assert_eq!(table.look(key, Some(B1), false), opened(id));
+    assert_eq!(table.look(key, Some(B1), true), opened(id));
     table.commit(id);
     assert!(table.assign(id, M0));
-    table.settle(id);
-    let (found, step) = table.end(key, Some(B1));
-    assert!(found);
-    assert_eq!(step.actions, [close(id, Ended, Anyone)]);
+    assert_eq!(
+      table.settled(id, true, None).actions,
+      [close(id, Ended, Anyone)]
+    );
   }
   let (ended, step) = table.release(&[B1]);
   assert_eq!(ended, 0);
@@ -3057,13 +3302,13 @@ fn k20_a_sweep_interrupts_every_stream_and_promotes_nothing() {
   assert!(table.assign(S0, M0));
   assert_eq!(table.look(K, None, true), existing(S0));
   assert_eq!(table.look(K, None, false), opened(S1));
-  assert_eq!(table.look(Q, None, false), opened(S2));
+  assert_eq!(table.look(Q, None, true), opened(S2));
   table.commit(S2);
   assert!(table.assign(S2, M0));
-  table.settle(S2);
-  let (found, step) = table.end(Q, None);
-  assert!(found);
-  assert_eq!(step.actions, [close(S2, Ended, Anyone)]);
+  assert_eq!(
+    table.settled(S2, true, None).actions,
+    [close(S2, Ended, Anyone)]
+  );
   let step = table.swept(stopped.clone());
   assert_eq!(
     step.actions,
@@ -3076,7 +3321,7 @@ fn k20_a_sweep_interrupts_every_stream_and_promotes_nothing() {
   assert_eq!(table.streams.open_streams(), 0);
   assert_eq!(table.streams.tracked_keys(), 0);
   assert_eq!(table.look(K, None, false), Lookup::Refused(stopped.clone()));
-  let (found, step) = table.end(K, None);
+  let (found, step) = table.give_up(K, None);
   assert!(!found);
   quiet(step);
   assert!(!table.assign(S1, M0));
@@ -3424,11 +3669,11 @@ impl Drive {
     self.step(&step, &twin, false);
   }
 
-  fn end(&mut self, selector: u8) {
+  fn give_up(&mut self, selector: u8) {
     let key = u64::from(selector % 3) + 1;
     let scope = Some(u64::from(selector / 3 % 4)).filter(|&scope| scope > 0);
-    let (found, step) = self.table.end(key, scope);
-    let (twin_found, twin) = self.twin.end(key, scope);
+    let (found, step) = self.table.give_up(key, scope);
+    let (twin_found, twin) = self.twin.give_up(key, scope);
     assert_eq!(found, twin_found);
     assert!(self.swept.is_none() || !found);
     self.step(&step, &twin, false);
@@ -3599,7 +3844,7 @@ fn drive(mobility: MobilityKind, draws: &[Draw]) {
       8..=10 => drive.commit(number),
       11..=12 => drive.drop_one(number),
       13..=15 => drive.settle(selector, number),
-      16 => drive.end(selector),
+      16 => drive.give_up(selector),
       17 => drive.release(selector),
       18 => drive.interrupt(selector, number),
       19 => drive.ended(selector, number),
