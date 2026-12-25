@@ -14,7 +14,7 @@ use fairlane::Moment;
 use smol_bytes::Utf8Bytes;
 
 use super::{
-  Out, SimHands, SimLoop, SimReach, SimReceiver, SimSender,
+  Out, SimHands, SimLoop, SimReach, SimReceiver, SimWay,
   plan::{Act, BuildAct, DropAct, FAIL, Gate, HookAct, LOSE, PANIC, Plan, UNBUILT},
   service::{SimSvc, UndeclaredSvc},
 };
@@ -28,11 +28,11 @@ use crate::{
   heartbeat::Reading,
   member::{Ask, BuildEnd, CallEnd, Caught, End, Ended, Hands, Loop, Outbox, Shares, Stepped},
   park::{self, MemberWaker},
-  pooled::Caps,
   quarantine::Quarantine,
   requests::{Request, RequestDrive, ServiceCell},
   supervisor::MemberKind,
   team::Finished,
+  ways::Ways as _,
   work::{Doors, Emit},
 };
 
@@ -257,8 +257,7 @@ impl Gen {
   pub(super) fn new(
     member: Member,
     kind: MemberKind,
-    caps: &Arc<Caps<Priority>>,
-    tx: SimSender,
+    way: &SimWay,
     flusher: Waker,
     quarantine: &Arc<Quarantine>,
     late: &Arc<LateMarks<u64>>,
@@ -268,7 +267,11 @@ impl Gen {
   ) -> Self {
     let member_waker = MemberWaker::task();
     let (wakes, counting_waker) = Counter::waker();
-    let reach = Reach::new(member, std::sync::Arc::clone(&member_waker));
+    let reach = Reach::new(
+      member,
+      std::sync::Arc::clone(&member_waker),
+      Arc::new(way.cells()),
+    );
     let _ = reach.waker().attend(&counting_waker);
     let waker = Waker::from(std::sync::Arc::clone(reach.waker()));
     let shares = Shares {
@@ -277,7 +280,7 @@ impl Gen {
       request: Arc::clone(reach.request()),
       services: Arc::clone(services),
       quarantine: Arc::clone(quarantine),
-      suspects: Box::new(tx),
+      suspects: way.suspects(),
       flusher,
       late: Arc::clone(late),
       lends: Arc::clone(lends),
@@ -290,8 +293,7 @@ impl Gen {
       kind,
       Arc::clone(reach.words()),
       waker.clone(),
-      Arc::clone(reach.receiver()),
-      Arc::clone(caps),
+      way.seed(reach.cells(), member),
       hands,
     );
     Self {
@@ -332,7 +334,7 @@ impl Gen {
   }
 
   pub(super) fn receiver(&self) -> &SimReceiver {
-    self.reach.receiver()
+    self.reach.cells()
   }
 
   pub(super) fn heartbeat(&self) -> Reading {
@@ -475,7 +477,7 @@ impl Gen {
 
   /// The tickets a take brought it, and that it did not lend yet.
   pub(super) fn taken(&self) -> usize {
-    self.machine.taken()
+    self.machine.intake().taken()
   }
 
   /// One step.

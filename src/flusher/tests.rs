@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use super::*;
 use crate::{
-  Fate, OutcomeKind,
+  Fate, OutcomeKind, Parent,
+  entry::Position,
   fixtures::{Below, Counter, DropsWith, Edge, Filing, Log, Ticket},
   member::Mark,
 };
@@ -89,10 +90,7 @@ fn lent_round(
     &mut lists,
     &mut caught,
   );
-  assert!(
-    lists.told.is_empty() && lists.lent.is_empty(),
-    "a round keeps no mark, and no lend"
-  );
+  assert!(lists.told.is_empty(), "a round keeps no mark");
   (round, caught.iter().map(|caught| caught.call).collect())
 }
 
@@ -433,11 +431,11 @@ fn a_last_flush_makes_the_clone_that_was_never_made() {
 
 /// The `settled` mark of item `origin`, first received at `(0, origin)`, given up at a stop.
 fn owed(origin: u64) -> Owed<u64> {
-  Owed {
+  Owed::settled(
     origin,
-    first: (0, origin),
-    fate: Fate::GivenUp(OutcomeKind::Stopped),
-  }
+    Position::in_lane(0, origin),
+    Fate::GivenUp(OutcomeKind::Stopped),
+  )
 }
 
 #[test]
@@ -1259,7 +1257,7 @@ fn equal_late_batches_grow_no_list_after_two_rounds() {
   let (mut lists, mut caught) = (RoundLists::new(), Vec::new());
   let mut stubs = Vec::new();
   // Each list's room, with the two that a round swaps read as one pair; and the room that the
-  // team's two lists keep for the next batch.
+  // team's two queues keep for the next batch.
   let mut rooms = Vec::new();
   for batch in 0..6_u64 {
     // Four marks are owed, and four claims are lent late: an equal batch each time.
@@ -1292,7 +1290,7 @@ fn equal_late_batches_grow_no_list_after_two_rounds() {
     let pair = |a: usize, b: usize| (a.min(b), a.max(b));
     rooms.push((
       pair(late.room(), lists.told.capacity()),
-      pair(lends.room(), lists.lent.capacity()),
+      lends.room(),
       lists.spent.capacity(),
       (late.room(), lends.room()),
     ));
@@ -1382,14 +1380,14 @@ fn a_finish_inside_the_second_settle_leaves_every_mark_before_it_told() {
   let (late, lends, record) = (LateMarks::new(), LateLends::new(), record());
   // A's mark was owed before the round; B and C wait as late lends, and C's settle closes the
   // flusher's cell, as the team's finish does where it lands there.
-  let owed = Owed {
-    origin: Gate {
+  let owed = Owed::settled(
+    Gate {
       id: 1,
       spent: Arc::clone(&spent),
     },
-    first: (0, 1),
-    fate: Fate::Whole,
-  };
+    Position::in_lane(0, 1),
+    Fate::Whole,
+  );
   assert!(late.push(owed).is_ok());
   let mut claims = vec![
     crate::claim::Guarded::new(Finishing {
@@ -1455,14 +1453,14 @@ fn a_finish_inside_the_last_drained_marks_settled_polls_no_flush() {
   let (spent, flusher, generation) = closing_at(2, false);
   let (late, lends, record) = (LateMarks::new(), LateLends::<Finishing>::new(), record());
   for id in [1, 2] {
-    let owed = Owed {
-      origin: Gate {
+    let owed = Owed::settled(
+      Gate {
         id,
         spent: Arc::clone(&spent),
       },
-      first: (0, id),
-      fate: Fate::Whole,
-    };
+      Position::in_lane(0, id),
+      Fate::Whole,
+    );
     assert!(late.push(owed).is_ok());
   }
   let (mut lists, mut caught) = (RoundLists::new(), Vec::new());
@@ -1524,14 +1522,14 @@ fn a_finish_inside_the_first_drained_marks_settled_tells_the_second_nothing() {
     let (spent, flusher, generation) = closing_at(1, panics);
     let (late, lends, record) = (LateMarks::new(), LateLends::<Finishing>::new(), record());
     for id in [1, 2] {
-      let owed = Owed {
-        origin: Gate {
+      let owed = Owed::settled(
+        Gate {
           id,
           spent: Arc::clone(&spent),
         },
-        first: (0, id),
-        fate: Fate::Whole,
-      };
+        Position::in_lane(0, id),
+        Fate::Whole,
+      );
       assert!(late.push(owed).is_ok());
     }
     let (mut lists, mut caught) = (RoundLists::new(), Vec::new());

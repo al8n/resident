@@ -17,7 +17,9 @@ use crate::{
   entry::{Checked, Position},
   fixtures::{
     Counter,
-    table::{A, B, Marble, Ran, Stream, Team, at, checked_in, member, settle_and_tell, tell},
+    table::{
+      A, B, Marble, Ran, Stream, Team, at, checked_in, counted_in, member, settle_and_tell, tell,
+    },
   },
   policy::TeamClock,
   streams::Hold,
@@ -627,7 +629,7 @@ impl Play {
     }
     for played in &self.streams {
       if !played.stream.is_closed() {
-        let (ending, wakes) = played.stream.counted_in(played.committed);
+        let (ending, wakes) = counted_in(&played.stream, played.committed);
         assert!(ending.is_none(), "an open stream has no fate");
         wake(wakes);
       }

@@ -5,10 +5,34 @@ use super::*;
 use crate::{
   fixtures::{
     self, Counter, DropsWith, Item, Log,
-    table::{A, B, Marble, Stream, Team, at, checked_in, member, settle_and_tell, tell, wake},
+    table::{
+      A, B, Marble, Stream, Team, at, checked_in, counted_in, gone, member, settle_and_tell, tell,
+      wake,
+    },
   },
   park::park_on,
 };
+
+std::thread_local! {
+  /// A law's hook, which every count of a stream runs on this thread, last in its hold.
+  static AT_THE_COUNT: core::cell::RefCell<Option<Box<dyn FnMut()>>> =
+    const { core::cell::RefCell::new(None) };
+}
+
+/// From now on `hook` runs, on this thread, last in the hold of each stream's count. It takes no
+/// lock but the late marks', which comes last.
+pub(crate) fn at_the_count(hook: impl FnMut() + 'static) {
+  AT_THE_COUNT.with(|place| *place.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Runs the law's hook, where one is set on this thread.
+pub(super) fn counting_in() {
+  AT_THE_COUNT.with(|place| {
+    if let Some(hook) = place.borrow_mut().as_mut() {
+      hook();
+    }
+  });
+}
 
 /// The key of most laws' stream.
 const K: u8 = 1;
@@ -67,10 +91,10 @@ fn a_drop_that_came_to_nothing_is_never_owed_again() {
   assert_eq!(deferred.actions.len(), 1);
   // On another thread the state's drop was told, and the stream left the table, before this run
   // reached its first step.
-  wake(stream.gone());
+  wake(gone(&stream));
   let (rests, wakes) = stream.close_with(lost_way(), Dropper::Member(A));
   assert!(rests.is_none() && wakes.is_none());
-  let (ending, wakes) = stream.counted_in(1);
+  let (ending, wakes) = counted_in(&stream, 1);
   assert!(ending.is_none());
   wake(wakes);
   wake(stream.swept());
@@ -99,7 +123,7 @@ fn two_runs_of_one_close_tell_one_fate_after_every_mark() {
   for state in [Dropper::Nobody, Dropper::Sweep] {
     let (rests, wakes) = stream.close_with(lost_way(), state);
     assert!(rests.is_none() && wakes.is_none());
-    let (ending, wakes) = stream.counted_in(3);
+    let (ending, wakes) = counted_in(&stream, 3);
     assert!(ending.is_none());
     wake(wakes);
   }
@@ -150,7 +174,7 @@ fn a_sweep_in_a_closed_streams_turn_wakes_the_member_that_waits() {
   assert!(team.look(waiting).is_none());
   let stream = worked(&team, 0, false);
   // A graceful stop, while A works the item.
-  let (ending, wakes) = stream.counted_in(1);
+  let (ending, wakes) = counted_in(&stream, 1);
   assert!(ending.is_none());
   wake(wakes);
   wake(team.lists.closing());

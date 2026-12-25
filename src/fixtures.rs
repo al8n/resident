@@ -20,13 +20,16 @@ use std::{
   task::Wake,
 };
 
-use fairlane::{LaneOptions, Receiver, Sender};
+use fairlane::{LaneOptions, Policy, Receiver, Sender};
 
 use crate::{
-  Claim, Downstream, DownstreamClosed, Fate, Fingerprint, Limit, Machine, Outcome, OutcomeKind,
-  Parent, Priority, TeamOptions, Unanswered, Width,
+  Claim, Downstream, DownstreamClosed, Fate, Fingerprint, Limit, Machine, Member, Outcome,
+  OutcomeKind, Parent, Priority, TeamOptions, Unanswered, Width,
+  driver::Record,
   member::Mark,
-  pooled::{self, Band, Banded, Envelope, Resolved, Suspects, Unsent},
+  pooled::{self, Band, Banded, Caps, Envelope, Inlet, InletSender, Resolved, Suspects, Unsent},
+  quarantine::Quarantine,
+  ways::Pool,
 };
 
 /// A count of the claims that a law's team settled, and what it read at each drop that the law
@@ -194,11 +197,38 @@ impl Filing {
   }
 }
 
+/// What a parent says beside its [`Filing`]: how its item stands to its stream, and in whose turn
+/// it is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Standing {
+  pub(crate) origin: u64,
+  pub(crate) last: bool,
+  pub(crate) tail: bool,
+  pub(crate) by: Option<Member>,
+  pub(crate) streamed: bool,
+}
+
+impl Standing {
+  /// What `parent` says.
+  fn of(parent: Parent<'_, u64>) -> Self {
+    let (by, streamed) = parent.turn();
+    Self {
+      origin: *parent.origin(),
+      last: parent.is_last(),
+      tail: parent.is_tail(),
+      by,
+      streamed,
+    }
+  }
+}
+
 /// One entry of a law's log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Entry {
   /// The node below was told a mark of the item it names.
   Mark(Mark, Filing),
+  /// The node below was told that a stream ended, with its fate, under the item that names it.
+  Ended(Fate, Filing),
   /// The node below took an output in, filed so.
   Sent(Filing),
   /// The node below was polled for a flush.
@@ -264,9 +294,20 @@ pub(crate) fn fingerprint(item: &Item) -> Option<Fingerprint> {
   item.fingerprint
 }
 
+/// What a law runs inside a ticket's `settle`, once.
+#[derive(Default)]
+struct InSettle(Mutex<Option<Hook>>);
+
+impl core::fmt::Debug for InSettle {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("InSettle").finish_non_exhaustive()
+  }
+}
+
 /// What a ticket's test says of it, and reads of it.
 #[derive(Debug, Default)]
 pub(crate) struct Stub {
+  in_settle: InSettle,
   withdrawn: AtomicBool,
   settle_panics: AtomicBool,
   reading_panics: AtomicBool,
@@ -279,6 +320,11 @@ impl Stub {
   /// Its caller lets go of the item.
   pub(crate) fn let_go(&self) {
     self.withdrawn.store(true, Ordering::SeqCst);
+  }
+
+  /// Its `settle` runs `hook` first.
+  pub(crate) fn in_settle(&self, hook: impl FnOnce() + Send + 'static) {
+    *lock(&self.in_settle.0) = Some(Box::new(hook));
   }
 
   /// Its `settle` panics, once it has written its outcome.
@@ -360,6 +406,11 @@ impl Claim for Ticket {
   }
 
   fn settle(self, outcome: Outcome<u64, &'static str>) {
+    // Taken under the lock, and run once it is let go.
+    let hook = lock(&self.stub.in_settle.0).take();
+    if let Some(hook) = hook {
+      hook();
+    }
     self.log.push(Entry::Settled(self.id, outcome.kind()));
     let outcome = match outcome {
       Outcome::Answered(answer) => Ok(answer),
@@ -411,6 +462,8 @@ struct Node<O> {
   sent: Vec<(Filing, O)>,
   /// Every mark it was told, in order.
   marks: Vec<(Mark, Filing)>,
+  /// What the parent of each mark, and of each stream's end, said beside its filing, in order.
+  standings: Vec<Standing>,
   /// The waker of each poll of a flush, in order.
   flushes: Vec<Waker>,
   /// The flushes that answered `Pending`, to be woken once flushes go on.
@@ -454,6 +507,8 @@ struct Node<O> {
   on_pending_flush: Option<Hook>,
   /// Run by the next `send`, before it takes its output in.
   on_send: Option<Hook>,
+  /// Run by the `settled` mark of the item it names, once the mark is recorded.
+  on_settled: Option<(u64, Hook)>,
 }
 
 impl<O> Node<O> {
@@ -503,6 +558,7 @@ impl<O> Below<O> {
       held: 0,
       sent: Vec::new(),
       marks: Vec::new(),
+      standings: Vec::new(),
       flushes: Vec::new(),
       waiting_flushes: Vec::new(),
       live: 0,
@@ -529,6 +585,7 @@ impl<O> Below<O> {
       on_flush: None,
       on_edge_drop: None,
       on_send: None,
+      on_settled: None,
     };
     Self {
       node: Arc::new(Mutex::new(node)),
@@ -681,6 +738,12 @@ impl<O> Below<O> {
     lock(&self.node).on_send = Some(Box::new(hook));
   }
 
+  /// The `settled` mark of the item `origin` runs `hook` before it returns, once it is recorded,
+  /// with the node's lock let go.
+  pub(crate) fn on_settled(&self, origin: u64, hook: impl FnOnce() + Send + 'static) {
+    lock(&self.node).on_settled = Some((origin, Box::new(hook)));
+  }
+
   /// From now on an edge's drop panics, once it has given back what it holds; but never in a drop
   /// that an unwind runs.
   pub(crate) fn shatter_edges(&self) {
@@ -757,6 +820,11 @@ impl<O> Below<O> {
     lock(&self.node).marks.clone()
   }
 
+  /// What the parent of each mark, and of each stream's end, said beside its filing, in order.
+  pub(crate) fn standings(&self) -> Vec<Standing> {
+    lock(&self.node).standings.clone()
+  }
+
   /// The waker of each poll of a flush, in order.
   pub(crate) fn flushes(&self) -> Vec<Waker> {
     lock(&self.node).flushes.clone()
@@ -796,18 +864,27 @@ impl<O> Edge<O> {
   /// Records `mark` of the item `parent` names; or panics, where its test said so.
   fn mark(&self, mark: Mark, parent: Parent<'_, u64>) {
     let filing = Filing::of(parent);
-    let panics = {
+    let (panics, hook) = {
       let mut node = lock(&self.node);
       let panics = mem::take(&mut node.panic_next_mark);
       if !panics {
         node.marks.push((mark, filing));
+        node.standings.push(Standing::of(parent));
       }
-      panics
+      let runs = !panics && matches!(mark, Mark::Settled(_));
+      let hook = node
+        .on_settled
+        .take_if(|(origin, _)| runs && *origin == filing.origin);
+      (panics, hook)
     };
     if panics {
       panic!("a mark that panics");
     }
     self.log.push(Entry::Mark(mark, filing));
+    // Run with the lock let go.
+    if let Some((_, hook)) = hook {
+      hook();
+    }
   }
 
   /// What a `poll_ready` of this edge answers, under the node's lock: a unit where it holds one, or
@@ -964,6 +1041,11 @@ impl<O: Send + 'static> Downstream<u64, O> for Edge<O> {
     self.mark(Mark::Settled(fate), parent);
   }
 
+  fn ended(&mut self, parent: Parent<'_, u64>, fate: Fate) {
+    lock(&self.node).standings.push(Standing::of(parent));
+    self.log.push(Entry::Ended(fate, Filing::of(parent)));
+  }
+
   fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
     let first = lock(&self.node).on_flush.take();
     if let Some(first) = first {
@@ -1080,6 +1162,31 @@ pub(crate) fn channel(resolved: &Resolved<Priority>) -> (Tx, Rx) {
   fairlane::channel(resolved.bands().clone()).expect("a resolved team's channel is made")
 }
 
+/// A pooled team's ways over the two halves of its channel, as `resolved` made its lanes. Its inlet
+/// writes into `record`, and its observer hears nothing.
+pub(crate) fn pool<I: Send + 'static, G: Claim, Y: Policy<Band<Priority>>>(
+  tx: InletSender<I, G, Priority, Y>,
+  rx: Receiver<Banded<I, G, Priority>, Band<Priority>, Y>,
+  resolved: &Resolved<Priority>,
+  record: &crate::sync::Arc<Record>,
+) -> Pool<I, G, Priority, Y> {
+  let inlet = Inlet::new(
+    tx.clone(),
+    crate::sync::Arc::clone(record),
+    crate::sync::Arc::new(Quarantine::new(0)),
+    |_| None,
+    Arc::new(()),
+  );
+  Pool::new(
+    tx,
+    rx,
+    crate::sync::Arc::new(Caps::new(resolved)),
+    crate::sync::Arc::new(inlet),
+  )
+}
+
+#[cfg(not(loom))]
+pub(crate) mod keyed;
 pub(crate) mod table;
 #[cfg(not(loom))]
 mod tests;

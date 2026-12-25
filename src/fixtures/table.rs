@@ -67,6 +67,13 @@ impl Marble {
   }
 }
 
+impl Default for Marble {
+  /// A state whose drops nobody counts.
+  fn default() -> Self {
+    Self::new().0
+  }
+}
+
 impl Drop for Marble {
   fn drop(&mut self) {
     self.drops.fetch_add(1, Ordering::SeqCst);
@@ -107,6 +114,23 @@ impl Hears<u8> for Unheard {
   fn refused(&self, _: StreamId, _: Displacement, _: &mut Vec<Caught>) {
     unreachable!("no stream has a handle on it")
   }
+}
+
+/// `stream` is counted in, with `total` items, by a runner that tells a fate itself: the fate, where
+/// this completes it, and the wakes.
+pub(crate) fn counted_in<Q>(stream: &Stream<Q>, total: u64) -> (Option<Ending<u8>>, Wakes) {
+  let mut after = After::default();
+  let (owes, wakes) = stream.counted_in(total, None, &mut after);
+  assert!(!owes, "with no late marks, the flusher is owed nothing");
+  (after.endings.pop(), wakes)
+}
+
+/// `stream` left the table. No fate of it is complete.
+pub(crate) fn gone<Q>(stream: &Stream<Q>) -> Wakes {
+  let mut after = After::default();
+  let (owes, wakes) = stream.gone(None, &mut after);
+  assert!(!owes && after.endings.is_empty());
+  wakes
 }
 
 /// Makes `wakes`, with no lock held; none of them panics.
@@ -293,7 +317,7 @@ impl Team<()> {
           let (rests, woken) = stream.close_with(outcome, state);
           ran.rests.extend(rests);
           wakes.join(woken);
-          let (ending, woken) = stream.counted_in(stream.commits());
+          let (ending, woken) = counted_in(&stream, stream.commits());
           ran.endings.extend(ending);
           wakes.join(woken);
           wakes.join(stream.swept());
@@ -304,7 +328,7 @@ impl Team<()> {
     }
     match (removed.queues(), left) {
       (0, _) => {}
-      (1, Some(stream)) => wakes.join(stream.gone()),
+      (1, Some(stream)) => wakes.join(gone(stream)),
       (handles, _) => panic!("{handles} handles left the table, and the run knows them not"),
     }
     wake(wakes);

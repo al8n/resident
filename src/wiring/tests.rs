@@ -28,6 +28,7 @@ use crate::{
   Phase, Priority, Refused, Reply, RequestError, Requests, RetirementCause, Service, Shutdown,
   Staffed, Stopping, Team, TeamOptions, Tier, TryRefused, Unanswered, Unbuilt, Width,
   driver::{Guard, Letting},
+  entry::{One, Spent},
   fixtures::{Below, Edge, Entry, Item, LABEL, Log, Ticket},
   member::Mark,
   pooled,
@@ -40,10 +41,13 @@ fn assert_send<T: Send>(_value: &T) {}
 fn public_futures_are_send() {
   type AsyncTaskArgs = crate::member::TaskArgs<
     super::AsyncAnswerBuild,
-    Ticket,
+    crate::intake::PooledIntake<
+      Item,
+      Ticket,
+      Priority,
+      crate::policy::TeamPolicy<crate::pooled::Band<Priority>>,
+    >,
     Edge<(u64, u64)>,
-    Priority,
-    crate::policy::TeamPolicy<crate::pooled::Band<Priority>>,
   >;
 
   #[derive(Clone, Copy)]
@@ -70,7 +74,7 @@ fn public_futures_are_send() {
     assert_send(&launch);
     let task_launch = pooled::tasks::<_, _, Ticket, _, _, _>(TokioRuntime, options, async_parts);
     assert_send(&task_launch);
-    let member = crate::member::task_loop::<TokioRuntime, _, _, _, _, _>(task_args);
+    let member = crate::member::task_loop::<TokioRuntime, _, _, _>(task_args);
     assert_send(&member);
   }
 
@@ -1645,24 +1649,21 @@ async fn the_guard_lets_every_clone_go_first() {
   let gate = Arc::new((Mutex::new(false), Condvar::new()));
   let _open_on_drop = OpenCondvar(Arc::clone(&gate));
 
-  let mut letting = Letting::<(), Priority, fairlane::Strict, DummyClaim, Edge<u64>>::default();
+  let mut letting = Letting::<DummyClaim, Edge<u64>>::default();
   letting.clones.push(below.edge());
   letting.clones.push(below.edge());
   letting
     .origins
     .push(CountedOrigin(Arc::clone(&origin_drops)));
+  let mut swept = Spent::default();
+  swept.push(One(GatedItem {
+    entered: Arc::clone(&entered),
+    gate: Arc::clone(&gate),
+  }));
+  letting.spend(swept);
   assert_eq!(below.clones(), 2);
 
-  let guard = Guard::<_, _, _, _, _, GatedItem, (), ()>::new(
-    letting,
-    vec![GatedItem {
-      entered: Arc::clone(&entered),
-      gate: Arc::clone(&gate),
-    }],
-    Vec::new(),
-    None,
-    observer,
-  );
+  let guard = Guard::from_letting(letting, observer);
 
   let handle = std::thread::spawn(move || drop(guard));
   wait_until(
@@ -2222,7 +2223,6 @@ async fn unpolled_driver_future_drops_clones_before_observer_without_unwinding()
   let (tx, rx) = fairlane::channel_with(resolved.bands().clone(), policy).expect("channel");
   let (record, _token) = crate::driver::Record::new();
   let quarantine = Arc::new(crate::quarantine::Quarantine::new(0));
-  let caps = Arc::new(crate::pooled::Caps::new(&resolved));
   let late = Arc::new(crate::cell::LateMarks::new());
   let lends = Arc::new(crate::claim::LateLends::new());
   let flusher = Arc::new(crate::flusher::Flusher::new());
@@ -2249,7 +2249,6 @@ async fn unpolled_driver_future_drops_clones_before_observer_without_unwinding()
   let frame = crate::driver::FrameGuard {
     active: true,
     services: Arc::new(crate::requests::ServiceCell::empty()),
-    inlet: None,
     record: Arc::clone(&record),
     finished,
     stops: vec![None],
@@ -2265,10 +2264,13 @@ async fn unpolled_driver_future_drops_clones_before_observer_without_unwinding()
   let driver = crate::driver::Driver::<
     TokioRuntime,
     crate::driver::ThreadMode<PanicOnDropBuild>,
-    Ticket,
+    crate::ways::Pool<
+      crate::fixtures::Item,
+      Ticket,
+      Priority,
+      crate::policy::TeamPolicy<crate::pooled::Band<Priority>>,
+    >,
     PanicOnDropDownstream,
-    Priority,
-    crate::policy::TeamPolicy<crate::pooled::Band<Priority>>,
   >::new(crate::driver::DriverConfig {
     launch: tokio::time::Instant::now(),
     team_options: resolved.team().clone(),
@@ -2276,9 +2278,7 @@ async fn unpolled_driver_future_drops_clones_before_observer_without_unwinding()
     initial_actions,
     facts_tx,
     facts_rx,
-    tx,
-    rx,
-    caps,
+    way: crate::fixtures::pool(tx, rx, &resolved, &record),
     quarantine,
     record,
     late,
@@ -2992,7 +2992,6 @@ async fn flusher_sync_drop_does_not_trap_driver_in_one_poll() {
   let (tx, rx) = fairlane::channel_with(resolved.bands().clone(), policy).expect("channel");
   let (record, _token) = crate::driver::Record::new();
   let quarantine = Arc::new(crate::quarantine::Quarantine::new(0));
-  let caps = Arc::new(crate::pooled::Caps::new(&resolved));
   let late = Arc::new(crate::cell::LateMarks::new());
   let lends = Arc::new(crate::claim::LateLends::new());
   let flusher = Arc::new(crate::flusher::Flusher::new());
@@ -3019,7 +3018,6 @@ async fn flusher_sync_drop_does_not_trap_driver_in_one_poll() {
   let frame = crate::driver::FrameGuard {
     active: true,
     services: Arc::new(crate::requests::ServiceCell::empty()),
-    inlet: None,
     record: Arc::clone(&record),
     finished,
     stops: vec![None],
@@ -3032,10 +3030,13 @@ async fn flusher_sync_drop_does_not_trap_driver_in_one_poll() {
   let driver = crate::driver::Driver::<
     DropSpawnRuntime,
     crate::driver::ThreadMode<super::AnswerBuild>,
-    Ticket,
+    crate::ways::Pool<
+      crate::fixtures::Item,
+      Ticket,
+      Priority,
+      crate::policy::TeamPolicy<crate::pooled::Band<Priority>>,
+    >,
     Edge<(u64, u64)>,
-    Priority,
-    crate::policy::TeamPolicy<crate::pooled::Band<Priority>>,
   >::new(crate::driver::DriverConfig {
     launch: tokio::time::Instant::now(),
     team_options: resolved.team().clone(),
@@ -3043,9 +3044,7 @@ async fn flusher_sync_drop_does_not_trap_driver_in_one_poll() {
     initial_actions: vec![crate::supervisor::Action::SpawnFlusher],
     facts_tx,
     facts_rx,
-    tx,
-    rx,
-    caps,
+    way: crate::fixtures::pool(tx, rx, &resolved, &record),
     quarantine,
     record,
     late,

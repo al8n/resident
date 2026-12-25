@@ -27,7 +27,7 @@ use std::{
   sync::Arc,
 };
 
-use fairlane::{Elapsed, FirstOf, Lane, Moment, PassLimit, Quota, Receiver, Sender};
+use fairlane::{Elapsed, FirstOf, Lane, Moment, PassLimit, Receiver, Sender};
 use smol_bytes::Utf8Bytes;
 
 use self::{
@@ -38,22 +38,24 @@ use self::{
   stand::{Heard, SimClock},
 };
 use crate::{
-  CallbackKind, CallbackPanic, DeathCause, Defect, Downstream, EmitError, Event, Fate, Member,
+  CallbackKind, CallbackPanic, DeathCause, Defect, Downstream, EmitError, Event, Member,
   MemberIndex, MemberState, Outcome, Parent, Priority, RequestError, ShutdownReport, Stopping,
   Unanswered,
-  cell::{LateMarks, Owed},
-  claim::{Claims, LateLends, let_go, wake_caught},
-  driver::{self, Counted, Enlisted, Fact, Raised, Reach, Record, TeamWords},
+  cell::LateMarks,
+  claim::{Claims, LateLends, Lend, let_go, wake_caught},
+  driver::{self, Counted, Enlisted, Fact, OnDriver, Raised, Reach, Reclaimed, Record, TeamWords},
   event::tell,
   fixtures::{Below, Edge, Item, Log, Stub, Ticket},
   flusher::{self, Flusher, Round, RoundLists},
   heartbeat::{Reading, Standing},
+  intake::PooledIntake,
   member::{Caught, Hands, Loop},
-  pooled::{self, Band, Banded, Caps, Envelope, Resolved},
+  pooled::{self, Band, Banded, Caps, Envelope, Inlet, Resolved},
   quarantine::Quarantine,
   requests::{ServiceCell, ServiceCellBuilder},
   supervisor::{Action, Input, Supervisor, Timer},
   team::Finished,
+  ways::{Pool, Ways as _},
 };
 
 /// An output: its item's id, and its number among that item's outputs.
@@ -77,11 +79,14 @@ type SimReceiver = crate::cell::ReceiverCell<Message, Band<Priority>, Policy>;
 /// A generation's hands.
 type SimHands = Hands<Item, Ticket, Edge<Out>, Out>;
 
-type SimLoop = Loop<Item, Ticket, Edge<Out>, Out, Priority, Policy>;
+type SimLoop = Loop<PooledIntake<Item, Ticket, Priority, Policy>, Edge<Out>, Out>;
 
-type SimReach = Reach<Message, Band<Priority>, Policy, Ticket, Edge<Out>>;
+type SimReach = Reach<SimReceiver, Ticket, Edge<Out>>;
 
-type SimLetting = driver::Letting<Message, Band<Priority>, Policy, Ticket, Edge<Out>>;
+type SimLetting = driver::Letting<Ticket, Edge<Out>>;
+
+/// The ways of the `Sim`'s driver.
+type SimWay = Pool<Item, Ticket, Priority, Policy>;
 
 /// One link of a sample: after its timer's answer, the stop's flag, and then every member's words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,18 +95,17 @@ enum Link {
   Sampled,
 }
 
-/// What the driver lets go of in one answer, for the guard to drop: the driver's typed lists,
-/// swept payloads, and tasks cancelled while parked.
+/// What the driver lets go of in one answer, for the guard to drop: the driver's typed lists, and
+/// tasks cancelled while parked.
 #[derive(Default)]
 struct GuardBatch {
   letting: SimLetting,
-  items: Vec<Item>,
   tasks: Vec<usize>,
 }
 
 impl GuardBatch {
   fn is_empty(&self) -> bool {
-    self.letting.is_empty() && self.items.is_empty() && self.tasks.is_empty()
+    self.letting.is_empty() && self.tasks.is_empty()
   }
 }
 
@@ -116,8 +120,10 @@ struct Sim {
   log: Log,
   below: Below<Out>,
   resolved: Resolved<Priority>,
-  caps: Arc<Caps<Priority>>,
   supervisor: Option<Supervisor>,
+  /// The driver's ways: its own halves of the team's channel, and the live batch caps.
+  way: Option<SimWay>,
+  /// The producers' sender, and the audit's receiver.
   tx: Option<SimSender>,
   rx: Option<SimReceiverEnd>,
   /// The driver's own clone of the downstream.
@@ -223,6 +229,14 @@ impl Sim {
       .expect("a resolved team's channel is made");
     let quarantine = Arc::new(Quarantine::new(resolved.team().quarantine()));
     let (record, input) = Record::new();
+    let inlet = Inlet::new(
+      tx.clone(),
+      Arc::clone(&record),
+      Arc::clone(&quarantine),
+      |_| None,
+      Arc::new(()),
+    );
+    let way = Pool::new(tx.clone(), rx.clone(), caps, Arc::new(inlet));
     let (service, services) = match plan.service_capacity {
       Some(capacity) => {
         let (svc, handle) = SimService::new(capacity, clock.clone());
@@ -239,8 +253,8 @@ impl Sim {
       log,
       below,
       resolved,
-      caps,
       supervisor: None,
+      way: Some(way),
       tx: Some(tx),
       rx: Some(rx),
       driver: Some(driver),
@@ -598,7 +612,7 @@ impl Sim {
     let g = self.current(index);
     let downstream = Arc::clone(self.gens[g].reach.downstream());
     let claims = Arc::clone(self.gens[g].reach.claims());
-    let receiver = Arc::clone(self.gens[g].reach.receiver());
+    let receiver = Arc::clone(self.gens[g].reach.cells());
     let flusher = self.flusher.waker().clone();
     let record = Arc::clone(&self.record);
     let below = self.below.clone();
@@ -607,19 +621,14 @@ impl Sim {
       let closing = downstream.close(&mut caught);
       drop(closing.rested);
       let mut owed = Vec::new();
-      let fate = Fate::of(outcome.kind());
       for claim in claims.close(outcome.clone(), &mut owed) {
-        let (origin, first) =
-          claim.settle_for_mark(Outcome::Unanswered(outcome.clone().cast()), &mut caught);
-        owed.push(Owed {
-          origin,
-          first: first.unwrap_or_default(),
-          fate,
-        });
+        let (mark, _) =
+          claim.settle_for_mark(Outcome::Unanswered(outcome.cast()), true, &mut caught);
+        owed.push(mark);
       }
       let mut driver = below.edge();
       for item in owed {
-        let item = if closing.in_flight == Some(item.first) {
+        let item = if closing.in_flight == Some(item.at()) {
           match downstream.withhold(item) {
             Ok(()) => continue,
             Err(item) => item,
@@ -627,8 +636,8 @@ impl Sim {
         } else {
           item
         };
-        let parent = Parent::filed(&item.origin, item.first);
-        if catch_unwind(AssertUnwindSafe(|| driver.settled(parent, item.fate))).is_err() {
+        let parent = Parent::filed(item.origin(), item.at(), None);
+        if catch_unwind(AssertUnwindSafe(|| driver.settled(parent, item.fate()))).is_err() {
           record.faulted();
         }
       }
@@ -873,28 +882,25 @@ impl Sim {
     let mut members = Vec::with_capacity(live.len());
     for g in live {
       let turns = self.gens[g].turns();
-      let sample = if let Some(driver) = self.driver.as_ref() {
-        self.gens[g].reach.sample(
-          turns,
-          || driver.clone(),
-          &self.record,
-          &self.late,
+      let Some(way) = self.way.as_ref() else {
+        continue;
+      };
+      let sample = self.gens[g].reach.sample(
+        way,
+        turns,
+        Edge::clone,
+        &self.late,
+        &mut OnDriver::<_, _, Out>::new(
+          self.driver.as_mut(),
+          TeamWords {
+            flusher: self.flusher.waker(),
+            record: &self.record,
+            lends: &self.lends,
+          },
           &mut self.letting.letting,
           &mut caught,
-        )
-      } else {
-        driver::sample(
-          self.gens[g].member,
-          self.gens[g].reach.heartbeat(),
-          self.gens[g].reach.waker().run(),
-          self.gens[g].reach.downstream(),
-          self.gens[g].reach.request(),
-          &self.late,
-          self.gens[g].reach.claims(),
-          turns,
-        )
-        .sample
-      };
+        ),
+      );
       members.push(sample);
     }
     self.tell_caught(caught);
@@ -1014,16 +1020,11 @@ impl Sim {
       });
       return;
     }
-    let tx = self
-      .tx
-      .as_ref()
-      .expect("a spawn comes before the finish")
-      .clone();
+    let way = self.way.as_ref().expect("a spawn comes before the finish");
     self.gens.push(Gen::new(
       member,
       self.plan.kind,
-      &self.caps,
-      tx,
+      way,
       self.flusher.waker().clone(),
       &self.quarantine,
       &self.late,
@@ -1064,18 +1065,26 @@ impl Sim {
     if self.gens[g].closed || self.gens[g].enlisted {
       return;
     }
-    let (Some(driver), Some(rx)) = (self.driver.as_ref(), self.rx.as_ref()) else {
+    let (Some(driver), Some(way)) = (self.driver.as_ref(), self.way.as_ref()) else {
       return;
     };
     let mut caught = Vec::new();
     match catch_unwind(AssertUnwindSafe(|| driver.clone())) {
       Ok(clone) => {
         let enlisted = self.gens[g].reach.enlist(
+          way,
           self.flusher.cell(),
           clone,
-          rx.clone(),
-          &mut self.letting.letting,
-          &mut caught,
+          &mut OnDriver::<_, _, Out>::new(
+            self.driver.as_mut(),
+            TeamWords {
+              flusher: self.flusher.waker(),
+              record: &self.record,
+              lends: &self.lends,
+            },
+            &mut self.letting.letting,
+            &mut caught,
+          ),
         );
         if matches!(enlisted, Enlisted::Done) {
           self.gens[g].enlisted = true;
@@ -1083,7 +1092,9 @@ impl Sim {
       }
       Err(payload) => {
         caught.push(Caught::new(CallbackKind::Clone, payload));
-        self.gens[g].reach.enlist_failed(&self.record, &mut caught);
+        self.gens[g]
+          .reach
+          .enlist_failed(way, &self.record, &mut caught);
       }
     }
     self.tell_caught(caught);
@@ -1093,20 +1104,19 @@ impl Sim {
     let Some(g) = self.find(member) else {
       return;
     };
-    let Some(driver) = self.driver.as_mut() else {
+    let (Some(driver), Some(way)) = (self.driver.as_mut(), self.way.as_ref()) else {
       return;
     };
     let mut caught = Vec::new();
     let team = TeamWords {
       flusher: self.flusher.waker(),
       record: &self.record,
+      lends: &self.lends,
     };
-    let defect = self.gens[g].reach.reclaim::<Out>(
+    let Reclaimed { defect, .. } = self.gens[g].reach.reclaim(
+      way,
       outcome,
-      driver,
-      team,
-      &mut self.letting.letting,
-      &mut caught,
+      &mut OnDriver::<_, _, Out>::new(Some(driver), team, &mut self.letting.letting, &mut caught),
     );
     self.gens[g].closed = true;
     self.tell_caught(caught);
@@ -1120,61 +1130,41 @@ impl Sim {
     let Some(g) = self.find(member) else {
       return;
     };
-    let (Some(rx), Some(driver)) = (self.rx.as_ref(), self.driver.as_ref()) else {
+    let (Some(way), Some(driver)) = (self.way.as_ref(), self.driver.as_mut()) else {
       return;
     };
     let mut caught = Vec::new();
     let team = TeamWords {
       flusher: self.flusher.waker(),
       record: &self.record,
+      lends: &self.lends,
     };
     self.gens[g].reach.pass_on(
+      way,
       standing,
-      || rx.clone(),
-      || driver.clone(),
-      team,
-      &mut self.letting.letting,
-      &mut caught,
+      Edge::clone,
+      &mut OnDriver::<_, _, Out>::new(Some(driver), team, &mut self.letting.letting, &mut caught),
     );
     self.tell_caught(caught);
   }
 
-  /// Takes everything queued and settles each claim through [`driver::settle_and_mark`].
+  /// Takes everything queued and settles each claim, through the driver's ways.
   fn sweep(&mut self, outcome: &Unanswered<core::convert::Infallible>) {
-    let mut swept = Vec::new();
-    if let Some(rx) = &self.rx {
-      loop {
-        let mut batch = Vec::new();
-        match rx.try_recv_many(&mut batch, Quota::up_to(64)) {
-          Ok(0) | Err(_) => break,
-          Ok(_) => swept.append(&mut batch),
-        }
-      }
-    }
     let mut caught = Vec::new();
-    if let Some(driver) = self.driver.as_mut() {
-      for received in swept {
-        let ordinal = received.ordinal();
-        let (envelope, lane) = match received.into_item() {
-          Banded::Work(lane, envelope) => (envelope, Some(lane)),
-          Banded::Suspect(envelope) => (envelope, None),
-          Banded::Wake => continue,
-        };
-        let (item, mut claim, origin) = envelope.open();
-        if let Some(lane) = lane {
-          claim.receive(lane, ordinal);
-        }
-        driver::settle_and_mark::<_, _, _, _, _, Out>(
-          claim,
-          Outcome::Unanswered(outcome.cast()),
-          driver,
-          &self.record,
+    if let Some(way) = self.way.as_ref() {
+      way.sweep(
+        outcome,
+        &mut OnDriver::<_, _, Out>::new(
+          self.driver.as_mut(),
+          TeamWords {
+            flusher: self.flusher.waker(),
+            record: &self.record,
+            lends: &self.lends,
+          },
           &mut self.letting.letting,
           &mut caught,
-        );
-        self.letting.letting.origins.push(origin);
-        self.letting.items.push(item);
-      }
+        ),
+      );
     }
     wake_caught(self.flusher.waker(), &mut caught);
     self.tell_caught(caught);
@@ -1203,14 +1193,10 @@ impl Sim {
     let left_marks = self.late.close();
     if self.aborted || self.flusher_last_clone_panicked {
       for owed in &left_marks {
-        self.untold_marks.insert(owed.origin);
+        self.untold_marks.insert(*owed.origin());
       }
     }
-    self
-      .letting
-      .letting
-      .origins
-      .extend(left_marks.into_iter().map(|owed| owed.origin));
+    self.letting.letting.leave_marks(left_marks);
     let lends = self.lends.close();
     self.letting.letting.lends.extend(lends);
     let mut caught = Vec::new();
@@ -1223,6 +1209,7 @@ impl Sim {
       self.letting.letting.clones.push(clone);
     }
     self.pending_enlist.clear();
+    self.way = None;
     self.tx = None;
     self.rx = None;
     let report = ShutdownReport::new(self.finished.read(), detached);
@@ -1389,9 +1376,9 @@ impl Sim {
   }
 
   /// One step of the guard: it drops one batch of what the driver or flusher let go, every clone
-  /// first, then receivers, origins, claims, late lends, payloads, swept items, and cancelled
-  /// tasks. The real guard settles its claims and late lends before all of them, which this order
-  /// does not show: a law of that order reads the real guard.
+  /// first, then origins, claims, late lends, payloads, the rest that an act let go, a sweep's
+  /// payloads among it, and cancelled tasks. The real guard settles its claims and late lends
+  /// before all of them, which this order does not show: a law of that order reads the real guard.
   fn guard_step(&mut self) -> bool {
     let Some(mut batch) = self.guard.pop_front() else {
       return false;
@@ -1400,18 +1387,22 @@ impl Sim {
     for clone in batch.letting.clones.drain(..) {
       let_go(clone, CallbackKind::Drop, &mut caught);
     }
-    for rx in batch.letting.receivers.drain(..) {
-      let_go(rx, CallbackKind::Drop, &mut caught);
-    }
     for origin in batch.letting.origins.drain(..) {
       let_go(origin, CallbackKind::Drop, &mut caught);
     }
     for claim in batch.letting.claims.drain(..) {
       let_go(claim, CallbackKind::Drop, &mut caught);
     }
-    for unlent in batch.letting.lends.drain(..) {
-      if let Some(owed) = unlent.settle(&mut caught) {
-        let_go(owed.origin, CallbackKind::Drop, &mut caught);
+    for lend in batch.letting.lends.drain(..) {
+      match lend {
+        Lend::Claim(unlent) => {
+          if let Some((owed, after, rest)) = unlent.settle(&mut caught) {
+            owed.let_go(&mut caught);
+            after.let_go(&mut caught);
+            rest.let_go(&mut caught);
+          }
+        }
+        Lend::Spent(spent) => spent.let_go(&mut caught),
       }
     }
     for reply in batch.letting.replies.drain(..) {
@@ -1420,8 +1411,8 @@ impl Sim {
     for payload in batch.letting.payloads.drain(..) {
       let_go(payload, CallbackKind::Drop, &mut caught);
     }
-    for item in batch.items.drain(..) {
-      let_go(item, CallbackKind::Drop, &mut caught);
+    for spent in batch.letting.rest.drain(..) {
+      spent.let_go(&mut caught);
     }
     self.tell_caught(caught);
     for g in batch.tasks {
