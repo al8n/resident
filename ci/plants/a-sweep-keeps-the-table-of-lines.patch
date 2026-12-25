@@ -1,13 +1,13 @@
 diff --git a/src/streams.rs b/src/streams.rs
-index 01f4d72..4bd1b85 100644
+index c7b116a..2bab985 100644
 --- a/src/streams.rs
 +++ b/src/streams.rs
-@@ -1180,7 +1180,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+@@ -1304,7 +1304,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
      for line in self.lines.drain() {
        deferred.removed.line(line);
      }
 -    self.lines.shrink_to(0, |line| line.hash);
 +    self.compact_lines();
-     self.swept = Some(outcome);
-     deferred
-   }
+     for place in self.roster.values_mut() {
+       place.open = 0;
+     }

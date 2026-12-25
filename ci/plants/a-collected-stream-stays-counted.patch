@@ -1,0 +1,14 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 2fb9eaa..2b8c1a6 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -1717,9 +1717,6 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+     }
+     record.kind = kind;
+     self.open -= 1;
+-    if let Some(place) = placed_at(&mut self.roster, had) {
+-      place.open -= 1;
+-    }
+     deferred.actions.push(Action::Close {
+       queue,
+       outcome,
