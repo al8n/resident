@@ -314,20 +314,38 @@ impl<B, D, Obs> Parts<B, D, Obs> {
     self
   }
 
-  /// Hands a manual clock to the team's lane policy under `test-util`.
+  /// Hands a manual clock to the team's lane policy.
   #[cfg(feature = "test-util")]
-  #[allow(dead_code, reason = "called by wiring tests under test-util")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
   #[must_use]
-  pub(crate) fn with_clock(mut self, clock: fairlane::ManualClock) -> Self {
+  pub fn with_clock(mut self, clock: fairlane::ManualClock) -> Self {
     self.clock = Some(clock);
     self
   }
 
-  /// Hands a stepper core to schedule resident threads deterministically under `test-util`.
+  /// Hands `stepper`'s deterministic schedule and its manual clock to the team.
+  ///
+  /// A stepper belongs to one team alone: a test of two teams installs two steppers on its one
+  /// runtime.
+  ///
+  /// # Panics
+  ///
+  /// Where `stepper` was handed over to [`with_stepper`](Self::with_stepper) before.
   #[cfg(all(feature = "test-util", not(loom)))]
-  #[allow(dead_code, reason = "called by wiring tests under test-util")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
   #[must_use]
-  pub(crate) fn with_stepper(mut self, stepper: std::sync::Arc<crate::stepper::Core>) -> Self {
+  pub fn with_stepper(mut self, stepper: &crate::test_util::Stepper) -> Self {
+    let (core, clock) = stepper.hand_over();
+    self.clock = Some(clock);
+    self.stepper = Some(core);
+    self
+  }
+
+  /// Hands a stepper core directly, for crate-internal wiring tests that drive `Core::step` by
+  /// hand.
+  #[cfg(all(test, feature = "test-util", not(loom)))]
+  #[must_use]
+  pub(crate) fn with_stepper_core(mut self, stepper: std::sync::Arc<crate::stepper::Core>) -> Self {
     self.stepper = Some(stepper);
     self
   }

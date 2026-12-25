@@ -11,6 +11,7 @@
 //! unblocks every wait so a dropped runtime leaves no resident thread behind.
 
 use core::{
+  fmt,
   future::poll_fn,
   marker::PhantomData,
   mem,
@@ -111,6 +112,8 @@ struct State {
   task_waker: Option<Waker>,
   /// Set by [`Core::release`]: every wait returns, gates are open, and future parks wait on wakes.
   released: bool,
+  /// Set when this core's [`Stepper`] is handed to a team through `Parts::with_stepper`.
+  handed: bool,
   next_gate: u64,
   gates: BTreeMap<u64, GateEntry>,
   next_delegation: u64,
@@ -141,6 +144,7 @@ impl Core {
         running: None,
         task_waker: None,
         released: false,
+        handed: false,
         next_gate: 0,
         gates: BTreeMap::new(),
         next_delegation: 0,
@@ -640,18 +644,46 @@ impl Seeded {
   }
 }
 
-/// Deterministic scheduler task over [`Core`], paired with a [`fairlane::ManualClock`] driven from
-/// the current-thread tokio runtime's paused clock.
-pub(crate) struct Stepper {
+/// Deterministic scheduler task for a team's resident threads, paired with a
+/// [`fairlane::ManualClock`] kept in step with the current-thread tokio runtime's paused clock.
+///
+/// One resident runs at a time, chosen from `seed`. A stepper belongs to one team alone: a test of
+/// two teams installs two steppers on its one runtime, and a member waits at a gate from its own
+/// team's [`Stepper::gate`].
+pub struct Stepper {
   core: Arc<Core>,
   clock: fairlane::ManualClock,
   task: tokio::task::JoinHandle<()>,
 }
 
+impl fmt::Debug for Stepper {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Stepper").finish_non_exhaustive()
+  }
+}
+
 impl Stepper {
-  /// Starts a stepper task on the current tokio runtime using `seed` for resident selection.
-  pub(crate) fn new(seed: u64) -> Self {
-    Self::spawn_on(&tokio::runtime::Handle::current(), seed)
+  /// Starts a stepper task on the current-thread tokio runtime, choosing among runnable residents
+  /// from `seed`.
+  ///
+  /// The runtime must be single-threaded (`current_thread`) with time paused: a runtime of several
+  /// worker threads could run the supervisor and timers in parallel with a step, and wall-clock
+  /// time would race the deterministic schedule.
+  ///
+  /// # Panics
+  ///
+  /// Where no tokio runtime is current on this thread, or its flavor is not
+  /// [`RuntimeFlavor::CurrentThread`](tokio::runtime::RuntimeFlavor::CurrentThread).
+  pub fn install(seed: u64) -> Self {
+    let handle = tokio::runtime::Handle::current();
+    assert!(
+      matches!(
+        handle.runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::CurrentThread
+      ),
+      "a stepper runs on a current-thread tokio runtime alone"
+    );
+    Self::spawn_on(&handle, seed)
   }
 
   /// Starts a stepper task on `handle` using `seed` for resident selection.
@@ -716,9 +748,28 @@ impl Stepper {
     self.core.let_run(resident);
   }
 
-  /// Creates a new closed [`Gate`] bound to this stepper's core.
-  pub(crate) fn gate(&self) -> Gate {
-    self.core.gate()
+  /// Marks this stepper as handed over to a team, and returns its core and manual clock.
+  ///
+  /// # Panics
+  ///
+  /// Where this stepper was handed to [`Parts::with_stepper`](crate::Parts::with_stepper) before.
+  pub(crate) fn hand_over(&self) -> (Arc<Core>, fairlane::ManualClock) {
+    let already_handed = {
+      let mut state = lock(&self.core.state);
+      mem::replace(&mut state.handed, true)
+    };
+    assert!(
+      !already_handed,
+      "a stepper belongs to one team, and was handed over before"
+    );
+    (Arc::clone(&self.core), self.clock.clone())
+  }
+
+  /// Creates a new closed [`Gate`](crate::test_util::Gate) bound to this stepper: a stepped
+  /// member of its team that calls [`Gate::wait`](crate::test_util::Gate::wait) gives its run
+  /// token back until the gate opens and the member is chosen again.
+  pub fn gate(&self) -> crate::test_util::Gate {
+    crate::test_util::Gate::with_stepped(Some(self.core.gate()))
   }
 
   /// Releases the underlying core immediately so every parked or gated resident unblocks.
