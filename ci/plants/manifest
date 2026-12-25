@@ -503,6 +503,17 @@ a-pass-keeps-its-members-count.patch streams::tests::a_places_count_is_its_membe
 an-enlistment-keeps-the-count-before-it.patch streams::tests::a_places_count_is_its_members_open_streams
 a-sweep-keeps-each-members-count.patch streams::tests::a_places_count_is_its_members_open_streams
 removed-drops-a-handle-outside-its-catch.patch streams::tests::removed_lets_each_value_go_into_a_list
+reorder-any-settled-item-leaves.patch reorder::ordinals::tests::an_output_leaves_after_every_earlier_item
+reorder-an-item-leaves-once-it-is-settled.patch reorder::ordinals::tests::the_oldest_items_outputs_leave_before_it_is_settled
+reorder-an-unsent-output-goes-to-the-back.patch reorder::ordinals::tests::an_unsent_output_goes_back_to_the_front
+reorder-a-member-waits-on-itself.patch reorder::ordinals::tests::the_gate_waits_on_another_members_item_alone
+reorder-a-queued-item-is-waited-for.patch reorder::ordinals::tests::the_gate_waits_on_another_members_item_alone
+reorder-a-lost-output-leaves-its-item-whole.patch reorder::ordinals::tests::a_spoiled_item_is_not_whole
+reorder-a-close-forgets-what-it-let-go.patch reorder::ordinals::tests::a_close_lets_every_output_go_and_keeps_the_marks
+reorder-a-tail-leaves-before-its-parent.patch reorder::ordinals::tests::a_tail_follows_its_parents_mark
+reorder-a-tail-overtakes-an-unsent-output.patch reorder::ordinals::tests::an_unsent_output_leaves_before_a_tail_that_came_since
+reorder-a-member-waits-on-itself.patch reorder::ordinals::tests::an_ordered_team_never_stands_still
+reorder-a-queued-item-is-waited-for.patch reorder::ordinals::tests::an_ordered_team_never_stands_still
 a-raise-wakes-its-member-alone.patch stop::tests::a_raise_wakes_every_wait_and_then_lets_their_wakers_go
 a-raise-lets-each-waker-go-before-the-next-wake.patch stop::tests::a_raise_wakes_every_wait_and_then_lets_their_wakers_go
 a-wait-that-ends-keeps-its-waker.patch stop::tests::a_wait_that_ends_leaves_no_waker_behind

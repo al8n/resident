@@ -1,0 +1,26 @@
+diff --git a/src/reorder/ordinals.rs b/src/reorder/ordinals.rs
+index 7662cec..13f931b 100644
+--- a/src/reorder/ordinals.rs
++++ b/src/reorder/ordinals.rs
+@@ -337,13 +337,18 @@ impl<Origin, O> Ordinals<Origin, O> {
+         }
+       }
+       let next = self.next;
+-      if let Some(item) = self.items.get_mut(&next)
+-        && let Some((origin, output)) = take_output(&mut item.origin, &mut item.outputs)
++      if let Some((ordinal, (origin, output))) =
++        self.items.iter_mut().find_map(|(&ordinal, item)| {
++          (ordinal == next || item.end.is_some())
++            .then(|| take_output(&mut item.origin, &mut item.outputs))
++            .flatten()
++            .map(|step| (ordinal, step))
++        })
+       {
+         self.out = true;
+         return Some((
+           Leaving {
+-            ordinal: next,
++            ordinal,
+             origin,
+             tail: false,
+           },

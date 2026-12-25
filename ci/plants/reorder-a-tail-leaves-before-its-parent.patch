@@ -1,0 +1,13 @@
+diff --git a/src/reorder/ordinals.rs b/src/reorder/ordinals.rs
+index 7662cec..45da7eb 100644
+--- a/src/reorder/ordinals.rs
++++ b/src/reorder/ordinals.rs
+@@ -320,7 +320,7 @@ impl<Origin, O> Ordinals<Origin, O> {
+     }
+     loop {
+       if let Some(mut first) = self.tails.first_entry()
+-        && *first.key() < self.next
++        && *first.key() <= self.next
+       {
+         let ordinal = *first.key();
+         let entry = first.get_mut();

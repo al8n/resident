@@ -1,0 +1,15 @@
+diff --git a/src/reorder/ordinals.rs b/src/reorder/ordinals.rs
+index 7662cec..7a4ae82 100644
+--- a/src/reorder/ordinals.rs
++++ b/src/reorder/ordinals.rs
+@@ -438,9 +438,7 @@ impl<Origin, O> Ordinals<Origin, O> {
+             Some(leaving.origin)
+           }
+         } else if let Some(item) = self.items.get_mut(&leaving.ordinal) {
+-          if lost {
+-            item.spoiled = true;
+-          }
++          let _ = lost;
+           item.origin.replace(leaving.origin)
+         } else {
+           Some(leaving.origin)
