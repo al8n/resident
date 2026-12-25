@@ -443,6 +443,11 @@ fn a_tape_keeps_each_tier() {
 }
 
 #[test]
+#[cfg_attr(
+  miri,
+  ignore = "a refused text's position is found by memchr's aligned loads, a false alarm of Miri's \
+            symbolic alignment check"
+)]
 fn another_version_is_refused() {
   let map_v2 = serde_json::from_str::<Tape>(
     r#"{"version": 2, "launch": "not-a-launch", "inputs": "not-inputs"}"#,
