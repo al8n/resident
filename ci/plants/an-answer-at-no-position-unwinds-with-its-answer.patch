@@ -1,11 +1,11 @@
 diff --git a/src/work.rs b/src/work.rs
-index 28e762e..d9008ab 100644
+index 48cd5dd..32c25d3 100644
 --- a/src/work.rs
 +++ b/src/work.rs
-@@ -431,12 +431,7 @@ impl<'t, I, O, A> TurnDoors<'t, I, O, A> {
+@@ -584,12 +584,7 @@ impl<'t, I, O, A> TurnDoors<'t, I, O, A> {
    }
  
-   fn answer(&mut self, at: usize, answer: A) -> Result<(), AlreadySettled<A>> {
+   pub(crate) fn answer(&mut self, at: usize, answer: A) -> Result<(), AlreadySettled<A>> {
 -    if at >= self.items.len() {
 -      // The answer is the caller's: it is let go under a catch of its own before the panic, so
 -      // that a drop of it that panics never runs inside that panic's unwind.

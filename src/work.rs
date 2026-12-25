@@ -442,8 +442,8 @@ impl<O, A, K: Service> Drop for RequestDrop<'_, O, A, K> {
   }
 }
 
-/// Shared turn state and synchronous doors for [`Turn`] and [`AsyncTurn`].
-struct TurnDoors<'t, I, O, A> {
+/// Shared turn state and doors for [`Turn`], [`AsyncTurn`], and the pipelined turns.
+pub(crate) struct TurnDoors<'t, I, O, A> {
   items: &'t [I],
   /// Whether the turn's one item ends its stream: `false` in a pooled team.
   last: bool,
@@ -451,39 +451,139 @@ struct TurnDoors<'t, I, O, A> {
 }
 
 impl<'t, I, O, A> TurnDoors<'t, I, O, A> {
-  fn new(items: &'t [I], last: bool, doors: &'t mut (dyn Doors<O, A> + Send)) -> Self {
+  pub(crate) fn new(items: &'t [I], last: bool, doors: &'t mut (dyn Doors<O, A> + Send)) -> Self {
     Self { items, last, doors }
   }
 
-  fn items(&self) -> &'t [I] {
+  pub(crate) fn items(&self) -> &'t [I] {
     self.items
   }
 
-  fn is_answered(&self, at: usize) -> bool {
+  pub(crate) fn is_answered(&self, at: usize) -> bool {
     self.assert_lent(at);
     self.doors.is_answered(at)
   }
 
-  fn is_given_up(&self, at: usize) -> bool {
+  pub(crate) fn is_given_up(&self, at: usize) -> bool {
     self.assert_lent(at);
     self.doors.is_given_up(at)
   }
 
-  fn is_withdrawn(&self, at: usize) -> bool {
+  pub(crate) fn is_withdrawn(&self, at: usize) -> bool {
     self.assert_lent(at);
     self.doors.is_withdrawn(at)
   }
 
-  fn is_last(&self, at: usize) -> bool {
+  pub(crate) fn is_last(&self, at: usize) -> bool {
     self.assert_lent(at);
     self.last
   }
 
-  fn is_stopping(&self) -> bool {
+  pub(crate) fn is_stopping(&self) -> bool {
     self.doors.is_stopping()
   }
 
-  fn answer(&mut self, at: usize, answer: A) -> Result<(), AlreadySettled<A>> {
+  /// The `emit` of a turn on a thread, which parks on `member`, and polls with `waker`.
+  pub(crate) fn emit(
+    &mut self,
+    at: usize,
+    output: O,
+    member: &MemberWaker,
+    waker: &Waker,
+  ) -> Result<(), EmitError<O>> {
+    let mut emit = self.emit_of(at, output);
+    let mut cx = Context::from_waker(waker);
+    loop {
+      match self.doors.emit_step(&mut cx, &mut emit) {
+        Stepped::Go => {}
+        Stepped::Park => park(member),
+        Stepped::Done(answer) => return answer,
+      }
+    }
+  }
+
+  /// The `emit` of an awaited turn. A position that names no item panics at the call, and not at
+  /// the first poll.
+  pub(crate) fn emit_awaited(
+    &mut self,
+    at: usize,
+    output: O,
+  ) -> impl Future<Output = Result<(), EmitError<O>>> {
+    let emit = self.emit_of(at, output);
+    let mut state = EmitDrop {
+      doors: &mut *self.doors,
+      emit,
+      active: false,
+    };
+    async move {
+      poll_fn(|cx| {
+        state.active = true;
+        match state.doors.poll_emit(cx, &mut state.emit) {
+          Poll::Pending => Poll::Pending,
+          Poll::Ready(answer) => {
+            state.active = false;
+            Poll::Ready(answer)
+          }
+        }
+      })
+      .await
+    }
+  }
+
+  /// The `request` of a turn on a thread, which parks on `member`, and polls with `waker`.
+  #[expect(
+    clippy::result_large_err,
+    reason = "the error variant carries the public RequestError type"
+  )]
+  pub(crate) fn request<K: Service>(
+    &mut self,
+    lane: K::Lane,
+    request: K::Request,
+    member: &MemberWaker,
+    waker: &Waker,
+  ) -> Result<K::Response, RequestError<K::Error, K::Fault>> {
+    let mut request = Request::<K>::new(lane, request);
+    let mut cx = Context::from_waker(waker);
+    loop {
+      match self.doors.request_step(&mut cx, &mut request) {
+        Stepped::Go => {}
+        Stepped::Park => park(member),
+        Stepped::Done(()) => return request.take_answer(),
+      }
+    }
+  }
+
+  /// The `request` of an awaited turn.
+  #[expect(
+    clippy::result_large_err,
+    reason = "the error variant carries the public RequestError type"
+  )]
+  pub(crate) fn request_awaited<K: Service>(
+    &mut self,
+    lane: K::Lane,
+    request: K::Request,
+  ) -> impl Future<Output = Result<K::Response, RequestError<K::Error, K::Fault>>> {
+    let mut state = RequestDrop {
+      doors: &mut *self.doors,
+      request: Request::<K>::new(lane, request),
+      active: false,
+    };
+    async move {
+      poll_fn(|cx| {
+        state.active = true;
+        match state.doors.poll_request(cx, &mut state.request) {
+          Poll::Pending => Poll::Pending,
+          Poll::Ready(()) => {
+            state.active = false;
+            Poll::Ready(state.request.take_answer())
+          }
+        }
+      })
+      .await
+    }
+  }
+
+  pub(crate) fn answer(&mut self, at: usize, answer: A) -> Result<(), AlreadySettled<A>> {
     if at >= self.items.len() {
       // The answer is the caller's: it is let go under a catch of its own before the panic, so
       // that a drop of it that panics never runs inside that panic's unwind.
@@ -493,8 +593,20 @@ impl<'t, I, O, A> TurnDoors<'t, I, O, A> {
     self.doors.answer(at, answer)
   }
 
-  fn give_up_stream(&mut self) {
+  pub(crate) fn give_up_stream(&mut self) {
     self.doors.give_up_stream();
+  }
+
+  /// The `emit` of `output`, filed under the item at `at`, and not polled yet. Panics where `at`
+  /// names no item of the turn.
+  fn emit_of(&self, at: usize, output: O) -> Emit<O> {
+    if at >= self.items.len() {
+      // The output is the caller's: it is let go under a catch of its own before the panic, so
+      // that a drop of it that panics never runs inside that panic's unwind.
+      discard(output);
+      self.not_lent(at);
+    }
+    Emit::new(at, output)
   }
 
   /// Panics where `at` names no item of the turn.
@@ -635,21 +747,7 @@ impl<'t, W: Work + ?Sized> Turn<'t, W> {
   ///
   /// Where `at` is past the end of [`items`](Self::items).
   pub fn emit(&mut self, at: usize, output: W::Output) -> Result<(), EmitError<W::Output>> {
-    if at >= self.inner.items.len() {
-      // The output is the caller's: it is let go under a catch of its own before the panic, so
-      // that a drop of it that panics never runs inside that panic's unwind.
-      discard(output);
-      self.inner.not_lent(at);
-    }
-    let mut emit = Emit::new(at, output);
-    let mut cx = Context::from_waker(self.waker);
-    loop {
-      match self.inner.doors.emit_step(&mut cx, &mut emit) {
-        Stepped::Go => {}
-        Stepped::Park => park(self.member),
-        Stepped::Done(answer) => return answer,
-      }
-    }
+    self.inner.emit(at, output, self.member, self.waker)
   }
 
   /// Asks service `K` on `lane` with `request`, waiting for room in the service's lane and then
@@ -681,15 +779,9 @@ impl<'t, W: Work + ?Sized> Turn<'t, W> {
     W: Calls<K>,
   {
     let _ = service;
-    let mut request = Request::<K>::new(lane, request);
-    let mut cx = Context::from_waker(self.waker);
-    loop {
-      match self.inner.doors.request_step(&mut cx, &mut request) {
-        Stepped::Go => {}
-        Stepped::Park => park(self.member),
-        Stepped::Done(()) => return request.take_answer(),
-      }
-    }
+    self
+      .inner
+      .request::<K>(lane, request, self.member, self.waker)
   }
 
   /// Settles the item at `at` with the body's own word, at once: its caller has its reply while
@@ -931,31 +1023,7 @@ impl<'t, W: AsyncWork + ?Sized> AsyncTurn<'t, W> {
     at: usize,
     output: W::Output,
   ) -> impl Future<Output = Result<(), EmitError<W::Output>>> {
-    if at >= self.inner.items.len() {
-      // The output is the caller's: it is let go under a catch of its own before the panic, so
-      // that a drop of it that panics never runs inside that panic's unwind.
-      discard(output);
-      self.inner.not_lent(at);
-    }
-    let doors = &mut *self.inner.doors;
-    let mut state = EmitDrop {
-      doors,
-      emit: Emit::new(at, output),
-      active: false,
-    };
-    async move {
-      poll_fn(|cx| {
-        state.active = true;
-        match state.doors.poll_emit(cx, &mut state.emit) {
-          Poll::Pending => Poll::Pending,
-          Poll::Ready(answer) => {
-            state.active = false;
-            Poll::Ready(answer)
-          }
-        }
-      })
-      .await
-    }
+    self.inner.emit_awaited(at, output)
   }
 
   /// Asks service `K` on `lane` with `request`, waiting asynchronously for room in the service's
@@ -1002,25 +1070,7 @@ impl<'t, W: AsyncWork + ?Sized> AsyncTurn<'t, W> {
     W: Calls<K>,
   {
     let _ = service;
-    let doors = &mut *self.inner.doors;
-    let mut state = RequestDrop {
-      doors,
-      request: Request::<K>::new(lane, request),
-      active: false,
-    };
-    async move {
-      poll_fn(|cx| {
-        state.active = true;
-        match state.doors.poll_request(cx, &mut state.request) {
-          Poll::Pending => Poll::Pending,
-          Poll::Ready(()) => {
-            state.active = false;
-            Poll::Ready(state.request.take_answer())
-          }
-        }
-      })
-      .await
-    }
+    self.inner.request_awaited::<K>(lane, request)
   }
 
   /// Settles the item at `at` with the body's own word, at once: its caller has its reply while

@@ -1,13 +1,13 @@
 diff --git a/src/work.rs b/src/work.rs
-index 28e762e..7207561 100644
+index 48cd5dd..7c33171 100644
 --- a/src/work.rs
 +++ b/src/work.rs
-@@ -413,7 +413,7 @@ impl<'t, I, O, A> TurnDoors<'t, I, O, A> {
+@@ -466,7 +466,7 @@ impl<'t, I, O, A> TurnDoors<'t, I, O, A> {
  
-   fn is_given_up(&self, at: usize) -> bool {
+   pub(crate) fn is_given_up(&self, at: usize) -> bool {
      self.assert_lent(at);
 -    self.doors.is_given_up(at)
 +    self.doors.is_answered(at)
    }
  
-   fn is_withdrawn(&self, at: usize) -> bool {
+   pub(crate) fn is_withdrawn(&self, at: usize) -> bool {
