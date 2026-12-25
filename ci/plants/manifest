@@ -145,6 +145,9 @@ k13-a-stream-that-never-started-skips-the-way-out.patch streams::tests::p14_a_st
 k9-a-dropped-ending-reserve-keeps-its-seal.patch streams::tests::p15_a_dropped_ending_reserve_behind_a_later_stream_closes_its_own
 k9-a-dropped-ending-reserve-keeps-its-seal.patch streams::tests::p15_a_dropped_ending_reserve_of_the_newest_stream_withdraws_its_seal
 k12-a-seal-reads-no-count.patch streams::tests::p15_a_seal_ends_a_stream_that_holds_nothing
+k12-a-give-up-leaves-no-tombstone.patch streams::tests::a_give_up_interrupts_and_its_tombstone_stays
+k12-a-give-up-reads-no-scope.patch streams::tests::a_give_up_reads_the_newest_entrys_own_scope
+k12-a-give-up-spares-a-sealed-stream.patch streams::tests::a_give_up_interrupts_a_stream_that_is_sealed
 k8-a-refused-opening-leaves-no-tombstone.patch streams::tests::p17_a_capped_stream_is_handed_no_item_until_its_own_end
 k8-a-refused-opening-leaves-no-tombstone.patch streams::tests::p17_a_stream_whose_queue_cannot_be_made_is_refused_until_its_own_end
 k8-an-ending-item-refused-at-its-opening-leaves-a-tombstone.patch streams::tests::k8_an_ending_item_refused_at_its_opening_leaves_no_tombstone
@@ -195,6 +198,8 @@ a-removal-of-the-last-keeps-it-as-the-newest.patch streams::tests::an_entry_leav
 a-front-removal-promotes-nothing.patch streams::tests::a_promoted_stream_is_its_lines_first
 a-scope-seen-again-is-inserted-anew.patch streams::tests::a_scope_seen_again_is_neither_cloned_nor_dropped_in_its_door
 a-lookup-hashes-its-key-again.patch streams::tests::a_lookup_hashes_nothing
+k3-a-later-scope-writes-before-it-compares.patch streams::tests::a_comparison_that_panics_leaves_the_table_as_it_was
+k16-a-release-compares-as-it-walks.patch streams::tests::a_comparison_that_panics_leaves_the_table_as_it_was
 a-missing-width-reads-as-one-member.patch options::serde_impls::tests::a_missing_width_is_refused_by_name
 a-missing-stall-timeout-reads-unlimited.patch options::serde_impls::tests::a_missing_timeout_is_refused_by_name
 a-missing-lanes-table-reads-one-item-each.patch options::serde_impls::tests::a_missing_capacity_or_depth_is_refused_by_name
