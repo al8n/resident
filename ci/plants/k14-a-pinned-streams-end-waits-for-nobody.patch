@@ -1,0 +1,13 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 57eed48..7b82e78 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -1692,7 +1692,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+       Dropper::Member(member)
+     } else {
+       match self.mobility {
+-        MobilityKind::Pinned => record.member.map_or(Dropper::Nobody, Dropper::Member),
++        MobilityKind::Pinned => Dropper::Nobody,
+         MobilityKind::Movable => Dropper::Anyone,
+       }
+     };

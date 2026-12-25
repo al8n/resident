@@ -1,8 +1,8 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 86ae82c..bb5b86f 100644
+index c537f56..15f9e82 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -367,6 +367,7 @@ impl Raised {
+@@ -375,6 +375,7 @@ impl Raised {
  /// The stop's flag: one lock around the stop that was raised since the driver last took it.
  pub(crate) struct Stop {
    raised: Mutex<Option<Raised>>,
@@ -10,7 +10,7 @@ index 86ae82c..bb5b86f 100644
  }
  
  impl Stop {
-@@ -374,9 +375,14 @@ impl Stop {
+@@ -382,9 +383,14 @@ impl Stop {
    pub(crate) fn new() -> Self {
      Self {
        raised: Mutex::new(None),
@@ -25,7 +25,7 @@ index 86ae82c..bb5b86f 100644
    /// Raises `stop`: it is merged into what was raised, in one hold of the lock.
    pub(crate) fn raise(&self, stop: Raised) {
      let mut raised = lock(&self.raised);
-@@ -385,6 +391,10 @@ impl Stop {
+@@ -393,6 +399,10 @@ impl Stop {
        None => stop,
      };
      *raised = Some(merged);
@@ -36,11 +36,11 @@ index 86ae82c..bb5b86f 100644
    }
  
    /// The stop that was raised since the last take, if any: it is answered, and the flag emptied,
-diff --git a/src/pooled.rs b/src/pooled.rs
-index 4a61004..3e3f8dc 100644
---- a/src/pooled.rs
-+++ b/src/pooled.rs
-@@ -1721,6 +1721,7 @@ where
+diff --git a/src/launch.rs b/src/launch.rs
+index 765418d..7f1c1cf 100644
+--- a/src/launch.rs
++++ b/src/launch.rs
+@@ -139,6 +139,7 @@ where
    let services = Arc::new(mem::take(&mut parts.services).build());
    let finished = Arc::new(Finished::new());
    let (facts_tx, facts_rx) = mpsc::unbounded();

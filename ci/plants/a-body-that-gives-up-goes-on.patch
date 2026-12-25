@@ -1,0 +1,17 @@
+diff --git a/src/member.rs b/src/member.rs
+index a37baa0..5931ab8 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1883,11 +1883,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+     self.write_let_go();
+   }
+ 
+-  fn give_up_stream(&mut self) {
+-    if self.is_streamed(0) {
+-      note(&mut self.cause, Displacement::GivenUp);
+-    }
+-  }
++  fn give_up_stream(&mut self) {}
+ 
+   /// An item settled already hands its answer back with no heartbeat write. Otherwise the
+   /// heartbeat write comes BEFORE the take: a write that meets the fence hands the answer back and

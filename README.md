@@ -222,6 +222,122 @@ async fn run_tasks<R: RuntimeLite>(runtime: R) {
 }
 ```
 
+### Keyed teams
+
+Where items belong to keyed streams that must be worked one item at a time, in order, on a
+per-stream state, build a keyed team with `keyed::threads`, `keyed::Options`, `keyed::Partitioner`,
+and `keyed::Address`. Streams carry an optional scope order so later scopes supersede earlier ones,
+and a producer can end scopes with `release` or abandon one stream with `give_up`, while a body can
+give up its current stream with `Turn::give_up_stream`.
+
+```rust
+use core::{convert::Infallible, num::NonZeroUsize, time::Duration};
+use std::sync::{Arc, Mutex};
+
+use resident::{
+  Build, Claim, Deadline, Fault, Limit, Machine, Member, Outcome, Parts, Priority, Shutdown,
+  Staffed, TeamOptions, Turn, Unbuilt, Width, Work,
+  fairlane::PerLane,
+  keyed::{self, Address, Partitioner},
+  runtime::RuntimeLite,
+};
+
+struct Sum;
+
+impl Work for Sum {
+  type Item = u64;
+  type Output = Infallible;
+  type Answer = u64;
+  type Fault = &'static str;
+  type Stream = u64;
+
+  fn work(
+    &mut self,
+    stream: &mut u64,
+    turn: &mut Turn<'_, Self>,
+  ) -> Result<(), Fault<&'static str>> {
+    *stream += turn.items()[0];
+    let _ = turn.answer(0, *stream);
+    Ok(())
+  }
+}
+
+struct SumBuild;
+
+impl Build for SumBuild {
+  type State = Sum;
+  type Error = &'static str;
+
+  fn build(&self, _: Member) -> Result<Sum, Unbuilt<&'static str>> {
+    Ok(Sum)
+  }
+}
+
+struct Reply(Arc<Mutex<Option<Outcome<u64, &'static str>>>>);
+
+impl Claim for Reply {
+  type Answer = u64;
+  type Fault = &'static str;
+  type Origin = ();
+
+  fn origin(&self) {}
+
+  fn is_withdrawn(&self) -> bool {
+    false
+  }
+
+  fn settle(self, outcome: Outcome<u64, &'static str>) {
+    *self.0.lock().unwrap() = Some(outcome);
+  }
+}
+
+async fn run_keyed<R: RuntimeLite>(runtime: R) {
+  let team = TeamOptions::new(
+    "sum",
+    Width::Fixed(NonZeroUsize::new(2).unwrap()),
+    Limit::After(Duration::from_secs(30)),
+    Limit::After(Duration::from_secs(30)),
+  );
+  let depth = PerLane::<NonZeroUsize, Priority>::from_fn(|_| NonZeroUsize::new(16).unwrap());
+  let resolved = keyed::Options::new(team, depth)
+    .resolve(&Machine::probe())
+    .unwrap();
+
+  let Staffed { team, producer } = keyed::threads(
+    runtime,
+    resolved,
+    Partitioner::<u64, u64>::new(),
+    Parts::new(SumBuild, (), ()),
+  )
+  .await
+  .unwrap();
+
+  let first = Arc::new(Mutex::new(None));
+  let second = Arc::new(Mutex::new(None));
+  let address = Address::new(7u64).under(1u64);
+  producer
+    .reserve(&address, Priority::Interactive)
+    .await
+    .unwrap()
+    .send(10, Reply(Arc::clone(&first)))
+    .unwrap();
+  producer
+    .reserve(&address.clone().ending(), Priority::Interactive)
+    .await
+    .unwrap()
+    .send(32, Reply(Arc::clone(&second)))
+    .unwrap();
+
+  drop(producer);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+  assert!(matches!(&*first.lock().unwrap(), Some(Outcome::Answered(10))));
+  assert!(matches!(&*second.lock().unwrap(), Some(Outcome::Answered(42))));
+}
+```
+
 ### Requests
 
 One team can ask another through `Service`, `Calls`, `Reply`, `Requests`, `Parts::with_service`,

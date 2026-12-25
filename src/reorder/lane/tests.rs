@@ -392,7 +392,7 @@ impl Downstream<u64, TrackedOut> for ScriptedEdge {
     &mut self,
     cx: &mut Context<'_>,
     parent: Parent<'_, u64>,
-  ) -> Poll<Result<(), fairlane::Closed>> {
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
     enum Action {
       Ready,
       Pending,
@@ -445,7 +445,7 @@ impl Downstream<u64, TrackedOut> for ScriptedEdge {
     match action {
       Action::Ready => Poll::Ready(Ok(())),
       Action::Pending => Poll::Pending,
-      Action::Closed => Poll::Ready(Err(fairlane::Closed)),
+      Action::Closed => Poll::Ready(Err(DownstreamClosed(()))),
       Action::Panic(payload) => panic_any(payload),
     }
   }
@@ -1466,7 +1466,7 @@ fn a_mark_whose_origin_cannot_be_cloned_stops_no_lane() {
       &mut self,
       _: &mut Context<'_>,
       _: Parent<'_, FlakyOrigin>,
-    ) -> Poll<Result<(), fairlane::Closed>> {
+    ) -> Poll<Result<(), DownstreamClosed<()>>> {
       Poll::Ready(Ok(()))
     }
 
@@ -1687,11 +1687,11 @@ fn no_caller_code_runs_under_a_lock() {
       &mut self,
       _: &mut Context<'_>,
       _: Parent<'_, ReenterOrigin>,
-    ) -> Poll<Result<(), fairlane::Closed>> {
+    ) -> Poll<Result<(), DownstreamClosed<()>>> {
       self.state.touch();
       let room = self.state.room.load(Ordering::SeqCst);
       if room == 0 {
-        Poll::Ready(Err(fairlane::Closed))
+        Poll::Ready(Err(DownstreamClosed(())))
       } else {
         Poll::Ready(Ok(()))
       }

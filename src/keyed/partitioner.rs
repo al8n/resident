@@ -66,6 +66,13 @@ impl<K: ?Sized> Placer<K> for Pull {
 /// answered may be out of service at the next.
 pub struct Members<'a>(&'a dyn Roster);
 
+impl<'a> Members<'a> {
+  /// A view over `roster`, for one call of [`Placer::place`].
+  pub(crate) const fn of(roster: &'a dyn Roster) -> Self {
+    Self(roster)
+  }
+}
+
 impl Members<'_> {
   /// The members in service, in the order of their places.
   pub fn iter(&self) -> impl Iterator<Item = MemberIndex> + '_ {
@@ -208,7 +215,6 @@ impl<K, C, M, U> Partitioner<K, C, M, U> {
   }
 
   /// Its placer, out of it.
-  #[allow(dead_code, reason = "used from step 3")]
   pub(crate) fn into_placer(self) -> U {
     self.placer
   }

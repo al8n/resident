@@ -59,6 +59,21 @@ impl<K, C> Address<K, C> {
     self.ends = true;
     self
   }
+
+  /// The key whose stream this item belongs to.
+  pub(crate) const fn key(&self) -> &Arc<K> {
+    &self.key
+  }
+
+  /// The scope of the stream, where this item names one.
+  pub(crate) const fn scope(&self) -> Option<&Arc<C>> {
+    self.scope.as_ref()
+  }
+
+  /// Whether this item ends its stream.
+  pub(crate) const fn ends(&self) -> bool {
+    self.ends
+  }
 }
 
 // By hand, with no bound on `K` or `C`: both are shared.

@@ -218,7 +218,7 @@ impl Downstream<u64, u64> for ScheduleDownstream {
     &mut self,
     cx: &mut Context<'_>,
     _parent: Parent<'_, u64>,
-  ) -> Poll<Result<(), fairlane::Closed>> {
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
     if self.yield_next {
       self.yield_next = false;
       cx.waker().wake_by_ref();
@@ -1407,7 +1407,7 @@ impl Downstream<u64, u64> for SinkDownstream {
     &mut self,
     _cx: &mut Context<'_>,
     _parent: Parent<'_, u64>,
-  ) -> Poll<Result<(), fairlane::Closed>> {
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
     Poll::Ready(Ok(()))
   }
 

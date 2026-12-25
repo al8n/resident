@@ -368,7 +368,7 @@ impl Downstream<(), Infallible> for Marks {
     &mut self,
     _: &mut core::task::Context<'_>,
     _: Parent<'_, ()>,
-  ) -> core::task::Poll<Result<(), fairlane::Closed>> {
+  ) -> core::task::Poll<Result<(), crate::DownstreamClosed<()>>> {
     core::task::Poll::Ready(Ok(()))
   }
 

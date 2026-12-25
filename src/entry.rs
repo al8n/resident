@@ -380,6 +380,11 @@ impl<I, G: Claim> Queue<I, G> {
   pub(crate) fn total(&self) -> u64 {
     self.tx().snapshot().committed(Single)
   }
+
+  /// Current snapshot of this stream's single-lane queue.
+  pub(crate) fn snapshot(&self) -> fairlane::Snapshot<Single> {
+    self.tx().snapshot()
+  }
 }
 
 /// A handle on an open stream: what the table, the lists and an item's guard hold of it. Its clone
@@ -666,6 +671,11 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
   /// The stream's queue.
   pub(crate) const fn queue(&self) -> &Q {
     &self.queue
+  }
+
+  /// The team's stream table, where it still lives.
+  pub(crate) fn team(&self) -> Option<Arc<dyn Hears<O>>> {
+    self.team.upgrade()
   }
 
   /// The last line of every door that answers wakes, in the same hold: the stream is listed where

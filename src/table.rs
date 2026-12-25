@@ -36,6 +36,12 @@ use crate::{
   entry::{
     After, Each, Entry, Goes, Handle, Hears, Kept, One, Position, Queue, Spent, Streamed, Wakes,
   },
+  held::Held,
+  keyed::{
+    Address,
+    partitioner::Roster,
+    producer::{Directory, Joining, MaxStreams, OpenStream},
+  },
   lists::{Lists, Row},
   member::Caught,
   policy::TeamPolicy,
@@ -44,6 +50,7 @@ use crate::{
     Action, Covered, Deferred, Lookup, MobilityKind, Opening, Removed, Scopes, StreamId, Streams,
   },
   sync::{Arc, Mutex, lock},
+  team::StreamReadings,
 };
 
 /// An open stream of a keyed team: `S` is what its entry keeps of its state between two items, and
@@ -112,6 +119,12 @@ pub(crate) struct StreamTable<K, C, I, G: Claim, S, N: ArraySize, B: Between = S
   flusher: Waker,
   /// What each stream reaches the table by.
   me: Weak<Self>,
+  /// Optional test hook that makes the opener return `None` for matching keys.
+  #[cfg(all(test, not(loom)))]
+  refuse_open: std::sync::Mutex<Option<Box<dyn Fn(&K) -> bool + Send + Sync>>>,
+  /// Count of calls into the stream opener, for verifying the cap skips opening.
+  #[cfg(all(test, not(loom)))]
+  opener_calls: std::sync::Mutex<usize>,
 }
 
 impl<K, C, I, G, S, N, B> StreamTable<K, C, I, G, S, N, B>
@@ -152,6 +165,10 @@ where
       lends,
       flusher,
       me: Weak::clone(me),
+      #[cfg(all(test, not(loom)))]
+      refuse_open: std::sync::Mutex::new(None),
+      #[cfg(all(test, not(loom)))]
+      opener_calls: std::sync::Mutex::new(0),
     })
   }
 
@@ -329,7 +346,24 @@ where
     );
     let depth = self.depth[lane];
     let hash = self.hasher.hash_one(key);
+    #[cfg(all(test, not(loom)))]
+    let refuse = self
+      .refuse_open
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .as_ref()
+      .is_some_and(|pred| pred(key));
     let mut open = |opening: Opening| {
+      #[cfg(all(test, not(loom)))]
+      {
+        *self
+          .opener_calls
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        if refuse {
+          return None;
+        }
+      }
       let queue = Queue::new(depth)?;
       let team: Weak<dyn Hears<G::Origin>> = self.me.clone();
       Some(Entry::new(
@@ -374,6 +408,120 @@ where
   /// streams it ended. It is a caller's door.
   pub(crate) fn release(&self, covered: &Covered<StdArc<C>>, caught: &mut Vec<Caught>) -> usize {
     self.act_as_caller(|streams| streams.release(covered), caught)
+  }
+
+  /// Current stream-table readings under one short lock hold.
+  pub(crate) fn readings(&self) -> StreamReadings {
+    let streams = lock(&self.streams);
+    StreamReadings {
+      open: streams.open_streams(),
+      unassigned: streams.unassigned(),
+      tombstones: streams.tombstones(),
+      tracked_keys: streams.tracked_keys(),
+    }
+  }
+
+  /// Reads the stream-table counts and open stream handles under one short lock hold.
+  pub(crate) fn snapshot_handles(&self) -> (StreamReadings, Vec<Stream<I, G, S, N, B>>) {
+    let streams = lock(&self.streams);
+    let readings = StreamReadings {
+      open: streams.open_streams(),
+      unassigned: streams.unassigned(),
+      tombstones: streams.tombstones(),
+      tracked_keys: streams.tracked_keys(),
+    };
+    let handles = streams.queues();
+    (readings, handles)
+  }
+
+  /// Updates the live stream cap for future openings.
+  pub(crate) fn set_max_streams(&self, most: Option<NonZeroUsize>) {
+    lock(&self.streams).set_max_streams(most);
+  }
+}
+
+impl<K, C, I, G, S, N, B> Roster for StreamTable<K, C, I, G, S, N, B>
+where
+  K: Eq + Send + Sync + 'static,
+  C: Ord + Send + Sync + 'static,
+  I: Send + 'static,
+  G: Claim,
+  S: Send + 'static,
+  N: ArraySize,
+  B: Lifts<I, G> + 'static,
+{
+  fn standing(&self) -> Vec<MemberIndex> {
+    lock(&self.streams).standing()
+  }
+
+  fn open_streams_of(&self, index: MemberIndex) -> Option<usize> {
+    lock(&self.streams).open_streams_of(index)
+  }
+}
+
+impl<K, C, I, G, S, N, B> MaxStreams for StreamTable<K, C, I, G, S, N, B>
+where
+  K: Eq + Send + Sync + 'static,
+  C: Ord + Send + Sync + 'static,
+  I: Send + 'static,
+  G: Claim,
+  S: Send + 'static,
+  N: ArraySize,
+  B: Lifts<I, G> + 'static,
+{
+  fn set_max_streams(&self, most: Option<NonZeroUsize>) {
+    StreamTable::set_max_streams(self, most);
+  }
+}
+
+impl<K, C, I, G, S, N, B> Directory<K, C, I, G> for StreamTable<K, C, I, G, S, N, B>
+where
+  K: Eq + Hash + Send + Sync + 'static,
+  C: Ord + Send + Sync + 'static,
+  I: Send + 'static,
+  G: Claim,
+  S: Send + 'static,
+  N: ArraySize,
+  B: Lifts<I, G> + 'static,
+{
+  fn join(
+    &self,
+    address: &Address<K, C>,
+    lane: usize,
+    placed: Option<MemberIndex>,
+    caught: &mut Vec<Caught>,
+  ) -> Result<Joining<I, G>, Unanswered<Infallible>> {
+    let stream = self.lookup(
+      address.key(),
+      address.scope(),
+      lane,
+      address.ends(),
+      placed,
+      caught,
+    )?;
+    let reserve = stream.queue().reserve();
+    let open: StdArc<dyn OpenStream> = stream;
+    Ok(Joining {
+      reserve: Held::new(reserve),
+      stream: Some(open),
+      ends: address.ends(),
+    })
+  }
+
+  fn give_up(&self, address: &Address<K, C>, caught: &mut Vec<Caught>) -> bool {
+    StreamTable::give_up(self, address.key(), address.scope(), caught)
+  }
+
+  fn scopes(&self) -> Scopes<StdArc<C>> {
+    StreamTable::scopes(self)
+  }
+
+  fn release(&self, covered: &Covered<StdArc<C>>, caught: &mut Vec<Caught>) -> usize {
+    StreamTable::release(self, covered, caught)
+  }
+
+  fn readings(&self) -> StreamReadings {
+    StreamTable::readings(self)
   }
 }
 
@@ -532,6 +680,66 @@ where
   /// Asserts what holds of the machine after every door, by its own reading.
   pub(crate) fn audit(&self) {
     lock(&self.streams).audit();
+  }
+}
+
+#[cfg(all(test, not(loom)))]
+impl<K, C, I, G, S, N> StreamTable<K, C, I, G, S, N>
+where
+  K: Eq + Send + Sync + 'static,
+  C: Ord + Send + Sync + 'static,
+  I: Send + 'static,
+  G: Claim,
+  S: Send + 'static,
+  N: ArraySize,
+{
+  /// Configures the test opener hook to return `None` for keys matching `pred`.
+  pub(crate) fn refuse_open_when(&self, pred: impl Fn(&K) -> bool + Send + Sync + 'static) {
+    *self
+      .refuse_open
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(pred));
+  }
+
+  /// Total items currently queued across all open streams (read outside L0).
+  pub(crate) fn queued_items(&self) -> usize {
+    let handles = lock(&self.streams).queues();
+    let total = handles
+      .iter()
+      .map(|stream| stream.queue().snapshot().queued(Single))
+      .sum();
+    for handle in handles {
+      discard(handle);
+    }
+    total
+  }
+
+  /// Audits the lists' four invariants against all handles held by the table plus `extra`.
+  pub(crate) fn lists_audit(
+    &self,
+    extra: &[Stream<I, G, S, N>],
+    was_ended: &mut bool,
+    context: &str,
+  ) {
+    let mut handles = lock(&self.streams).all_cells();
+    handles.extend(extra.iter().cloned());
+    self.lists.audit(&handles, was_ended, context);
+    for handle in handles {
+      discard(handle);
+    }
+  }
+
+  /// Current `max_streams` cap, if any.
+  pub(crate) fn max_streams(&self) -> Option<NonZeroUsize> {
+    lock(&self.streams).max_streams()
+  }
+
+  /// Total number of times the stream opener closure was invoked.
+  pub(crate) fn opener_calls(&self) -> usize {
+    *self
+      .opener_calls
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
   }
 }
 

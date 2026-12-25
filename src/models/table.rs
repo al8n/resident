@@ -14,7 +14,7 @@ use std::sync::{
   atomic::{AtomicUsize, Ordering},
 };
 
-use fairlane::{Closed, DefaultPolicy, OwnedPermit, SendError, Single};
+use fairlane::{DefaultPolicy, OwnedPermit, SendError, Single};
 use hybrid_array::Array;
 use loom::{sync::Arc, thread};
 use typenum::U1;
@@ -440,7 +440,11 @@ impl Logs {
 }
 
 impl Downstream<u8, ()> for Logs {
-  fn poll_ready(&mut self, _: &mut Context<'_>, _: Parent<'_, u8>) -> Poll<Result<(), Closed>> {
+  fn poll_ready(
+    &mut self,
+    _: &mut Context<'_>,
+    _: Parent<'_, u8>,
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
     Poll::Ready(Ok(()))
   }
 

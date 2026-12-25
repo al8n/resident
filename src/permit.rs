@@ -1,9 +1,10 @@
 //! Why a team refused an item, and the capacity permits through which items are sent.
 
-use core::fmt;
+use core::{convert::Infallible, fmt};
 
 use crate::{
-  Claim, Death, Displacement, Loss, Stopping, TeamLane,
+  Claim, Death, Displacement, Loss, Stopping, TeamLane, Unanswered,
+  keyed::producer::Joined,
   policy::TeamPolicy,
   pooled::{Band, Inlet, InletPermit, Owned},
 };
@@ -46,18 +47,42 @@ impl<I, G: Claim, L: TeamLane> fmt::Debug for Permit<'_, I, G, L> {
   }
 }
 
+/// The team-specific owned permit behind [`OwnedPermit`].
+enum OwnedKind<I, G: Claim, L: TeamLane> {
+  Pooled(Owned<I, G, L, TeamPolicy<Band<L>>>),
+  Keyed(Joined<I, G>),
+}
+
 /// Owned capacity held in one lane of a team's queue, for one send.
 ///
 /// Keeps the team's input open until the send returns or the permit is dropped. Dropping an unsent
 /// permit releases its unit of capacity back to the lane.
 pub struct OwnedPermit<I, G: Claim, L: TeamLane> {
-  owned: Owned<I, G, L, TeamPolicy<Band<L>>>,
+  kind: OwnedKind<I, G, L>,
 }
 
 impl<I, G: Claim, L: TeamLane> OwnedPermit<I, G, L> {
-  /// Wraps an owned channel permit.
+  /// Wraps a pooled owned channel permit.
   pub(crate) const fn new(owned: Owned<I, G, L, TeamPolicy<Band<L>>>) -> Self {
-    Self { owned }
+    Self {
+      kind: OwnedKind::Pooled(owned),
+    }
+  }
+
+  /// Wraps a keyed stream's owned permit.
+  pub(crate) const fn joined(joined: Joined<I, G>) -> Self {
+    Self {
+      kind: OwnedKind::Keyed(joined),
+    }
+  }
+
+  /// The keyed stream id this permit joined (`None` for a pooled permit).
+  #[cfg(test)]
+  pub(crate) fn stream_id(&self) -> Option<crate::streams::StreamId> {
+    match &self.kind {
+      OwnedKind::Pooled(_) => None,
+      OwnedKind::Keyed(joined) => joined.stream_id(),
+    }
   }
 
   /// Commits `item` and its `claim` into the reserved slot. Never waits.
@@ -71,7 +96,10 @@ impl<I, G: Claim, L: TeamLane> OwnedPermit<I, G, L> {
     reason = "a send handed back is the cold path, and its type is the public one"
   )]
   pub fn send(self, item: I, claim: G) -> Result<(), Returned<I, G>> {
-    self.owned.send(item, claim)
+    match self.kind {
+      OwnedKind::Pooled(owned) => owned.send(item, claim),
+      OwnedKind::Keyed(joined) => joined.send(item, claim),
+    }
   }
 }
 
@@ -119,6 +147,23 @@ pub enum Refused {
   Stranded(Death),
   /// The team is stopping.
   Stopped(Stopping),
+}
+
+impl Refused {
+  /// Maps a team's refusal outcome to its public [`Refused`] reason.
+  pub(crate) fn of(outcome: Unanswered<Infallible>) -> Self {
+    match outcome {
+      Unanswered::Stranded(death) => Self::Stranded(death),
+      Unanswered::Stopped(stopping) => Self::Stopped(stopping),
+      Unanswered::Displaced(displacement) => Self::Displaced(displacement),
+      Unanswered::Quarantined(loss) => Self::Quarantined(loss),
+      Unanswered::Blamed(_)
+      | Unanswered::Faulted(_)
+      | Unanswered::Forgotten
+      | Unanswered::Withdrawn
+      | Unanswered::Dropped => Self::Stopped(Stopping::Aborting),
+    }
+  }
 }
 
 impl fmt::Display for Refused {

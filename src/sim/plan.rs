@@ -52,6 +52,10 @@ pub(super) enum Act {
   RequestUndeclared,
   /// Loops asking an undeclared service, one try per step.
   SpinRequestUndeclared,
+  /// Calls `give_up_stream` on the turn's doors.
+  GiveUpStream,
+  /// Answers the current item with its id immediately (before remaining acts run).
+  AnswerNow,
 }
 
 /// What a build does.
@@ -117,6 +121,10 @@ pub(super) struct Plan {
   pub(super) batch: Option<usize>,
   /// Each lane's capacity.
   pub(super) capacity: usize,
+  /// Each lane's per-stream queue depth (keyed teams).
+  pub(super) depth: usize,
+  /// Maximum concurrent open streams (keyed teams); `None` sets no cap.
+  pub(super) max_streams: Option<usize>,
   /// The node below's room.
   pub(super) room: usize,
   /// Capacity per lane of the simulated service beside the team, if declared.
@@ -132,6 +140,10 @@ pub(super) struct Plan {
   builds: BTreeMap<(u32, u64), BuildAct>,
   hooks: BTreeMap<u32, HookAct>,
   drops: BTreeMap<(u32, u64), DropAct>,
+  addresses: BTreeMap<u64, (u64, Option<u64>, bool)>,
+  default_panics: BTreeSet<u64>,
+  unopened: BTreeSet<u64>,
+  stream_drops: BTreeMap<u64, DropAct>,
 }
 
 impl Plan {
@@ -145,6 +157,8 @@ impl Plan {
       width,
       batch: None,
       capacity: 8,
+      depth: 8,
+      max_streams: None,
       room: 8,
       service_capacity: None,
       stall_timeout: Duration::from_secs(60),
@@ -158,6 +172,10 @@ impl Plan {
       builds: BTreeMap::new(),
       hooks: BTreeMap::new(),
       drops: BTreeMap::new(),
+      addresses: BTreeMap::new(),
+      default_panics: BTreeSet::new(),
+      unopened: BTreeSet::new(),
+      stream_drops: BTreeMap::new(),
     }
   }
 
@@ -171,6 +189,76 @@ impl Plan {
   pub(super) fn capacity(mut self, capacity: usize) -> Self {
     self.capacity = capacity;
     self
+  }
+
+  /// Each lane's per-stream queue depth is `depth`.
+  pub(super) fn depth(mut self, depth: usize) -> Self {
+    self.depth = depth;
+    self
+  }
+
+  /// At most `max` streams may hold an open queue at once (`None` removes the cap).
+  pub(super) fn max_streams(mut self, max: Option<usize>) -> Self {
+    self.max_streams = max;
+    self
+  }
+
+  /// Sets the keyed address `(key, scope, ends)` for item `id`.
+  pub(super) fn address(mut self, id: u64, key: u64, scope: Option<u64>, ends: bool) -> Self {
+    self.addresses.insert(id, (key, scope, ends));
+    self
+  }
+
+  /// Mutably sets the keyed address `(key, scope, ends)` for item `id`.
+  pub(super) fn set_address(&mut self, id: u64, key: u64, scope: Option<u64>, ends: bool) {
+    self.addresses.insert(id, (key, scope, ends));
+  }
+
+  /// A stream state's `Default` panics for `key`.
+  pub(super) fn default_panics(mut self, key: u64) -> Self {
+    self.default_panics.insert(key);
+    self
+  }
+
+  /// The table's opener returns `None` when opening a stream for `key`.
+  pub(super) fn unopened(mut self, key: u64) -> Self {
+    self.unopened.insert(key);
+    self
+  }
+
+  /// The drop of `key`'s stream state does `act`.
+  pub(super) fn stream_drop(mut self, key: u64, act: DropAct) -> Self {
+    self.stream_drops.insert(key, act);
+    self
+  }
+
+  /// Mutably sets what the drop of `key`'s stream state does.
+  pub(super) fn set_stream_drop(&mut self, key: u64, act: DropAct) {
+    self.stream_drops.insert(key, act);
+  }
+
+  /// The keyed address `(key, scope, ends)` of item `id` (defaults to `(id, None, false)`).
+  pub(super) fn address_of(&self, id: u64) -> (u64, Option<u64>, bool) {
+    self
+      .addresses
+      .get(&id)
+      .copied()
+      .unwrap_or((id, None, false))
+  }
+
+  /// Whether `key`'s stream state `Default` panics.
+  pub(super) fn default_panics_for(&self, key: u64) -> bool {
+    self.default_panics.contains(&key)
+  }
+
+  /// Keys whose stream opener returns `None`.
+  pub(super) fn unopened_keys(&self) -> BTreeSet<u64> {
+    self.unopened.clone()
+  }
+
+  /// What the drop of `key`'s stream state does.
+  pub(super) fn stream_drop_of(&self, key: u64) -> DropAct {
+    self.stream_drops.get(&key).copied().unwrap_or_default()
   }
 
   /// The node below has `room` units of room.

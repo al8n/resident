@@ -2,7 +2,7 @@ use super::*;
 use crate::entry::Position;
 
 /// One poll of `edge`'s `poll_ready`, with `waker`, for the item 7 at the batch lane's ordinal 0.
-fn ready(edge: &mut Edge<u64>, waker: &Waker) -> Poll<Result<(), fairlane::Closed>> {
+fn ready(edge: &mut Edge<u64>, waker: &Waker) -> Poll<Result<(), DownstreamClosed<()>>> {
   edge.poll_ready(
     &mut Context::from_waker(waker),
     Parent::filed(&7, Position::in_lane(1, 0), None),
@@ -35,7 +35,10 @@ fn the_node_below_grants_its_units_in_the_order_of_its_line() {
   assert_eq!(below.idle_grants(), [0, 1]);
 
   // A grant is idle until its edge polls again.
-  assert_eq!(ready(&mut edges[0], &counters[0].1), Poll::Ready(Ok(())));
+  assert!(matches!(
+    ready(&mut edges[0], &counters[0].1),
+    Poll::Ready(Ok(()))
+  ));
   assert_eq!(below.idle_grants(), [1]);
   assert!(ready(&mut edges[2], &counters[2].1).is_pending());
 }
@@ -48,7 +51,7 @@ fn an_edge_that_is_dropped_gives_back_its_permit_its_place_and_its_unit() {
   let (third_wakes, third) = Counter::waker();
 
   let mut holder = below.edge();
-  assert_eq!(ready(&mut holder, &first), Poll::Ready(Ok(())));
+  assert!(matches!(ready(&mut holder, &first), Poll::Ready(Ok(()))));
   let mut leaver = below.edge();
   assert!(ready(&mut leaver, &second).is_pending());
   let mut waiter = below.edge();
@@ -70,7 +73,10 @@ fn an_edge_that_is_dropped_gives_back_its_permit_its_place_and_its_unit() {
   assert_eq!(below.permits(), 0);
   assert!(below.idle_grants().is_empty());
   let mut next = below.edge();
-  assert_eq!(ready(&mut next, Waker::noop()), Poll::Ready(Ok(())));
+  assert!(matches!(
+    ready(&mut next, Waker::noop()),
+    Poll::Ready(Ok(()))
+  ));
 }
 
 #[test]

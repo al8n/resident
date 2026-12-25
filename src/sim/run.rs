@@ -3,20 +3,26 @@
 //! is earlier. Its producers wait for room where their lane is full.
 
 use core::{
+  future::Future,
   pin::Pin,
   task::{Context, Poll},
   time::Duration,
 };
 use std::{collections::VecDeque, sync::Arc, task::Waker};
 
-use fairlane::{Moment, ReserveOwned, TryReserveError};
+use fairlane::{Lane as _, Moment, ReserveOwned, TryReserveError};
 
-use super::{Message, Plan, Policy, Sim};
+use super::{
+  Message, Plan, Policy, Sim,
+  field::{Field, KeyedField, KeyedSimProducer, PoolField, Trace},
+};
 use crate::{
-  MemberIndex, Priority, Stopping,
-  fixtures::Ticket,
+  MemberIndex, OwnedPermit, Priority, Refused, Stopping, TryRefused,
+  fixtures::{Item, Ticket},
+  keyed::{Address, Mobility},
   park::MemberWaker,
   pooled::{self, Band, Envelope},
+  streams::StreamId,
 };
 
 /// A generator of the `Sim`'s own: a few lines of arithmetic, seeded, the same on every machine.
@@ -43,8 +49,15 @@ impl Draw {
   }
 }
 
-/// A producer of the tests': it sends one item, and waits for room where its lane is full. Its
-/// claim goes back to it unsent where the team refuses it, or its lane closes.
+/// Waiting reserve held by a simulator producer across polls.
+enum ReserveSlot {
+  None,
+  Pooled(ReserveOwned<Message, Band<Priority>, Policy>),
+  Keyed(Pin<Box<dyn Future<Output = Result<OwnedPermit<Item, Ticket, Priority>, Refused>>>>),
+}
+
+/// A producer of the tests': it sends one item, and waits for room where its lane or stream queue
+/// is full. Its claim goes back to it unsent where the team refuses it, or its lane/stream closes.
 pub(super) struct Producer {
   id: u64,
   lane: Priority,
@@ -52,14 +65,22 @@ pub(super) struct Producer {
   ticket: Option<Ticket>,
   member: Arc<MemberWaker>,
   waker: Waker,
-  reserve: Option<ReserveOwned<Message, Band<Priority>, Policy>>,
+  reserve: ReserveSlot,
   done: bool,
 }
 
 impl Producer {
+  pub(super) const fn id(&self) -> u64 {
+    self.id
+  }
+
+  pub(super) const fn lane(&self) -> Priority {
+    self.lane
+  }
+
   /// Whether it can make a step: its first door is still to come, or its wait was woken.
-  fn can_move(&self) -> bool {
-    !self.done && (self.reserve.is_none() || self.member.run().is_woken())
+  pub(super) fn can_move(&self) -> bool {
+    !self.done && (matches!(self.reserve, ReserveSlot::None) || self.member.run().is_woken())
   }
 }
 
@@ -68,6 +89,14 @@ impl Producer {
 pub(super) enum Timed {
   /// A producer sends the item to the lane.
   Send(Priority, u64),
+  /// Reserves capacity for `id` on `lane` and holds the permit until [`Self::DropHeld`].
+  Reserve(Priority, u64),
+  /// Drops any held permit for `id` unsent.
+  DropHeld(u64),
+  /// Gives up `key`'s newest stream under `scope`.
+  GiveUp(u64, Option<u64>),
+  /// Releases every stream covered by `scope`.
+  ReleaseScope(u64),
   /// The node below takes one output.
   Drain,
   /// The input ends.
@@ -100,7 +129,7 @@ enum Mover {
 }
 
 /// What a producer's door did.
-enum Door {
+pub(super) enum Door {
   /// The item was committed.
   Sent,
   /// The claim went back to its producer.
@@ -109,49 +138,26 @@ enum Door {
   Waits,
 }
 
-impl Sim {
-  /// A producer that sends the item `id` to `lane`: its claim is made now, and its item is
-  /// committed by its first door where its lane has room, or once room is made.
-  pub(super) fn produce(&mut self, lane: Priority, id: u64) {
-    let (ticket, stub) = Ticket::new(id, &self.log);
-    if self.plan.withdrawn(id) {
-      stub.let_go();
-      self.withdrawn.insert(id);
-    }
-    self.stubs.insert(id, stub);
-    // Until it is committed, its claim is in its producer's hands.
-    self.unsent.insert(id);
-    let member = MemberWaker::task();
-    let waker = Waker::from(Arc::clone(&member));
-    self.producers.push(Producer {
-      id,
-      lane,
-      ticket: Some(ticket),
-      member,
-      waker,
-      reserve: None,
-      done: false,
-    });
-  }
+/// What a keyed producer's step did.
+pub(super) enum KeyedStep {
+  /// The item was committed to `stream_id`.
+  Sent(StreamId),
+  /// The claim went back to its producer.
+  HandedBack,
+  /// The producer waits for room in its stream's queue.
+  Waits,
+}
 
-  /// One step of producer `p`: its first door, a reserve that does not wait; or one poll of the
-  /// reserve that waits. Answers whether it moved.
-  pub(super) fn producer_step(&mut self, p: usize) -> bool {
-    if !self.producers[p].can_move() {
-      return false;
-    }
-    let producer = &mut self.producers[p];
-    let (id, lane) = (producer.id, producer.lane);
-    let door = match self.tx.as_ref().filter(|_| !self.refused) {
+impl Producer {
+  pub(super) fn step_pooled(&mut self, tx: Option<&super::SimSender>, plan: &Plan) -> Door {
+    let (id, lane) = (self.id, self.lane);
+    match tx {
       None => Door::HandedBack,
-      Some(tx) => match producer.reserve.as_mut() {
-        None => match tx.try_reserve(Band::Work(lane)) {
+      Some(tx) => match &mut self.reserve {
+        ReserveSlot::None => match tx.try_reserve(Band::Work(lane)) {
           Ok(permit) => {
-            let ticket = producer
-              .ticket
-              .take()
-              .expect("a producer sends its claim once");
-            let envelope = Envelope::new(self.plan.item(id), ticket);
+            let ticket = self.ticket.take().expect("a producer sends its claim once");
+            let envelope = Envelope::new(plan.item(id), ticket);
             assert!(
               pooled::send(permit, envelope).is_ok(),
               "a permit of a caller's lane sends"
@@ -159,24 +165,20 @@ impl Sim {
             Door::Sent
           }
           Err(TryReserveError::Full) => {
-            producer.reserve = Some(tx.reserve_owned(Band::Work(lane)));
-            // Its next step polls the reserve, which joins the lane's line.
-            producer.member.run().wake();
+            self.reserve = ReserveSlot::Pooled(tx.reserve_owned(Band::Work(lane)));
+            self.member.run().wake();
             Door::Waits
           }
           Err(TryReserveError::Closed) => Door::HandedBack,
         },
-        Some(reserve) => {
-          producer.member.run().enter();
-          let polled = Pin::new(reserve).poll(&mut Context::from_waker(&producer.waker));
-          producer.member.run().leave();
+        ReserveSlot::Pooled(reserve) => {
+          self.member.run().enter();
+          let polled = Pin::new(reserve).poll(&mut Context::from_waker(&self.waker));
+          self.member.run().leave();
           match polled {
             Poll::Ready(Ok(permit)) => {
-              let ticket = producer
-                .ticket
-                .take()
-                .expect("a producer sends its claim once");
-              let envelope = Envelope::new(self.plan.item(id), ticket);
+              let ticket = self.ticket.take().expect("a producer sends its claim once");
+              let envelope = Envelope::new(plan.item(id), ticket);
               assert!(
                 pooled::send_owned(permit, envelope).is_ok(),
                 "a permit of a caller's lane sends"
@@ -187,11 +189,104 @@ impl Sim {
             Poll::Pending => Door::Waits,
           }
         }
+        ReserveSlot::Keyed(_) => unreachable!("pooled producer never holds a keyed reserve"),
       },
-    };
+    }
+  }
+
+  pub(super) fn step_keyed(
+    &mut self,
+    producer: &KeyedSimProducer,
+    address: &Address<u64, u64>,
+    lane: Priority,
+    plan: &Plan,
+  ) -> KeyedStep {
+    let id = self.id;
+    match &mut self.reserve {
+      ReserveSlot::None => match producer.try_reserve(address, lane) {
+        Ok(permit) => {
+          let stream_id = permit
+            .stream_id()
+            .expect("a keyed permit carries its stream id");
+          let ticket = self.ticket.take().expect("a producer sends its claim once");
+          match permit.send(plan.item(id), ticket) {
+            Ok(()) => KeyedStep::Sent(stream_id),
+            Err(_) => KeyedStep::HandedBack,
+          }
+        }
+        Err(TryRefused::Full) => {
+          self.reserve = ReserveSlot::Keyed(Box::into_pin(Box::new(
+            producer.reserve_owned(address, lane),
+          )));
+          self.member.run().wake();
+          KeyedStep::Waits
+        }
+        Err(TryRefused::Refused(_)) => KeyedStep::HandedBack,
+      },
+      ReserveSlot::Keyed(reserve) => {
+        self.member.run().enter();
+        let polled = reserve.as_mut().poll(&mut Context::from_waker(&self.waker));
+        self.member.run().leave();
+        match polled {
+          Poll::Ready(Ok(permit)) => {
+            let stream_id = permit
+              .stream_id()
+              .expect("a keyed permit carries its stream id");
+            let ticket = self.ticket.take().expect("a producer sends its claim once");
+            match permit.send(plan.item(id), ticket) {
+              Ok(()) => KeyedStep::Sent(stream_id),
+              Err(_) => KeyedStep::HandedBack,
+            }
+          }
+          Poll::Ready(Err(_)) => KeyedStep::HandedBack,
+          Poll::Pending => KeyedStep::Waits,
+        }
+      }
+      ReserveSlot::Pooled(_) => unreachable!("keyed producer never holds a pooled reserve"),
+    }
+  }
+}
+
+impl<F: Field> Sim<F> {
+  /// A producer that sends the item `id` to `lane`: its claim is made now, and its item is
+  /// committed by its first door where its lane or stream queue has room, or once room is made.
+  pub(super) fn produce(&mut self, lane: Priority, id: u64) {
+    let (ticket, stub) = Ticket::new(id, &self.log);
+    if self.plan.withdrawn(id) {
+      stub.let_go();
+      self.withdrawn.insert(id);
+    }
+    self.stubs.insert(id, stub);
+    self.lanes.insert(id, lane.index());
+    // Until it is committed, its claim is in its producer's hands.
+    self.unsent.insert(id);
+    let member = MemberWaker::task();
+    let waker = Waker::from(Arc::clone(&member));
+    self.producers.push(Producer {
+      id,
+      lane,
+      ticket: Some(ticket),
+      member,
+      waker,
+      reserve: ReserveSlot::None,
+      done: false,
+    });
+  }
+
+  /// One step of waiting producer `p`, dispatched through `self.field`.
+  pub(super) fn step_any_producer(&mut self, p: usize) -> bool {
+    if !self.producers[p].can_move() {
+      return false;
+    }
+    let id = self.producers[p].id;
+    let door = self
+      .field
+      .step_producer(&mut self.producers[p], &self.plan, self.refused);
+    self.drain_heard();
     match door {
       Door::Sent => {
         self.producers[p].done = true;
+        self.producers[p].reserve = ReserveSlot::None;
         self.unsent.remove(&id);
         self.unsettled.insert(id);
         self.note_commits();
@@ -199,7 +294,7 @@ impl Sim {
       Door::HandedBack => {
         let producer = &mut self.producers[p];
         producer.done = true;
-        producer.reserve = None;
+        producer.reserve = ReserveSlot::None;
         producer.ticket = None;
       }
       Door::Waits => {}
@@ -278,7 +373,7 @@ impl Sim {
         self.audit("the guard");
       }
       Mover::Producer(p) => {
-        self.producer_step(p);
+        self.step_any_producer(p);
         self.audit("a producer");
       }
       Mover::Service => {
@@ -292,6 +387,30 @@ impl Sim {
   fn perform(&mut self, act: Timed) {
     match act {
       Timed::Send(lane, id) => self.produce(lane, id),
+      Timed::Reserve(lane, id) => {
+        let (ticket, stub) = Ticket::new(id, &self.log);
+        self.stubs.insert(id, stub);
+        self.lanes.insert(id, lane.index());
+        self.unsent.insert(id);
+        self.field.reserve_held(&self.plan, lane, id, ticket);
+        self.drain_heard();
+        self.audit("a producer");
+      }
+      Timed::DropHeld(id) => {
+        self.field.drop_held(id);
+        self.drain_heard();
+        self.audit("a producer");
+      }
+      Timed::GiveUp(key, scope) => {
+        self.field.give_up_key(key, scope);
+        self.drain_heard();
+        self.audit("a producer");
+      }
+      Timed::ReleaseScope(scope) => {
+        self.field.release_scope(scope);
+        self.drain_heard();
+        self.audit("a producer");
+      }
       Timed::Drain => self.below.drain(1),
       Timed::EndInput => self.end_input(),
       Timed::Abort(grace) => self.stop(Stopping::Aborting, Some(grace)),
@@ -315,34 +434,28 @@ impl Sim {
     Moment::from_nanos(due).max(last_send)
   }
 
-  /// A seeded run of `plan`, with `script`'s own acts: at each step `seed`'s generator picks who
-  /// moves next among those that can; at rest, time passes to the next armed timer, or to the
-  /// next act, a timer first where the two share a moment. It reads the audit after every step,
-  /// the freeze law's clauses where `script` freezes a member, and its last readings at its end.
-  ///
-  /// # Panics
-  ///
-  /// Where a reading fails, where the run does not end within `script`'s count of steps, or where
-  /// nothing is left to happen and the team has not finished.
-  pub(super) fn run(plan: Plan, script: Script, seed: u64, label: &str) -> Self {
-    let mut sim = Self::new(plan);
+  /// Drives an already-constructed `sim` through `script` with deterministic `seed`.
+  fn run_with(mut sim: Self, script: Script, seed: u64) -> Self {
     let Script {
       acts,
       steps,
       freeze,
     } = script;
-    if let Some((index, count)) = freeze {
-      sim.freeze_after(index, count);
-      sim.watch_clauses(label.to_owned());
-    } else {
-      sim.label = label.to_owned();
-    }
     sim.start();
     let mut draw = Draw::new(seed);
     let mut acts = VecDeque::from(acts);
     let last_send = acts
       .iter()
-      .filter(|(_, act)| matches!(act, Timed::Send(..)))
+      .filter(|(_, act)| {
+        matches!(
+          act,
+          Timed::Send(..)
+            | Timed::Reserve(..)
+            | Timed::DropHeld(..)
+            | Timed::GiveUp(..)
+            | Timed::ReleaseScope(..)
+        )
+      })
       .map(|&(at, _)| at)
       .max()
       .unwrap_or_default();
@@ -392,10 +505,47 @@ impl Sim {
         ended = true;
       }
     }
+    sim.field.drop_all_held();
     if freeze.is_some() {
       sim.finish_clause();
     }
     sim.finished();
     sim
+  }
+}
+
+impl Sim<PoolField> {
+  /// A seeded run of `plan`, with `script`'s own acts: at each step `seed`'s generator picks who
+  /// moves next among those that can; at rest, time passes to the next armed timer, or to the
+  /// next act, a timer first where the two share a moment. It reads the audit after every step,
+  /// the freeze law's clauses where `script` freezes a member, and its last readings at its end.
+  ///
+  /// # Panics
+  ///
+  /// Where a reading fails, where the run does not end within `script`'s count of steps, or where
+  /// nothing is left to happen and the team has not finished.
+  pub(super) fn run(plan: Plan, script: Script, seed: u64, label: &str) -> Self {
+    let mut sim = Self::new(plan);
+    if let Some((index, count)) = script.freeze {
+      sim.freeze_after(index, count);
+      sim.watch_pooled_clauses(label.to_owned());
+    } else {
+      sim.label = label.to_owned();
+    }
+    Self::run_with(sim, script, seed)
+  }
+}
+
+impl<M: Mobility<Trace>> Sim<KeyedField<M>> {
+  /// A seeded run of keyed `plan`, over `KeyedField<M>` with `script`'s own acts.
+  pub(super) fn run_keyed(plan: Plan, script: Script, seed: u64, label: &str) -> Self {
+    let mut sim = Self::keyed(plan);
+    if let Some((index, count)) = script.freeze {
+      sim.freeze_after(index, count);
+      sim.watch_clauses(label.to_owned());
+    } else {
+      sim.label = label.to_owned();
+    }
+    Self::run_with(sim, script, seed)
   }
 }

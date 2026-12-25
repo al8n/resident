@@ -1,20 +1,39 @@
 //! A keyed team: each stream belongs to one member at a time.
 
 use core::{
+  fmt,
+  hash::Hash,
   num::{NonZeroU32, NonZeroUsize},
   time::Duration,
 };
 
+use agnostic_lite::RuntimeLite;
 use fairlane::{Lane, LaneOptions, Malformed, PerLane};
+use hybrid_array::Array;
 
-use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions};
+use crate::{
+  Build, Claim, Downstream, Effective, LaunchFailure, Limit, Machine, Observer, Parts,
+  ResolveError, Staffed, TeamLane, TeamOptions, Unstaffed, Work,
+  driver::{DriverMode, ThreadMode},
+  entry::Queue,
+  held::Held,
+  launch::{BuiltChannel, LaunchParts, PART_TAKEN},
+  lists::Row,
+  policy::TeamPolicy,
+  streams::MobilityKind,
+  sync::Arc,
+  table::{Shape, StreamTable},
+  team::ChannelSnapshot,
+};
 
 pub use address::Address;
 pub use partitioner::{Members, Mobility, Movable, Partitioner, Pinned, Placer, Pull};
+pub use producer::{LiveOptions, Producer};
 
 mod address;
 pub(crate) mod intake;
-mod partitioner;
+pub(crate) mod partitioner;
+pub(crate) mod producer;
 pub(crate) mod ways;
 
 /// A keyed team's options: what every team has, how many items one stream may hold in each lane,
@@ -199,7 +218,6 @@ impl<L: TeamLane> Resolved<L> {
   }
 
   /// The numbers every team has, as they will be used.
-  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
   pub(crate) const fn team(&self) -> &TeamOptions {
     &self.options.team
   }
@@ -210,28 +228,191 @@ impl<L: TeamLane> Resolved<L> {
   }
 
   /// How many items one stream may hold in `lane`.
-  #[allow(dead_code, reason = "used from step 3")]
   pub(crate) fn depth(&self, lane: L) -> NonZeroUsize {
     self.options.depth(lane)
   }
 
   /// How many streams may hold a queue at once, where a most is set.
-  #[allow(dead_code, reason = "used from step 3")]
   pub(crate) const fn max_streams(&self) -> Option<NonZeroUsize> {
     self.options.max_streams
   }
 
   /// `lane`'s pass limit.
-  #[allow(dead_code, reason = "used from step 3")]
   pub(crate) fn pass_limit(&self, lane: L) -> Option<NonZeroU32> {
     self.options.pass_limit(lane)
   }
 
   /// `lane`'s longest wait.
-  #[allow(dead_code, reason = "used from step 3")]
   pub(crate) fn max_wait(&self, lane: L) -> Option<Duration> {
     self.options.max_wait(lane)
   }
+}
+
+/// Launches a keyed team of resident OS threads whose items of one key's stream are worked one at a
+/// time, in order, on one stream state.
+///
+/// Resolves once every member's first state stands, or the launch is refused. Where the build
+/// timeout is [`Limit::Unlimited`], a first build that never returns means this future never
+/// resolves. A launch whose runtime drops the team's supervisor before the launch completes is
+/// refused as well.
+///
+/// Dropping the future while the launch is in flight raises an aborting stop with no grace, which
+/// the team reads at its next sample; a first build that has begun is not interrupted. What the
+/// future still holds of the caller's is let go under a catch: `parts`, where it was never polled;
+/// a refusal that nobody took, with its build's error; and the waker it was last polled with. A
+/// panic there has nobody to tell, and is disposed of.
+///
+/// # Errors
+///
+/// [`Unstaffed`], carrying [`LaunchFailure::Queue`] if any lane's stream queue could not be made
+/// for the real item type, or [`LaunchFailure::Member`] naming the lowest member whose first state
+/// did not stand.
+pub async fn threads<R, B, G, D, Obs, L, K, C, M, U>(
+  runtime: R,
+  options: Resolved<L>,
+  partitioner: Partitioner<K, C, M, U>,
+  parts: Parts<B, D, Obs>,
+) -> Result<Staffed<Producer<K, C, <B::State as Work>::Item, G, L, U>>, Unstaffed<B::Error>>
+where
+  R: RuntimeLite,
+  B: Build,
+  B::State: Work,
+  G: Claim<Answer = <B::State as Work>::Answer, Fault = <B::State as Work>::Fault>,
+  D: Downstream<G::Origin, <B::State as Work>::Output>,
+  Obs: Observer,
+  L: TeamLane,
+  K: Eq + Hash + Send + Sync + 'static,
+  C: Ord + Send + Sync + 'static,
+  M: Mobility<<B::State as Work>::Stream>,
+  U: Placer<K> + Send + Sync + 'static,
+  <B::State as Work>::Item: Send + 'static,
+  <B::State as Work>::Fault: fmt::Display,
+  B::Error: fmt::Display + Send + 'static,
+{
+  launch::<
+    R,
+    ThreadMode<B>,
+    <B::State as Work>::Item,
+    G,
+    D,
+    Obs,
+    L,
+    K,
+    C,
+    <B::State as Work>::Stream,
+    M,
+    U,
+  >(runtime, options, partitioner, parts)
+  .await
+}
+
+/// A keyed team's ways, over the lane count of `L`.
+type TeamKeyed<K, C, I, G, S, M, L> = ways::Keyed<K, C, I, G, S, M, <L as Lane>::N>;
+
+async fn launch<R, Mode, I, G, D, Obs, L, K, C, S, M, U>(
+  runtime: R,
+  options: Resolved<L>,
+  partitioner: Partitioner<K, C, M, U>,
+  parts: Parts<Mode::Build, D, Obs>,
+) -> Result<Staffed<Producer<K, C, I, G, L, U>>, Unstaffed<Mode::Error>>
+where
+  R: RuntimeLite,
+  Mode: DriverMode<TeamKeyed<K, C, I, G, S, M, L>> + 'static,
+  I: Send + 'static,
+  G: Claim,
+  D: Downstream<G::Origin, Mode::Output>,
+  Obs: Observer,
+  L: TeamLane,
+  K: Eq + Hash + Send + Sync + 'static,
+  C: Ord + Send + Sync + 'static,
+  S: Default + 'static,
+  M: Mobility<S>,
+  U: Placer<K> + Send + Sync + 'static,
+{
+  crate::launch::launch::<
+    R,
+    Mode,
+    TeamKeyed<K, C, I, G, S, M, L>,
+    D,
+    Obs,
+    Producer<K, C, I, G, L, U>,
+  >(
+    runtime,
+    options.team(),
+    options.width(),
+    parts,
+    |shared: LaunchParts<G>, observer_slot: &mut Held<Obs>| {
+      let depths: Array<NonZeroUsize, L::N> = Array::from_fn(|index| {
+        let lane = L::from_index(index).expect("resolved lane vocabulary covers every index");
+        options.depth(lane)
+      });
+      // Probe every lane's queue once for the real item type so a ring that cannot be laid out or
+      // allocated refuses the launch before any member starts.
+      for &depth in &depths {
+        let Some(queue) = Queue::<I, G>::new(depth) else {
+          return Err(LaunchFailure::Queue);
+        };
+        drop(queue);
+      }
+      let express: Array<bool, L::N> = Array::from_fn(|index| {
+        let lane = L::from_index(index).expect("resolved lane vocabulary covers every index");
+        lane.is_express()
+      });
+      let policy = TeamPolicy::new(
+        shared.clock,
+        |row: Row<L::N>| L::from_index(row.index()).and_then(|lane| options.pass_limit(lane)),
+        |row: Row<L::N>| L::from_index(row.index()).and_then(|lane| options.max_wait(lane)),
+      );
+      let mobility = if M::PINS {
+        MobilityKind::Pinned
+      } else {
+        MobilityKind::Movable
+      };
+      let table = StreamTable::<K, C, I, G, M::Rests, L::N>::new(
+        Shape {
+          mobility,
+          width: options.width(),
+          max_streams: options.max_streams(),
+          depth: depths,
+          policy: policy.clone(),
+          express,
+          plan: (),
+        },
+        shared.late,
+        shared.lends,
+        shared.flusher,
+      );
+      let observer: std::sync::Arc<dyn Observer> =
+        std::sync::Arc::new(observer_slot.take().expect(PART_TAKEN));
+      let checks = std::sync::Arc::new(producer::Checks::new(
+        Arc::clone(&shared.record),
+        shared.quarantine,
+        Mode::fingerprint,
+        std::sync::Arc::clone(&observer),
+      ));
+      let snapshot: std::sync::Arc<dyn ChannelSnapshot> = std::sync::Arc::new(
+        producer::KeyedChannelView::<K, C, I, G, M::Rests, L>::new(std::sync::Arc::clone(&table)),
+      );
+      let way = ways::Keyed::<K, C, I, G, S, M, L::N>::new(
+        std::sync::Arc::clone(&table),
+        shared.record,
+      );
+      let producer = Producer::new(
+        checks,
+        table,
+        partitioner.into_placer(),
+        policy,
+        shared.token,
+      );
+      Ok(BuiltChannel {
+        way,
+        producer,
+        snapshot,
+        observer,
+      })
+    },
+  )
+  .await
 }
 
 #[cfg(feature = "serde")]

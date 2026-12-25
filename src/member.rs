@@ -4685,6 +4685,24 @@ where
     &self.intake
   }
 
+  /// Whether the next step of this loop is `Phase::Boundary`.
+  #[cfg(test)]
+  pub(crate) const fn is_at_boundary(&self) -> bool {
+    matches!(self.phase, Phase::Boundary { .. })
+  }
+
+  /// The first item currently lent to the hands, if any.
+  #[cfg(test)]
+  pub(crate) fn first_item(&self) -> Option<&N::Item> {
+    self.hands.as_ref().and_then(|hands| hands.items.first())
+  }
+
+  /// How many late-lend claims currently wait in `Hands::after` for this member's boundary.
+  #[cfg(test)]
+  pub(crate) fn after_handed(&self) -> usize {
+    self.hands.as_ref().map_or(0, |hands| hands.after.handed)
+  }
+
   /// Lets go when a test cancels a task while parked, answering the end its untold guard sends.
   #[cfg(test)]
   pub(crate) fn cancel_task(&mut self, out: &mut Outbox) -> End {

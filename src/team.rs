@@ -232,6 +232,15 @@ impl Default for Finished {
   }
 }
 
+/// Stream-table readings for a team snapshot (all zeroes in a pooled team).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct StreamReadings {
+  pub(crate) open: usize,
+  pub(crate) unassigned: usize,
+  pub(crate) tombstones: usize,
+  pub(crate) tracked_keys: usize,
+}
+
 /// One lane's readings taken from the team's channel snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LaneReading {
@@ -243,10 +252,17 @@ pub(crate) struct LaneReading {
   pub(crate) senders_waiting: usize,
 }
 
+/// Snapshot readings returned by a team kind's [`ChannelSnapshot`] view.
+pub(crate) struct ChannelReadings {
+  pub(crate) suspects: usize,
+  pub(crate) lanes: Vec<LaneReading>,
+  pub(crate) streams: StreamReadings,
+}
+
 /// Type-erased read-only snapshot view over the team's channel.
 pub(crate) trait ChannelSnapshot: Send + Sync {
-  /// Returns `(suspects_queued, caller_lane_readings)`.
-  fn snapshot(&self) -> (usize, Vec<LaneReading>);
+  /// Returns the channel's suspects count, per-lane readings, and stream-table readings.
+  fn snapshot(&self) -> ChannelReadings;
 }
 
 /// The three parts a team's constructor needs beside its resolved options: how each member's state
@@ -817,7 +833,11 @@ impl Team {
   /// that event yet.
   pub fn snapshot(&self) -> Snapshot {
     let published = self.record.published();
-    let (suspects, lane_readings) = self.channel.snapshot();
+    let ChannelReadings {
+      suspects,
+      lanes: lane_readings,
+      streams,
+    } = self.channel.snapshot();
     let quarantined = self.quarantine.len();
     let in_service = published
       .members
@@ -847,10 +867,10 @@ impl Team {
       lanes,
       stall_timeout: published.stall_timeout,
       build_timeout: published.build_timeout,
-      open_streams: 0,
-      unassigned: 0,
-      tombstones: 0,
-      tracked_keys: 0,
+      open_streams: streams.open,
+      unassigned: streams.unassigned,
+      tombstones: streams.tombstones,
+      tracked_keys: streams.tracked_keys,
       quarantined,
       suspects,
     }

@@ -306,3 +306,39 @@ impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize, B: Between> Drop
     }
   }
 }
+
+#[cfg(test)]
+impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize> KeyedIntake<K, C, I, G, S, M, N> {
+  /// How many popped items rest here, not yet lent.
+  pub(crate) fn taken(&self) -> usize {
+    self.popped.len()
+  }
+
+  /// The id of the stream currently checked out by this member, if any.
+  pub(crate) fn current_stream(&self) -> Option<crate::streams::StreamId> {
+    self.current.as_ref().map(|(stream, _)| stream.id())
+  }
+
+  /// Clones the currently checked-out stream handle, if any.
+  pub(crate) fn current_handle(&self) -> Option<Stream<I, G, M::Rests, N>> {
+    self.current.as_ref().map(|(stream, _)| Arc::clone(stream))
+  }
+
+  /// Whether this member currently holds a stream's state that will be dropped at its boundary
+  /// because the stream is closed.
+  pub(crate) fn is_current_closed_with_state(&self) -> bool {
+    matches!(&self.current, Some((stream, Some(_))) if stream.is_closed())
+  }
+
+  /// Stream ids of every state currently held by this member (in hand or on its pinned shelf).
+  pub(crate) fn held_stream_ids(&self) -> Vec<u64> {
+    let mut ids: Vec<u64> = self.shelf.keys().copied().collect();
+    if let Some((stream, Some(_))) = &self.current {
+      let id = stream.id().get();
+      if !ids.contains(&id) {
+        ids.push(id);
+      }
+    }
+    ids
+  }
+}

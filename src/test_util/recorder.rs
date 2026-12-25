@@ -254,7 +254,7 @@ where
     &mut self,
     cx: &mut Context<'_>,
     parent: Parent<'_, O>,
-  ) -> Poll<Result<(), fairlane::Closed>> {
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
     self.inner.poll_ready(cx, parent)
   }
 

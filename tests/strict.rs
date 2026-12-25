@@ -1368,7 +1368,7 @@ fn a_crash_on_a_task_team() {
       &mut self,
       cx: &mut Context<'_>,
       parent: Parent<'_, u64>,
-    ) -> Poll<Result<(), fairlane::Closed>> {
+    ) -> Poll<Result<(), DownstreamClosed<()>>> {
       self.inner.poll_ready(cx, parent)
     }
 

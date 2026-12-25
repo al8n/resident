@@ -1,0 +1,20 @@
+diff --git a/src/table.rs b/src/table.rs
+index a8e1d9d..1f90dc6 100644
+--- a/src/table.rs
++++ b/src/table.rs
+@@ -365,7 +365,14 @@ where
+   /// Ends every stream under a scope that `covered` holds, and forgets each such scope. How many
+   /// streams it ended. It is a caller's door.
+   pub(crate) fn release(&self, covered: &Covered<StdArc<C>>, caught: &mut Vec<Caught>) -> usize {
+-    self.act_as_caller(|streams| streams.release(covered), caught)
++    let (ended, after) = self.act(|streams| streams.release(covered), Fates::Own, caught);
++    after.finish::<G>(&mut OnCaller {
++      late: &self.late,
++      lends: &self.lends,
++      flusher: &self.flusher,
++      caught,
++    });
++    ended
+   }
+ 
+   /// Current stream-table readings under one short lock hold.

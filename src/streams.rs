@@ -1326,6 +1326,17 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     self.open
   }
 
+  /// How many open streams have no member assigned yet. O(w).
+  pub(crate) fn unassigned(&self) -> usize {
+    let assigned: usize = self
+      .roster
+      .values()
+      .filter(|place| place.standing.is_some())
+      .map(|place| place.open)
+      .sum();
+    self.open.saturating_sub(assigned)
+  }
+
   /// The places where a generation stands, in order.
   pub(crate) fn standing(&self) -> Vec<MemberIndex> {
     self
@@ -2165,6 +2176,31 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       .collect();
     fronts.sort_unstable();
     fronts
+  }
+}
+
+#[cfg(test)]
+impl<K, C, E> Streams<K, C, E> {
+  /// Every handle currently kept in the table (open streams, ended entries, and tombstones waiting
+  /// for a state drop).
+  pub(crate) fn all_cells(&self) -> Vec<E>
+  where
+    E: Clone,
+  {
+    self
+      .entries
+      .values()
+      .filter_map(|record| match &record.kind {
+        Kind::Stream { queue, .. } => Some(queue.clone()),
+        Kind::Ended { cells, .. } => Some(cells.clone()),
+        Kind::Tombstone { awaits, .. } => awaits.as_ref().map(|(_, cells)| cells.clone()),
+      })
+      .collect()
+  }
+
+  /// The current `max_streams` cap, if any.
+  pub(crate) const fn max_streams(&self) -> Option<NonZeroUsize> {
+    self.max_streams
   }
 }
 

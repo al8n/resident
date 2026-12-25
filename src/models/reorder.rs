@@ -7,7 +7,6 @@ use core::{
 };
 use std::{sync::Arc as StdArc, task::Wake};
 
-use fairlane::Closed;
 use loom::{
   sync::{
     Arc, Mutex,
@@ -132,7 +131,11 @@ impl Drop for Edge {
 }
 
 impl Downstream<u64, u64> for Edge {
-  fn poll_ready(&mut self, cx: &mut Context<'_>, _: Parent<'_, u64>) -> Poll<Result<(), Closed>> {
+  fn poll_ready(
+    &mut self,
+    cx: &mut Context<'_>,
+    _: Parent<'_, u64>,
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
     if self.held {
       return Poll::Ready(Ok(()));
     }

@@ -13,7 +13,9 @@
 //! the team after every step.
 
 mod audit;
+mod field;
 mod freeze;
+mod keyed;
 mod member;
 mod plan;
 mod run;
@@ -31,6 +33,7 @@ use fairlane::{Elapsed, FirstOf, Lane, Moment, PassLimit, Receiver, Sender};
 use smol_bytes::Utf8Bytes;
 
 use self::{
+  field::{Field, HeldPermit, KeyedField, KeyedSimTable, PoolField, Trace, TraceDrop},
   freeze::{Clauses, Note},
   member::{At, Ctx, Gen},
   plan::{BuildAct, DropAct, Gate, HookAct, Plan},
@@ -38,24 +41,25 @@ use self::{
   stand::{Heard, SimClock},
 };
 use crate::{
-  CallbackKind, CallbackPanic, DeathCause, Defect, Downstream, EmitError, Event, Member,
-  MemberIndex, MemberState, Outcome, Parent, Priority, RequestError, ShutdownReport, Stopping,
-  Unanswered,
-  cell::LateMarks,
+  CallbackKind, CallbackPanic, DeathCause, Defect, Downstream, EmitError, Event, Fate, Member,
+  MemberIndex, MemberState, Outcome, Parent, Priority, Refused, RequestError, Returned,
+  ShutdownReport, Stopping, TryRefused, Unanswered,
+  cell::{LateMarks, Owed},
   claim::{Claims, LateLends, Lend, let_go, wake_caught},
-  driver::{self, Counted, Enlisted, Fact, OnDriver, Raised, Reach, Reclaimed, Record, TeamWords},
+  driver::{self, Counted, Enlisted, Fact, OnDriver, Raised, Reclaimed, Record, TeamWords},
   event::tell,
-  fixtures::{Below, Edge, Item, Log, Stub, Ticket},
+  fixtures::{Below, Edge, Filing, Item, Log, Stub, Ticket},
   flusher::{self, Flusher, Round, RoundLists},
   heartbeat::{Reading, Standing},
-  intake::PooledIntake,
-  member::{Caught, Hands, Loop},
-  pooled::{self, Band, Banded, Caps, Envelope, Inlet, Resolved},
+  keyed::Mobility,
+  member::Caught,
+  pooled::{Band, Banded, Resolved},
   quarantine::Quarantine,
   requests::{ServiceCell, ServiceCellBuilder},
+  streams::StreamId,
   supervisor::{Action, Input, Supervisor, Timer},
   team::Finished,
-  ways::{Pool, Ways as _},
+  ways::{Pool, Ways},
 };
 
 /// An output: its item's id, and its number among that item's outputs.
@@ -75,13 +79,6 @@ type SimReceiverEnd = Receiver<Message, Band<Priority>, Policy>;
 
 /// A generation's receiver cell.
 type SimReceiver = crate::cell::ReceiverCell<Message, Band<Priority>, Policy>;
-
-/// A generation's hands.
-type SimHands = Hands<Item, Ticket, Edge<Out>, Out>;
-
-type SimLoop = Loop<PooledIntake<Item, Ticket, Priority, Policy>, Edge<Out>, Out>;
-
-type SimReach = Reach<SimReceiver, Ticket, Edge<Out>>;
 
 type SimLetting = driver::Letting<Ticket, Edge<Out>>;
 
@@ -112,8 +109,8 @@ impl GuardBatch {
 /// Outcome recorded for one simulated request door.
 pub(super) type SimRequestReply = Result<u64, RequestError<&'static str, &'static str>>;
 
-/// One pooled team on one thread.
-struct Sim {
+/// One team on one thread, parameterized by its [`Field`] (`PoolField` by default).
+struct Sim<F: Field = PoolField> {
   plan: Plan,
   now: Moment,
   clock: SimClock,
@@ -121,11 +118,10 @@ struct Sim {
   below: Below<Out>,
   resolved: Resolved<Priority>,
   supervisor: Option<Supervisor>,
-  /// The driver's ways: its own halves of the team's channel, and the live batch caps.
-  way: Option<SimWay>,
-  /// The producers' sender, and the audit's receiver.
-  tx: Option<SimSender>,
-  rx: Option<SimReceiverEnd>,
+  /// The team-kind field (channel or stream table + producer).
+  field: F,
+  /// The driver's ways, moved out of `field`.
+  way: Option<F::Way>,
   /// The driver's own clone of the downstream.
   driver: Option<Edge<Out>>,
   quarantine: Arc<Quarantine>,
@@ -153,7 +149,7 @@ struct Sim {
   staffed: bool,
   done: bool,
   // The other actors.
-  gens: Vec<Gen>,
+  gens: Vec<Gen<F>>,
   flusher: Flusher<Edge<Out>>,
   services: Arc<ServiceCell>,
   service: Option<SimService>,
@@ -176,13 +172,18 @@ struct Sim {
   unsettled: BTreeSet<u64>,
   workers: BTreeMap<u64, Member>,
   withdrawn: BTreeSet<u64>,
+  refusals: BTreeMap<u64, Refused>,
   // What the audit reads, and what a law names as left out.
   steps: u64,
   log_read: usize,
   marked: BTreeMap<u64, audit::Marked>,
+  ended_streams: BTreeMap<StreamId, (Fate, Filing)>,
   left_out: BTreeSet<u64>,
-  /// Tickets whose `settled` mark is legitimately untold on one of the three named untold roads.
+  /// Tickets whose `settled` mark is legitimately untold on one of the named untold roads.
   untold_marks: BTreeSet<u64>,
+  /// Items whose stream's `Ended` mark was closed in the late marks at finish under
+  /// `aborted || flusher_last_clone_panicked`.
+  untold_fates: BTreeSet<u64>,
   clones_out: usize,
   fenced: bool,
   reclaimed_by_hook: bool,
@@ -212,31 +213,289 @@ struct Sim {
   producers: Vec<run::Producer>,
 }
 
-impl Sim {
-  /// A team of `plan`'s, not launched yet.
+impl Sim<PoolField> {
+  /// A pooled team of `plan`'s, not launched yet.
   fn new(plan: Plan) -> Self {
+    let clock = SimClock::default();
+    let resolved = plan.resolved();
+    let quarantine = Arc::new(Quarantine::new(resolved.team().quarantine()));
+    let (record, input) = Record::new();
+    let flusher = Flusher::new();
+    let late = Arc::new(LateMarks::new());
+    let lends = Arc::new(LateLends::new());
+    let heard = Heard::default();
+    let field = PoolField::new(
+      &resolved,
+      &clock,
+      Arc::clone(&record),
+      Arc::clone(&quarantine),
+    );
+    Self::with_field(
+      plan, resolved, clock, quarantine, record, input, flusher, late, lends, heard, field,
+    )
+  }
+
+  /// Arms `below.on_send` to run a reclaim of `index`'s current generation with `outcome` while
+  /// its clone is out inside `send`.
+  fn reclaim_during_send(
+    &mut self,
+    index: MemberIndex,
+    outcome: Unanswered<core::convert::Infallible>,
+  ) {
+    self.reclaimed_by_hook = true;
+    let g = self.current(index);
+    let downstream = Arc::clone(self.gens[g].reach.downstream());
+    let claims = Arc::clone(self.gens[g].reach.claims());
+    let receiver = Arc::clone(self.gens[g].reach.cells());
+    let flusher = self.flusher.waker().clone();
+    let record = Arc::clone(&self.record);
+    let below = self.below.clone();
+    self.below.on_send(move || {
+      let mut caught = Vec::new();
+      let closing = downstream.close(&mut caught);
+      drop(closing.rested);
+      let mut owed = Vec::new();
+      for claim in claims.close(outcome.clone(), &mut owed) {
+        let (mark, _) =
+          claim.settle_for_mark(Outcome::Unanswered(outcome.cast()), true, &mut caught);
+        owed.push(mark);
+      }
+      let mut driver = below.edge();
+      for item in owed {
+        let item = if closing.in_flight == Some(item.at()) {
+          match downstream.withhold(item) {
+            Ok(()) => continue,
+            Err(item) => item,
+          }
+        } else {
+          item
+        };
+        let parent = Parent::filed(item.origin(), item.at(), None);
+        if catch_unwind(AssertUnwindSafe(|| driver.settled(parent, item.fate()))).is_err() {
+          record.faulted();
+        }
+      }
+      drop(driver);
+      receiver.close(&mut caught);
+      wake_caught(&flusher, &mut caught);
+    });
+  }
+}
+
+impl<M: Mobility<Trace>> Sim<KeyedField<M>> {
+  /// A keyed team of `plan`'s, not launched yet.
+  fn keyed(plan: Plan) -> Self {
+    let clock = SimClock::default();
+    let resolved = plan.resolved();
+    let quarantine = Arc::new(Quarantine::new(resolved.team().quarantine()));
+    let (record, input) = Record::new();
+    let flusher = Flusher::new();
+    let late = Arc::new(LateMarks::new());
+    let lends = Arc::new(LateLends::new());
+    let heard = Heard::default();
+    let field = KeyedField::<M>::new(
+      &plan,
+      &clock,
+      Arc::clone(&record),
+      Arc::clone(&quarantine),
+      Arc::clone(&late),
+      Arc::clone(&lends),
+      flusher.waker().clone(),
+      heard.clone(),
+    );
+    Self::with_field(
+      plan, resolved, clock, quarantine, record, input, flusher, late, lends, heard, field,
+    )
+  }
+
+  /// Reserves capacity for item `id` on `lane` without sending it yet.
+  #[expect(
+    clippy::result_large_err,
+    reason = "simulator returns the public TryRefused type directly"
+  )]
+  fn reserve(&mut self, lane: Priority, id: u64) -> Result<(), TryRefused> {
+    assert!(
+      self.staffed,
+      "a reserve before the launch's `Staff` is a defect of its test"
+    );
+    let (ticket, stub) = Ticket::new(id, &self.log);
+    if self.plan.withdrawn(id) {
+      stub.let_go();
+      self.withdrawn.insert(id);
+    }
+    self.stubs.insert(id, stub);
+    self.lanes.insert(id, lane.index());
+    self.unsent.insert(id);
+    let (key, _, _) = self.plan.address_of(id);
+    let address = KeyedField::<M>::address_for(&self.plan, id);
+    let res = self.field.producer.try_reserve(&address, lane);
+    self.drain_heard();
+    match res {
+      Ok(permit) => {
+        let stream_id = permit
+          .stream_id()
+          .expect("a keyed permit carries its stream id");
+        self.field.note_admitted(id, key, stream_id);
+        self.field.held_permits.insert(
+          id,
+          HeldPermit {
+            lane,
+            permit,
+            ticket,
+            stream_id,
+          },
+        );
+        self.steps += 1;
+        self.audit("a producer");
+        Ok(())
+      }
+      Err(err) => {
+        self.steps += 1;
+        self.audit("a producer");
+        Err(err)
+      }
+    }
+  }
+
+  /// Drops an unsent reserved permit for `id`.
+  fn drop_reserve(&mut self, id: u64) {
+    let held = self
+      .field
+      .held_permits
+      .remove(&id)
+      .expect("drop_reserve names a held permit");
+    drop(held.permit);
+    drop(held.ticket);
+    self.drain_heard();
+    self.steps += 1;
+    self.audit("a producer");
+  }
+
+  /// Sends item `id` through its held permit.
+  #[expect(
+    clippy::result_large_err,
+    reason = "simulator returns the public Returned type directly"
+  )]
+  fn send_reserved(&mut self, id: u64) -> Result<(), Returned<Item, Ticket>> {
+    let held = self
+      .field
+      .held_permits
+      .remove(&id)
+      .expect("send_reserved names a held permit");
+    let _ = held.lane;
+    let item = self.plan.item(id);
+    let res = held.permit.send(item, held.ticket);
+    self.drain_heard();
+    if res.is_ok() {
+      self.unsent.remove(&id);
+      self.unsettled.insert(id);
+      self.field.note_committed(id, held.stream_id);
+      self.note_commits();
+    }
+    self.steps += 1;
+    self.audit("a producer");
+    res
+  }
+
+  /// Gives up `key`'s newest stream under `scope`.
+  fn give_up(&mut self, key: u64, scope: Option<u64>) -> bool {
+    let mut address = crate::keyed::Address::new(key);
+    if let Some(scope) = scope {
+      address = address.under(scope);
+    }
+    let found = self.field.producer.give_up(&address);
+    self.drain_heard();
+    self.steps += 1;
+    self.audit("a producer");
+    found
+  }
+
+  /// Releases every scope matching `covered`.
+  fn release_scopes(&mut self, covered: impl FnMut(&u64) -> bool) -> usize {
+    let count = self.field.producer.release(covered);
+    self.drain_heard();
+    self.steps += 1;
+    self.audit("a producer");
+    count
+  }
+
+  /// Late marks list, for verifying `counted_in`'s hold in laws.
+  const fn late(&self) -> &Arc<LateMarks<u64>> {
+    &self.late
+  }
+
+  /// The shipped stream table.
+  const fn table(&self) -> &Arc<KeyedSimTable<M>> {
+    &self.field.table
+  }
+
+  /// Current open stream count reported by the producer.
+  fn open_streams(&self) -> usize {
+    self.field.producer.open_streams()
+  }
+
+  /// All dropped stream traces recorded so far.
+  fn trace_drops(&self) -> Vec<TraceDrop> {
+    self
+      .field
+      .trace_log
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .drops
+      .clone()
+  }
+
+  /// The `(item_id, is_last, trace_id, member)` records seen by the body for `stream`.
+  fn seen_by_stream(&self, stream: StreamId) -> Vec<(u64, bool, u64, Member)> {
+    self
+      .field
+      .trace_log
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .seen_by_stream
+      .get(&stream.get())
+      .cloned()
+      .unwrap_or_default()
+  }
+
+  /// The stream id that item `id` joined, if admitted.
+  fn stream_of(&self, id: u64) -> Option<StreamId> {
+    self.field.item_stream(id)
+  }
+
+  /// The `(Fate, Filing)` told by `Downstream::ended` for `stream`, if told.
+  fn ended_fate(&self, stream: StreamId) -> Option<(Fate, Filing)> {
+    self.ended_streams.get(&stream).copied()
+  }
+
+  /// Snapshot of all entries logged by the simulated downstream and tickets so far.
+  fn log_entries(&self) -> Vec<crate::fixtures::Entry> {
+    self.log.entries()
+  }
+}
+
+impl<F: Field> Sim<F> {
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "internal constructor shared by PoolField and KeyedField"
+  )]
+  fn with_field(
+    plan: Plan,
+    resolved: Resolved<Priority>,
+    clock: SimClock,
+    quarantine: Arc<Quarantine>,
+    record: Arc<Record>,
+    input: Counted,
+    flusher: Flusher<Edge<Out>>,
+    late: Arc<LateMarks<u64>>,
+    lends: Arc<LateLends<Ticket>>,
+    heard: Heard,
+    mut field: F,
+  ) -> Self {
     let log = Log::default();
     let below = Below::new(plan.room, &log);
     let driver = below.edge();
-    let resolved = plan.resolved();
-    let caps = Arc::new(Caps::new(&resolved));
-    let clock = SimClock::default();
-    let policy = FirstOf::new(
-      PassLimit::default(),
-      Elapsed::with_clock(fairlane::DEFAULT_MAX_WAIT, clock.clone()),
-    );
-    let (tx, rx) = fairlane::channel_with(resolved.bands().clone(), policy)
-      .expect("a resolved team's channel is made");
-    let quarantine = Arc::new(Quarantine::new(resolved.team().quarantine()));
-    let (record, input) = Record::new();
-    let inlet = Inlet::new(
-      tx.clone(),
-      Arc::clone(&record),
-      Arc::clone(&quarantine),
-      |_| None,
-      Arc::new(()),
-    );
-    let way = Pool::new(tx.clone(), rx.clone(), caps, Arc::new(inlet));
+    let way = field.way();
     let (service, services) = match plan.service_capacity {
       Some(capacity) => {
         let (svc, handle) = SimService::new(capacity, clock.clone());
@@ -254,14 +513,13 @@ impl Sim {
       below,
       resolved,
       supervisor: None,
+      field,
       way: Some(way),
-      tx: Some(tx),
-      rx: Some(rx),
       driver: Some(driver),
       quarantine,
-      late: Arc::new(LateMarks::new()),
-      lends: Arc::new(LateLends::new()),
-      heard: Heard::default(),
+      late,
+      lends,
+      heard,
       events: Vec::new(),
       answer: VecDeque::new(),
       chain: VecDeque::new(),
@@ -279,7 +537,7 @@ impl Sim {
       staffed: false,
       done: false,
       gens: Vec::new(),
-      flusher: Flusher::new(),
+      flusher,
       services,
       service,
       flusher_lists: RoundLists::new(),
@@ -300,11 +558,14 @@ impl Sim {
       unsettled: BTreeSet::new(),
       workers: BTreeMap::new(),
       withdrawn: BTreeSet::new(),
+      refusals: BTreeMap::new(),
       steps: 0,
       log_read: 0,
       marked: BTreeMap::new(),
+      ended_streams: BTreeMap::new(),
       left_out: BTreeSet::new(),
       untold_marks: BTreeSet::new(),
+      untold_fates: BTreeSet::new(),
       clones_out: 0,
       fenced: false,
       reclaimed_by_hook: false,
@@ -322,6 +583,19 @@ impl Sim {
       finished_at: None,
       producers: Vec::new(),
     }
+  }
+
+  /// Drains any events emitted directly to `self.heard` (e.g., from a producer thread).
+  fn drain_heard(&mut self) {
+    let now = self.now;
+    self
+      .events
+      .extend(self.heard.take().into_iter().map(|event| (now, event)));
+  }
+
+  /// The refusal returned when sending `id`, if it was refused at send/reserve.
+  fn refusal(&self, id: u64) -> Option<&Refused> {
+    self.refusals.get(&id)
   }
 
   /// The launch's answer is run, and the team settles.
@@ -357,22 +631,19 @@ impl Sim {
     }
     self.stubs.insert(id, stub);
     self.lanes.insert(id, lane.index());
-    let tx = self.tx.as_ref().filter(|_| !self.refused);
-    let Some(tx) = tx else {
-      // Its claim goes back to its producer, unsettled.
-      self.unsent.insert(id);
-      return id;
-    };
-    let permit = tx
-      .try_reserve(Band::Work(lane))
-      .expect("a law sends into a lane that has room");
-    let envelope = Envelope::new(self.plan.item(id), ticket);
-    assert!(
-      pooled::send(permit, envelope).is_ok(),
-      "a permit of a caller's lane sends"
-    );
-    self.unsettled.insert(id);
-    self.note_commits();
+    let item = self.plan.item(id);
+    let sent = self.field.send(&self.plan, lane, item, ticket);
+    self.drain_heard();
+    match sent {
+      Ok(()) => {
+        self.unsettled.insert(id);
+        self.note_commits();
+      }
+      Err(returned) => {
+        self.unsent.insert(id);
+        self.refusals.insert(id, returned.refused);
+      }
+    }
     id
   }
 
@@ -412,7 +683,7 @@ impl Sim {
         self.audit("the guard");
       }
       for p in 0..self.producers.len() {
-        while self.producer_step(p) {
+        while self.step_any_producer(p) {
           moved = true;
           self.audit("a producer");
         }
@@ -601,52 +872,6 @@ impl Sim {
       .unwrap_or_default()
   }
 
-  /// Arms `below.on_send` to run a reclaim of `index`'s current generation with `outcome` while
-  /// its clone is out inside `send`.
-  fn reclaim_during_send(
-    &mut self,
-    index: MemberIndex,
-    outcome: Unanswered<core::convert::Infallible>,
-  ) {
-    self.reclaimed_by_hook = true;
-    let g = self.current(index);
-    let downstream = Arc::clone(self.gens[g].reach.downstream());
-    let claims = Arc::clone(self.gens[g].reach.claims());
-    let receiver = Arc::clone(self.gens[g].reach.cells());
-    let flusher = self.flusher.waker().clone();
-    let record = Arc::clone(&self.record);
-    let below = self.below.clone();
-    self.below.on_send(move || {
-      let mut caught = Vec::new();
-      let closing = downstream.close(&mut caught);
-      drop(closing.rested);
-      let mut owed = Vec::new();
-      for claim in claims.close(outcome.clone(), &mut owed) {
-        let (mark, _) =
-          claim.settle_for_mark(Outcome::Unanswered(outcome.cast()), true, &mut caught);
-        owed.push(mark);
-      }
-      let mut driver = below.edge();
-      for item in owed {
-        let item = if closing.in_flight == Some(item.at()) {
-          match downstream.withhold(item) {
-            Ok(()) => continue,
-            Err(item) => item,
-          }
-        } else {
-          item
-        };
-        let parent = Parent::filed(item.origin(), item.at(), None);
-        if catch_unwind(AssertUnwindSafe(|| driver.settled(parent, item.fate()))).is_err() {
-          record.faulted();
-        }
-      }
-      drop(driver);
-      receiver.close(&mut caught);
-      wake_caught(&flusher, &mut caught);
-    });
-  }
-
   /// Raises the stop's flag. Two stops raised before one sample merge in it: an abort over a
   /// graceful stop, the shortest grace, the earliest deadline.
   fn stop(&mut self, stopping: Stopping, limit: Option<Duration>) {
@@ -812,6 +1037,7 @@ impl Sim {
     if self.done {
       return false;
     }
+    let before_lends = self.lends.claims_waiting();
     if let Some(action) = self.answer.pop_front() {
       self.act(action);
       if self.answer.is_empty() {
@@ -819,6 +1045,11 @@ impl Sim {
       }
       self.steps += 1;
       self.settled_by(None);
+      assert!(
+        self.lends.claims_waiting() <= before_lends,
+        "a driver step must not leave more late lends waiting than before ({before_lends} -> {})",
+        self.lends.claims_waiting()
+      );
       return true;
     }
     let Some(input) = self.next_input() else {
@@ -831,6 +1062,11 @@ impl Sim {
     let actions = supervisor.handle(self.now, input);
     self.answer.extend(actions);
     self.steps += 1;
+    assert!(
+      self.lends.claims_waiting() <= before_lends,
+      "a driver step must not leave more late lends waiting than before ({before_lends} -> {})",
+      self.lends.claims_waiting()
+    );
     true
   }
 
@@ -1008,6 +1244,7 @@ impl Sim {
         }
       }
       Action::Refuse(outcome) => {
+        self.record.refuse(outcome.clone());
         self.refused = true;
         if outcome == Unanswered::Stopped(Stopping::Aborting)
           || matches!(
@@ -1019,9 +1256,25 @@ impl Sim {
         }
       }
       Action::Close => {
-        if let Some(tx) = &self.tx {
-          tx.close();
+        let mut caught = Vec::new();
+        let mut payloads = Vec::new();
+        if let Some(way) = self.way.as_ref() {
+          way.close(
+            &mut payloads,
+            &mut OnDriver::<_, _, Out>::new(
+              self.driver.as_mut(),
+              TeamWords {
+                flusher: self.flusher.waker(),
+                record: &self.record,
+                lends: &self.lends,
+              },
+              &mut self.letting.letting,
+              &mut caught,
+            ),
+          );
         }
+        self.letting.letting.payloads.extend(payloads);
+        self.tell_caught(caught);
       }
       Action::Sweep(outcome) => self.sweep(&outcome),
       Action::Tell(event) => self.tell(event),
@@ -1134,7 +1387,7 @@ impl Sim {
       record: &self.record,
       lends: &self.lends,
     };
-    let Reclaimed { defect, .. } = self.gens[g].reach.reclaim(
+    let Reclaimed { defect, reassigned } = self.gens[g].reach.reclaim(
       way,
       outcome,
       &mut OnDriver::<_, _, Out>::new(Some(driver), team, &mut self.letting.letting, &mut caught),
@@ -1143,6 +1396,11 @@ impl Sim {
     self.tell_caught(caught);
     if let Some(text) = defect {
       self.tell(Event::Defect(Defect::new(text)));
+    }
+    if let Some(reassigned) = reassigned
+      && (reassigned.handed_off() > 0 || reassigned.displaced() > 0)
+    {
+      self.tell(Event::Reassigned(reassigned));
     }
   }
 
@@ -1160,13 +1418,18 @@ impl Sim {
       record: &self.record,
       lends: &self.lends,
     };
-    self.gens[g].reach.pass_on(
+    let reassigned = self.gens[g].reach.pass_on(
       way,
       standing,
       Edge::clone,
       &mut OnDriver::<_, _, Out>::new(Some(driver), team, &mut self.letting.letting, &mut caught),
     );
     self.tell_caught(caught);
+    if let Some(reassigned) = reassigned
+      && (reassigned.handed_off() > 0 || reassigned.displaced() > 0)
+    {
+      self.tell(Event::Reassigned(reassigned));
+    }
   }
 
   /// Takes everything queued and settles each claim, through the driver's ways.
@@ -1214,7 +1477,14 @@ impl Sim {
     let left_marks = self.late.close();
     if self.aborted || self.flusher_last_clone_panicked {
       for owed in &left_marks {
-        self.untold_marks.insert(*owed.origin());
+        match owed {
+          Owed::Settled { origin, .. } => {
+            self.untold_marks.insert(*origin);
+          }
+          Owed::Ended(ending) => {
+            self.untold_fates.insert(ending.origin);
+          }
+        }
       }
     }
     self.letting.letting.leave_marks(left_marks);
@@ -1231,8 +1501,7 @@ impl Sim {
     }
     self.pending_enlist.clear();
     self.way = None;
-    self.tx = None;
-    self.rx = None;
+    self.field.finish();
     let report = ShutdownReport::new(self.finished.read(), detached);
     self.tell(Event::Stopped(report));
     let mut caught = Vec::new();
@@ -1289,12 +1558,16 @@ impl Sim {
   /// One step of generation `g`.
   fn member_step(&mut self, g: usize) {
     let ended = self.gens[g].ended;
+    let before_lends = self.lends.claims_waiting();
+    let before_after = self.gens[g].after_handed();
+    let was_closed = self.gens[g].claims().is_closed();
     let mut told = Vec::new();
     {
       let mut ctx = Ctx {
         plan: &self.plan,
         gates: &self.gates,
         below: &self.below,
+        trace_log: self.field.trace_log(),
         facts: &mut self.facts,
         told: &mut told,
         finished: &self.finished,
@@ -1306,6 +1579,19 @@ impl Sim {
         given_up_reads: &mut self.given_up_reads,
       };
       self.gens[g].step(&mut ctx);
+    }
+    let after_lends = self.lends.claims_waiting();
+    let added_after = self.gens[g].after_handed().saturating_sub(before_after);
+    if !was_closed
+      && !self.gens[g].claims().is_closed()
+      && !self.gens[g].reach.heartbeat().is_fenced()
+      && !self.gens[g].cancelled
+    {
+      assert!(
+        after_lends <= before_lends + added_after,
+        "a member step added late lends beyond Hands::after ({before_lends} + {added_after} < \
+         {after_lends})"
+      );
     }
     for event in told {
       self.tell(event);
@@ -1378,6 +1664,7 @@ impl Sim {
     self.tell_caught(caught);
     let mut batch = GuardBatch::default();
     batch.letting.origins.append(self.flusher_lists.spent());
+    batch.letting.rest.append(self.flusher_lists.rest());
     if !batch.is_empty() {
       self.guard.push_back(batch);
     }
@@ -1443,6 +1730,7 @@ impl Sim {
           plan: &self.plan,
           gates: &self.gates,
           below: &self.below,
+          trace_log: self.field.trace_log(),
           facts: &mut self.facts,
           told: &mut told,
           finished: &self.finished,
