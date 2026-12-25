@@ -42,7 +42,7 @@ impl fmt::Display for Here<'_> {
 }
 
 /// What the log entries read so far say of one item.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Marked {
   /// Told `begun`, and since then neither `requeued` nor `settled`.
   pub(super) begun: bool,
@@ -50,6 +50,8 @@ pub(super) struct Marked {
   pub(super) settled: bool,
   /// Outcome kind recorded when the ticket's claim was settled.
   ticket_outcome: Option<OutcomeKind>,
+  /// Marks recorded for this item in order.
+  pub(super) history: Vec<Mark>,
 }
 
 impl<F: Field> Sim<F> {
@@ -152,6 +154,7 @@ impl<F: Field> Sim<F> {
       return;
     }
     let queued = self.field.queued();
+    let resting = self.field.resting();
     let taken: usize = self.gens.iter().map(super::Gen::taken).sum();
     let in_hand: usize = self
       .gens
@@ -161,9 +164,9 @@ impl<F: Field> Sim<F> {
     let lent = self.lends.claims_waiting();
     assert_eq!(
       unsettled,
-      queued + taken + in_hand + lent,
-      "every ticket is in one place, {here}: {queued} queued, {taken} taken, {in_hand} in hand, \
-       {lent} lent late"
+      queued + resting + taken + in_hand + lent,
+      "every ticket is in one place, {here}: {queued} queued, {resting} resting, {taken} taken, \
+       {in_hand} in hand, {lent} lent late"
     );
   }
 
@@ -287,6 +290,7 @@ impl<F: Field> Sim<F> {
               item.begun = false;
             }
           }
+          item.history.push(mark);
         }
         Entry::Ended(fate, filing) => {
           assert!(
@@ -326,13 +330,47 @@ impl<F: Field> Sim<F> {
   pub(super) fn finished(&mut self) {
     self.settle();
     assert!(self.done, "the team has finished");
+    let mut detached_prepared = std::collections::BTreeSet::new();
+    for generation in &self.gens {
+      let ids = generation.held_prepared_ids();
+      if generation.ended {
+        assert!(
+          ids.is_empty(),
+          "ended generation {:?} still holds prepared values {ids:?}",
+          generation.member
+        );
+      } else {
+        detached_prepared.extend(ids);
+      }
+    }
+    self.field.audit_finished(&detached_prepared);
     self.every_claim_is_settled_once();
     self.every_settled_item_has_its_mark();
+    self.every_advanced_item_has_its_stage_marks();
     self.every_marked_stream_heard_ended();
     self.isolation();
     self.every_answered_output_was_sent();
     self.nothing_is_left();
     self.the_counts_hold();
+  }
+
+  /// Every item that reached `advance` in a pipelined run had marks reading `(begun, requeued)+,
+  /// begun` before any `settled`.
+  fn every_advanced_item_has_its_stage_marks(&self) {
+    for &id in self.advance_made.keys() {
+      let history = self
+        .marked
+        .get(&id)
+        .map(|m| m.history.as_slice())
+        .unwrap_or_default();
+      assert!(
+        history.len() >= 3
+          && history[0] == Mark::Begun
+          && history[1] == Mark::Requeued
+          && history[2] == Mark::Begun,
+        "advanced item {id} must see begun, requeued, begun before settled: {history:?}"
+      );
+    }
   }
 
   /// In a keyed run, every stream that had any item told `settled` heard one `ended` after its
@@ -451,11 +489,17 @@ impl<F: Field> Sim<F> {
       {
         continue;
       }
-      let culprit = self
-        .plan
-        .acts_of(id)
-        .iter()
-        .any(|act| matches!(act, Act::Panic | Act::Stall(_) | Act::SpinRequestUndeclared));
+      let is_culprit = |acts: &[Act]| {
+        acts.iter().any(|act| {
+          matches!(
+            act,
+            Act::Panic | Act::Stall(_) | Act::Await(_) | Act::SpinRequestUndeclared
+          )
+        })
+      };
+      let culprit = is_culprit(self.plan.acts_of(id))
+        || is_culprit(self.plan.prepare_acts_of(id, false))
+        || is_culprit(self.plan.prepare_acts_of(id, true));
       assert!(
         culprit,
         "item {id} reads `Blamed`, and its script neither panics nor stalls"

@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "driven from the keyed team's driver")]
 //! A keyed team's lists: which streams are ready, for whom, and which member is woken for them.
 //!
 //! One lock, the board's, holds everything: the rows of the streams that no member has; the rows of
@@ -361,11 +360,6 @@ impl<E, N: ArraySize> Lists<E, N> {
     }
   }
 
-  /// The team's policy over its lanes, whose numbers are live.
-  pub(crate) const fn policy(&self) -> &TeamPolicy<Row<N>> {
-    &self.policy
-  }
-
   /// `me` has a seat from now on, with no listing, and is `Away`; `waker` is its generation's own.
   /// The generation before it at its place has left its seat by then. Where a seat still stands
   /// there, it stays, and nothing changes: `me` has none.
@@ -682,12 +676,14 @@ impl<E, N: ArraySize> Lists<E, N> {
 }
 
 #[cfg(all(test, not(loom)))]
-impl<Q, O, S, N: ArraySize> Lists<crate::entry::Handle<Q, O, S, N>, N> {
+impl<Q, O, S, N: ArraySize, B: crate::between::Between>
+  Lists<crate::entry::Handle<Q, O, S, N, B>, N>
+{
   /// Asserts all four lists invariants against `known` stream handles without ever holding L2
   /// across an entry's L1 lock.
   pub(crate) fn audit(
     &self,
-    known: &[crate::entry::Handle<Q, O, S, N>],
+    known: &[crate::entry::Handle<Q, O, S, N, B>],
     was_ended: &mut bool,
     context: &str,
   ) {

@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "driven from the pipelined team's driver")]
 //! One stream's pipelined window: the pure machine that is told what happened to the stream's
 //! items between `prepare` and `advance`, and answers when the stream is listed for a free member,
 //! when an item is taken or lent, when the front is ready to be advanced, and what an interruption
@@ -221,9 +220,11 @@ impl<T, R> Window<T, R> {
         | Input::Offered
         | Input::Claimed(_)
         | Input::Dry(_)
-        | Input::Advancing(_)
         | Input::Advanced
         | Input::Interrupted(_) => {}
+        Input::Advancing(member) => {
+          let _ = member;
+        }
       }
     } else {
       match input {
@@ -431,11 +432,6 @@ impl<T, R> Window<T, R> {
     matches!(self.cells.front(), Some(Cell::Advancing)).then_some(self.front)
   }
 
-  /// What interrupted the stream.
-  pub(crate) const fn cause(&self) -> Option<&Unanswered<Infallible>> {
-    self.cause.as_ref()
-  }
-
   /// Whether a member is wanted, to prepare an item of the stream.
   fn wants(&self) -> bool {
     let waiting = self
@@ -460,11 +456,55 @@ impl<T, R> Window<T, R> {
 }
 
 #[cfg(test)]
+/// Snapshot of a window's internal state for test audits.
+#[derive(Debug, Clone)]
+pub(crate) struct WindowAudit {
+  pub(crate) capacity: usize,
+  pub(crate) interrupted: bool,
+  pub(crate) take_by: Option<Member>,
+  pub(crate) ended: bool,
+  pub(crate) cells_len: usize,
+  pub(crate) waiting: usize,
+  pub(crate) prepared: usize,
+  pub(crate) preparing_by: Vec<Member>,
+}
+
+#[cfg(test)]
 impl<T, R> Window<T, R> {
+  /// What interrupted the stream.
+  pub(crate) const fn cause(&self) -> Option<&Unanswered<Infallible>> {
+    self.cause.as_ref()
+  }
+
   /// Whether its stream is first in its key's line; how many cells it has; whether a take is in
   /// flight; and whether the stream's last item was taken.
   pub(crate) fn words(&self) -> (bool, usize, bool, bool) {
     (self.open, self.cells.len(), self.take.is_some(), self.ended)
+  }
+
+  /// Full read-only snapshot of the window's cells and take for simulator audits.
+  pub(crate) fn audit_view(&self) -> WindowAudit {
+    let mut waiting = 0;
+    let mut prepared = 0;
+    let mut preparing_by = Vec::new();
+    for cell in &self.cells {
+      match cell {
+        Cell::Waiting(_) => waiting += 1,
+        Cell::Prepared(_) => prepared += 1,
+        Cell::Preparing(by) => preparing_by.push(*by),
+        Cell::Advancing => {}
+      }
+    }
+    WindowAudit {
+      capacity: self.capacity.get(),
+      interrupted: self.cause.is_some(),
+      take_by: self.take.map(|take| take.by),
+      ended: self.ended,
+      cells_len: self.cells.len(),
+      waiting,
+      prepared,
+      preparing_by,
+    }
   }
 }
 

@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "driven from the pipelined team's driver")]
 //! How a pipelined member takes its turns: an `advance`, or a closed stream's state to drop, as a
 //! keyed member takes its own; or, where there is neither, one item of any stream, to prepare it.
 //!
@@ -380,7 +379,7 @@ fn drop_kept<I, G: Claim>((item, claim, origin): Kept<I, G>, caught: &mut Vec<Ca
   let_go(origin, CallbackKind::Drop, caught);
 }
 
-#[cfg(test)]
+#[cfg(all(test, loom))]
 impl<K, C, I, G, S, M, N, P> PipelinedIntake<K, C, I, G, S, M, N, P>
 where
   I: Send,
@@ -392,6 +391,66 @@ where
   /// What a take brought, taken out: for a law that lends it itself.
   pub(crate) fn in_hand(&mut self) -> Option<Kept<I, G>> {
     self.hand.take()
+  }
+}
+
+#[cfg(all(test, not(loom)))]
+impl<K, C, I, G, S, M, N, P> PipelinedIntake<K, C, I, G, S, M, N, P>
+where
+  I: Send,
+  G: Claim<Fault: Send>,
+  M: Mobility<S>,
+  N: ArraySize,
+  P: Send,
+{
+  /// How many items rest in this intake, not yet lent.
+  pub(crate) const fn taken(&self) -> usize {
+    self.hand.is_some() as usize
+  }
+
+  /// The id of the stream whose state is currently checked out by this member, if any.
+  pub(crate) fn current_stream(&self) -> Option<crate::streams::StreamId> {
+    self.own.current_stream()
+  }
+
+  /// Clones every stream handle currently held by this member (advance or prepare).
+  pub(crate) fn current_handles(&self) -> Vec<Piped<I, G, RestedAs<G, S, M>, N, P>> {
+    let mut handles = Vec::new();
+    if let Some(stream) = self.own.current_handle() {
+      handles.push(stream);
+    }
+    if let Some(preparing) = &self.preparing {
+      handles.push(std::sync::Arc::clone(&preparing.stream));
+    }
+    handles
+  }
+
+  /// Whether this member currently holds a stream's state that will be dropped at its boundary:
+  /// because the stream is closed, or because it came for its `finish`.
+  pub(crate) fn drops_the_state_in_hand(&self) -> bool {
+    self.own.drops_the_state_in_hand()
+  }
+
+  /// Stream ids of every state currently held by this member (in hand or on its pinned shelf).
+  pub(crate) fn held_stream_ids(&self) -> Vec<u64> {
+    self.own.held_stream_ids()
+  }
+
+  /// The stream id of a prepared result (`Ok` or `Err`) currently resting in this intake, if any.
+  pub(crate) fn prepared_stream_id(&self) -> Option<crate::streams::StreamId> {
+    if self.made.is_none() {
+      return None;
+    }
+    self
+      .preparing
+      .as_ref()
+      .map(|preparing| preparing.stream.id())
+      .or_else(|| self.own.current_stream())
+  }
+
+  /// Borrows the prepared result currently resting in this intake, if any.
+  pub(crate) const fn made_ref(&self) -> Option<&Made<G, P>> {
+    self.made.as_ref()
   }
 }
 

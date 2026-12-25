@@ -340,6 +340,15 @@ async fn run_keyed<R: RuntimeLite>(runtime: R) {
 }
 ```
 
+### Pipelined teams
+
+Where each item of a keyed stream has a heavy stage that needs nothing of the stream's state
+followed by a stateful stage that must run in stream order, build a pipelined team with
+`pipelined::threads`, `Pipelined`, `pipelined::Turn`, and `pipelined::Options`. Any free member
+runs `prepare` side by side up to each stream's window, while the stream's owner runs `advance`
+over what was prepared, one item at a time in the stream's order. A free member advances what is
+ready before it prepares another item, and items enter through a keyed `Producer`.
+
 ### Requests
 
 One team can ask another through `Service`, `Calls`, `Reply`, `Requests`, `Parts::with_service`,

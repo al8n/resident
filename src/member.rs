@@ -26,9 +26,9 @@ use smol_bytes::Utf8Bytes;
 use crate::{
   Activity, AlreadySettled, AsyncBuild, AsyncTurn, AsyncWork, Build, BuildFailure, CallbackKind,
   CallbackPanic, Claim, Defect, Displacement, Downstream, DownstreamClosed, EmitError, Event, Fate,
-  Fault, Fingerprint, Loss, Observer, Outcome, OutcomeKind, Parent, Stopping, Turn, Unanswered,
-  Unbuilt, Work,
+  Fault, Fingerprint, Loss, Observer, Outcome, OutcomeKind, Parent, Stopping, Unanswered, Unbuilt,
   acts::{self, Acts, work_off},
+  body::{Call, Given, OnThread},
   cell::{Back, DownstreamCell, LateMarks, Looked, Moved, Owed, Taken, Took, clone_waker, keep},
   claim::{Claims, Guarded, LateLends, Owing, Settlement, discard, dispose, let_go, message},
   driver::{Fact, Record, Words, send_end},
@@ -3818,6 +3818,34 @@ impl<'a, N: Intake, D> Lending<'a, N, D> {
     self.last
   }
 
+  /// The call that this turn makes, and its doors. None, where what its stage is given is not
+  /// there: no intake opens such a turn. What a `prepare` made leaves the intake here, once.
+  pub(crate) fn call(
+    &mut self,
+  ) -> Option<(
+    Call<'_, N::Item, N::Stream, N::Made>,
+    &mut MemberDoors<'a, N::Claim, D>,
+  )> {
+    let given = match self.stage {
+      Stage::Prepare => Given::Prepare,
+      Stage::Work => Given::Work(self.intake.stream(self.caught)?),
+      Stage::Advance => {
+        let made = self.made()?;
+        let Some(stream) = self.intake.stream(self.caught) else {
+          discard(made);
+          return None;
+        };
+        Given::Advance(stream, made)
+      }
+    };
+    let call = Call {
+      items: self.items,
+      last: self.last,
+      given,
+    };
+    Some((call, &mut self.doors))
+  }
+
   /// The turn's items, its stream's state, and a mutable borrow of its doors, for building a
   /// [`Turn`](crate::Turn). The state was made before the call began, where the turn has one: only a
   /// `prepare` has none.
@@ -5112,15 +5140,15 @@ pub(crate) fn on_member_thread() -> bool {
 /// `exit_guard` drops after `state`, `machine`, `build`, `facts`, and `observer`. The outer catch
 /// owns none of those values, so an unexpected panic leaves them intact for ordered teardown
 /// outside the unwind.
-pub(crate) fn member_loop<B, N, D>(args: ThreadArgs<B, N, D>)
+pub(crate) fn member_loop<B, C, N, D>(args: ThreadArgs<B, N, D>)
 where
   B: Build,
-  B::State: Work<Item = N::Item, Stream = N::Stream>,
-  <B::State as Work>::Fault: fmt::Display,
+  C: OnThread<Body = B::State, Item = N::Item, Stream = N::Stream, Made = N::Made>,
+  C::Fault: fmt::Display,
   B::Error: fmt::Display + Send + 'static,
   N: Intake,
-  N::Claim: Claim<Answer = <B::State as Work>::Answer, Fault = <B::State as Work>::Fault>,
-  D: Downstream<<N::Claim as Claim>::Origin, <B::State as Work>::Output>,
+  N::Claim: Claim<Answer = C::Answer, Fault = C::Fault>,
+  D: Downstream<<N::Claim as Claim>::Origin, C::Output>,
 {
   let ThreadArgs {
     member,
@@ -5147,7 +5175,7 @@ where
   let waker = Waker::from(std::sync::Arc::clone(&member_waker));
   let mut state: Held<B::State> = Held::empty();
   let mut outbox = Outbox::default();
-  let mut machine = Loop::<N, D, <B::State as Work>::Output>::new(
+  let mut machine = Loop::<N, D, C::Output>::new(
     member,
     MemberKind::Thread,
     words,
@@ -5191,23 +5219,16 @@ where
             let Some(mut lending) = machine.lend() else {
               continue;
             };
-            let last = lending.is_last();
-            let (items, stream, doors) = lending.split();
-            let Some(stream) = stream else {
-              // No turn of a body of one stage is without one.
-              drop(lending);
-              machine.called(CallEnd::Ended(Ended::returned(Ok(()))));
-              continue;
-            };
-            let mut observed = ObservedDoors::new(doors, &observer);
-            let mut turn = Turn::<B::State>::new(items, last, &mut observed, &member_waker, &waker);
-            // The closure runs the body's work call alone; `lending`'s drop returns caught panics.
-            match catch_unwind(AssertUnwindSafe(|| body.work(stream, &mut turn))) {
-              Ok(returned) => Ended::returned(returned),
-              Err(payload) => Ended::panicked(payload),
+            // `lending`'s drop returns what its doors caught.
+            match lending.call() {
+              Some((call, doors)) => {
+                let mut observed = ObservedDoors::new(doors, &observer);
+                C::call(body, call, &mut observed, &member_waker, &waker)
+              }
+              None => CallEnd::Ended(Ended::returned(Ok(()))),
             }
           };
-          machine.called(CallEnd::Ended(ended));
+          machine.called(ended);
         }
         Ask::DropState => {
           if let Some(body) = state.take() {

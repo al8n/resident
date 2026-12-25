@@ -19,22 +19,22 @@ use fairlane::Lane as _;
 use super::{
   AsyncGate, ControlledDownstream, EventLog, FnBuild, FnWork, OpenAsyncOnDrop, OpenOnDrop,
   OpenSyncOnDrop, SyncGate, advance_secs, answer_build, async_answer_build, lock, member, nz,
-  resolve_keyed_opts, resolve_opts, send_item, settle, shutdown_after, team_opts, wait_until,
-  wait_until_async,
+  resolve_keyed_opts, resolve_opts, resolve_pipelined_opts, send_item, settle, shutdown_after,
+  team_opts, wait_until, wait_until_async,
 };
 use crate::{
   AboveCeiling, Activity, AsyncBuild, AsyncTurn, AsyncWork, Build, BuildFailure, CallbackKind,
   Calls, Claim, Deadline, DeathCause, Displacement, Downstream, DownstreamClosed, EmitError, Event,
   Fate, Fault, Generation, Grace, LaunchFailure, Limit, LossKind, Member, MemberIndex, MemberState,
-  Outcome, OutcomeKind, Parent, Parts, Phase, Priority, Refused, Reply, RequestError, Requests,
-  RetirementCause, Service, Shutdown, ShutdownReport, Staffed, Stopping, Team, TeamOptions, Tier,
-  TryRefused, Turn, Unanswered, Unbuilt, Width, Work,
+  Outcome, OutcomeKind, Parent, Parts, Phase, Pipelined, Priority, Refused, Reply, RequestError,
+  Requests, RetirementCause, Service, Shutdown, ShutdownReport, Staffed, Stopping, Team,
+  TeamOptions, Tier, TryRefused, Turn, Unanswered, Unbuilt, Width, Work,
   driver::{Guard, Letting},
   entry::{One, Spent},
   fixtures::{Below, Edge, Entry, Item, KINDS, LABEL, Log, Ticket},
   keyed::{self, Address, Members, Movable, Partitioner, Pinned, Placer, Pull},
   member::Mark,
-  pooled,
+  pipelined, pooled,
   stepper::Stepper,
 };
 
@@ -66,12 +66,50 @@ fn public_futures_are_send() {
 
   impl Calls<SendSvc> for super::AsyncAnswerWork {}
 
+  struct PipelinedSendWork;
+
+  impl Pipelined for PipelinedSendWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+    type Prepared = u64;
+
+    fn prepare(&mut self, item: &Self::Item) -> Result<Self::Prepared, Fault<Self::Fault>> {
+      Ok(item.id)
+    }
+
+    fn advance(
+      &mut self,
+      _stream: &mut (),
+      prepared: Result<u64, &'static str>,
+      turn: &mut pipelined::Turn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let _ = turn.answer(prepared.unwrap_or(turn.item().id));
+      Ok(())
+    }
+  }
+
+  struct PipelinedSendBuild;
+
+  impl Build for PipelinedSendBuild {
+    type State = PipelinedSendWork;
+    type Error = &'static str;
+
+    fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(PipelinedSendWork)
+    }
+  }
+
   #[allow(dead_code, reason = "compile-time Send proof for public futures")]
   fn check_launch(
     options: pooled::Resolved<Priority>,
     keyed_options: keyed::Resolved<Priority>,
+    pipelined_options: pipelined::Resolved<Priority>,
     parts: Parts<super::AnswerBuild, Edge<(u64, u64)>, EventLog>,
     keyed_parts: Parts<super::AnswerBuild, Edge<(u64, u64)>, EventLog>,
+    pipelined_parts: Parts<PipelinedSendBuild, Edge<(u64, u64)>, EventLog>,
     async_parts: Parts<super::AsyncAnswerBuild, Edge<(u64, u64)>, EventLog>,
     keyed_async_parts: Parts<super::AsyncAnswerBuild, Edge<(u64, u64)>, EventLog>,
     keyed_pinned_async_parts: Parts<super::AsyncAnswerBuild, Edge<(u64, u64)>, EventLog>,
@@ -86,6 +124,13 @@ fn public_futures_are_send() {
       keyed_parts,
     );
     assert_send(&keyed_launch);
+    let pipelined_launch = pipelined::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+      TokioRuntime,
+      pipelined_options,
+      Partitioner::new(),
+      pipelined_parts,
+    );
+    assert_send(&pipelined_launch);
     let task_launch = pooled::tasks::<_, _, Ticket, _, _, _>(TokioRuntime, options, async_parts);
     assert_send(&task_launch);
     let keyed_task_launch = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
@@ -2404,7 +2449,7 @@ async fn unpolled_driver_future_drops_clones_before_observer_without_unwinding()
   });
   let driver = crate::driver::Driver::<
     TokioRuntime,
-    crate::driver::ThreadMode<PanicOnDropBuild>,
+    crate::driver::ThreadMode<PanicOnDropBuild, crate::body::Works<FnWork<(u64, u64)>>>,
     crate::ways::Pool<
       crate::fixtures::Item,
       Ticket,
@@ -3168,7 +3213,7 @@ async fn flusher_sync_drop_does_not_trap_driver_in_one_poll() {
   };
   let driver = crate::driver::Driver::<
     DropSpawnRuntime,
-    crate::driver::ThreadMode<super::AnswerBuild>,
+    crate::driver::ThreadMode<super::AnswerBuild, crate::body::Works<super::AnswerWork>>,
     crate::ways::Pool<
       crate::fixtures::Item,
       Ticket,
@@ -11285,4 +11330,794 @@ async fn task_a_pinned_streams_state_stays_with_its_task() {
     s20.iter().all(|&(_, st, m)| st == state20 && m == member20),
     "key 20's stream must stay on its task and state: {s20:?}"
   );
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn pipelined_one_stream_is_prepared_by_two_threads() {
+  struct TwoBuild {
+    gate0: crate::test_util::Gate,
+    gate1: crate::test_util::Gate,
+    gated: Arc<Mutex<Vec<(u64, std::thread::ThreadId)>>>,
+    advanced: Arc<Mutex<Vec<(u64, Result<u64, &'static str>, bool)>>>,
+  }
+
+  struct TwoWork {
+    gate0: crate::test_util::Gate,
+    gate1: crate::test_util::Gate,
+    gated: Arc<Mutex<Vec<(u64, std::thread::ThreadId)>>>,
+    advanced: Arc<Mutex<Vec<(u64, Result<u64, &'static str>, bool)>>>,
+  }
+
+  impl Build for TwoBuild {
+    type State = TwoWork;
+    type Error = core::convert::Infallible;
+
+    fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(TwoWork {
+        gate0: self.gate0.clone(),
+        gate1: self.gate1.clone(),
+        gated: Arc::clone(&self.gated),
+        advanced: Arc::clone(&self.advanced),
+      })
+    }
+  }
+
+  impl Pipelined for TwoWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = Vec<u64>;
+    type Prepared = u64;
+
+    fn prepare(&mut self, item: &Self::Item) -> Result<Self::Prepared, Fault<Self::Fault>> {
+      if item.id == 0 {
+        lock(&self.gated).push((0, std::thread::current().id()));
+        self.gate0.wait();
+      } else if item.id == 1 {
+        lock(&self.gated).push((1, std::thread::current().id()));
+        self.gate1.wait();
+      }
+      Ok(item.id * 10)
+    }
+
+    fn advance(
+      &mut self,
+      stream: &mut Self::Stream,
+      prepared: Result<Self::Prepared, Self::Fault>,
+      turn: &mut pipelined::Turn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let id = turn.item().id;
+      let last = turn.is_last();
+      stream.push(id);
+      lock(&self.advanced).push((id, prepared, last));
+      let val = prepared.unwrap_or(u64::MAX);
+      let _ = turn.emit((id, val));
+      let _ = turn.answer(id);
+      Ok(())
+    }
+  }
+
+  let stepper = Stepper::install(41);
+  let gate0 = stepper.gate();
+  let mut guard0 = OpenOnDrop::new(gate0.clone());
+  let gate1 = stepper.gate();
+  let mut guard1 = OpenOnDrop::new(gate1.clone());
+  let gated = Arc::new(Mutex::new(Vec::new()));
+  let advanced = Arc::new(Mutex::new(Vec::new()));
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(64, &log);
+  let observer = EventLog::new();
+
+  let opts = resolve_pipelined_opts(
+    team_opts(2, Limit::Unlimited, Limit::Unlimited),
+    64,
+    Some(4),
+    None,
+  );
+  let Staffed { team, producer } =
+    pipelined::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+      TokioRuntime,
+      opts,
+      Partitioner::new(),
+      Parts::new(
+        TwoBuild {
+          gate0,
+          gate1,
+          gated: Arc::clone(&gated),
+          advanced: Arc::clone(&advanced),
+        },
+        below.edge(),
+        observer.clone(),
+      )
+      .with_stepper(&stepper),
+    )
+    .await
+    .expect("pipelined launch succeeds");
+
+  let mut stubs = Vec::with_capacity(40);
+  for id in 0..40_u64 {
+    let mut addr = Address::new(10_u64);
+    if id == 39 {
+      addr = addr.ending();
+    }
+    let (ticket, stub) = Ticket::new(id, &log);
+    producer
+      .reserve(&addr, Priority::Batch)
+      .await
+      .expect("reserve")
+      .send(Item::new(id), ticket)
+      .expect("send");
+    stubs.push((id, stub));
+  }
+
+  // Wait for both prepare gates to be reached before opening either.
+  settle().await;
+  let at_gates = lock(&gated).clone();
+  guard0.open();
+  guard1.open();
+  settle().await;
+
+  drop(producer);
+  let report = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
+  assert_eq!(report.detached(), 0);
+
+  assert_eq!(
+    at_gates.len(),
+    2,
+    "items 0 and 1 must both enter prepare before either gate opens: {at_gates:?}"
+  );
+  assert_ne!(
+    at_gates[0].1, at_gates[1].1,
+    "items 0 and 1 must prepare on two distinct threads"
+  );
+
+  for (id, stub) in stubs {
+    assert_eq!(stub.outcome(), Some(Ok(id)), "item {id}");
+  }
+  let adv = lock(&advanced).clone();
+  assert_eq!(adv.len(), 40);
+  for (idx, &(id, prepared, last)) in adv.iter().enumerate() {
+    let expected = u64::try_from(idx).unwrap();
+    assert_eq!(id, expected);
+    assert_eq!(prepared, Ok(expected * 10));
+    assert_eq!(last, idx == 39);
+  }
+  let sent_values: Vec<(u64, u64)> = below.sent().into_iter().map(|(_, out)| out).collect();
+  let expected_sent: Vec<(u64, u64)> = (0..40_u64).map(|id| (id, id * 10)).collect();
+  assert_eq!(sent_values, expected_sent);
+
+  let entries = log.entries();
+  let ended: Vec<(usize, Fate)> = entries
+    .iter()
+    .enumerate()
+    .filter_map(|(i, e)| match e {
+      Entry::Ended(fate, _) => Some((i, *fate)),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(ended.len(), 1, "one ended mark: {ended:?}");
+  assert_eq!(ended[0].1, Fate::Whole);
+  let last_out = entries
+    .iter()
+    .enumerate()
+    .filter_map(|(i, e)| matches!(e, Entry::Sent(_)).then_some(i))
+    .max()
+    .expect("outputs logged");
+  assert!(ended[0].0 > last_out, "ended follows every output");
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn pipelined_what_crosses_need_be_send_alone() {
+  use core::cell::Cell;
+  use std::rc::Rc;
+
+  // Send + !Sync item.
+  struct LocalItem {
+    id: Cell<u64>,
+  }
+
+  // Send + !Sync fault.
+  struct LocalFault {
+    code: Cell<u64>,
+  }
+
+  impl core::fmt::Display for LocalFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+      write!(f, "fault {}", self.code.get())
+    }
+  }
+
+  // !Send + !Sync stream state (allowed on a Pinned pipelined team).
+  #[derive(Default)]
+  struct LocalStream {
+    seen: Rc<Cell<u64>>,
+  }
+
+  struct LocalClaim {
+    id: u64,
+    slot: Arc<Mutex<Option<Outcome<u64, u64>>>>,
+  }
+
+  impl Claim for LocalClaim {
+    type Answer = u64;
+    type Fault = LocalFault;
+    type Origin = u64;
+
+    fn origin(&self) -> u64 {
+      self.id
+    }
+
+    fn is_withdrawn(&self) -> bool {
+      false
+    }
+
+    fn settle(self, outcome: Outcome<Self::Answer, Self::Fault>) {
+      let mapped = match outcome {
+        Outcome::Answered(a) => Outcome::Answered(a),
+        Outcome::Unanswered(u) => Outcome::Unanswered(match u {
+          Unanswered::Faulted(f) => Unanswered::Faulted(Arc::new(f.code.get())),
+          Unanswered::Forgotten => Unanswered::Forgotten,
+          Unanswered::Withdrawn => Unanswered::Withdrawn,
+          Unanswered::Quarantined(l) => Unanswered::Quarantined(l),
+          Unanswered::Blamed(l) => Unanswered::Blamed(l),
+          Unanswered::Displaced(d) => Unanswered::Displaced(d),
+          Unanswered::Stopped(s) => Unanswered::Stopped(s),
+          Unanswered::Stranded(d) => Unanswered::Stranded(d),
+          Unanswered::Dropped => Unanswered::Dropped,
+        }),
+      };
+      *lock(&self.slot) = Some(mapped);
+    }
+  }
+
+  struct Records {
+    owner_tid: Option<std::thread::ThreadId>,
+    prep1_tid: Option<std::thread::ThreadId>,
+    adv1_tid: Option<std::thread::ThreadId>,
+    adv1_fault: Option<u64>,
+    final_seen: u64,
+  }
+
+  struct LocalBuild {
+    gate0: crate::test_util::Gate,
+    records: Arc<Mutex<Records>>,
+  }
+
+  struct LocalWork {
+    gate0: crate::test_util::Gate,
+    records: Arc<Mutex<Records>>,
+  }
+
+  impl Build for LocalBuild {
+    type State = LocalWork;
+    type Error = core::convert::Infallible;
+
+    fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(LocalWork {
+        gate0: self.gate0.clone(),
+        records: Arc::clone(&self.records),
+      })
+    }
+  }
+
+  impl Pipelined for LocalWork {
+    type Item = LocalItem;
+    type Output = core::convert::Infallible;
+    type Answer = u64;
+    type Fault = LocalFault;
+    type Stream = LocalStream;
+    type Prepared = u64;
+
+    fn prepare(&mut self, item: &Self::Item) -> Result<Self::Prepared, Fault<Self::Fault>> {
+      let id = item.id.get();
+      if id == 1 {
+        lock(&self.records).prep1_tid = Some(std::thread::current().id());
+        return Err(Fault::Recoverable(LocalFault {
+          code: Cell::new(77),
+        }));
+      }
+      Ok(id)
+    }
+
+    fn advance(
+      &mut self,
+      stream: &mut Self::Stream,
+      prepared: Result<Self::Prepared, Self::Fault>,
+      turn: &mut pipelined::Turn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let id = turn.item().id.get();
+      let count = stream.seen.get() + 1;
+      stream.seen.set(count);
+      if id == 0 {
+        lock(&self.records).owner_tid = Some(std::thread::current().id());
+        self.gate0.wait();
+        let _ = turn.answer(0);
+      } else {
+        let mut rec = lock(&self.records);
+        rec.adv1_tid = Some(std::thread::current().id());
+        rec.adv1_fault = prepared.err().map(|f| f.code.get());
+        rec.final_seen = count;
+        let _ = turn.answer(id);
+      }
+      Ok(())
+    }
+  }
+
+  let stepper = Stepper::install(42);
+  let gate0 = stepper.gate();
+  let mut guard0 = OpenOnDrop::new(gate0.clone());
+  let records = Arc::new(Mutex::new(Records {
+    owner_tid: None,
+    prep1_tid: None,
+    adv1_tid: None,
+    adv1_fault: None,
+    final_seen: 0,
+  }));
+
+  let opts = resolve_pipelined_opts(
+    team_opts(2, Limit::Unlimited, Limit::Unlimited),
+    4,
+    Some(2),
+    None,
+  );
+  let Staffed { team, producer } =
+    pipelined::threads::<_, _, LocalClaim, _, _, _, u64, u64, Pinned, Pull>(
+      TokioRuntime,
+      opts,
+      Partitioner::new().pinned(),
+      Parts::new(
+        LocalBuild {
+          gate0,
+          records: Arc::clone(&records),
+        },
+        (),
+        EventLog::new(),
+      )
+      .with_stepper(&stepper),
+    )
+    .await
+    .expect("pinned pipelined launch succeeds");
+
+  let out0 = Arc::new(Mutex::new(None));
+  let out1 = Arc::new(Mutex::new(None));
+
+  // Send item 0 and hold its owner thread at gate0 in advance.
+  producer
+    .reserve(&Address::new(1_u64), Priority::Batch)
+    .await
+    .expect("reserve 0")
+    .send(
+      LocalItem { id: Cell::new(0) },
+      LocalClaim {
+        id: 0,
+        slot: Arc::clone(&out0),
+      },
+    )
+    .expect("send 0");
+  settle().await;
+
+  // While the owner thread waits at gate0, the other thread prepares item 1 and returns LocalFault.
+  producer
+    .reserve(&Address::new(1_u64).ending(), Priority::Batch)
+    .await
+    .expect("reserve 1")
+    .send(
+      LocalItem { id: Cell::new(1) },
+      LocalClaim {
+        id: 1,
+        slot: Arc::clone(&out1),
+      },
+    )
+    .expect("send 1");
+  settle().await;
+
+  guard0.open();
+  settle().await;
+
+  drop(producer);
+  let report = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
+  assert_eq!(report.detached(), 0);
+
+  let rec = lock(&records);
+  assert!(rec.owner_tid.is_some());
+  assert!(rec.prep1_tid.is_some());
+  assert_eq!(
+    rec.adv1_tid, rec.owner_tid,
+    "pinned stream stays on its owner thread"
+  );
+  assert_ne!(
+    rec.prep1_tid, rec.adv1_tid,
+    "fault raised on one thread must be read by advance on another"
+  );
+  assert_eq!(rec.adv1_fault, Some(77));
+  assert_eq!(rec.final_seen, 2);
+  assert!(matches!(*lock(&out0), Some(Outcome::Answered(0))));
+  assert!(matches!(*lock(&out1), Some(Outcome::Answered(1))));
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn pipelined_a_snapshot_reads_its_windows() {
+  struct SnapBuild {
+    adv_gate: crate::test_util::Gate,
+    prep_gate_a: crate::test_util::Gate,
+    prep_gate_b: crate::test_util::Gate,
+  }
+
+  struct SnapWork {
+    adv_gate: crate::test_util::Gate,
+    prep_gate_a: crate::test_util::Gate,
+    prep_gate_b: crate::test_util::Gate,
+  }
+
+  impl Build for SnapBuild {
+    type State = SnapWork;
+    type Error = core::convert::Infallible;
+
+    fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(SnapWork {
+        adv_gate: self.adv_gate.clone(),
+        prep_gate_a: self.prep_gate_a.clone(),
+        prep_gate_b: self.prep_gate_b.clone(),
+      })
+    }
+  }
+
+  impl Pipelined for SnapWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+    type Prepared = u64;
+
+    fn prepare(&mut self, item: &Self::Item) -> Result<Self::Prepared, Fault<Self::Fault>> {
+      if item.id == 3 {
+        self.prep_gate_a.wait();
+      } else if item.id == 10 {
+        self.prep_gate_b.wait();
+      }
+      Ok(item.id)
+    }
+
+    fn advance(
+      &mut self,
+      _stream: &mut (),
+      prepared: Result<Self::Prepared, Self::Fault>,
+      turn: &mut pipelined::Turn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let id = turn.item().id;
+      if id == 0 {
+        self.adv_gate.wait();
+      }
+      let _ = turn.answer(prepared.unwrap_or(id));
+      Ok(())
+    }
+  }
+
+  let stepper = Stepper::install(43);
+  let adv_gate = stepper.gate();
+  let mut adv_guard = OpenOnDrop::new(adv_gate.clone());
+  let prep_gate_a = stepper.gate();
+  let mut prep_guard_a = OpenOnDrop::new(prep_gate_a.clone());
+  let prep_gate_b = stepper.gate();
+  let mut prep_guard_b = OpenOnDrop::new(prep_gate_b.clone());
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(16, &log);
+
+  let opts = resolve_pipelined_opts(
+    team_opts(3, Limit::Unlimited, Limit::Unlimited),
+    8,
+    Some(4),
+    None,
+  );
+  let Staffed { team, producer } =
+    pipelined::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+      TokioRuntime,
+      opts,
+      Partitioner::new(),
+      Parts::new(
+        SnapBuild {
+          adv_gate,
+          prep_gate_a,
+          prep_gate_b,
+        },
+        below.edge(),
+        EventLog::new(),
+      )
+      .with_stepper(&stepper),
+    )
+    .await
+    .expect("pipelined launch succeeds");
+
+  let mut stubs = Vec::new();
+  let send = |addr: Address<u64, u64>, id: u64| {
+    let prod = producer.clone();
+    let (ticket, stub) = Ticket::new(id, &log);
+    async move {
+      prod
+        .reserve(&addr, Priority::Batch)
+        .await
+        .expect("reserve")
+        .send(Item::new(id), ticket)
+        .expect("send");
+      (id, stub)
+    }
+  };
+
+  // Stream A: item 0 reaches advance gate; 1 and 2 are prepared; 3 reaches prepare gate A.
+  stubs.push(send(Address::new(1_u64), 0).await);
+  settle().await;
+  stubs.push(send(Address::new(1_u64), 1).await);
+  stubs.push(send(Address::new(1_u64), 2).await);
+  settle().await;
+  stubs.push(send(Address::new(1_u64).ending(), 3).await);
+  settle().await;
+
+  // Stream B: item 10 reaches prepare gate B while item 11 stays queued (stream B asks).
+  stubs.push(send(Address::new(2_u64), 10).await);
+  stubs.push(send(Address::new(2_u64).ending(), 11).await);
+  settle().await;
+
+  // Gate 1 (all three gates closed): stream B asks (1), stream A holds 1 and 2 prepared (2).
+  let snap1 = team.snapshot();
+
+  // Gate 2: open prepare gate A -> stream A holds 1, 2, 3 prepared; member prepares stream B's 11.
+  prep_guard_a.open();
+  settle().await;
+  let snap2 = team.snapshot();
+
+  // Gate 3: open prepare gate B -> stream B finishes 10 and 11; stream A still holds 1, 2, 3.
+  prep_guard_b.open();
+  settle().await;
+  let snap3 = team.snapshot();
+
+  // End: open advance gate -> stream A finishes 0..=3; advance one sample period so member turns
+  // are refreshed in the snapshot.
+  adv_guard.open();
+  advance_secs(1).await;
+  let snap4 = team.snapshot();
+
+  drop(producer);
+  let report = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
+  assert_eq!(report.detached(), 0);
+
+  assert_eq!(snap1.preparable(), 1, "stream B asks at gate 1");
+  assert_eq!(snap1.prepared(), 2, "stream A has 2 prepared at gate 1");
+  assert_eq!(snap2.preparable(), 0, "no stream asks at gate 2");
+  assert_eq!(
+    snap2.prepared(),
+    4,
+    "3 on stream A + 1 on stream B at gate 2"
+  );
+  assert_eq!(snap3.preparable(), 0, "no stream asks at gate 3");
+  assert_eq!(snap3.prepared(), 3, "3 on stream A at gate 3");
+  assert_eq!(snap4.preparable(), 0, "no stream asks at end");
+  assert_eq!(snap4.prepared(), 0, "nothing prepared at end");
+  let total_turns: u64 = snap4.members().iter().map(|m| m.turns()).sum();
+  assert_eq!(total_turns, 12, "6 items x 2 stages = 12 turns");
+
+  for (id, stub) in stubs {
+    assert_eq!(stub.outcome(), Some(Ok(id)), "item {id}");
+  }
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn pipelined_a_launch_that_cannot_have_its_queues_is_refused() {
+  // 64 MiB item at depth 2^22: `resolve` probes `()` (32 MiB ring, valid), while the real item's
+  // ring requires 256 TiB and is refused before any member starts.
+  type Huge = [u64; 1 << 23];
+
+  struct HugeBuild(Arc<AtomicUsize>);
+  struct HugePipelined;
+
+  impl Build for HugeBuild {
+    type State = HugePipelined;
+    type Error = core::convert::Infallible;
+
+    fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      self.0.fetch_add(1, Ordering::SeqCst);
+      Ok(HugePipelined)
+    }
+  }
+
+  impl Pipelined for HugePipelined {
+    type Item = Huge;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+    type Prepared = u64;
+
+    fn prepare(&mut self, _: &Self::Item) -> Result<Self::Prepared, Fault<Self::Fault>> {
+      Ok(0)
+    }
+
+    fn advance(
+      &mut self,
+      _: &mut (),
+      _: Result<Self::Prepared, Self::Fault>,
+      _: &mut pipelined::Turn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      Ok(())
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let built = Arc::new(AtomicUsize::new(0));
+  let opts = resolve_pipelined_opts(
+    team_opts(1, Limit::Unlimited, Limit::Unlimited),
+    1 << 22,
+    Some(1),
+    None,
+  );
+  let launched = pipelined::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(HugeBuild(Arc::clone(&built)), below.edge(), EventLog::new()),
+  )
+  .await;
+
+  match launched {
+    Err(unstaffed) => {
+      assert!(
+        matches!(unstaffed.cause(), LaunchFailure::Queue),
+        "expected LaunchFailure::Queue, got {:?}",
+        unstaffed.cause()
+      );
+      assert_eq!(built.load(Ordering::SeqCst), 0);
+    }
+    Ok(Staffed { team, producer }) => {
+      drop(producer);
+      let _ = shutdown_after(team, Shutdown::Abort(Grace::after(Duration::ZERO)), 2).await;
+      panic!("expected LaunchFailure::Queue for unbuildable queue depth, but launch succeeded");
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn pipelined_an_advance_asks_and_emits() {
+  #[derive(Clone, Copy)]
+  struct AddSvc;
+
+  impl Service for AddSvc {
+    type Request = u64;
+    type Response = u64;
+    type Error = &'static str;
+    type Fault = &'static str;
+    type Lane = Priority;
+  }
+
+  struct SvcBuild;
+  struct SvcWork;
+
+  impl Build for SvcBuild {
+    type State = SvcWork;
+    type Error = core::convert::Infallible;
+
+    fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(SvcWork)
+    }
+  }
+
+  impl Work for SvcWork {
+    type Item = u64;
+    type Output = core::convert::Infallible;
+    type Answer = Result<u64, &'static str>;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(&mut self, _: &mut (), turn: &mut Turn<'_, Self>) -> Result<(), Fault<Self::Fault>> {
+      for (at, &req) in turn.items().iter().enumerate() {
+        let _ = turn.answer(at, Ok(req + 1000));
+      }
+      Ok(())
+    }
+  }
+
+  struct CallerBuild;
+  struct CallerWork;
+
+  impl Build for CallerBuild {
+    type State = CallerWork;
+    type Error = core::convert::Infallible;
+
+    fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(CallerWork)
+    }
+  }
+
+  impl Calls<AddSvc> for CallerWork {}
+
+  impl Pipelined for CallerWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+    type Prepared = u64;
+
+    fn prepare(&mut self, item: &Self::Item) -> Result<Self::Prepared, Fault<Self::Fault>> {
+      Ok(item.id * 10)
+    }
+
+    fn advance(
+      &mut self,
+      _: &mut (),
+      prepared: Result<Self::Prepared, Self::Fault>,
+      turn: &mut pipelined::Turn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let val = prepared.unwrap_or(0);
+      let reply = turn.request(AddSvc, Priority::Batch, val).unwrap_or(0);
+      let _ = turn.emit((turn.item().id, reply));
+      let _ = turn.answer(reply);
+      Ok(())
+    }
+  }
+
+  let svc_obs = EventLog::new();
+  let svc_opts = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 4);
+  let Staffed {
+    team: svc_team,
+    producer: svc_prod,
+  } = pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
+    TokioRuntime,
+    svc_opts,
+    Parts::new(SvcBuild, (), svc_obs.clone()),
+  )
+  .await
+  .expect("service launch succeeds");
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let caller_opts = resolve_pipelined_opts(
+    team_opts(2, Limit::Unlimited, Limit::Unlimited),
+    4,
+    Some(2),
+    None,
+  );
+  let Staffed {
+    team: caller_team,
+    producer: caller_prod,
+  } = pipelined::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    caller_opts,
+    Partitioner::new(),
+    Parts::new(CallerBuild, below.edge(), EventLog::new())
+      .with_service(AddSvc, Requests::over(svc_prod)),
+  )
+  .await
+  .expect("pipelined caller launch succeeds");
+
+  let (ticket, stub) = Ticket::new(7, &log);
+  caller_prod
+    .reserve(&Address::new(1_u64).ending(), Priority::Batch)
+    .await
+    .expect("reserve")
+    .send(Item::new(7), ticket)
+    .expect("send");
+
+  wait_until_async(|| stub.outcome().is_some(), "pipelined advance answered").await;
+
+  drop(caller_prod);
+  let report = shutdown_after(caller_team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
+  assert_eq!(report.detached(), 0);
+
+  advance_secs(2).await;
+  wait_until_async(|| svc_obs.has_stopped(), "service stops on end of input").await;
+  let svc_report = svc_team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(svc_report.detached(), 0);
+
+  assert_eq!(stub.outcome(), Some(Ok(1070)));
+  let sent_values: Vec<(u64, u64)> = below.sent().into_iter().map(|(_, out)| out).collect();
+  assert_eq!(sent_values, vec![(7, 1070)]);
 }

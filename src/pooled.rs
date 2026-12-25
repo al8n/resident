@@ -24,6 +24,7 @@ use crate::{
   Downstream, Effective, Event, Fingerprint, LaunchFailure, Limit, Loss, Machine, Observer, Parts,
   Refused, ResolveError, Returned, Staffed, Stopping, TeamLane, TeamOptions, TryRefused,
   Unanswered, Unstaffed, Work,
+  body::Works,
   claim::{Guarded, discard, dispose, let_go},
   driver::{Counted, DriverMode, Record, TaskMode, ThreadMode},
   event::{tell, tell_keeping},
@@ -1278,8 +1279,15 @@ fn make_channel<I, G: Claim, L: TeamLane>(
 }
 
 /// Type-erased snapshot handle over a pooled team's channel sender.
-struct PooledChannelView<I, G: Claim, L: TeamLane> {
+pub(crate) struct PooledChannelView<I, G: Claim, L: TeamLane> {
   tx: Held<PooledSender<I, G, L>>,
+}
+
+#[cfg(test)]
+impl<I, G: Claim, L: TeamLane> PooledChannelView<I, G, L> {
+  pub(crate) const fn empty() -> Self {
+    Self { tx: Held::empty() }
+  }
 }
 
 impl<I: Send + 'static, G: Claim, L: TeamLane> ChannelSnapshot for PooledChannelView<I, G, L> {
@@ -1593,7 +1601,10 @@ where
   <B::State as Work>::Fault: fmt::Display,
   B::Error: fmt::Display + Send + 'static,
 {
-  launch::<R, ThreadMode<B>, <B::State as Work>::Item, G, D, Obs, L>(runtime, options, parts).await
+  launch::<R, ThreadMode<B, Works<B::State>>, <B::State as Work>::Item, G, D, Obs, L>(
+    runtime, options, parts,
+  )
+  .await
 }
 
 /// Launches a pooled team of runtime tasks over one shared multi-lane queue.

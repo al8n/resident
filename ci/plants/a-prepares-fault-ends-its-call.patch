@@ -1,0 +1,15 @@
+diff --git a/src/body.rs b/src/body.rs
+index 9b90448..85b8264 100644
+--- a/src/body.rs
++++ b/src/body.rs
+@@ -138,7 +138,9 @@ impl<T: Pipelined<Fault: Send> + 'static> OnThread for Stages<T> {
+         match catch_unwind(AssertUnwindSafe(|| body.prepare(item))) {
+           Ok(Ok(prepared)) => CallEnd::Made(Ok(prepared)),
+           // The item's own failure: its `advance` is given it, and nothing of the turn is settled.
+-          Ok(Err(Fault::Recoverable(fault))) => CallEnd::Made(Err(fault)),
++          Ok(Err(Fault::Recoverable(fault))) => {
++            CallEnd::Ended(Ended::returned(Err(Fault::Recoverable(fault))))
++          }
+           Ok(Err(fatal @ Fault::Fatal(_))) => CallEnd::Ended(Ended::returned(Err(fatal))),
+           Err(payload) => CallEnd::Ended(Ended::panicked(payload)),
+         }

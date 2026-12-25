@@ -1,0 +1,13 @@
+diff --git a/src/team.rs b/src/team.rs
+index 9cd38a9..bf2787c 100644
+--- a/src/team.rs
++++ b/src/team.rs
+@@ -891,7 +891,7 @@ impl Team {
+       tombstones: streams.tombstones,
+       tracked_keys: streams.tracked_keys,
+       preparable: streams.preparable,
+-      prepared: streams.prepared,
++      prepared: streams.preparable,
+       quarantined,
+       suspects,
+     }

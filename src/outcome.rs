@@ -48,11 +48,14 @@ pub enum Unanswered<F> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Displacement {
-  /// A state was lost: its member's, or the one that held an earlier item of its stream.
+  /// A state was lost: its member's, or the one that held another item of its stream: an earlier
+  /// one; or, in a pipelined team, one behind it that was to be prepared.
   Lost(Loss),
-  /// An earlier item of its stream was withdrawn before its work.
+  /// Another item of its stream was withdrawn before its work: an earlier one; or, in a pipelined
+  /// team, one behind it that was to be prepared.
   Withdrawn,
-  /// An earlier item of its stream was quarantined.
+  /// Another item of its stream was quarantined: an earlier one; or, in a pipelined team, one
+  /// behind it that was to be prepared.
   Quarantined(Loss),
   /// Its stream's scope was released while it was queued.
   Released,

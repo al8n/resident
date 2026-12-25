@@ -14,9 +14,12 @@ use hybrid_array::Array;
 use crate::{
   AsyncBuild, AsyncWork, Build, Claim, Downstream, Effective, LaunchFailure, Limit, Machine,
   Observer, Parts, ResolveError, Staffed, TeamLane, TeamOptions, Unstaffed, Work,
+  between::{Lifts, Straight},
+  body::Works,
   driver::{DriverMode, TaskMode, ThreadMode},
   entry::Queue,
   held::Held,
+  intake::Intake,
   launch::{BuiltChannel, LaunchParts, PART_TAKEN},
   lists::Row,
   policy::TeamPolicy,
@@ -291,7 +294,7 @@ where
 {
   launch::<
     R,
-    ThreadMode<B>,
+    ThreadMode<B, Works<B::State>>,
     <B::State as Work>::Item,
     G,
     D,
@@ -302,7 +305,17 @@ where
     <B::State as Work>::Stream,
     M,
     U,
-  >(runtime, options, partitioner, parts)
+    Straight,
+    intake::KeyedIntake<
+      K,
+      C,
+      <B::State as Work>::Item,
+      G,
+      <B::State as Work>::Stream,
+      M,
+      <L as Lane>::N,
+    >,
+  >(runtime, &options, partitioner, parts, ())
   .await
 }
 
@@ -370,22 +383,34 @@ where
     <B::State as AsyncWork>::Stream,
     M,
     U,
-  >(runtime, options, partitioner, parts)
+    Straight,
+    intake::KeyedIntake<
+      K,
+      C,
+      <B::State as AsyncWork>::Item,
+      G,
+      <B::State as AsyncWork>::Stream,
+      M,
+      <L as Lane>::N,
+    >,
+  >(runtime, &options, partitioner, parts, ())
   .await
 }
 
-/// A keyed team's ways, over the lane count of `L`.
-type TeamKeyed<K, C, I, G, S, M, L> = ways::Keyed<K, C, I, G, S, M, <L as Lane>::N>;
+/// A keyed team's ways, over the lane count of `L`, what stands between each stream's queue and its
+/// turns, and its members' intake.
+type TeamKeyed<K, C, I, G, S, M, L, B, J> = ways::Keyed<K, C, I, G, S, M, <L as Lane>::N, B, J>;
 
-async fn launch<R, Mode, I, G, D, Obs, L, K, C, S, M, U>(
+pub(crate) async fn launch<R, Mode, I, G, D, Obs, L, K, C, S, M, U, B, J>(
   runtime: R,
-  options: Resolved<L>,
+  options: &Resolved<L>,
   partitioner: Partitioner<K, C, M, U>,
   parts: Parts<Mode::Build, D, Obs>,
+  plan: B::Plan,
 ) -> Result<Staffed<Producer<K, C, I, G, L, U>>, Unstaffed<Mode::Error>>
 where
   R: RuntimeLite,
-  Mode: DriverMode<TeamKeyed<K, C, I, G, S, M, L>> + 'static,
+  Mode: DriverMode<TeamKeyed<K, C, I, G, S, M, L, B, J>> + 'static,
   I: Send + 'static,
   G: Claim,
   D: Downstream<G::Origin, Mode::Output>,
@@ -396,11 +421,13 @@ where
   S: Default + 'static,
   M: Mobility<S>,
   U: Placer<K> + Send + Sync + 'static,
+  B: Lifts<I, G> + 'static,
+  J: Intake<Item = I, Claim = G, Seed = intake::KeyedSeed<K, C, I, G, S, M, L::N, B>>,
 {
   crate::launch::launch::<
     R,
     Mode,
-    TeamKeyed<K, C, I, G, S, M, L>,
+    TeamKeyed<K, C, I, G, S, M, L, B, J>,
     D,
     Obs,
     Producer<K, C, I, G, L, U>,
@@ -436,7 +463,7 @@ where
       } else {
         MobilityKind::Movable
       };
-      let table = StreamTable::<K, C, I, G, intake::RestedAs<G, S, M>, L::N>::new(
+      let table = StreamTable::<K, C, I, G, intake::RestedAs<G, S, M>, L::N, B>::new(
         Shape {
           mobility,
           width: options.width(),
@@ -444,7 +471,7 @@ where
           depth: depths,
           policy: policy.clone(),
           express,
-          plan: (),
+          plan,
         },
         shared.late,
         shared.lends,
@@ -458,10 +485,17 @@ where
         Mode::fingerprint,
         std::sync::Arc::clone(&observer),
       ));
-      let snapshot: std::sync::Arc<dyn ChannelSnapshot> = std::sync::Arc::new(
-        producer::KeyedChannelView::<K, C, I, G, _, L>::new(std::sync::Arc::clone(&table)),
-      );
-      let way = ways::Keyed::<K, C, I, G, S, M, L::N>::new(
+      let snapshot: std::sync::Arc<dyn ChannelSnapshot> =
+        std::sync::Arc::new(producer::KeyedChannelView::<
+          K,
+          C,
+          I,
+          G,
+          intake::RestedAs<G, S, M>,
+          L,
+          B,
+        >::new(std::sync::Arc::clone(&table)));
+      let way = ways::Keyed::<K, C, I, G, S, M, L::N, B, J>::new(
         std::sync::Arc::clone(&table),
         shared.record,
       );

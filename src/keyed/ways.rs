@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "driven from the keyed team's launch")]
 //! What a keyed team's supervisor's driver does of its team's streams: over the stream table, and
 //! its lists.
 

@@ -27,6 +27,8 @@ use crate::{
   driver::{Fact, Reach, Record},
   fixtures::{Below, Counter, Edge, Item, LABEL, Ticket, fingerprint},
   heartbeat::Reading,
+  intake::Intake,
+  ledger::Stage,
   member::{Ask, BuildEnd, CallEnd, Caught, End, Ended, Hands, Loop, Outbox, Shares, Stepped},
   park::{self, MemberWaker},
   quarantine::Quarantine,
@@ -60,6 +62,12 @@ pub(super) struct Ctx<'a> {
   pub(super) request_replies: &'a mut BTreeMap<u64, Vec<super::SimRequestReply>>,
   /// Readings of `is_given_up` for each item, in order.
   pub(super) given_up_reads: &'a mut BTreeMap<u64, Vec<bool>>,
+  /// Readings of `is_withdrawn` for each item, in order.
+  pub(super) withdrawn_reads: &'a mut BTreeMap<u64, Vec<bool>>,
+  /// Members that entered `prepare` for each item, in call order.
+  pub(super) prepare_callers: &'a mut BTreeMap<u64, Vec<Member>>,
+  /// What `advance` received (`Ok(id)` or `Err(fault)`) for each item.
+  pub(super) advance_made: &'a mut BTreeMap<u64, Result<u64, &'static str>>,
 }
 
 /// Where a law can ask a member to stop: the step it makes next.
@@ -168,8 +176,14 @@ impl OpenRequest {
   }
 }
 
-/// The call in hand: its items, and where the script stands in them.
-struct Call {
+/// The call in hand: its stage, its items, what its `prepare` made (for `advance`), and where the
+/// script stands in them.
+struct Call<M> {
+  stage: Stage,
+  /// For `Stage::Prepare`: whether this is the item's second `prepare` call.
+  second: bool,
+  /// For `Stage::Advance`: what `prepare` made, held until the call ends.
+  _made: Option<M>,
   items: Vec<Item>,
   at: usize,
   act: usize,
@@ -188,9 +202,48 @@ struct Call {
   spin_request: bool,
 }
 
-impl Call {
-  fn new(items: Vec<Item>) -> Self {
+impl<M> Call<M> {
+  fn work(items: Vec<Item>) -> Self {
     Self {
+      stage: Stage::Work,
+      second: false,
+      _made: None,
+      items,
+      at: 0,
+      act: 0,
+      emits: 0,
+      forget: false,
+      door: None,
+      request: None,
+      keeps: false,
+      spin_emit: false,
+      spin_request: false,
+    }
+  }
+
+  fn prepare(items: Vec<Item>, second: bool) -> Self {
+    Self {
+      stage: Stage::Prepare,
+      second,
+      _made: None,
+      items,
+      at: 0,
+      act: 0,
+      emits: 0,
+      forget: false,
+      door: None,
+      request: None,
+      keeps: false,
+      spin_emit: false,
+      spin_request: false,
+    }
+  }
+
+  fn advance(items: Vec<Item>, made: M) -> Self {
+    Self {
+      stage: Stage::Advance,
+      second: false,
+      _made: Some(made),
       items,
       at: 0,
       act: 0,
@@ -236,7 +289,7 @@ pub(super) struct Gen<F: Field = PoolField> {
   resume: Script,
   /// Whether a resumed task poll inside a call must first run [`park::begin_call_poll`].
   task_write: bool,
-  call: Option<Call>,
+  call: Option<Call<<<F::Way as Ways>::Intake as Intake>::Made>>,
   pub(super) frozen: bool,
   pub(super) freeze_asked: bool,
   pub(super) held: bool,
@@ -497,8 +550,23 @@ impl<F: Field> Gen<F> {
     F::taken(self.machine.intake())
   }
 
+  /// Item ids of any `Prepared` values still held on this generation's stack (`call` or `intake`).
+  pub(super) fn held_prepared_ids(&self) -> Vec<u64> {
+    let mut ids = Vec::new();
+    if let Some(call) = &self.call
+      && let Some(made) = &call._made
+      && let Some(id) = F::prepared_id_of(made)
+    {
+      ids.push(id);
+    }
+    if let Some(id) = F::intake_prepared_id(self.machine.intake()) {
+      ids.push(id);
+    }
+    ids
+  }
+
   /// One step.
-  pub(super) fn step(&mut self, ctx: &mut Ctx<'_>) {
+  pub(super) fn step(&mut self, field: &mut F, ctx: &mut Ctx<'_>) {
     if self.parked {
       // A poll begins: woken, it re-attends its counting waker and runs again.
       self.parked = false;
@@ -525,7 +593,7 @@ impl<F: Field> Gen<F> {
     }
     let script = mem::replace(&mut self.script, Script::Ended);
     self.script = match script {
-      Script::Machine => self.step_machine(ctx),
+      Script::Machine => self.step_machine(field, ctx),
       Script::Leave => {
         self.reach.waker().run().leave();
         if self.cancelled {
@@ -587,7 +655,7 @@ impl<F: Field> Gen<F> {
         self.machine.built(BuildEnd::Built);
         Script::Machine
       }
-      Script::Act => self.act(ctx),
+      Script::Act => self.act(field, ctx),
       Script::ActStall(_) => Script::Act,
       Script::AwaitCheck(gate) => {
         if ctx.gates.contains(&gate) {
@@ -639,25 +707,25 @@ impl<F: Field> Gen<F> {
         self.machine.state_dropped();
         Script::Machine
       }
-      Script::StreamDropStall(_) => self.step_machine_now(ctx),
+      Script::StreamDropStall(_) => self.step_machine_now(field, ctx),
       Script::Ended => Script::Ended,
     };
   }
 
   /// Steps [`Loop`] once, stalling before `Phase::Boundary` if a closed stream's state drop is
   /// scripted to stall on an unopened gate.
-  fn step_machine(&mut self, ctx: &mut Ctx<'_>) -> Script {
+  fn step_machine(&mut self, field: &mut F, ctx: &mut Ctx<'_>) -> Script {
     if self.machine.is_at_boundary()
       && let Some(gate) = F::stream_drop_stall(self.machine.intake(), ctx)
       && !ctx.gates.contains(&gate)
     {
       return Script::StreamDropStall(gate);
     }
-    self.step_machine_now(ctx)
+    self.step_machine_now(field, ctx)
   }
 
   /// Steps [`Loop`] once and maps its [`Ask`] to the runner's next script state.
-  fn step_machine_now(&mut self, ctx: &mut Ctx<'_>) -> Script {
+  fn step_machine_now(&mut self, field: &mut F, ctx: &mut Ctx<'_>) -> Script {
     let mut out = Outbox::default();
     let _trace_guard = F::enter_step_ctx(
       self.member,
@@ -674,17 +742,46 @@ impl<F: Field> Gen<F> {
       Ask::Build => Script::Build,
       Ask::Call => {
         let mut lent = self.machine.lend().expect("a call lends its turn's items");
-        let last = lent.is_last();
-        let (items, stream, _) = lent.split();
-        let items = items.to_vec();
-        F::record_call(
-          self.member,
-          stream.expect("a work call lends its stream state"),
-          &items,
-          last,
-          ctx,
-        );
-        self.call = Some(Call::new(items));
+        match lent.stage() {
+          Stage::Prepare => {
+            let items = lent.items().to_vec();
+            assert_eq!(items.len(), 1, "a prepare turn lends one item");
+            let callers = ctx.prepare_callers.entry(items[0].id).or_default();
+            let second = !callers.is_empty();
+            callers.push(self.member);
+            self.call = Some(Call::prepare(items, second));
+          }
+          Stage::Advance => {
+            let made = lent.made().expect("an advance call lends what was made");
+            let last = lent.is_last();
+            let (items, stream, _) = lent.split();
+            let items = items.to_vec();
+            if let Some(note) = field.on_advance_made(items[0].id, &made) {
+              ctx.advance_made.insert(items[0].id, note);
+            }
+            F::record_call(
+              self.member,
+              stream.expect("an advance call lends its stream state"),
+              &items,
+              last,
+              ctx,
+            );
+            self.call = Some(Call::advance(items, made));
+          }
+          Stage::Work => {
+            let last = lent.is_last();
+            let (items, stream, _) = lent.split();
+            let items = items.to_vec();
+            F::record_call(
+              self.member,
+              stream.expect("a work call lends its stream state"),
+              &items,
+              last,
+              ctx,
+            );
+            self.call = Some(Call::work(items));
+          }
+        }
         Script::Act
       }
       Ask::DropState => {
@@ -745,12 +842,66 @@ impl<F: Field> Gen<F> {
     Script::Leave
   }
 
-  /// One act of the body's script; or, once an item's acts are done, its answer.
-  fn act(&mut self, ctx: &mut Ctx<'_>) -> Script {
+  /// One act of the body's script; or, once an item's acts are done, its answer (or its made value
+  /// for a `prepare`).
+  fn act(&mut self, field: &mut F, ctx: &mut Ctx<'_>) -> Script {
     let plan = ctx.plan;
     let call = self.call.as_mut().expect("an act comes in a call");
     let at = call.at;
     let item = call.items[at];
+    if call.stage == Stage::Prepare {
+      let second = call.second;
+      let Some(&act) = plan.prepare_acts_of(item.id, second).get(call.act) else {
+        self.call = None;
+        let made = field
+          .made(&item, Ok(()))
+          .expect("a pipelined field makes a value for prepare");
+        self.machine.called(CallEnd::Made(made));
+        return Script::Machine;
+      };
+      call.act += 1;
+      return match act {
+        Act::Stall(gate) => {
+          if ctx.gates.contains(&gate) {
+            Script::Act
+          } else {
+            Script::ActStall(gate)
+          }
+        }
+        Act::Await(gate) => {
+          if ctx.gates.contains(&gate) {
+            Script::Act
+          } else if self.kind == MemberKind::Task {
+            self.park(Wait::Gate(gate), Script::AwaitCheck(gate))
+          } else {
+            Script::ActStall(gate)
+          }
+        }
+        Act::Panic => {
+          self.call = None;
+          self
+            .machine
+            .called(CallEnd::Ended(Ended::panicked(Box::new(PANIC))));
+          Script::Machine
+        }
+        Act::Lose => {
+          self.call = None;
+          self
+            .machine
+            .called(CallEnd::Ended(Ended::returned(Err(Fault::Fatal(LOSE)))));
+          Script::Machine
+        }
+        Act::Fail => {
+          self.call = None;
+          let made = field
+            .made(&item, Err(FAIL))
+            .expect("a pipelined field makes a fault for prepare");
+          self.machine.called(CallEnd::Made(made));
+          Script::Machine
+        }
+        other => unreachable!("prepare_acts rejected `{other:?}` when the plan was made"),
+      };
+    }
     let Some(&act) = plan.acts_of(item.id).get(call.act) else {
       // The item's acts are done: read `is_given_up` and answer with its id unless forgotten.
       let forget = call.forget;
@@ -808,11 +959,16 @@ impl<F: Field> Gen<F> {
         }
       }
       Act::Withdrawn => {
-        {
+        let withdrawn = {
           let mut lent = self.machine.lend().expect("a body reads through its doors");
-          let _ = Doors::<Out, u64>::is_withdrawn(lent.doors(), at);
-        }
+          Doors::<Out, u64>::is_withdrawn(lent.doors(), at)
+        };
         self.drain_machine(ctx);
+        ctx
+          .withdrawn_reads
+          .entry(item.id)
+          .or_default()
+          .push(withdrawn);
         Script::Act
       }
       Act::Forget => {

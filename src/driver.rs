@@ -25,8 +25,9 @@ use crate::{
   Activity, AsyncBuild, AsyncWork, Build, BuildFailure, CallbackKind, CallbackPanic, Claim, Defect,
   Downstream, Effective, Event, Fingerprint, Generation, LaunchFailure, Limit, Loss, LossKind,
   Member, MemberFailure, MemberIndex, MemberState, Observer, Outcome, Phase, Reassignment,
-  ShutdownReport, Stopping, TeamOptions, Tiered, Unanswered, Unbuilt, Unstaffed, Work,
+  ShutdownReport, Stopping, TeamOptions, Tiered, Unanswered, Unbuilt, Unstaffed,
   acts::{self, Acts, work_off},
+  body::OnThread,
   cell::{DownstreamCell, LateMarks, Owed},
   claim::{Claims, Guarded, LateLends, Lend, discard, dispose, let_go, wake_caught},
   entry::{After, Spent},
@@ -1592,23 +1593,25 @@ pub(crate) trait DriverMode<W: Ways> {
 }
 
 /// [`DriverMode`] for a team of resident OS threads.
-pub(crate) struct ThreadMode<B>(PhantomData<fn() -> B>);
+pub(crate) struct ThreadMode<B, C>(PhantomData<fn() -> (B, C)>);
 
-impl<B, W> DriverMode<W> for ThreadMode<B>
+impl<B, C, W> DriverMode<W> for ThreadMode<B, C>
 where
   B: Build,
-  B::State: Work<
+  C: OnThread<
+      Body = B::State,
       Item = W::Item,
       Answer = <W::Claim as Claim>::Answer,
       Fault = <W::Claim as Claim>::Fault,
       Stream = <W::Intake as Intake>::Stream,
+      Made = <W::Intake as Intake>::Made,
     >,
   <W::Claim as Claim>::Fault: fmt::Display,
   B::Error: fmt::Display + Send + 'static,
   W: Ways,
 {
   type Build = B;
-  type Output = <B::State as Work>::Output;
+  type Output = C::Output;
   type Error = B::Error;
 
   fn kind() -> MemberKind {
@@ -1616,7 +1619,7 @@ where
   }
 
   fn fingerprint(item: &W::Item) -> Option<Fingerprint> {
-    <B::State as Work>::fingerprint(item)
+    C::fingerprint(item)
   }
 
   fn spawn<R, D>(
@@ -1698,7 +1701,7 @@ where
     if let Some(stack_size) = options.stack_size() {
       builder = builder.stack_size(stack_size.get());
     }
-    match builder.spawn(move || member_loop(args)) {
+    match builder.spawn(move || member_loop::<B, C, _, _>(args)) {
       Ok(_handle) => {
         #[cfg(all(feature = "test-util", not(loom)))]
         if let Some(stepper) = stepper {

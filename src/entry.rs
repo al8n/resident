@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "driven from the keyed team's driver")]
 //! An open stream of a keyed team, as its producers, its member and the team's driver share it:
 //! where its items stand, what it leaves to whoever runs an act of it, and the ports through which
 //! an item's guard reaches its stream, and a stream its table.

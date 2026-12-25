@@ -1,0 +1,13 @@
+diff --git a/src/entry/ahead.rs b/src/entry/ahead.rs
+index adaf404..3a81f05 100644
+--- a/src/entry/ahead.rs
++++ b/src/entry/ahead.rs
+@@ -109,7 +109,7 @@ impl<I: Send, G: Claim<Fault: Send>, P: Send> Between for Ahead<I, G, P> {
+   }
+ 
+   fn asks(&self, queued: usize) -> bool {
+-    self.window.is_listed() && (queued > 0 || self.window.waits())
++    self.window.is_listed() && queued > 0
+   }
+ 
+   fn holds(&self) -> bool {
