@@ -1,0 +1,16 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..d48db08 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -216,10 +216,7 @@ impl<S, Origin, O> State<S, Origin, O> {
+     wakes: &mut Vec<Waker>,
+   ) {
+     self.panics = self.panics.saturating_add(1);
+-    if panic_limit.is_some_and(|limit| self.panics >= limit.get()) {
+-      self.ordinals.close(spent);
+-      self.take(&[For::Window], None, wakes);
+-    }
++    let _ = (panic_limit, spent, wakes);
+   }
+ }
+ 

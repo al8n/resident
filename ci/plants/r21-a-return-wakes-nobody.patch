@@ -1,0 +1,21 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..aa5176c 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -785,7 +785,6 @@ where
+             Some(inner) => Inner::In(inner),
+             None => Inner::Missing,
+           };
+-          state.take(&[For::Turn], None, &mut wakes);
+           After::Pending(wakes)
+         }
+         StepOutcome::Done(finished) => {
+@@ -844,7 +843,7 @@ where
+               Some(inner) => Inner::In(inner),
+               None => Inner::Missing,
+             };
+-            state.take(&[For::Room, For::Turn], Some(cx.waker()), &mut wakes);
++            state.take(&[For::Room], Some(cx.waker()), &mut wakes);
+             let mut dropped = Vec::new();
+             state.leave(cx.waker(), &mut dropped);
+             After::Done(wakes, dropped, old_inner)

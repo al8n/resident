@@ -1,0 +1,22 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..9692b2d 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -840,11 +840,12 @@ where
+           if let Some((next_leaving, next_step)) = state.ordinals.leave() {
+             After::Next(next_leaving, next_step, wakes, old_inner)
+           } else {
+-            state.inner = match hands.take() {
+-              Some(inner) => Inner::In(inner),
+-              None => Inner::Missing,
+-            };
+-            state.take(&[For::Room, For::Turn], Some(cx.waker()), &mut wakes);
++            if let Some(inner) = hands.take() {
++              state.inner = Inner::In(inner);
++              state.take(&[For::Room, For::Turn], Some(cx.waker()), &mut wakes);
++            } else {
++              state.inner = Inner::Missing;
++            }
+             let mut dropped = Vec::new();
+             state.leave(cx.waker(), &mut dropped);
+             After::Done(wakes, dropped, old_inner)

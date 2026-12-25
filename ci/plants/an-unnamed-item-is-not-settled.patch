@@ -1,0 +1,17 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..dbf8014 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -408,10 +408,9 @@ impl<S, Origin: Clone, O> Shared<S, Origin, O> {
+         false
+       }
+     };
+-    let unused = if wants {
+-      let cloned = thrown.catch(|| origin.clone());
++    let unused = if wants && let Some(cloned) = thrown.catch(|| origin.clone()) {
+       let mut state = lock(&lane.state);
+-      let unused = state.ordinals.settle(ordinal, fate, cloned);
++      let unused = state.ordinals.settle(ordinal, fate, Some(cloned));
+       state.take(&[For::Window], None, &mut wakes);
+       unused
+     } else {

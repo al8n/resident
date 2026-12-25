@@ -1,0 +1,13 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..6bf58b7 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -732,7 +732,7 @@ where
+ 
+     let outcome = match (hands.as_mut(), step) {
+       (Some(inner), Step::Output(output)) => {
+-        match thrown.catch(|| inner.poll_ready(&mut Context::from_waker(&bell), parent)) {
++        match thrown.catch(|| inner.poll_ready(cx, parent)) {
+           None => StepOutcome::Done(Finished::OutputPanicked(Some(output))),
+           Some(Poll::Pending) => StepOutcome::Pending(output),
+           Some(Poll::Ready(answer)) if refused(&answer) => {

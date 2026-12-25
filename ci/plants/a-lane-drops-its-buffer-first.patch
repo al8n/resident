@@ -1,0 +1,23 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..305bbf9 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -322,15 +322,15 @@ impl<S, Origin, O> Drop for Shared<S, Origin, O> {
+       state.ordinals.empty(&mut spent);
+       wakers.extend(state.waiters.drain(..).map(|(waker, _)| waker));
+     }
++    for entry in spent {
++      discard(entry);
++    }
+     for inner in inners {
+       discard(inner);
+     }
+     for waker in wakers {
+       discard(waker);
+     }
+-    for entry in spent {
+-      discard(entry);
+-    }
+     if let Some(payload) = resting {
+       dispose(payload);
+     }

@@ -1,0 +1,12 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..a6f77e3 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -571,6 +571,7 @@ where
+         Entry::Lane(lane, panic_limit) => {
+           if drive(&lane, panic_limit, cx, own, &mut thrown).is_pending() {
+             pending = true;
++            break;
+           }
+         }
+       }

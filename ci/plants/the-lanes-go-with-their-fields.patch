@@ -1,0 +1,44 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..7690af9 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -303,39 +303,6 @@ impl<S, Origin, O> Shared<S, Origin, O> {
+   }
+ }
+ 
+-impl<S, Origin, O> Drop for Shared<S, Origin, O> {
+-  /// Breaks the ring `Lane -> inner -> node reserve -> bell -> Lane` by emptying every lane under
+-  /// its own lock, then dropping every inner first, then every waiter, then every buffered output
+-  /// or origin, and last any resting panic payload, each under a catch of its own.
+-  fn drop(&mut self) {
+-    let table = self.table.get_mut().unwrap_or_else(PoisonError::into_inner);
+-    let lanes = mem::take(&mut table.lanes);
+-    let resting = table.resting.take();
+-    let mut inners = Vec::new();
+-    let mut wakers = Vec::new();
+-    let mut spent = Vec::new();
+-    for lane in lanes.into_iter().flatten() {
+-      let mut state = lock(&lane.state);
+-      if let Inner::In(inner) = mem::replace(&mut state.inner, Inner::Missing) {
+-        inners.push(inner);
+-      }
+-      state.ordinals.empty(&mut spent);
+-      wakers.extend(state.waiters.drain(..).map(|(waker, _)| waker));
+-    }
+-    for inner in inners {
+-      discard(inner);
+-    }
+-    for waker in wakers {
+-      discard(waker);
+-    }
+-    for entry in spent {
+-      discard(entry);
+-    }
+-    if let Some(payload) = resting {
+-      dispose(payload);
+-    }
+-  }
+-}
+ 
+ impl<S, Origin: Clone, O> Shared<S, Origin, O> {
+   /// Records that `by` holds `ordinal` of `lane` in hand. Wakes nobody.

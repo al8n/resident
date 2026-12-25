@@ -1,0 +1,19 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..785b3d8 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -471,13 +471,7 @@ impl<S, Origin: Clone, O> Shared<S, Origin, O> {
+       let waker = cx.waker().clone();
+       let (gate, unused_waker) = {
+         let mut state = lock(&lane.state);
+-        let gate = state.ordinals.gate(ordinal, by, tail);
+-        let unused_waker = if gate == Gate::Wait {
+-          state.join(waker, For::Window)
+-        } else {
+-          Some(waker)
+-        };
+-        (gate, unused_waker)
++        (Gate::Wait, state.join(waker, For::Window))
+       };
+       if let Some(waker) = unused_waker {
+         thrown.drop_val(waker);

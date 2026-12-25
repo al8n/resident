@@ -1,0 +1,21 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..592e404 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -789,6 +789,7 @@ where
+           After::Pending(wakes)
+         }
+         StepOutcome::Done(finished) => {
++          let stop = matches!(finished, Finished::OutputPanicked(_));
+           let old_inner = match finished {
+             Finished::Sent => {
+               if let Some(origin) = state.ordinals.returned(leaving, Returned::Done) {
+@@ -837,7 +838,7 @@ where
+               hands.take()
+             }
+           };
+-          if let Some((next_leaving, next_step)) = state.ordinals.leave() {
++          if !stop && let Some((next_leaving, next_step)) = state.ordinals.leave() {
+             After::Next(next_leaving, next_step, wakes, old_inner)
+           } else {
+             state.inner = match hands.take() {

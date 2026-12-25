@@ -1,0 +1,13 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..ef85a93 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -785,7 +785,7 @@ where
+             Some(inner) => Inner::In(inner),
+             None => Inner::Missing,
+           };
+-          state.take(&[For::Turn], None, &mut wakes);
++          state.take(&[For::Room, For::Turn], None, &mut wakes);
+           After::Pending(wakes)
+         }
+         StepOutcome::Done(finished) => {

@@ -615,6 +615,33 @@ a-tape-forgets-when.patch replay::tests::a_tape_answers_what_its_team_told
 a-fence-is-not-taped.patch replay::tests::a_tape_answers_what_its_team_told
 a-tape-reads-a-graceful-stop-as-an-abort.patch replay::tests::every_input_reads_back_as_itself
 a-tape-keeps-the-value-alone.patch replay::tests::a_tape_keeps_each_tier
+r4-the-head-is-read-before-the-send.patch reorder::lane::tests::r4_a_step_made_ready_inside_a_send_leaves_in_the_same_poll
+a-return-wakes-every-wait.patch reorder::lane::tests::two_waits_for_room_wake_nobody
+the-first-pending-lane-ends-the-poll.patch reorder::lane::tests::a_full_lane_holds_back_no_other
+a-hole-ends-the-walk.patch reorder::lane::tests::a_lane_above_one_that_was_never_made_is_driven
+a-waker-is-dropped-with-no-catch.patch reorder::lane::tests::a_waker_whose_drop_panics_leaves_the_lane_whole
+an-unwound-reserve-puts-its-output-back.patch reorder::lane::tests::an_unwind_costs_the_one_output_it_was_called_for
+an-unwind-ends-its-poll.patch reorder::lane::tests::an_unwind_costs_the_one_output_it_was_called_for
+a-panic-limit-closes-nothing.patch reorder::lane::tests::a_limit_of_one_closes_its_lane_at_the_first_panic
+a-sent-output-ends-no-row.patch reorder::lane::tests::a_limit_counts_the_panics_in_a_row
+a-told-mark-ends-the-row.patch reorder::lane::tests::a_limit_counts_the_panics_in_a_row
+a-row-ends-with-its-poll.patch reorder::lane::tests::a_limit_counts_the_panics_in_a_row
+a-failed-clone-is-not-counted.patch reorder::lane::tests::a_limit_counts_the_panics_in_a_row
+no-limit-reads-as-one.patch reorder::lane::tests::with_no_limit_no_lane_closes
+one-row-for-every-lane.patch reorder::lane::tests::each_lane_counts_its_own_panics
+a-marks-panic-is-counted.patch reorder::lane::tests::a_mark_that_unwinds_is_not_counted
+a-lane-keeps-its-first-limit.patch reorder::lane::tests::a_limit_that_is_set_late_holds_for_every_lane
+a-clone-that-panics-ends-its-poll.patch reorder::lane::tests::an_inner_that_always_unwinds_leaves_nothing_behind
+a-panic-goes-on-beside-a-wait.patch reorder::lane::tests::a_panic_waits_for_an_output_that_waits_for_room
+a-payload-goes-before-the-inners.patch reorder::lane::tests::a_payload_that_nobody_takes_goes_with_the_last_clone
+an-unwind-wakes-nobody.patch reorder::lane::tests::an_unwind_wakes_who_found_the_inner_out
+reorder-a-lost-output-leaves-its-item-whole.patch reorder::lane::tests::an_output_that_a_send_took_is_not_sent_again
+a-close-wakes-no-window.patch reorder::lane::tests::a_close_passes_every_mark_on
+an-unnamed-item-is-not-settled.patch reorder::lane::tests::a_mark_whose_origin_cannot_be_cloned_stops_no_lane
+reorder-a-wake-is-made-with-no-catch.patch reorder::lane::tests::a_waker_that_panics_keeps_no_other_from_being_woken
+a-lane-drops-its-buffer-first.patch reorder::lane::tests::the_last_drop_lets_every_inner_go_before_any_output
+the-lanes-go-with-their-fields.patch reorder::lane::tests::the_last_drop_lets_every_inner_go_before_any_output
+the-inners-flush-is-forgotten.patch reorder::lane::tests::the_inners_own_flush_is_polled
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress
@@ -691,3 +718,10 @@ a-passed-over-member-sleeps.patch models::entry::a_pass_against_a_member_that_jo
 a-reclaimed-member-sleeps.patch models::entry::a_reclaim_against_a_member_that_joins_the_line loom
 r34-a-withheld-mark-tells-no-stream.patch models::table::r34_a_withheld_mark_and_the_end_of_its_stream loom
 r36-the-fate-counts-no-marks.patch models::table::r34_a_withheld_mark_and_the_end_of_its_stream loom
+r21-a-pending-poll-keeps-the-inner.patch models::reorder::r21_a_pending_output_is_taken_over loom
+r21-a-poll-joins-after-its-call.patch models::reorder::r21_a_pending_output_is_taken_over loom
+r21-a-poll-lends-its-own-waker-below.patch models::reorder::r21_a_pending_output_is_taken_over loom
+r21-a-return-wakes-nobody.patch models::reorder::r21_a_pending_output_is_taken_over loom
+r21-a-return-wakes-nobody.patch models::reorder::r4_two_marks_beside_two_polls loom
+a-window-wait-joins-without-looking-again.patch models::reorder::a_window_wait_against_a_settle loom
+the-lanes-go-with-their-fields.patch models::reorder::the_last_clone_against_the_bell loom

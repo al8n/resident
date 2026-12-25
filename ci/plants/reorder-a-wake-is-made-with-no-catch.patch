@@ -1,0 +1,13 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..b08d54f 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -127,7 +127,7 @@ impl Thrown {
+   /// Wakes every waker in `wakers`, then drops each waker, each under a catch of its own.
+   fn wake_all(&mut self, wakers: Vec<Waker>) {
+     for waker in &wakers {
+-      self.catch(|| waker.wake_by_ref());
++      waker.wake_by_ref();
+     }
+     for waker in wakers {
+       self.drop_val(waker);

@@ -1,0 +1,22 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..e0b2fb7 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -821,12 +821,13 @@ where
+               None
+             }
+             Finished::OutputPanicked(output) => {
+-              if let Some(origin) = state.ordinals.returned(leaving, Returned::Lost) {
++              let how = match output {
++                Some(output) => Returned::Unsent(output),
++                None => Returned::Lost,
++              };
++              if let Some(origin) = state.ordinals.returned(leaving, how) {
+                 spent.push(Spent::Origin(origin));
+               }
+-              if let Some(output) = output {
+-                spent.push(Spent::Output(output));
+-              }
+               state.count_panic(panic_limit, &mut spent, &mut wakes);
+               hands.take()
+             }

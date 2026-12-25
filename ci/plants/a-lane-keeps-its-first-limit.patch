@@ -1,0 +1,29 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 7849bb6..f5068e7 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -47,6 +47,7 @@ struct Table<S, Origin, O> {
+ /// One lane. `Arc` is std's, under loom too: a lane is a `Wake`.
+ pub(crate) struct Lane<S, Origin, O> {
+   index: usize,
++  panic_limit: Option<NonZeroU32>,
+   state: Mutex<State<S, Origin, O>>,
+ }
+ 
+@@ -281,6 +282,7 @@ impl<S, Origin, O> Shared<S, Origin, O> {
+     }
+     let lane = Arc::new(Lane {
+       index,
++      panic_limit: table.panic_limit,
+       state: Mutex::new(State {
+         ordinals: Ordinals::new(self.window),
+         inner: Inner::Missing,
+@@ -827,7 +829,7 @@ where
+               if let Some(output) = output {
+                 spent.push(Spent::Output(output));
+               }
+-              state.count_panic(panic_limit, &mut spent, &mut wakes);
++              state.count_panic(lane.panic_limit, &mut spent, &mut wakes);
+               hands.take()
+             }
+             Finished::MarkPanicked => {
