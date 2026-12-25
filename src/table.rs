@@ -395,7 +395,7 @@ where
   }
 
   /// Reads the stream-table counts and open stream handles under one short lock hold.
-  pub(crate) fn snapshot_handles(&self) -> (StreamReadings, Vec<Stream<I, G, S, N>>) {
+  pub(crate) fn snapshot_handles(&self) -> (StreamReadings, Vec<Stream<I, G, S, N, B>>) {
     let streams = lock(&self.streams);
     let readings = StreamReadings {
       open: streams.open_streams(),
@@ -495,10 +495,6 @@ where
 
   fn readings(&self) -> StreamReadings {
     StreamTable::readings(self)
-  }
-
-  fn set_max_streams(&self, most: Option<NonZeroUsize>) {
-    StreamTable::set_max_streams(self, most);
   }
 }
 

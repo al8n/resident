@@ -35,6 +35,12 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - `keyed::Address`, `keyed::Partitioner`, `Placer`, `Pull`, `Members`, `Mobility`, `Movable`, and
   `Pinned`: name an item's key, scope and stream's end, choose who places a new stream, and choose
   whether a stream's state may move between members.
+- `keyed::threads`, `keyed::Producer` (`reserve`, `reserve_owned`, `try_reserve`, `release`,
+  `give_up`, `open_streams`, `live`), `keyed::LiveOptions`, `Turn::give_up_stream`, and keyed
+  stream readings in `Snapshot`: build a keyed team of resident OS threads whose items of one key's
+  stream run one at a time in order on one stream state.
+- `Downstream::poll_ready` now returns `Poll<Result<(), DownstreamClosed<()>>>` with
+  `From<fairlane::Closed> for DownstreamClosed<()>`.
 - `DeathCause::Downstream`: a downstream whose calls panic as many times in a row as the restart
   limit ends the team without passing through `Phase::Dead`.
 - `Team`, `Snapshot`, `MemberSnapshot`, `LaneSnapshot`, `Shutdown`, `Deadline`, `Grace`,

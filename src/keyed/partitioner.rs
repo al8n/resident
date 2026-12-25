@@ -215,7 +215,6 @@ impl<K, C, M, U> Partitioner<K, C, M, U> {
   }
 
   /// Its placer, out of it.
-  #[allow(dead_code, reason = "used from step 3")]
   pub(crate) fn into_placer(self) -> U {
     self.placer
   }

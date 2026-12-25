@@ -299,11 +299,6 @@ impl<L: TeamLane> Resolved<L> {
     self.options.batch_ceiling(lane)
   }
 
-  /// How many blamed fingerprints the team remembers.
-  pub(crate) const fn quarantine(&self) -> usize {
-    self.options.team.quarantine()
-  }
-
   /// `lane`'s pass limit.
   pub(crate) fn pass_limit(&self, lane: L) -> Option<NonZeroU32> {
     self.options.pass_limit(lane)

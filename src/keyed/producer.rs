@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "wired by the keyed team's launch and doors")]
 //! Erased producer ports, permits, and public [`Producer`] for a keyed team.
 
 use core::{
@@ -98,7 +97,7 @@ pub(crate) trait MaxStreams: Send + Sync {
 
 /// The stream table behind a keyed [`Producer`], erased over the stream's state, mobility, and
 /// lane count.
-pub(crate) trait Directory<K, C, I, G: Claim>: Roster + Send + Sync {
+pub(crate) trait Directory<K, C, I, G: Claim>: Roster + MaxStreams + Send + Sync {
   /// Finds or opens the stream for `address` in `lane`, returning a waiting queue reserve or the
   /// table's refusal.
   fn join(
@@ -121,9 +120,6 @@ pub(crate) trait Directory<K, C, I, G: Claim>: Roster + Send + Sync {
 
   /// Current stream-table counts under one short hold.
   fn readings(&self) -> StreamReadings;
-
-  /// Replaces the live stream cap for future openings.
-  fn set_max_streams(&self, most: Option<NonZeroUsize>);
 }
 
 /// What every send of a keyed team reads on the sender's thread.
@@ -423,7 +419,8 @@ impl<K, C, I, G: Claim, L: TeamLane, U> Producer<K, C, I, G, L, U> {
     I: Send + 'static,
     S: Send + 'static,
   {
-    let dir: StdArc<dyn Directory<K, C, I, G>> = StdArc::clone(&table);
+    let dir_table = StdArc::clone(&table);
+    let dir: StdArc<dyn Directory<K, C, I, G>> = dir_table;
     let limits: StdArc<dyn MaxStreams> = table;
     Self {
       checks,

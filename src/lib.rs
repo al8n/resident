@@ -7,11 +7,12 @@
 //!
 //! - what you implement: [`Build`] and [`AsyncBuild`]; [`Work`] and [`AsyncWork`], a
 //!   [`fingerprint`](Work::fingerprint) included; [`Claim`]; [`Downstream`], and its `clone`;
-//!   [`Observer`]; the `Display` of a build's error and of a fault; and a lane vocabulary's
-//!   methods;
+//!   [`Observer`]; [`keyed::Placer::place`]; the closure of [`keyed::Producer::release`]; a key's
+//!   `Hash` and `Eq`, a scope's `Ord`, and a stream state's `Default`; the `Display` of a build's
+//!   error and of a fault; and a lane vocabulary's methods;
 //! - the drop of every value of yours that a team holds: an item, an output, an answer, a claim, its
-//!   origin, a member's state, an error, a fault, a panic's payload, a request, a response, a clone
-//!   of the downstream, the build and the observer;
+//!   origin, a member's state, a stream's state, a key, a scope, a placer, an error, a fault, a
+//!   panic's payload, a request, a response, a clone of the downstream, the build and the observer;
 //! - a [`Waker`](core::task::Waker)'s `wake`, `wake_by_ref`, `clone` and `drop`: that of a task
 //!   that waits on a team, and that of a body that polls an awaited door, or waits for a stop;
 //! - the doors of the [`runtime`] that a team runs on: `spawn`, `spawn_blocking`,
@@ -30,24 +31,29 @@
 //!   a value of yours. An act is one settle with its mark, one step of a door, one reclaim of a
 //!   member, one pass, or a stop's finish; a turn deals with its items one act after another, and an
 //!   `emit` whose downstream panicked drops that clone in one step, and gives its item up in the
-//!   next. There is one exception. A handle on a team's input, which is a [`pooled::Producer`], a [`Requests`],
-//!   a permit or a reserve, gives back what it holds in its drop, and that drop may be the last one
-//!   that keeps the team's observer: a caller team lets such a handle go where its service is owed
-//!   it, and that may come before a wake or a reply of its own.
+//!   next. There is one exception. A handle on a team's input, which is a [`pooled::Producer`], a
+//!   [`keyed::Producer`], a [`Requests`], a permit or a reserve, gives back what it holds in its
+//!   drop, and that drop may be the last one that keeps the team's observer: a caller team lets
+//!   such a handle go where its service is owed it, and that may come before a wake or a reply of
+//!   its own.
 //! - A team's clone of a waker is dropped as soon as it was woken, or replaced, and a later reply of
 //!   the same act may come after that drop.
 //! - A piece of caller code that returns, or panics, keeps no later one from running.
 //!
 //! **It holds nothing of its own meanwhile.** No caller code runs while a team holds one of its own
 //! locks, or while its state is half updated: so caller code may call into a team, its own
-//! included. A lane vocabulary's methods are the exception: they run under the channel's lock, and,
-//! where a request starts, under a lock of the team's. They are pure, and call nothing.
+//! included. Two exceptions stand: a lane vocabulary's methods run under the channel's lock and,
+//! where a request starts, under a lock of the team's; and a key's `Eq` and a scope's `Ord` run
+//! under a keyed team's stream table's lock. Both are pure, and call nothing.
 //!
 //! **It catches a panic,** and tells the observer, as [`Event::CallbackPanicked`] or as the loss
 //! that it caused. Where nobody is left to be told, the panic is disposed of. These are not caught:
 //!
 //! - [`Claim::origin`], and the clone of what it answers: they are part of the caller's own `send`,
 //!   and their panic goes on through it once what the send was given is let go;
+//! - a key's `Hash` or `Eq`, a scope's `Ord`, [`keyed::Placer::place`], or the closure of
+//!   [`keyed::Producer::release`], whose panic goes on through the caller's own call, leaving the
+//!   stream table as it was;
 //! - a lane vocabulary's methods, whose panic goes on through the call that read the lane, but
 //!   inside a member's take, where the team catches what a take raises;
 //! - a panic of the waker that a future of this crate was polled with, which goes on through that

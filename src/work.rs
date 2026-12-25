@@ -369,7 +369,6 @@ pub(crate) trait Doors<O, A> {
   fn answer(&mut self, at: usize, answer: A) -> Result<(), AlreadySettled<A>>;
   /// Notes that the body gives up the stream that the turn's item is of: it is interrupted once the
   /// turn has ended. A turn whose items have no stream notes nothing.
-  #[allow(dead_code, reason = "called by a keyed team's turn")]
   fn give_up_stream(&mut self) {}
   /// One step of `emit`, which holds the door's own state: a refusal, a write of the heartbeat, or
   /// an act. Each runner steps it until [`Stepped::Park`] or [`Stepped::Done`].
@@ -492,6 +491,10 @@ impl<'t, I, O, A> TurnDoors<'t, I, O, A> {
       self.not_lent(at);
     }
     self.doors.answer(at, answer)
+  }
+
+  fn give_up_stream(&mut self) {
+    self.doors.give_up_stream();
   }
 
   /// Panics where `at` names no item of the turn.
@@ -702,6 +705,21 @@ impl<'t, W: Work + ?Sized> Turn<'t, W> {
   /// Where `at` is past the end of [`items`](Self::items).
   pub fn answer(&mut self, at: usize, answer: W::Answer) -> Result<(), AlreadySettled<W::Answer>> {
     self.inner.answer(at, answer)
+  }
+
+  /// Gives up the stream that the turn's item belongs to, at the end of this turn.
+  ///
+  /// May be called before or after answering the item in hand, including when that item is the
+  /// stream's last item. The item in hand keeps its own answer; anything still queued in the
+  /// stream reads [`Displaced`](crate::Unanswered::Displaced) with
+  /// [`Displacement::GivenUp`](crate::Displacement::GivenUp) when the turn ends; the stream's
+  /// state is dropped while this member's state stands and no loss is counted; and the downstream
+  /// hears [`Downstream::ended`](crate::Downstream::ended) with
+  /// [`Fate::GivenUp`](crate::Fate::GivenUp).
+  ///
+  /// In a pooled team, whose items belong to no stream, this does nothing.
+  pub fn give_up_stream(&mut self) {
+    self.inner.give_up_stream();
   }
 }
 

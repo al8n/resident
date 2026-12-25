@@ -129,7 +129,7 @@ where
       quarantine: Arc::clone(&quarantine),
       late: Arc::clone(&late),
       lends: Arc::clone(&lends),
-      flusher: flusher.waker(),
+      flusher: flusher.waker().clone(),
     },
     &mut parts.observer,
   ) {
