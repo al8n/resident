@@ -1,0 +1,13 @@
+diff --git a/src/replay.rs b/src/replay.rs
+index 05aa24a..17de594 100644
+--- a/src/replay.rs
++++ b/src/replay.rs
+@@ -122,7 +122,7 @@ impl Tape {
+   /// Records one supervisor input and the moment it arrived.
+   pub(crate) fn heard(&self, now: Moment, input: &Input) {
+     let taped = Taped::from(input);
+-    lock(&self.reel).inputs.push((now.as_nanos(), taped));
++    lock(&self.reel).inputs.push((0, taped));
+   }
+ 
+   /// Constructs a read-only tape from a deserialized document.

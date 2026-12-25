@@ -588,6 +588,10 @@ a-script-runs-behind-the-body.patch test_util::tests::a_scripted_panic_blames_it
 a-once-act-is-done-again.patch test_util::tests::an_act_done_once_lets_the_item_pass_again
 a-forgotten-answer-is-handed-on.patch test_util::tests::a_forgotten_item_reads_forgotten
 a-record-is-written-behind-its-call.patch test_util::tests::a_recorder_writes_one_order
+a-tape-forgets-when.patch replay::tests::a_tape_answers_what_its_team_told
+a-fence-is-not-taped.patch replay::tests::a_tape_answers_what_its_team_told
+a-tape-reads-a-graceful-stop-as-an-abort.patch replay::tests::every_input_reads_back_as_itself
+a-tape-keeps-the-value-alone.patch replay::tests::a_tape_keeps_each_tier
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress

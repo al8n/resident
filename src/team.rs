@@ -268,6 +268,8 @@ pub struct Parts<B, D, Obs> {
   pub(crate) clock: Option<fairlane::ManualClock>,
   #[cfg(all(feature = "test-util", not(loom)))]
   pub(crate) stepper: Option<std::sync::Arc<crate::stepper::Core>>,
+  #[cfg(feature = "replay")]
+  pub(crate) tape: Option<crate::replay::Tape>,
 }
 
 impl<B, D, Obs> Parts<B, D, Obs> {
@@ -282,6 +284,8 @@ impl<B, D, Obs> Parts<B, D, Obs> {
       clock: None,
       #[cfg(all(feature = "test-util", not(loom)))]
       stepper: None,
+      #[cfg(feature = "replay")]
+      tape: None,
     }
   }
 
@@ -347,6 +351,24 @@ impl<B, D, Obs> Parts<B, D, Obs> {
   #[must_use]
   pub(crate) fn with_stepper_core(mut self, stepper: std::sync::Arc<crate::stepper::Core>) -> Self {
     self.stepper = Some(stepper);
+    self
+  }
+
+  /// Hands `tape` to the team's supervisor, which records its launch and every input it is told.
+  ///
+  /// Hand in a clone and keep the other handle so the tape outlives the team. A tape belongs to
+  /// one team alone.
+  ///
+  /// # Panics
+  ///
+  /// Panics on the caller's thread if `tape` was already handed to a team through `with_tape`, or
+  /// was read from a document through [`Deserialize`](serde::Deserialize).
+  #[cfg(feature = "replay")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "replay")))]
+  #[must_use]
+  pub fn with_tape(mut self, tape: crate::replay::Tape) -> Self {
+    tape.hand_over();
+    self.tape = Some(tape);
     self
   }
 }

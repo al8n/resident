@@ -1,0 +1,13 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index b268f71..ab2242d 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -2447,7 +2447,7 @@ where
+   fn drain_owed_and_immediate(&mut self, now: Moment, frame: &mut DriverFrame<M, G, L, Y, R>) {
+     while !self.finished {
+       if let Some(member) = self.owed_fences.pop_front() {
+-        let actions = self.decide(now, Input::Fenced(member));
++        let actions = self.supervisor.handle(now, Input::Fenced(member));
+         self.run_actions(now, actions, frame);
+         continue;
+       }

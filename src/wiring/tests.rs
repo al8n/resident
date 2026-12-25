@@ -2294,6 +2294,8 @@ async fn unpolled_driver_future_drops_clones_before_observer_without_unwinding()
     }),
     observer,
     stepper: None,
+    #[cfg(feature = "replay")]
+    tape: None,
     mode: core::marker::PhantomData,
   });
 
@@ -3054,6 +3056,8 @@ async fn flusher_sync_drop_does_not_trap_driver_in_one_poll() {
     build: Arc::new(answer_build()),
     observer: Arc::new(observer),
     stepper: None,
+    #[cfg(feature = "replay")]
+    tape: None,
     mode: core::marker::PhantomData,
   });
 

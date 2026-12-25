@@ -1410,6 +1410,8 @@ fn driver_drop_closes_every_generation_before_dropping_parked_replies() {
     observer,
     #[cfg(all(feature = "test-util", not(loom)))]
     stepper: None,
+    #[cfg(feature = "replay")]
+    tape: None,
     mode: core::marker::PhantomData,
   });
 
@@ -1797,6 +1799,8 @@ fn framed_driver_drop_releases_parked_reserves_before_flusher_clone_drops() {
     observer,
     #[cfg(all(feature = "test-util", not(loom)))]
     stepper: None,
+    #[cfg(feature = "replay")]
+    tape: None,
     mode: core::marker::PhantomData,
   });
 
@@ -2076,6 +2080,8 @@ fn framed_driver_drop_reports_cancel_wakes_and_defers_observer_panics() {
     observer,
     #[cfg(all(feature = "test-util", not(loom)))]
     stepper: None,
+    #[cfg(feature = "replay")]
+    tape: None,
     mode: core::marker::PhantomData,
   });
 
@@ -2249,6 +2255,8 @@ impl Rig {
       observer,
       #[cfg(all(feature = "test-util", not(loom)))]
       stepper: None,
+      #[cfg(feature = "replay")]
+      tape: None,
       mode: PhantomData,
     });
     Self {

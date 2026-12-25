@@ -1,0 +1,13 @@
+diff --git a/src/replay.rs b/src/replay.rs
+index 05aa24a..517e99c 100644
+--- a/src/replay.rs
++++ b/src/replay.rs
+@@ -636,7 +636,7 @@ impl From<Stopping> for TapedStopping {
+ impl From<TapedStopping> for Stopping {
+   fn from(stopping: TapedStopping) -> Self {
+     match stopping {
+-      TapedStopping::Graceful => Self::Graceful,
++      TapedStopping::Graceful => Self::Aborting,
+       TapedStopping::Aborting => Self::Aborting,
+     }
+   }

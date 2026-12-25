@@ -112,6 +112,9 @@ pub use work::{
 pub mod keyed;
 pub mod pipelined;
 pub mod pooled;
+#[cfg(feature = "replay")]
+#[cfg_attr(docsrs, doc(cfg(feature = "replay")))]
+pub mod replay;
 pub mod runtime;
 #[cfg(all(feature = "test-util", not(loom)))]
 #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
