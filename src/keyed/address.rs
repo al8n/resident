@@ -1,0 +1,76 @@
+//! An item's address: the key whose stream it belongs to, the scope of that stream, and whether the
+//! item ends it.
+
+use std::sync::Arc;
+
+/// Where an item goes: its key, whose items are worked one at a time and in order; the scope that
+/// its stream belongs to, where it has one; and whether it ends that stream.
+///
+/// The key and the scope are shared: a clone of an address clones neither.
+///
+/// # Its scope
+///
+/// A scope tells one stream of a key from the next, such as a batch, a session or an epoch. A key's
+/// scopes stand in their order:
+///
+/// - a scope is later than no scope;
+/// - an address with no scope is the same as the latest scope that its key has seen;
+/// - a later scope gives the key's earlier stream up: what is queued of it reads
+///   [`Superseded`](crate::Displacement::Superseded), and the later stream starts once the earlier
+///   one's state is dropped. Where the earlier stream's ending item is reserved or sent already,
+///   that stream completes first, and the later one starts after it;
+/// - an item of an earlier scope is refused, as `Superseded` too.
+///
+/// So a caller that feeds one key from two places, or that sends an ending item again, gives each
+/// stream a scope of its own.
+#[derive(Debug)]
+pub struct Address<K, C> {
+  key: Arc<K>,
+  scope: Option<Arc<C>>,
+  ends: bool,
+}
+
+impl<K, C> Address<K, C> {
+  /// The address of an item of `key`, with no scope, which does not end its stream.
+  pub fn new(key: K) -> Self {
+    Self {
+      key: Arc::new(key),
+      scope: None,
+      ends: false,
+    }
+  }
+
+  /// The same address, under `scope`: the scope that its stream belongs to.
+  #[must_use]
+  pub fn under(mut self, scope: C) -> Self {
+    self.scope = Some(Arc::new(scope));
+    self
+  }
+
+  /// The same address, of an item that ends its key's stream.
+  ///
+  /// The stream is sealed as this item *reserves*, before it has room, and not as it is sent. An
+  /// item that reserves later opens the key's next stream. And what of this stream is not settled
+  /// as its ending item settles reads [`Displaced`](crate::Unanswered::Displaced) with
+  /// [`Ended`](crate::Displacement::Ended), an item that is sent after that included. So reserve
+  /// the ending item once every other item of its stream is sent.
+  #[must_use]
+  pub fn ending(mut self) -> Self {
+    self.ends = true;
+    self
+  }
+}
+
+// By hand, with no bound on `K` or `C`: both are shared.
+impl<K, C> Clone for Address<K, C> {
+  fn clone(&self) -> Self {
+    Self {
+      key: Arc::clone(&self.key),
+      scope: self.scope.clone(),
+      ends: self.ends,
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests;

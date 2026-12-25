@@ -377,11 +377,11 @@ pub(crate) trait Cells {
 ///
 /// A key's and a scope's `Eq` and `Ord` run in the doors, on the caller's own thread, under the
 /// driver's lock, and they are pure. One may panic, and the panic goes on through the door: no door
-/// compares a key or a scope after its first write, but for `lookup`'s later searches, which repeat
-/// its first comparison, so the panic leaves the table as it was before the call. `Clone` runs there
-/// too, and does not panic: the driver hands shared keys and scopes, whose clone is a count. A key's
-/// `Hash` runs in no door. Two scopes that compare equal are the same scope: nothing that tells them
-/// apart may decide a release.
+/// compares a key or a scope after its first write, but for the later searches of `lookup`, and the
+/// second pass of `release`, which repeat comparisons made before it. So the panic leaves the table
+/// as it was before the call. `Clone` runs there too, and does not panic: the driver hands shared
+/// keys and scopes, whose clone is a count. A key's `Hash` runs in no door. Two scopes that compare
+/// equal are the same scope: nothing that tells them apart may decide a release.
 ///
 /// The opener that `lookup` is given does not unwind, and neither does a stream's handle, as
 /// `Cells` says. An unwind out of a door that no comparison raised is a defect of the crate, after
@@ -418,8 +418,8 @@ pub(crate) struct Streams<K, C, E> {
   roster: BTreeMap<MemberIndex, Enlistment>,
   /// The sweep's outcome, once the table is swept: from then on no door changes anything.
   swept: Option<Unanswered<Infallible>>,
-  /// A graceful stop's outcome, once the table is closing: from then on every lookup is refused, and
-  /// every other door works on.
+  /// A graceful stop's outcome, once the table is closing: from then on every lookup is refused,
+  /// and every other door works on.
   closing: Option<Unanswered<Infallible>>,
 }
 
@@ -840,8 +840,8 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// Gives up the newest stream of `key` under `scope`: it is interrupted as given up, in no
   /// member's turn. `hash`: the key's, made with `hasher`. Whether it found one.
   ///
-  /// It reads the key's newest entry, where that entry's own scope is `scope`, or `scope` is none. A
-  /// stream there is interrupted, sealed or not, also where it waits in its line: one that is not
+  /// It reads the key's newest entry, where that entry's own scope is `scope`, or `scope` is none.
+  /// A stream there is interrupted, sealed or not, also where it waits in its line: one that is not
   /// sealed leaves a tombstone, as `interrupt` says. Any other entry is left as it is, a tombstone
   /// too: its later items are refused already, until its stream's own end.
   ///
@@ -1242,8 +1242,8 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   }
 
   /// The team is stopping gracefully: from now on a lookup is refused with `outcome`, whatever it
-  /// names, and every other door works on, so that what is queued is still served. The first outcome
-  /// stands: a later call keeps it. After the sweep it changes nothing.
+  /// names, and every other door works on, so that what is queued is still served. The first
+  /// outcome stands: a later call keeps it. After the sweep it changes nothing.
   ///
   /// It answers each open stream's handle, as `queues` does: its driver closes their queues.
   pub(crate) fn closing(&mut self, outcome: Unanswered<Infallible>) -> Vec<E> {
@@ -1335,8 +1335,8 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       .collect()
   }
 
-  /// How many open streams are the member's that stands at `index`'s place, those that wait in their
-  /// lines among them; `None` where nobody stands there. O(log w).
+  /// How many open streams are the member's that stands at `index`'s place, those that wait in
+  /// their lines among them; `None` where nobody stands there. O(log w).
   pub(crate) fn open_streams_of(&self, index: MemberIndex) -> Option<usize> {
     self
       .roster
