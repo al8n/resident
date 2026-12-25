@@ -17,14 +17,15 @@
 //! that panics leaves the table as it was, and once to forget what is covered; `swept` also visits
 //! every line and every scope a line remembers, once, to hand each back, and the sweep is the
 //! table's last door; `scopes()` visits every remembered scope once, and clones each distinct one.
-//! No door scans or shifts a line's entries, and none shifts its scopes.
+//! `queues()`, and `closing` with it, visits every entry once, and `standing()` every place. No
+//! door scans or shifts a line's entries, and none shifts its scopes.
 //!
 //! **Memory.** The table's state is the table of lines, bounded as `compact_lines` says and freed
 //! by a sweep, and B-trees: the entries, the roster, and each line's scopes. A B-tree frees its
 //! nodes as it shrinks, and may keep one empty node until it is dropped. A line that remembers a
 //! scope holds one node of 11 slots at least, until the line leaves. The roster keeps one record
 //! for each place that ever had a generation, at most the width, for the table's life. A swept
-//! table holds its roster and the sweep's outcome, and nothing else.
+//! table holds its roster and the outcomes it was given, and nothing else.
 //!
 //! **Allocation.** A line allocates nothing for its entries, and nothing for its scopes before it
 //! remembers one. A B-tree allocates and frees its own nodes as what it holds comes and goes: O(log
@@ -417,6 +418,9 @@ pub(crate) struct Streams<K, C, E> {
   roster: BTreeMap<MemberIndex, Enlistment>,
   /// The sweep's outcome, once the table is swept: from then on no door changes anything.
   swept: Option<Unanswered<Infallible>>,
+  /// A graceful stop's outcome, once the table is closing: from then on every lookup is refused, and
+  /// every other door works on.
+  closing: Option<Unanswered<Infallible>>,
 }
 
 /// How much of the table of lines may stand empty once its lines have left. It is compacted by its
@@ -563,6 +567,9 @@ struct Enlistment {
   /// Whether the generation that stands there was passed over since it last took a stream: a
   /// placer's answer for it is not taken.
   passed_over: bool,
+  /// How many open streams are its member's. It is kept while a generation stands there, and tells
+  /// nothing where none does.
+  open: usize,
 }
 
 impl<C, E> Record<C, E> {
@@ -628,6 +635,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       width,
       roster: BTreeMap::new(),
       swept: None,
+      closing: None,
     }
   }
 
@@ -648,6 +656,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     if place.standing.is_none() && !place.spent && member.generation().get() >= place.floor {
       place.standing = Some(member.generation());
       place.passed_over = false;
+      place.open = 0;
     }
   }
 
@@ -658,6 +667,8 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// and only where a stream opens, and never moves it or drops it. What it holds is dropped by its
   /// caller, once the table's lock is let go: no value of a caller's is dropped inside a door. It
   /// does not unwind.
+  ///
+  /// A table that is swept, or that is closing, refuses every item, with the outcome of either.
   ///
   /// An address with no scope is the same as whatever the key's line has seen, and a scope is
   /// later than no scope. A later scope interrupts the key's newest stream as superseded, unless
@@ -686,7 +697,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     open: &mut F,
   ) -> (Lookup<E>, Deferred<K, C, E>) {
     let mut deferred = Deferred::default();
-    if let Some(outcome) = &self.swept {
+    if let Some(outcome) = self.swept.as_ref().or(self.closing.as_ref()) {
       return (Lookup::Refused(outcome.clone()), deferred);
     }
     // A placer's answer for a member that was passed over, and has taken no stream since, is no
@@ -1037,6 +1048,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     // It has taken a stream: a placer's answer for it is taken again.
     if let Some(place) = self.roster.get_mut(&member.index()) {
       place.passed_over = false;
+      place.open += 1;
     }
     true
   }
@@ -1222,8 +1234,35 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
           }
         }
       }
+      if let Some(place) = self.roster.get_mut(&member.index()) {
+        place.open -= handed_off;
+      }
     }
     (Reassignment::new(member, handed_off, 0), deferred)
+  }
+
+  /// The team is stopping gracefully: from now on a lookup is refused with `outcome`, whatever it
+  /// names, and every other door works on, so that what is queued is still served. The first outcome
+  /// stands: a later call keeps it. After the sweep it changes nothing.
+  ///
+  /// It answers each open stream's handle, as `queues` does: its driver closes their queues.
+  pub(crate) fn closing(&mut self, outcome: Unanswered<Infallible>) -> Vec<E> {
+    if self.swept.is_none() {
+      self.closing.get_or_insert(outcome);
+    }
+    self.queues()
+  }
+
+  /// Each open stream's handle, in the order of the ids.
+  pub(crate) fn queues(&self) -> Vec<E> {
+    self
+      .entries
+      .values()
+      .filter_map(|record| match &record.kind {
+        Kind::Stream { queue, .. } => Some(queue.clone()),
+        Kind::Ended { .. } | Kind::Tombstone { .. } => None,
+      })
+      .collect()
   }
 
   /// The team is swept, at a stop or at its death: every stream is interrupted with `outcome`, and
@@ -1266,6 +1305,9 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       deferred.removed.line(line);
     }
     self.lines.shrink_to(0, |line| line.hash);
+    for place in self.roster.values_mut() {
+      place.open = 0;
+    }
     self.swept = Some(outcome);
     deferred
   }
@@ -1281,6 +1323,26 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// How many streams hold a queue.
   pub(crate) const fn open_streams(&self) -> usize {
     self.open
+  }
+
+  /// The places where a generation stands, in order.
+  pub(crate) fn standing(&self) -> Vec<MemberIndex> {
+    self
+      .roster
+      .iter()
+      .filter(|(_, place)| place.standing.is_some())
+      .map(|(&index, _)| index)
+      .collect()
+  }
+
+  /// How many open streams are the member's that stands at `index`'s place, those that wait in their
+  /// lines among them; `None` where nobody stands there. O(log w).
+  pub(crate) fn open_streams_of(&self, index: MemberIndex) -> Option<usize> {
+    self
+      .roster
+      .get(&index)
+      .filter(|place| place.standing.is_some())
+      .map(|place| place.open)
   }
 
   /// How many entries are tombstones.
@@ -1352,6 +1414,9 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
           };
           self.enter(key, id, record);
           self.open += 1;
+          if let Some(place) = placed_at(&mut self.roster, member) {
+            place.open += 1;
+          }
           return lookup;
         }
         None => Displacement::Unopened,
@@ -1643,6 +1708,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         }
       }
     };
+    let had = record.member;
     let keeps = match awaits {
       Some(Awaits::Member(member)) => Some(member),
       Some(Awaits::Anyone) | None => None,
@@ -1652,6 +1718,9 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     }
     record.kind = kind;
     self.open -= 1;
+    if let Some(place) = placed_at(&mut self.roster, had) {
+      place.open -= 1;
+    }
     deferred.actions.push(Action::Close {
       queue,
       outcome,
@@ -1763,6 +1832,9 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     match record.kind {
       Kind::Stream { queue, .. } => {
         self.open -= 1;
+        if let Some(place) = placed_at(&mut self.roster, record.member) {
+          place.open -= 1;
+        }
         match outcome {
           Some(outcome) => deferred.actions.push(Action::Close {
             queue,
@@ -1887,6 +1959,18 @@ fn stands_in(roster: &BTreeMap<MemberIndex, Enlistment>, member: Member) -> bool
     .is_some_and(|place| place.standing == Some(member.generation()))
 }
 
+/// The place in `roster` where `member`'s generation stands: `None` where there is no member, or
+/// where it does not stand.
+fn placed_at(
+  roster: &mut BTreeMap<MemberIndex, Enlistment>,
+  member: Option<Member>,
+) -> Option<&mut Enlistment> {
+  let member = member?;
+  roster
+    .get_mut(&member.index())
+    .filter(|place| place.standing == Some(member.generation()))
+}
+
 /// Writes `seal` into a stream's record, and publishes it to the stream's cells. No seal is
 /// written anywhere else, so the two never part.
 fn publish_seal<E: Cells>(slot: &mut Option<Seal>, cells: &E, seal: Option<Seal>) {
@@ -1911,6 +1995,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   ///   table has entries, so that a ring fails, and does not hang;
   /// - the lines' walks together meet every entry once; and a line rests under its key's hash;
   /// - the counts are the streams that hold a queue, and the tombstones;
+  /// - where a generation stands, its place's count is its member's open streams;
   /// - in a line, every entry before the newest is a sealed stream or an ended entry, and only the
   ///   first waits for a state's drop;
   /// - a stream's member, and a member that an entry waits for, stands; and an entry that is no
@@ -2017,6 +2102,18 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       "the count of the streams that hold a queue"
     );
     assert_eq!(self.tombstones, tombstones, "the count of the tombstones");
+    for (&index, place) in &self.roster {
+      if let Some(generation) = place.standing {
+        let member = Member::new(index, generation);
+        let own = self
+          .entries
+          .values()
+          .filter(|record| matches!(record.kind, Kind::Stream { .. }))
+          .filter(|record| record.member == Some(member))
+          .count();
+        assert_eq!(place.open, own, "the count of {member:?}'s open streams");
+      }
+    }
     for (id, record) in &self.entries {
       let waits_for = match record.awaits() {
         Some(Awaits::Member(member)) => Some(member),

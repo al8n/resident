@@ -1,9 +1,9 @@
 diff --git a/src/streams.rs b/src/streams.rs
-index 505eb6b..729e504 100644
+index 2fb9eaa..6a6fbcc 100644
 --- a/src/streams.rs
 +++ b/src/streams.rs
-@@ -659,9 +659,6 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
-     if let Some(outcome) = &self.swept {
+@@ -699,9 +699,6 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+     if let Some(outcome) = self.swept.as_ref().or(self.closing.as_ref()) {
        return (Lookup::Refused(outcome.clone()), deferred);
      }
 -    // A placer's answer for a member that was passed over, and has taken no stream since, is no

@@ -200,6 +200,9 @@ a-scope-seen-again-is-inserted-anew.patch streams::tests::a_scope_seen_again_is_
 a-lookup-hashes-its-key-again.patch streams::tests::a_lookup_hashes_nothing
 k3-a-later-scope-writes-before-it-compares.patch streams::tests::a_comparison_that_panics_leaves_the_table_as_it_was
 k16-a-release-compares-as-it-walks.patch streams::tests::a_comparison_that_panics_leaves_the_table_as_it_was
+closing-leaves-lookups-open.patch streams::tests::closing_refuses_every_lookup_and_answers_every_open_stream
+an-assignment-is-not-counted.patch streams::tests::a_places_count_is_its_members_open_streams
+a-collected-stream-stays-counted.patch streams::tests::a_places_count_is_its_members_open_streams
 a-missing-width-reads-as-one-member.patch options::serde_impls::tests::a_missing_width_is_refused_by_name
 a-missing-stall-timeout-reads-unlimited.patch options::serde_impls::tests::a_missing_timeout_is_refused_by_name
 a-missing-lanes-table-reads-one-item-each.patch options::serde_impls::tests::a_missing_capacity_or_depth_is_refused_by_name

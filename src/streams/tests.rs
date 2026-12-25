@@ -414,6 +414,17 @@ impl Table {
     answer
   }
 
+  fn closing(&mut self, outcome: Unanswered<Infallible>) -> Vec<Probe> {
+    let queues = self.streams.closing(outcome);
+    self.streams.audit();
+    queues
+  }
+
+  /// How many open streams are the member's at the place `index`.
+  fn open_streams_of(&self, index: u32) -> Option<usize> {
+    self.streams.open_streams_of(MemberIndex::new(index))
+  }
+
   fn swept(&mut self, outcome: Unanswered<Infallible>) -> Deferred<u64, u64, Probe> {
     let step = self.streams.swept(outcome);
     self.streams.audit();
@@ -724,7 +735,7 @@ impl Armed {
     format!("{numbers:?}")
   }
 
-  /// What each of a series of later doors answers, the audit's word after each.
+  /// What each of a series of later doors answers. Each but the last three is followed by the audit.
   fn later(&mut self) -> Vec<String> {
     let mut answers = Vec::new();
     for (key, scope, ends) in [
@@ -1926,6 +1937,7 @@ fn a_lookup_hashes_nothing() {
   }
   drop(streams.release(&streams.scopes().covered(|_| true)));
   read("a door that takes lines out");
+  drop(streams.closing(Unanswered::Stopped(Stopping::Graceful)));
   drop(streams.swept(Unanswered::Stopped(Stopping::Aborting)));
   read("a sweep");
 }
@@ -3328,6 +3340,120 @@ fn k20_a_sweep_interrupts_every_stream_and_promotes_nothing() {
   quiet(table.settled(S0, true, None));
   quiet(table.ended(S2, M0));
   quiet(table.swept(stopped));
+}
+
+#[test]
+fn closing_refuses_every_lookup_and_answers_every_open_stream() {
+  let graceful = Unanswered::Stopped(Stopping::Graceful);
+  let aborting = Unanswered::Stopped(Stopping::Aborting);
+  let mut table = Table::new();
+  // K's stream is worked by m0; R's has ended, and waits for its state's drop; Q's holds a reserve
+  // alone; and U's was placed on m1, and waits for none.
+  assert_eq!(table.look(K, None, false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, None, true), existing(S0));
+  assert_eq!(table.look(R, None, true), opened(S1));
+  table.commit(S1);
+  assert!(table.assign(S1, M1));
+  assert_eq!(
+    table.settled(S1, true, None).actions,
+    [close(S1, Ended, Anyone)]
+  );
+  assert_eq!(table.look(Q, None, false), opened(S2));
+  assert_eq!(table.placed(U, 1), opened(S3));
+  table.commit(S3);
+
+  let open = [Probe::of(S0), Probe::of(S2), Probe::of(S3)];
+  assert_eq!(table.closing(graceful.clone()), open);
+  // The first outcome stands, for a key that has a stream and for one that has none.
+  assert_eq!(table.closing(aborting.clone()), open);
+  for (key, ends) in [(Q, false), (Q, true), (V, false)] {
+    assert_eq!(
+      table.look(key, None, ends),
+      Lookup::Refused(graceful.clone())
+    );
+  }
+  assert_eq!(table.opener, 4);
+  assert_eq!(table.probe(S2).pending(), 1);
+
+  // Every other door answers as before.
+  table.settle(S0);
+  assert_eq!(
+    table.settled(S0, true, Some(M0)).actions,
+    [close(S0, Ended, Dropper::Member(M0))]
+  );
+  quiet(table.ended(S0, M0));
+  quiet(table.ended(S1, M0));
+  assert_eq!(table.dropped(S2, false).actions, [close(S2, Ended, Nobody)]);
+  let (moved, step) = table.left(M1, None, &lost());
+  assert_eq!(moved, Reassignment::new(M1, 1, 0));
+  quiet(step);
+  assert_eq!(table.streams.queues(), [Probe::of(S3)]);
+
+  // The sweep's outcome comes before the closing's, and a later closing changes nothing.
+  assert_eq!(
+    table.swept(aborting.clone()).actions,
+    [closed(S3, aborting.clone(), Dropper::Sweep)]
+  );
+  assert!(table.closing(graceful).is_empty());
+  assert_eq!(table.look(K, None, false), Lookup::Refused(aborting));
+}
+
+#[test]
+fn a_places_count_is_its_members_open_streams() {
+  // The audit counts again after each door.
+  let mut table = Table::new();
+  let [first, second] = [0, 1].map(MemberIndex::new);
+  assert_eq!(table.streams.standing(), [first, second]);
+  assert_eq!(table.open_streams_of(0), Some(0));
+  // An index past the width, where nobody stands.
+  assert_eq!(table.open_streams_of(2), None);
+
+  // One stream placed on m0, and one that m0 takes.
+  assert_eq!(table.placed(K, 0), opened(S0));
+  assert_eq!(table.open_streams_of(0), Some(1));
+  assert_eq!(table.look(Q, None, true), opened(S1));
+  table.commit(S1);
+  assert!(table.assign(S1, M0));
+  assert_eq!(table.open_streams_of(0), Some(2));
+  assert_eq!(table.open_streams_of(1), Some(0));
+
+  // An ended stream is not open, though its state is still to be dropped.
+  assert_eq!(
+    table.settled(S1, true, Some(M0)).actions,
+    [close(S1, Ended, Dropper::Member(M0))]
+  );
+  assert_eq!(table.open_streams_of(0), Some(1));
+  // A stream that leaves at once is not open either.
+  assert_eq!(table.placed(R, 0), opened(S2));
+  assert_eq!(table.open_streams_of(0), Some(2));
+  assert_eq!(table.dropped(S2, false).actions, [close(S2, Ended, Nobody)]);
+  assert_eq!(table.open_streams_of(0), Some(1));
+
+  // A pass hands S0 off, and m1 takes it.
+  let (moved, step) = table.passed_over(M0, None);
+  assert_eq!(moved, Reassignment::new(M0, 1, 0));
+  quiet(step);
+  assert_eq!(table.open_streams_of(0), Some(0));
+  assert!(table.assign(S0, M1));
+  assert_eq!(table.open_streams_of(1), Some(1));
+
+  // m1 leaves, and the next generation at its place starts with none.
+  let (moved, step) = table.left(M1, None, &lost());
+  assert_eq!(moved, Reassignment::new(M1, 1, 0));
+  quiet(step);
+  assert_eq!(table.open_streams_of(1), None);
+  assert_eq!(table.streams.standing(), [first]);
+  table.streams.enlisted(member(1, 1));
+  table.streams.audit();
+  assert_eq!(table.open_streams_of(1), Some(0));
+  assert_eq!(table.streams.standing(), [first, second]);
+
+  // A sweep leaves no stream open.
+  assert!(table.assign(S0, M0));
+  drop(table.swept(Unanswered::Stopped(Stopping::Aborting)));
+  assert_eq!(table.open_streams_of(0), Some(0));
 }
 
 #[test]
