@@ -8,10 +8,12 @@
 //! **Work** (n: the table's entries; s: the scopes a line remembers; w: the roster's places). A
 //! door that names one stream or one key does O(log n) through the map of entries, O(log s) for a
 //! scope, O(log w) in the roster, and O(1) through the table of lines: expected, for a `Hash` that
-//! tells its keys apart, and amortized over the table's growth and compaction. A walk (`left`,
-//! `passed_over`, `release`, `swept`) visits every entry once, and does O(log n), and O(log w) in
-//! the roster, for each entry it changes or removes. `release` also visits every line and every
-//! scope a line remembers, once, and reads each scope it meets against the covered list by halves;
+//! tells its keys apart, and amortized over the table's growth and compaction. No door hashes a
+//! key: the caller of one that names a key makes its hash with the table's `hasher`, before it
+//! takes the table's lock. A walk (`left`, `passed_over`, `release`, `swept`) visits every entry
+//! once, and does O(log n), and O(log w) in the roster, for each entry it changes or removes.
+//! `release` also visits every line and every scope a line remembers, once, and reads each scope it
+//! meets against the covered list by halves;
 //! `swept` also visits every line and every scope a line remembers, once, to hand each back, and
 //! the sweep is the table's last door; `scopes()` visits every remembered scope once, and clones
 //! each distinct one. No door scans or shifts a line's entries, and none shifts its scopes.
@@ -31,14 +33,9 @@
 //! `scopes()` gathers the scopes it answers in a set of borrows, sized by them, and frees it in its
 //! door.
 
-use core::{
-  cmp::Ordering,
-  convert::Infallible,
-  hash::{BuildHasher, Hash},
-  mem,
-  num::NonZeroUsize,
-  panic::AssertUnwindSafe,
-};
+#[cfg(test)]
+use core::hash::{BuildHasher, Hash};
+use core::{cmp::Ordering, convert::Infallible, mem, num::NonZeroUsize, panic::AssertUnwindSafe};
 use std::{
   collections::{BTreeMap, BTreeSet},
   hash::RandomState,
@@ -354,11 +351,11 @@ pub(crate) trait Cells {
 /// stream's cells through `Cells`: the same doors, with the same answers of the cells, give the
 /// same answers.
 ///
-/// A key's and a scope's `Hash`, `Eq`, `Ord` and `Clone` are pure, and do not panic: they run in
-/// the table's doors, under its lock. Two scopes that compare equal are the same scope: nothing
-/// that tells them apart may decide a release. The opener that `lookup` is given does not unwind
-/// either, and neither does a stream's handle, as `Cells` says. An unwind out of any door is a
-/// defect of the crate, after which the table promises nothing.
+/// A key's and a scope's `Eq`, `Ord` and `Clone` are pure, and do not panic: they run in the
+/// table's doors, under its lock. A key's `Hash` runs in none. Two scopes that compare equal are
+/// the same scope: nothing that tells them apart may decide a release. The opener that `lookup` is
+/// given does not unwind either, and neither does a stream's handle, as `Cells` says. An unwind out
+/// of any door is a defect of the crate, after which the table promises nothing.
 ///
 /// A key's or a scope's drop may panic. No door drops one: what leaves the table is handed back
 /// in a [`Removed`]. That holder, [`Scopes`], [`Covered`] and the table itself each let every key
@@ -368,7 +365,7 @@ pub(crate) trait Cells {
 pub(crate) struct Streams<K, C, E> {
   /// Where the team's streams keep their state between two items.
   mobility: MobilityKind,
-  /// What a key's hash is made with.
+  /// What a key's hash is made with, by its driver, before a door that names the key.
   hasher: RandomState,
   /// One line for each key, under its key's stored hash. It is seeded at random, so no answer
   /// walks it for its order.
@@ -582,7 +579,7 @@ impl<K, C: Ord + Clone> Line<K, C> {
   }
 }
 
-impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// A table of `width` members' places, where nobody stands yet, whose streams keep their state
   /// as `mobility` says, and of which `max_streams` at most hold a queue at once.
   pub(crate) fn new(
@@ -605,6 +602,12 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     }
   }
 
+  /// What a key's hash is made with. Its driver clones it once, and makes each hash that a door is
+  /// given before it takes the table's lock: a key's `Hash` is a caller's code.
+  pub(crate) const fn hasher(&self) -> &RandomState {
+    &self.hasher
+  }
+
   /// A member's state stands, and it takes work. It is dropped where the member's index is past
   /// the width, where another generation stands at its place, where its generation is below that
   /// place's floor, or where the place's generations are spent.
@@ -619,13 +622,13 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     }
   }
 
-  /// Finds the stream that takes an item of `key` under `scope`, or opens one. `ends`: the item is
-  /// its stream's last. `placed`: a placer's answer. `open`: the opener, which makes a new
-  /// stream's cells, and answers `None` where its queue cannot be made. It stays its caller's: the
-  /// table calls it through the reference, once at most, and only where a stream opens, and never
-  /// moves it or drops it. What it holds is dropped by its caller, once the table's lock is let
-  /// go: no value of a caller's is dropped inside a door. It does not unwind: an unwind out of any
-  /// door is a defect of the crate, after which the table promises nothing.
+  /// Finds the stream that takes an item of `key` under `scope`, or opens one. `hash`: the key's,
+  /// made with `hasher`. `ends`: the item is its stream's last. `placed`: a placer's answer.
+  /// `open`: the opener, which makes a new stream's cells, and answers `None` where its queue
+  /// cannot be made. It stays its caller's: the table calls it through the reference, once at most,
+  /// and only where a stream opens, and never moves it or drops it. What it holds is dropped by its
+  /// caller, once the table's lock is let go: no value of a caller's is dropped inside a door. It
+  /// does not unwind.
   ///
   /// An address with no scope is the same as whatever the key's line has seen, and a scope is
   /// later than no scope. A later scope ends the key's newest entry, and opens the next stream
@@ -646,6 +649,7 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   pub(crate) fn lookup<F: FnMut(Opening) -> Option<E>>(
     &mut self,
     key: &K,
+    hash: u64,
     scope: Option<&C>,
     ends: bool,
     placed: Option<MemberIndex>,
@@ -658,7 +662,6 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     // A placer's answer for a member that was passed over, and has taken no stream since, is no
     // answer: the stream waits for whoever is free.
     let placed = placed.filter(|&index| !self.is_passed_over(index));
-    let hash = self.hasher.hash_one(key);
     let Some(line) = self.lines.find_mut(hash, |line| line.key == *key) else {
       let lookup = self.opening(key, hash, scope, ends, placed, open);
       return (lookup, deferred);
@@ -792,7 +795,8 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     deferred
   }
 
-  /// Ends the newest stream of `key` under `scope`: no later item joins it. Whether it found one.
+  /// Ends the newest stream of `key`, whose hash is `hash`, under `scope`: no later item joins it.
+  /// Whether it found one.
   ///
   /// It reads the key's newest entry, where that entry's own scope is `scope`, or `scope` is none.
   /// A stream with no seal is sealed `Closing`, and checked, also where it waits in its line; a
@@ -800,12 +804,11 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   ///
   /// Its work: the key's line, found under the key's hash in O(1) expected, names its newest
   /// entry, which is read and ended through the map of entries in O(log n).
-  pub(crate) fn end(&mut self, key: &K, scope: Option<&C>) -> (bool, Deferred<K, C, E>) {
+  pub(crate) fn end(&mut self, key: &K, hash: u64, scope: Option<&C>) -> (bool, Deferred<K, C, E>) {
     let mut deferred = Deferred::default();
     if self.swept.is_some() {
       return (false, deferred);
     }
-    let hash = self.hasher.hash_one(key);
     let newest = self
       .lines
       .find(hash, |line| line.key == *key)

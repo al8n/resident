@@ -1,0 +1,21 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index 505eb6b..bd2b823 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -579,7 +579,7 @@ impl<K, C: Ord + Clone> Line<K, C> {
+   }
+ }
+ 
+-impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
++impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+   /// A table of `width` members' places, where nobody stands yet, whose streams keep their state
+   /// as `mobility` says, and of which `max_streams` at most hold a queue at once.
+   pub(crate) fn new(
+@@ -662,6 +662,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+     // A placer's answer for a member that was passed over, and has taken no stream since, is no
+     // answer: the stream waits for whoever is free.
+     let placed = placed.filter(|&index| !self.is_passed_over(index));
++    let hash = self.hasher.hash_one(key);
+     let Some(line) = self.lines.find_mut(hash, |line| line.key == *key) else {
+       let lookup = self.opening(key, hash, scope, ends, placed, open);
+       return (lookup, deferred);
