@@ -503,6 +503,12 @@ a-pass-keeps-its-members-count.patch streams::tests::a_places_count_is_its_membe
 an-enlistment-keeps-the-count-before-it.patch streams::tests::a_places_count_is_its_members_open_streams
 a-sweep-keeps-each-members-count.patch streams::tests::a_places_count_is_its_members_open_streams
 removed-drops-a-handle-outside-its-catch.patch streams::tests::removed_lets_each_value_go_into_a_list
+a-closed-lane-closes-every-lane.patch member::tests::a_member_that_met_a_closed_lane_sends_in_another
+a-refused-ready-closes-no-lane.patch member::tests::a_member_that_met_a_closed_lane_sends_in_another
+a-refused-send-closes-no-lane.patch member::tests::a_refused_send_closes_its_lane_alone
+a-refused-ready-closes-no-lane.patch member::tests::a_closed_downstream_is_asked_once_for_each_lane
+a-closed-lane-closes-every-lane.patch sim::tests::a_closed_lane_stops_no_other_lane_of_a_team
+a-closed-lane-is-forgotten-at-a-turn.patch sim::tests::a_closed_lane_stops_no_other_lane_of_a_team
 w0-a-promotion-opens-nothing.patch pipelined::window::tests::w0_a_promoted_stream_is_listed_for_what_was_offered
 w1-a-listed-stream-is-listed-again.patch pipelined::window::tests::w1_an_offer_lists_an_open_stream_once
 w2-a-claim-takes-before-it-asks-again.patch pipelined::window::tests::w2_a_cell_that_waits_is_claimed_before_the_next_item

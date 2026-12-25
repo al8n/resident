@@ -1,0 +1,12 @@
+diff --git a/src/member.rs b/src/member.rs
+index 145dbef..624a8b3 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1492,7 +1492,6 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+       Ok(Ok(())) => self.way.record.sent(),
+       Ok(Err(DownstreamClosed(output))) => {
+         self.way.record.sent();
+-        close_lane(self.closed, parent.lane_index());
+         out.refused(caught);
+         emit.output = Some(output);
+         emit.step = EmitStep::ClosedWrite;

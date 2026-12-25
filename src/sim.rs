@@ -27,7 +27,7 @@ use std::{
   sync::Arc,
 };
 
-use fairlane::{Elapsed, FirstOf, Moment, PassLimit, Quota, Receiver, Sender};
+use fairlane::{Elapsed, FirstOf, Lane, Moment, PassLimit, Quota, Receiver, Sender};
 use smol_bytes::Utf8Bytes;
 
 use self::{
@@ -165,6 +165,7 @@ struct Sim {
   given_up_reads: BTreeMap<u64, Vec<bool>>,
   // The tickets.
   stubs: BTreeMap<u64, Arc<Stub>>,
+  lanes: BTreeMap<u64, usize>,
   unsent: BTreeSet<u64>,
   unsettled: BTreeSet<u64>,
   workers: BTreeMap<u64, Member>,
@@ -280,6 +281,7 @@ impl Sim {
       request_replies: BTreeMap::new(),
       given_up_reads: BTreeMap::new(),
       stubs: BTreeMap::new(),
+      lanes: BTreeMap::new(),
       unsent: BTreeSet::new(),
       unsettled: BTreeSet::new(),
       workers: BTreeMap::new(),
@@ -340,6 +342,7 @@ impl Sim {
       self.withdrawn.insert(id);
     }
     self.stubs.insert(id, stub);
+    self.lanes.insert(id, lane.index());
     let tx = self.tx.as_ref().filter(|_| !self.refused);
     let Some(tx) = tx else {
       // Its claim goes back to its producer, unsettled.

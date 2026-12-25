@@ -20,6 +20,7 @@ use std::{
 use agnostic_lite::RuntimeLite;
 use fairlane::Policy;
 use futures_channel::mpsc::UnboundedSender;
+use hybrid_array::Array;
 use smol_bytes::Utf8Bytes;
 
 use crate::{
@@ -798,7 +799,7 @@ pub(crate) enum Stepped<T> {
 }
 
 /// The per-generation state a turn's doors read and write: the generation's heartbeat, the member's
-/// `Beat`, its stop signal, whether the downstream is closed to this generation, whether this turn
+/// `Beat`, its stop signal, which lanes the downstream closed to this generation, whether this turn
 /// vacated the downstream cell, and whether the body let go of a polled door before it answered.
 #[allow(
   dead_code,
@@ -809,8 +810,8 @@ pub(crate) struct DoorState<'t> {
   /// The word the member last wrote into its heartbeat.
   pub(crate) beat: &'t Beat,
   pub(crate) stop: &'t StopSignal,
-  /// Whether an earlier door of this generation read `Closed` from the downstream.
-  pub(crate) closed: &'t mut bool,
+  /// The lanes that an earlier door of this generation read `Closed` for, by their index.
+  pub(crate) closed: &'t mut [bool],
   /// Whether a downstream panic vacated the generation's cell during this turn.
   pub(crate) vacated: &'t AtomicBool,
   /// Whether the body let go of a polled door before it answered.
@@ -1107,6 +1108,23 @@ fn finish_fenced<O>(emit: &mut Emit<O>) -> Result<(), EmitError<O>> {
   }
 }
 
+/// Whether the downstream closed `lane` to this generation.
+fn is_lane_closed(closed: &[bool], lane: usize) -> bool {
+  closed.get(lane).copied().unwrap_or(false)
+}
+
+/// The downstream answered closed for an item of `lane`: this generation asks it for that lane no
+/// more.
+fn close_lane(closed: &mut [bool], lane: usize) {
+  debug_assert!(
+    lane < closed.len(),
+    "an item's lane is one of its team's vocabulary"
+  );
+  if let Some(closed) = closed.get_mut(lane) {
+    *closed = true;
+  }
+}
+
 /// A member's side of a turn's doors: its ledger, its claims, the way below, what each item is
 /// filed under, the generation's heartbeat, stop signal and flags, and what a caller's code
 /// panicked with at those doors.
@@ -1122,8 +1140,8 @@ pub(crate) struct MemberDoors<'t, G: Claim, D> {
   /// The word the member last wrote into its heartbeat.
   beat: &'t Beat,
   stop: &'t StopSignal,
-  /// Whether an earlier door of this generation read `Closed` from the downstream.
-  closed: &'t mut bool,
+  /// The lanes that an earlier door of this generation read `Closed` for, by their index.
+  closed: &'t mut [bool],
   /// Whether a downstream panic vacated the generation's cell during this turn.
   vacated: &'t AtomicBool,
   /// Whether the body let go of a polled door before it answered.
@@ -1451,7 +1469,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
         return Stepped::Park;
       }
       Poll::Ready(Err(_)) => {
-        *self.closed = true;
+        close_lane(self.closed, parent.lane_index());
         out.refused(caught);
         emit.output = Some(output);
         emit.step = EmitStep::ClosedWrite;
@@ -1474,7 +1492,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
       Ok(Ok(())) => self.way.record.sent(),
       Ok(Err(DownstreamClosed(output))) => {
         self.way.record.sent();
-        *self.closed = true;
+        close_lane(self.closed, parent.lane_index());
         out.refused(caught);
         emit.output = Some(output);
         emit.step = EmitStep::ClosedWrite;
@@ -1876,7 +1894,12 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
             EmitError::GivenUp(output)
           }));
         }
-        if *self.closed && emit.output.is_some() {
+        if emit.output.is_some()
+          && self
+            .filed
+            .get(at)
+            .is_some_and(|filed| is_lane_closed(self.closed, filed.parent().lane_index()))
+        {
           if self
             .heartbeat
             .set(self.beat, Activity::Working, stage, true, false)
@@ -3495,7 +3518,9 @@ pub(crate) struct Loop<I, G: Claim, D, O, L: TeamLane, Y: Policy<Band<L>>> {
   quota: LiveQuota<L>,
   batch: Batch<I, G, L>,
   hands: Option<Hands<I, G, D, O>>,
-  closed: bool,
+  /// The lanes that the downstream closed to this generation, by the index of the caller's
+  /// vocabulary.
+  closed: Array<bool, L::N>,
   vacated: AtomicBool,
   dropped: AtomicBool,
   request_dropped: AtomicBool,
@@ -3557,7 +3582,7 @@ where
       quota,
       batch: Vec::new(),
       hands: Some(hands),
-      closed: false,
+      closed: Array::default(),
       vacated: AtomicBool::new(false),
       dropped: AtomicBool::new(false),
       request_dropped: AtomicBool::new(false),
@@ -3982,7 +4007,7 @@ where
       heartbeat: self.words.heartbeat(),
       beat: &self.beat,
       stop: self.words.stop(),
-      closed: &mut self.closed,
+      closed: self.closed.as_mut_slice(),
       vacated: &self.vacated,
       dropped: &self.dropped,
       request: &hands.shares.request,

@@ -1,11 +1,11 @@
 diff --git a/src/member.rs b/src/member.rs
-index 41b64f3..cadf4d4 100644
+index 145dbef..80feaa4 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1314,7 +1314,8 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+@@ -1470,7 +1470,8 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
        }
        Poll::Ready(Err(_)) => {
-         *self.closed = true;
+         close_lane(self.closed, parent.lane_index());
 -        out.refused(caught);
 +        out.spent(caught);
 +        out.put(caught);

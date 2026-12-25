@@ -167,8 +167,8 @@ pub enum EmitError<O> {
   /// back, and its item is given up. It reads [`Stopped`](crate::Unanswered::Stopped), and a later
   /// answer for it is refused.
   Stopping(O),
-  /// The downstream took its queue away: the output is handed back, and its item is given up. It
-  /// reads [`Displaced`](crate::Unanswered::Displaced) with
+  /// The downstream takes nothing more in for the item's lane: the output is handed back, and its
+  /// item is given up. It reads [`Displaced`](crate::Unanswered::Displaced) with
   /// [`Undelivered`](crate::Displacement::Undelivered).
   Closed(O),
   /// The team gave the item up before this output: at a loss, at a stop, or because an earlier
@@ -262,7 +262,8 @@ impl Fingerprint {
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EmitStep {
-  /// Check for an immediate refusal, a kept `Closed` refusal, or write `Emitting` before polling.
+  /// Check for an immediate refusal, a kept `Closed` refusal of its lane, or write `Emitting`
+  /// before polling.
   Begin,
   /// Poll the downstream (or look into a vacated cell, or flush if the output is already sent).
   Poll,
@@ -596,8 +597,8 @@ impl<'t, W: Work + ?Sized> Turn<'t, W> {
   ///
   /// [`EmitError`], with `output` handed back: [`EmitError::Answered`] where the item was already
   /// answered; [`EmitError::Stopping`] where an aborting stop began or a graceful stop's deadline
-  /// passed; [`EmitError::Closed`] where the downstream took its queue away; or
-  /// [`EmitError::GivenUp`] where the team gave the item up before or at this output. After
+  /// passed; [`EmitError::Closed`] where the downstream takes nothing more in for the item's lane;
+  /// or [`EmitError::GivenUp`] where the team gave the item up before or at this output. After
   /// `Stopping` or `Closed`, the item is given up and a later [`answer`](Self::answer) for it is
   /// refused.
   ///
@@ -857,8 +858,8 @@ impl<'t, W: AsyncWork + ?Sized> AsyncTurn<'t, W> {
   ///
   /// [`EmitError`], with `output` handed back: [`EmitError::Answered`] where the item was already
   /// answered; [`EmitError::Stopping`] where an aborting stop began or a graceful stop's deadline
-  /// passed; [`EmitError::Closed`] where the downstream took its queue away; or
-  /// [`EmitError::GivenUp`] where the team gave the item up before or at this output. After
+  /// passed; [`EmitError::Closed`] where the downstream takes nothing more in for the item's lane;
+  /// or [`EmitError::GivenUp`] where the team gave the item up before or at this output. After
   /// `Stopping` or `Closed`, the item is given up and a later [`answer`](Self::answer) for it is
   /// refused.
   ///
