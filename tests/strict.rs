@@ -25,12 +25,13 @@ use agnostic_lite::{
   tokio::TokioRuntime,
 };
 use resident::{
-  AsyncBuild, AsyncTurn, AsyncWork, Deadline, Displacement, Downstream, DownstreamClosed, Event,
-  Fate, Fault, Grace, Limit, LossKind, Machine, Member, OutcomeKind, Parent, Parts, Priority,
-  Shutdown, Staffed, TeamOptions, Unanswered, Unbuilt, Width,
+  AsyncBuild, AsyncPipelined, AsyncTurn, AsyncWork, CallbackKind, Deadline, Displacement,
+  Downstream, DownstreamClosed, Event, Fate, Fault, Grace, Limit, LossKind, Machine, Member,
+  MemberIndex, OutcomeKind, Parent, Parts, Priority, Shutdown, Staffed, TeamOptions, Unanswered,
+  Unbuilt, Width,
   fairlane::{self, LaneOptions, PerLane},
-  keyed::{self, Address, Movable, Partitioner, Pinned, Pull},
-  pooled,
+  keyed::{self, Address, Members, Movable, Partitioner, Pinned, Placer, Pull},
+  pipelined, pooled,
 };
 
 use common::{Below, ChannelObserver, Gate, LIMIT, OpenOnDrop, Ticket};
@@ -2033,5 +2034,704 @@ fn a_cancelled_keyed_task_dropped_inside_its_abort_leaves_nothing() {
     );
     let f30 = fates_for(3);
     assert_eq!(f30, vec![Fate::Whole], "stream 30 must end Whole: {f30:?}");
+  });
+}
+
+#[test]
+#[ignore = "the strict lane's"]
+#[cfg_attr(miri, ignore)]
+fn a_cancelled_pipelined_task_leaves_nothing() {
+  cancelled_pipelined_task_leaves_nothing("a_cancelled_pipelined_task_leaves_nothing", false);
+}
+
+#[test]
+#[ignore = "the strict lane's"]
+#[cfg_attr(miri, ignore)]
+fn a_cancelled_pipelined_task_dropped_inside_its_abort_leaves_nothing() {
+  cancelled_pipelined_task_leaves_nothing(
+    "a_cancelled_pipelined_task_dropped_inside_its_abort_leaves_nothing",
+    true,
+  );
+}
+
+fn cancelled_pipelined_task_leaves_nothing(name: &'static str, inline: bool) {
+  #[derive(Clone, Default)]
+  struct AsyncGate(Arc<Mutex<(bool, Vec<core::task::Waker>)>>);
+
+  impl AsyncGate {
+    fn open(&self) {
+      let wakers = {
+        let mut guard = lock(&self.0);
+        guard.0 = true;
+        core::mem::take(&mut guard.1)
+      };
+      for waker in wakers {
+        waker.wake();
+      }
+    }
+
+    fn wait(&self) -> impl Future<Output = ()> + Send + use<> {
+      let inner = Arc::clone(&self.0);
+      core::future::poll_fn(move |cx| {
+        let mut guard = lock(&inner);
+        if guard.0 {
+          Poll::Ready(())
+        } else {
+          guard.1.push(cx.waker().clone());
+          Poll::Pending
+        }
+      })
+    }
+  }
+
+  struct OpenAsyncOnDrop(Option<AsyncGate>);
+
+  impl Drop for OpenAsyncOnDrop {
+    fn drop(&mut self) {
+      if let Some(gate) = self.0.take() {
+        gate.open();
+      }
+    }
+  }
+
+  struct FixedPlacer;
+
+  impl Placer<u64> for FixedPlacer {
+    fn place(&self, key: &u64, members: &Members<'_>) -> Option<MemberIndex> {
+      let idx = match *key {
+        10 | 20 => 0,
+        30 => 1,
+        _ => return None,
+      };
+      members.iter().nth(idx)
+    }
+  }
+
+  struct StrictItem {
+    id: u64,
+    key: u64,
+    panic_on_drop: bool,
+    drops: Arc<Mutex<Vec<u64>>>,
+  }
+
+  impl Drop for StrictItem {
+    fn drop(&mut self) {
+      lock(&self.drops).push(self.id);
+      if self.panic_on_drop {
+        panic!("item {} drop panic", self.id);
+      }
+    }
+  }
+
+  struct StrictPrepared {
+    id: u64,
+    panic_on_drop: bool,
+    drops: Arc<Mutex<Vec<u64>>>,
+  }
+
+  impl Drop for StrictPrepared {
+    fn drop(&mut self) {
+      lock(&self.drops).push(self.id);
+      if self.panic_on_drop {
+        panic!("prepared {} drop panic", self.id);
+      }
+    }
+  }
+
+  #[derive(Default)]
+  struct StrictStream {
+    record: Option<(u64, bool, Arc<Mutex<Vec<u64>>>)>,
+  }
+
+  impl Drop for StrictStream {
+    fn drop(&mut self) {
+      if let Some((key, panic_on_drop, drops)) = self.record.take() {
+        lock(&drops).push(key);
+        if panic_on_drop {
+          panic!("stream {key} state drop panic");
+        }
+      }
+    }
+  }
+
+  #[derive(Clone)]
+  struct RecordingDownstream {
+    ended: Arc<Mutex<Vec<(u64, Fate)>>>,
+  }
+
+  impl Downstream<u64, (u64, u64)> for RecordingDownstream {
+    fn poll_ready(
+      &mut self,
+      _cx: &mut Context<'_>,
+      _parent: Parent<'_, u64>,
+    ) -> Poll<Result<(), DownstreamClosed<()>>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn send(
+      &mut self,
+      _parent: Parent<'_, u64>,
+      _output: (u64, u64),
+    ) -> Result<(), DownstreamClosed<(u64, u64)>> {
+      Ok(())
+    }
+
+    fn settled(&mut self, _parent: Parent<'_, u64>, _fate: Fate) {}
+
+    fn ended(&mut self, parent: Parent<'_, u64>, fate: Fate) {
+      lock(&self.ended).push((*parent.origin(), fate));
+    }
+
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
+      Poll::Ready(())
+    }
+  }
+
+  struct FutureDropMark(Arc<AtomicUsize>);
+
+  impl Drop for FutureDropMark {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  struct PipelinedCancelBody {
+    member: Member,
+    panic_on_drop: bool,
+    body_drops: Arc<Mutex<Vec<Member>>>,
+    prep_drops: Arc<Mutex<Vec<u64>>>,
+    stream_drops: Arc<Mutex<Vec<u64>>>,
+    prep20_future_drops: Arc<AtomicUsize>,
+    in_adv12_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+    in_adv30_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+    in_prep20_tx: Arc<Mutex<Option<mpsc::Sender<Member>>>>,
+    m1_gate: AsyncGate,
+  }
+
+  impl Drop for PipelinedCancelBody {
+    fn drop(&mut self) {
+      lock(&self.body_drops).push(self.member);
+      if self.panic_on_drop {
+        panic!("body gen {} drop panic", self.member.generation().get());
+      }
+    }
+  }
+
+  impl AsyncPipelined for PipelinedCancelBody {
+    type Item = StrictItem;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = StrictStream;
+    type Prepared = StrictPrepared;
+
+    fn prepare(
+      &mut self,
+      item: &Self::Item,
+    ) -> impl Future<Output = Result<Self::Prepared, Fault<Self::Fault>>> + Send {
+      let id = item.id;
+      let member = self.member;
+      let prep_drops = Arc::clone(&self.prep_drops);
+      let in_prep20_tx = Arc::clone(&self.in_prep20_tx);
+      let prep20_future_drops = Arc::clone(&self.prep20_future_drops);
+      async move {
+        if id == 20 {
+          let _mark = FutureDropMark(prep20_future_drops);
+          if let Some(tx) = lock(&in_prep20_tx).take() {
+            let _ = tx.send(member);
+          }
+          pending::<()>().await;
+        }
+        Ok(StrictPrepared {
+          id,
+          panic_on_drop: id == 12,
+          drops: prep_drops,
+        })
+      }
+    }
+
+    fn advance(
+      &mut self,
+      stream: &mut Self::Stream,
+      prepared: Result<Self::Prepared, Self::Fault>,
+      turn: &mut pipelined::AsyncTurn<'_, Self>,
+    ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+      let id = turn.item().id;
+      let key = turn.item().key;
+      if stream.record.is_none() {
+        stream.record = Some((key, key == 10, Arc::clone(&self.stream_drops)));
+      }
+      let in_adv12_tx = Arc::clone(&self.in_adv12_tx);
+      let in_adv30_tx = Arc::clone(&self.in_adv30_tx);
+      let m1_gate = self.m1_gate.clone();
+      async move {
+        let prepared = prepared.expect("prepare returned Ok");
+        match id {
+          12 => {
+            if let Some(tx) = lock(&in_adv12_tx).take() {
+              let _ = tx.send(());
+            }
+            pending::<()>().await;
+            drop(prepared);
+          }
+          30 => {
+            if let Some(tx) = lock(&in_adv30_tx).take() {
+              let _ = tx.send(());
+            }
+            m1_gate.wait().await;
+            let _ = turn.answer(prepared.id);
+          }
+          _ => {
+            let _ = turn.answer(prepared.id);
+          }
+        }
+        Ok(())
+      }
+    }
+  }
+
+  struct PipelinedCancelBuild {
+    body_drops: Arc<Mutex<Vec<Member>>>,
+    prep_drops: Arc<Mutex<Vec<u64>>>,
+    stream_drops: Arc<Mutex<Vec<u64>>>,
+    prep20_future_drops: Arc<AtomicUsize>,
+    in_adv12_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+    in_adv30_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+    in_prep20_tx: Arc<Mutex<Option<mpsc::Sender<Member>>>>,
+    m1_gate: AsyncGate,
+  }
+
+  impl AsyncBuild for PipelinedCancelBuild {
+    type State = PipelinedCancelBody;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      member: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      let panic_on_drop = member.index().to_string() == "0" && member.generation().is_first();
+      let body = PipelinedCancelBody {
+        member,
+        panic_on_drop,
+        body_drops: Arc::clone(&self.body_drops),
+        prep_drops: Arc::clone(&self.prep_drops),
+        stream_drops: Arc::clone(&self.stream_drops),
+        prep20_future_drops: Arc::clone(&self.prep20_future_drops),
+        in_adv12_tx: Arc::clone(&self.in_adv12_tx),
+        in_adv30_tx: Arc::clone(&self.in_adv30_tx),
+        in_prep20_tx: Arc::clone(&self.in_prep20_tx),
+        m1_gate: self.m1_gate.clone(),
+      };
+      async move { Ok(body) }
+    }
+  }
+
+  fn wait_built(
+    events_rx: &mpsc::Receiver<Event>,
+    observed: &mut Vec<Event>,
+    index: &str,
+    expected_gen: u64,
+  ) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+      let remaining = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .unwrap_or_else(|| {
+          panic!("timed out waiting for member {index} gen {expected_gen} to build")
+        });
+      match events_rx.recv_timeout(remaining) {
+        Ok(event) => {
+          let matched = matches!(
+            &event,
+            Event::Built(built)
+              if built.member().index().to_string() == index
+                && built.member().generation().get() == expected_gen
+          );
+          let bad = matches!(&event, Event::OutOfService(_) | Event::Died(_));
+          observed.push(event);
+          if bad {
+            panic!("unexpected stall/death before gen {expected_gen}: {observed:?}");
+          }
+          if matched {
+            break;
+          }
+        }
+        Err(_) => panic!("timed out waiting for member {index} gen {expected_gen} to build"),
+      }
+    }
+  }
+
+  run_strict_sync(name, move || {
+    INLINE_ABORTS.store(inline, Ordering::SeqCst);
+    let item_drops = Arc::new(Mutex::new(Vec::new()));
+    let prep_drops = Arc::new(Mutex::new(Vec::new()));
+    let stream_drops = Arc::new(Mutex::new(Vec::new()));
+    let body_drops = Arc::new(Mutex::new(Vec::new()));
+    let prep20_future_drops = Arc::new(AtomicUsize::new(0));
+    let ended = Arc::new(Mutex::new(Vec::new()));
+    let (observer, events_rx) = ChannelObserver::new();
+    let mut observed = Vec::new();
+    let (in_adv12_tx, in_adv12_rx) = mpsc::channel();
+    let (in_adv30_tx, in_adv30_rx) = mpsc::channel();
+    let (in_prep20_tx, in_prep20_rx) = mpsc::channel();
+    let m1_gate = AsyncGate::default();
+    let mut m1_guard = OpenAsyncOnDrop(Some(m1_gate.clone()));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+      .worker_threads(4)
+      .enable_time()
+      .build()
+      .expect("build strict tokio runtime");
+
+    let (stub12, stub13, stub14, stub15, stub20, stub30, prep20_member) = rt.block_on(async {
+      let team = TeamOptions::new(
+        "strict-pipelined-cancel",
+        Width::Fixed(nz(2)),
+        Limit::After(Duration::from_secs(1)),
+        Limit::Unlimited,
+      )
+      .with_sample_period(Duration::from_millis(200))
+      .with_backoff(Duration::ZERO)
+      .with_restart_limit(5);
+      let depth = PerLane::<NonZeroUsize, Priority>::from_fn(|_| nz(8));
+      let resolved = pipelined::Options::new(team, depth)
+        .with_window(Some(nz(4)))
+        .resolve(&Machine::with_cores(NonZeroUsize::MIN))
+        .expect("options resolve");
+
+      let Staffed { team, producer } =
+        pipelined::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, FixedPlacer>(
+          StrictRuntime,
+          resolved,
+          Partitioner::new().with_placer(FixedPlacer),
+          Parts::new(
+            PipelinedCancelBuild {
+              body_drops: Arc::clone(&body_drops),
+              prep_drops: Arc::clone(&prep_drops),
+              stream_drops: Arc::clone(&stream_drops),
+              prep20_future_drops: Arc::clone(&prep20_future_drops),
+              in_adv12_tx: Arc::new(Mutex::new(Some(in_adv12_tx))),
+              in_adv30_tx: Arc::new(Mutex::new(Some(in_adv30_tx))),
+              in_prep20_tx: Arc::new(Mutex::new(Some(in_prep20_tx))),
+              m1_gate: m1_gate.clone(),
+            },
+            RecordingDownstream {
+              ended: Arc::clone(&ended),
+            },
+            observer,
+          ),
+        )
+        .await
+        .expect("pipelined tasks launch succeeds");
+
+      // Phase 1: member 0 gen 0 parks inside advance(12) on stream 10 while member 1 prepares
+      // items 13, 14, and 15 into stream 10's window.
+      let (s12_tx, s12_rx) = mpsc::channel();
+      let (t12, stub12) = Ticket::new(12, Some(s12_tx));
+      producer
+        .reserve(&Address::new(10_u64), Priority::Batch)
+        .await
+        .expect("reserve 12")
+        .send(
+          StrictItem {
+            id: 12,
+            key: 10,
+            panic_on_drop: true,
+            drops: Arc::clone(&item_drops),
+          },
+          t12,
+        )
+        .expect("send 12");
+      in_adv12_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("member 0 gen 0 entered advance(12)");
+
+      let (s13_tx, s13_rx) = mpsc::channel();
+      let (t13, stub13) = Ticket::new(13, Some(s13_tx));
+      producer
+        .reserve(&Address::new(10_u64), Priority::Batch)
+        .await
+        .expect("reserve 13")
+        .send(
+          StrictItem {
+            id: 13,
+            key: 10,
+            panic_on_drop: false,
+            drops: Arc::clone(&item_drops),
+          },
+          t13,
+        )
+        .expect("send 13");
+
+      let (s14_tx, s14_rx) = mpsc::channel();
+      let (t14, stub14) = Ticket::new(14, Some(s14_tx));
+      producer
+        .reserve(&Address::new(10_u64), Priority::Batch)
+        .await
+        .expect("reserve 14")
+        .send(
+          StrictItem {
+            id: 14,
+            key: 10,
+            panic_on_drop: false,
+            drops: Arc::clone(&item_drops),
+          },
+          t14,
+        )
+        .expect("send 14");
+
+      let (s15_tx, s15_rx) = mpsc::channel();
+      let (t15, stub15) = Ticket::new(15, Some(s15_tx));
+      producer
+        .reserve(&Address::new(10_u64).ending(), Priority::Batch)
+        .await
+        .expect("reserve 15")
+        .send(
+          StrictItem {
+            id: 15,
+            key: 10,
+            panic_on_drop: false,
+            drops: Arc::clone(&item_drops),
+          },
+          t15,
+        )
+        .expect("send 15");
+
+      // Wait until items 13..=15 are prepared in stream 10's window before gen 0 stalls.
+      let prep_deadline = std::time::Instant::now() + Duration::from_secs(5);
+      while team.snapshot().prepared() < 3 {
+        assert!(
+          std::time::Instant::now() < prep_deadline,
+          "timed out waiting for 13..=15 to be prepared"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+
+      for (id, rx) in [(12, s12_rx), (13, s13_rx), (14, s14_rx), (15, s15_rx)] {
+        rx.recv_timeout(Duration::from_secs(10))
+          .unwrap_or_else(|_| panic!("item {id} settled on gen 0 stall"));
+      }
+      wait_built(&events_rx, &mut observed, "0", 1);
+      if inline {
+        assert!(
+          INLINE_DROPS.load(Ordering::SeqCst) >= 1,
+          "gen 0 must be dropped inline inside its abort"
+        );
+      }
+
+      // Phase 2: hold member 1 briefly in advance(30) so member 0 gen 1 takes prepare(20) on
+      // stream 20, then release member 1 immediately so only member 0 gen 1 stalls and cancels.
+      let (s30_tx, s30_rx) = mpsc::channel();
+      let (t30, stub30) = Ticket::new(30, Some(s30_tx));
+      producer
+        .reserve(&Address::new(30_u64).ending(), Priority::Batch)
+        .await
+        .expect("reserve 30")
+        .send(
+          StrictItem {
+            id: 30,
+            key: 30,
+            panic_on_drop: false,
+            drops: Arc::clone(&item_drops),
+          },
+          t30,
+        )
+        .expect("send 30");
+      in_adv30_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("member 1 entered advance(30)");
+
+      let (s20_tx, s20_rx) = mpsc::channel();
+      let (t20, stub20) = Ticket::new(20, Some(s20_tx));
+      producer
+        .reserve(&Address::new(20_u64).ending(), Priority::Batch)
+        .await
+        .expect("reserve 20")
+        .send(
+          StrictItem {
+            id: 20,
+            key: 20,
+            panic_on_drop: false,
+            drops: Arc::clone(&item_drops),
+          },
+          t20,
+        )
+        .expect("send 20");
+      let prep20_member = in_prep20_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("member 0 gen 1 entered prepare(20)");
+
+      if let Some(gate) = m1_guard.0.take() {
+        gate.open();
+      }
+      s30_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("item 30 answered by member 1");
+      s20_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("item 20 settled on gen 1 stall");
+      wait_built(&events_rx, &mut observed, "0", 2);
+      if inline {
+        assert!(
+          INLINE_DROPS.load(Ordering::SeqCst) >= 2,
+          "gen 1 must also be dropped inline inside its abort"
+        );
+      }
+
+      drop(producer);
+      let report = team
+        .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+        .await;
+      assert_eq!(report.detached(), 0);
+      (
+        stub12,
+        stub13,
+        stub14,
+        stub15,
+        stub20,
+        stub30,
+        prep20_member,
+      )
+    });
+
+    rt.shutdown_timeout(LIMIT);
+    while let Ok(event) = events_rx.try_recv() {
+      observed.push(event);
+    }
+
+    assert_eq!(prep20_member.index().to_string(), "0");
+    assert_eq!(prep20_member.generation().get(), 1);
+
+    // Every claim settled once, never Dropped.
+    stub12.assert_settled_once_not_dropped(12);
+    assert!(
+      matches!(
+        stub12.outcome(),
+        Some(Err(Unanswered::Blamed(ref loss))) if loss.kind() == LossKind::Stalled
+      ),
+      "item 12 must read Blamed(Stalled), got {:?}",
+      stub12.outcome()
+    );
+    for (id, stub) in [(13, &stub13), (14, &stub14), (15, &stub15)] {
+      stub.assert_settled_once_not_dropped(id);
+      assert!(
+        matches!(
+          stub.outcome(),
+          Some(Err(Unanswered::Displaced(Displacement::Lost(_))))
+        ),
+        "item {id} must read Displaced(Lost), got {:?}",
+        stub.outcome()
+      );
+    }
+    stub20.assert_settled_once_not_dropped(20);
+    assert!(
+      matches!(
+        stub20.outcome(),
+        Some(Err(Unanswered::Blamed(ref loss))) if loss.kind() == LossKind::Stalled
+      ),
+      "item 20 must read Blamed(Stalled), got {:?}",
+      stub20.outcome()
+    );
+    stub30.assert_settled_once_not_dropped(30);
+    assert_eq!(stub30.outcome(), Some(Ok(30)));
+
+    // Every value is let go once.
+    let count_u64 = |list: &[u64], id: u64| list.iter().filter(|&&x| x == id).count();
+    let items = lock(&item_drops).clone();
+    for id in [12, 13, 14, 15, 20, 30] {
+      assert_eq!(
+        count_u64(&items, id),
+        1,
+        "item {id} must drop once; drops={items:?}"
+      );
+    }
+    let preps = lock(&prep_drops).clone();
+    for id in [12, 13, 14, 15, 30] {
+      assert_eq!(
+        count_u64(&preps, id),
+        1,
+        "prepared {id} must drop once; drops={preps:?}"
+      );
+    }
+    assert_eq!(
+      prep20_future_drops.load(Ordering::SeqCst),
+      1,
+      "cancelled prepare(20) future must drop once"
+    );
+    let streams = lock(&stream_drops).clone();
+    assert_eq!(
+      count_u64(&streams, 10),
+      1,
+      "stream 10 state must drop once; drops={streams:?}"
+    );
+    assert_eq!(
+      count_u64(&streams, 30),
+      1,
+      "stream 30 state must drop once; drops={streams:?}"
+    );
+    let bodies = lock(&body_drops).clone();
+    for (idx, gen_num) in [("0", 0), ("0", 1), ("0", 2), ("1", 0)] {
+      let count = bodies
+        .iter()
+        .filter(|m| m.index().to_string() == idx && m.generation().get() == gen_num)
+        .count();
+      assert_eq!(
+        count, 1,
+        "member {idx} gen {gen_num} body must drop once; bodies={bodies:?}"
+      );
+    }
+
+    // Observer hears exactly two Drop panics for member 0 gen 0: stream 10's state and body gen 0.
+    // Item 12's drop and prepared 12's drop are told to nobody.
+    let drop_panics: Vec<String> = observed
+      .iter()
+      .filter_map(|event| match event {
+        Event::CallbackPanicked(p) if p.call() == CallbackKind::Drop => {
+          Some(p.reason().as_str().to_owned())
+        }
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      drop_panics,
+      vec![
+        "stream 10 state drop panic".to_owned(),
+        "body gen 0 drop panic".to_owned(),
+      ],
+      "observer must hear only the stream state's and body's Drop panics: {drop_panics:?}"
+    );
+
+    // Exactly one `ended` for each stream.
+    let ended_events = lock(&ended).clone();
+    let stream_fates = |stream: u64| -> Vec<Fate> {
+      ended_events
+        .iter()
+        .filter_map(|&(origin, fate)| {
+          let belongs = match stream {
+            10 => (12..=15).contains(&origin),
+            20 => origin == 20,
+            30 => origin == 30,
+            _ => false,
+          };
+          belongs.then_some(fate)
+        })
+        .collect()
+    };
+    assert_eq!(
+      ended_events.len(),
+      3,
+      "expected one ended per stream (3 total), got {ended_events:?}"
+    );
+    assert_eq!(
+      stream_fates(10),
+      vec![Fate::GivenUp(OutcomeKind::Blamed)],
+      "stream 10 ended fate"
+    );
+    assert_eq!(
+      stream_fates(20),
+      vec![Fate::GivenUp(OutcomeKind::Blamed)],
+      "stream 20 ended fate"
+    );
+    assert_eq!(stream_fates(30), vec![Fate::Whole], "stream 30 ended fate");
   });
 }
