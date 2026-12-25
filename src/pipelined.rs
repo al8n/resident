@@ -10,6 +10,8 @@ use fairlane::PerLane;
 
 use crate::{Effective, Limit, Machine, ResolveError, TeamLane, TeamOptions, keyed};
 
+pub(crate) mod window;
+
 /// A pipelined team's options: a keyed team's, and the window.
 ///
 /// A door that takes a lane panics as a keyed team's does, with a vocabulary that breaks `Lane`'s
@@ -173,8 +175,6 @@ impl<L: TeamLane> Resolved<L> {
     self.window
   }
 }
-
-mod window;
 
 #[cfg(feature = "serde")]
 mod serde_impls;

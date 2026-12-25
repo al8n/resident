@@ -408,6 +408,29 @@ impl<T, R> Window<T, R> {
     !self.cells.is_empty() || self.take.is_some()
   }
 
+  /// Whether an item waits to be prepared for the second time.
+  pub(crate) fn waits(&self) -> bool {
+    self
+      .cells
+      .iter()
+      .any(|cell| matches!(cell, Cell::Waiting(_)))
+  }
+
+  /// Whether `member` has an item of the stream in its hands, to prepare it, or is on its way to
+  /// one.
+  pub(crate) fn is_with(&self, member: Member) -> bool {
+    self.take.is_some_and(|take| take.by == member)
+      || self
+        .cells
+        .iter()
+        .any(|cell| matches!(cell, Cell::Preparing(by) if *by == member))
+  }
+
+  /// The ordinal of the front, where it is being advanced.
+  pub(crate) fn advancing(&self) -> Option<u64> {
+    matches!(self.cells.front(), Some(Cell::Advancing)).then_some(self.front)
+  }
+
   /// What interrupted the stream.
   pub(crate) const fn cause(&self) -> Option<&Unanswered<Infallible>> {
     self.cause.as_ref()
@@ -433,6 +456,15 @@ impl<T, R> Window<T, R> {
       .cells
       .get_mut(offset)
       .filter(|cell| matches!(cell, Cell::Preparing(member) if *member == by))
+  }
+}
+
+#[cfg(test)]
+impl<T, R> Window<T, R> {
+  /// Whether its stream is first in its key's line; how many cells it has; whether a take is in
+  /// flight; and whether the stream's last item was taken.
+  pub(crate) fn words(&self) -> (bool, usize, bool, bool) {
+    (self.open, self.cells.len(), self.take.is_some(), self.ended)
   }
 }
 

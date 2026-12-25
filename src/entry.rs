@@ -63,7 +63,7 @@ use crate::{
 };
 
 mod ahead;
-pub(crate) use ahead::Kept;
+pub(crate) use ahead::{Ahead, Claimed, Kept, Made};
 
 /// Where an item was first received, and how it stands to its stream.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
