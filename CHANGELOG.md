@@ -29,6 +29,8 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - `CallbackKind::PollReady`, `CallbackKind::Send`, and `CallbackKind::Clone`: a panic of a
   downstream's `poll_ready`, `send` or `clone` inside an emit is caught and told to the observer.
   The item is given up, nobody is blamed, and the member's next door goes through a fresh clone.
+- `Displacement::GivenUp`: an item's stream was given up by its producer, by its body, or by the
+  team. `CallbackKind::StreamDefault`: the `Default` that makes a stream's first state panicked.
 - `DeathCause::Downstream`: a downstream whose calls panic as many times in a row as the restart
   limit ends the team without passing through `Phase::Dead`.
 - `Team`, `Snapshot`, `MemberSnapshot`, `LaneSnapshot`, `Shutdown`, `Deadline`, `Grace`,
