@@ -133,6 +133,7 @@ mod flusher;
 mod heartbeat;
 mod held;
 mod intake;
+mod launch;
 mod ledger;
 mod lists;
 mod member;

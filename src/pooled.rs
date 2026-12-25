@@ -4,8 +4,6 @@ use core::{
   any::Any,
   fmt,
   future::{Future, poll_fn},
-  marker::PhantomData,
-  mem,
   num::{NonZeroU32, NonZeroUsize},
   panic::AssertUnwindSafe,
   pin::{Pin, pin},
@@ -14,37 +12,31 @@ use core::{
 };
 use std::panic::{catch_unwind, resume_unwind};
 
-use agnostic_lite::{JoinHandle as _, RuntimeLite};
+use agnostic_lite::RuntimeLite;
 use fairlane::{
-  Lane, LaneOptions, Malformed, Moment, OwnedPermit, PerLane, Permit, Policy, Quota, Receiver,
+  Lane, LaneOptions, Malformed, OwnedPermit, PerLane, Permit, Policy, Quota, Receiver,
   ReserveOwned, SendError, Sender, TryReserveError, TrySendError,
 };
-use futures_channel::{mpsc, oneshot};
 use typenum::Unsigned;
 
 use crate::{
-  AboveCeiling, AsyncBuild, AsyncWork, Build, BuildFailure, CallbackKind, CallbackPanic, Claim,
-  DEFAULT_BATCH, Downstream, Effective, Event, Fingerprint, LaunchFailure, Limit, Loss, Machine,
-  MemberFailure, Observer, Parts, Refused, ResolveError, Returned, Staffed, Stopping, Team,
-  TeamLane, TeamOptions, TryRefused, Unanswered, Unstaffed, Work,
-  cell::LateMarks,
-  claim::{Guarded, LateLends, discard, dispose, let_go},
-  driver::{
-    Counted, Driver, DriverConfig, DriverMode, FrameGuard, FramedDriver, Published, Raised, Record,
-    TaskMode, ThreadMode,
-  },
+  AboveCeiling, AsyncBuild, AsyncWork, Build, CallbackKind, CallbackPanic, Claim, DEFAULT_BATCH,
+  Downstream, Effective, Event, Fingerprint, LaunchFailure, Limit, Loss, Machine, Observer, Parts,
+  Refused, ResolveError, Returned, Staffed, Stopping, TeamLane, TeamOptions, TryRefused,
+  Unanswered, Unstaffed, Work,
+  claim::{Guarded, discard, dispose, let_go},
+  driver::{Counted, DriverMode, Record, TaskMode, ThreadMode},
   event::{tell, tell_keeping},
-  flusher::Flusher,
   held::Held,
+  launch::{BuiltChannel, LaunchParts, PART_TAKEN},
   ledger::LostBatch,
-  member::{Caught, LaunchSlot},
+  member::Caught,
   park::Pinned,
   policy::{TeamClock, TeamPolicy},
   quarantine::Quarantine,
   requests::ReleaseReserve,
-  supervisor::Supervisor,
   sync::{Arc, AtomicU64, AtomicUsize, Ordering},
-  team::{ChannelSnapshot, Finished, LaneReading},
+  team::{ChannelSnapshot, LaneReading},
   ways::Pool,
 };
 
@@ -1331,39 +1323,6 @@ impl<I: Send + 'static, G: Claim, L: TeamLane> ChannelSnapshot for PooledChannel
   }
 }
 
-/// Raises an aborting stop with no grace if a launch future is dropped while still pending.
-struct LaunchGuard {
-  record: Arc<Record>,
-  armed: bool,
-}
-
-impl Drop for LaunchGuard {
-  fn drop(&mut self) {
-    if self.armed {
-      self.record.stop.raise(Raised {
-        stopping: Stopping::Aborting,
-        limit: None,
-        grace: None,
-      });
-    }
-  }
-}
-
-/// Closes the team's service cell if a launch is cancelled or fails before staffing.
-struct LaunchServicesGuard {
-  services: Arc<crate::requests::ServiceCell>,
-  armed: bool,
-}
-
-impl Drop for LaunchServicesGuard {
-  fn drop(&mut self) {
-    if self.armed {
-      // Handles on other teams' inputs: their tokens are owed now, and not at the next sample.
-      self.services.close();
-    }
-  }
-}
-
 /// Handle for changing a running pooled team's live options, including its per-lane batch caps
 /// and starvation policy.
 ///
@@ -1689,16 +1648,13 @@ where
     .await
 }
 
-/// What a launch finds of a part that it took before: none, since it takes each once.
-const PART_TAKEN: &str = "a launch takes each of its parts once";
-
 /// A pooled team's ways, over the crate's own policy.
 type TeamPool<I, G, L> = Pool<I, G, L, TeamPolicy<Band<L>>>;
 
 async fn launch<R, M, I, G, D, Obs, L>(
   runtime: R,
   options: Resolved<L>,
-  mut parts: Parts<M::Build, D, Obs>,
+  parts: Parts<M::Build, D, Obs>,
 ) -> Result<Staffed<Producer<I, G, L>>, Unstaffed<M::Error>>
 where
   R: RuntimeLite,
@@ -1709,162 +1665,46 @@ where
   Obs: Observer,
   L: TeamLane,
 {
-  let _ = runtime;
-  #[cfg(feature = "test-util")]
-  let team_clock = parts
-    .clock
-    .take()
-    .map_or_else(TeamClock::monotonic, TeamClock::manual);
-  #[cfg(not(feature = "test-util"))]
-  let team_clock = TeamClock::monotonic();
-
-  let Ok((tx, rx, policy)) = make_channel::<I, G, L>(&options, team_clock) else {
-    return Err(Unstaffed::new(LaunchFailure::Queue));
-  };
-
-  let (record, first_token) = Record::new();
-  let quarantine = Arc::new(Quarantine::new(options.quarantine()));
-  let caps = Arc::new(Caps::new(&options));
-  let ceilings = PerLane::from_fn(|lane| options.batch_ceiling(lane));
-  // From here on each part is taken out of its place where its next holder takes it in.
-  let observer: std::sync::Arc<dyn Observer> =
-    std::sync::Arc::new(parts.observer.take().expect(PART_TAKEN));
-  let inlet = Arc::new(Inlet::new(
-    tx.clone(),
-    Arc::clone(&record),
-    Arc::clone(&quarantine),
-    M::fingerprint,
-    std::sync::Arc::clone(&observer),
-  ));
-  let channel_view: std::sync::Arc<dyn ChannelSnapshot> = std::sync::Arc::new(PooledChannelView {
-    tx: Held::new(tx.clone()),
-  });
-
-  let late = Arc::new(LateMarks::new());
-  let lends = Arc::new(LateLends::new());
-  let flusher = Arc::new(Flusher::new());
-  let services = Arc::new(mem::take(&mut parts.services).build());
-  let finished = Arc::new(Finished::new());
-  let (facts_tx, facts_rx) = mpsc::unbounded();
-  let (launch_tx, launch_rx) = oneshot::channel();
-  // Held: dropped while the launch is pending, it lets this caller's waker go under a catch.
-  let mut launch_rx = Held::new(launch_rx);
-  let (shutdown_tx, shutdown_rx) = oneshot::channel();
-
-  let width = options.width();
-  let launch_slots: Vec<Arc<LaunchSlot<M::Error>>> =
-    (0..width.get()).map(|_| LaunchSlot::new()).collect();
-  let launch_instant = <R::Instant as agnostic_lite::time::Instant>::now();
-  let (supervisor, initial_actions) =
-    Supervisor::launch(options.team(), width, M::kind(), Moment::from_nanos(0));
-  record.publish(|published| {
-    *published = Published::initial(
-      width.get(),
-      supervisor.stall_timeout(),
-      supervisor.build_timeout(),
-    );
-  });
-
-  let frame = FrameGuard {
-    active: true,
-    services: Arc::clone(&services),
-    record: Arc::clone(&record),
-    finished,
-    stops: (0..width.get()).map(|_| None).collect(),
-    member_handles: (0..width.get()).map(|_| None).collect(),
-    flusher_handle: None,
-    shutdown_tx: Some(shutdown_tx),
-    launch_tx: Some(launch_tx),
-    launch_slots,
-  };
-  let driver = Driver::<R, M, TeamPool<I, G, L>, D>::new(DriverConfig {
-    launch: launch_instant,
-    team_options: options.team().clone(),
-    supervisor,
-    initial_actions,
-    facts_tx,
-    facts_rx,
-    way: Pool::new(tx, rx, Arc::clone(&caps), Arc::clone(&inlet)),
-    quarantine: Arc::clone(&quarantine),
-    record: Arc::clone(&record),
-    late,
-    lends,
-    flusher,
-    services: Arc::clone(&services),
-    driver_clone: parts.downstream.take().expect(PART_TAKEN),
-    build: std::sync::Arc::new(parts.build.take().expect(PART_TAKEN)),
-    observer,
-    #[cfg(all(feature = "test-util", not(loom)))]
-    stepper: parts.stepper.take(),
-    #[cfg(feature = "replay")]
-    tape: parts.tape.take(),
-    mode: PhantomData,
-  });
-
-  let mut services_guard = LaunchServicesGuard {
-    services,
-    armed: true,
-  };
-  let mut launch_guard = LaunchGuard {
-    record: Arc::clone(&record),
-    armed: true,
-  };
-
-  let supervisor_future = Driver::run_framed(FramedDriver { frame, driver });
-  // The closure submits the supervisor task alone; if it panics, `FramedDriver` drops and cancels
-  // `launch_tx`. If `detach()` panics after submission, `launch_guard` stays armed and raises an
-  // aborting stop so the running supervisor shuts down cleanly.
-  match catch_unwind(AssertUnwindSafe(move || R::spawn(supervisor_future))) {
-    Ok(handle) => {
-      if let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.detach())) {
-        dispose(payload);
-        return Err(supervisor_dropped_error(&record));
-      }
-    }
-    Err(payload) => {
-      dispose(payload);
-      launch_guard.armed = false;
-      return Err(supervisor_dropped_error(&record));
-    }
-  }
-
-  let result = match launch_rx.get_mut() {
-    Some(launch_rx) => launch_rx.await,
-    None => Err(oneshot::Canceled),
-  };
-  launch_guard.armed = false;
-
-  match result {
-    Ok(Ok(())) => {
-      services_guard.armed = false;
-      let team = Team::new(record, quarantine, shutdown_rx, channel_view);
+  crate::launch::launch::<R, M, TeamPool<I, G, L>, D, Obs, Producer<I, G, L>>(
+    runtime,
+    options.team(),
+    options.width(),
+    parts,
+    |shared: LaunchParts<G>, observer_slot: &mut Held<Obs>| {
+      let Ok((tx, rx, policy)) = make_channel::<I, G, L>(&options, shared.clock) else {
+        return Err(LaunchFailure::Queue);
+      };
+      let caps = Arc::new(Caps::new(&options));
+      let ceilings = PerLane::from_fn(|lane| options.batch_ceiling(lane));
+      let observer: std::sync::Arc<dyn Observer> =
+        std::sync::Arc::new(observer_slot.take().expect(PART_TAKEN));
+      let inlet = Arc::new(Inlet::new(
+        tx.clone(),
+        shared.record,
+        shared.quarantine,
+        M::fingerprint,
+        std::sync::Arc::clone(&observer),
+      ));
+      let snapshot: std::sync::Arc<dyn ChannelSnapshot> = std::sync::Arc::new(PooledChannelView {
+        tx: Held::new(tx.clone()),
+      });
+      let way = Pool::new(tx, rx, Arc::clone(&caps), Arc::clone(&inlet));
       let producer = Producer {
         inlet,
-        token: first_token,
+        token: shared.token,
         caps,
         ceilings,
         policy,
       };
-      Ok(Staffed { team, producer })
-    }
-    Ok(Err(unstaffed)) => Err(
-      unstaffed
-        .into_inner()
-        .unwrap_or_else(|| supervisor_dropped_error(&record)),
-    ),
-    Err(_) => Err(supervisor_dropped_error(&record)),
-  }
-}
-
-/// Builds the typed launch failure reported when the supervisor task cannot be started or is
-/// dropped by its runtime before answering the launch.
-fn supervisor_dropped_error<E>(record: &Record) -> Unstaffed<E> {
-  let index = record.first_unbuilt_member();
-  let error = std::io::Error::other("the runtime dropped the team's supervisor");
-  Unstaffed::new(LaunchFailure::Member(MemberFailure::new(
-    index,
-    BuildFailure::Thread(error),
-  )))
+      Ok(BuiltChannel {
+        way,
+        producer,
+        snapshot,
+        observer,
+      })
+    },
+  )
+  .await
 }
 
 #[cfg(test)]

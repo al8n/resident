@@ -1,8 +1,8 @@
-diff --git a/src/pooled.rs b/src/pooled.rs
-index 4a61004..db84368 100644
---- a/src/pooled.rs
-+++ b/src/pooled.rs
-@@ -1788,19 +1788,7 @@ where
+diff --git a/src/launch.rs b/src/launch.rs
+index 765418d..50fb302 100644
+--- a/src/launch.rs
++++ b/src/launch.rs
+@@ -210,19 +210,7 @@ where
    // The closure submits the supervisor task alone; if it panics, `FramedDriver` drops and cancels
    // `launch_tx`. If `detach()` panics after submission, `launch_guard` stays armed and raises an
    // aborting stop so the running supervisor shuts down cleanly.
