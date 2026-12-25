@@ -1,13 +1,12 @@
 diff --git a/src/entry.rs b/src/entry.rs
-index 3cbb9c1..dc48616 100644
+index 2493073..45d1781 100644
 --- a/src/entry.rs
 +++ b/src/entry.rs
-@@ -494,7 +494,7 @@ impl<O, S, B: Between> Words<O, S, B> {
-       !self.swept || self.owes == Owes::Owed
+@@ -500,7 +500,6 @@ impl<O, S, B: Between> Words<O, S, B> {
      } else {
        self.total.is_some()
--        && (self.queued > 0 || self.between.holds() || matches!(self.room, Room::Out(_)))
-+        && (self.queued > 0 || matches!(self.room, Room::Out(_)))
+         && (self.queued > 0
+-          || self.between.holds()
+           || matches!(self.room, Room::Out(_))
+           || self.unfinished())
      }
-   }
- }

@@ -30,7 +30,11 @@ use crate::{
   entry::{Checked, Ending, Spent},
   fixtures::table::{A, Marble, at, checked_in, lost, wake},
   flusher::{Flusher, RoundLists, round},
-  keyed::{Movable, intake::Table, ways::Keyed},
+  keyed::{
+    Movable,
+    intake::{RestedAs, Table},
+    ways::Keyed,
+  },
   lists::{Look, Ticket},
   member::Caught,
   park::MemberWaker,
@@ -74,7 +78,7 @@ impl Claim for Tally {
 /// The table of every model, and its driver's ways over it.
 type OneLane<B = Straight> = Table<u8, u8, (), Tally, Marble, Movable, U1, B>;
 type Way = Keyed<u8, u8, (), Tally, Marble, Movable, U1>;
-pub(super) type Open<B = Straight> = Stream<(), Tally, Marble, U1, B>;
+pub(super) type Open<B = Straight> = Stream<(), Tally, RestedAs<Tally, Marble, Movable>, U1, B>;
 type Permit = OwnedPermit<Envelope<(), Tally>, Single, DefaultPolicy<Single>>;
 
 /// One model's team, whose member A is enlisted and seated, and what became of its items. The
@@ -142,7 +146,12 @@ impl Play {
     };
     let mut acts = Finishes::new(self);
     if let Some(claim) = claim {
-      let (owed, after) = claim.settle_for_mark(Outcome::Answered(()), true, &mut acts.caught);
+      let (owed, after) = claim.settle_for_mark(
+        Outcome::Answered(()),
+        &crate::team::Tally::new(),
+        true,
+        &mut acts.caught,
+      );
       acts.tell(owed);
       after.finish::<Tally>(&mut acts);
     }
@@ -251,7 +260,12 @@ impl<B: Lifts<(), Tally> + 'static> Play<B> {
   /// What waits in the late lends is worked off, as a round of the flusher does it.
   pub(super) fn works_off(&self) {
     let mut acts = Finishes::new(self);
-    work_off(&mut acts, &self.lends, usize::MAX);
+    work_off(
+      &mut acts,
+      &self.lends,
+      &crate::team::Tally::new(),
+      usize::MAX,
+    );
     assert!(acts.caught.is_empty());
   }
 
@@ -328,7 +342,7 @@ impl<B: Lifts<(), Tally> + 'static> Acts<Tally> for Finishes<'_, B> {
 
   fn help(&mut self, handed: usize) {
     let play = self.play;
-    work_off(self, &play.lends, handed);
+    work_off(self, &play.lends, &crate::team::Tally::new(), handed);
   }
 
   fn spend(&mut self, spent: Spent) {

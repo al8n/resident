@@ -6,7 +6,7 @@ use std::panic::catch_unwind;
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  Effective, Limit, Member,
+  Effective, Limit, Member, OutcomeKind,
   claim::{dispose, message},
 };
 
@@ -703,6 +703,8 @@ impl Defect {
 pub struct ShutdownReport {
   finished: usize,
   detached: usize,
+  /// How many claims were settled with each outcome, each at its kind's index.
+  counts: [usize; OutcomeKind::COUNT],
 }
 
 impl ShutdownReport {
@@ -718,10 +720,31 @@ impl ShutdownReport {
     self.detached
   }
 
-  /// A stop that finished `finished` streams, and left `detached` threads behind.
+  /// How many of the team's items were settled with `kind`, from its launch to its stop.
+  ///
+  /// It is read as the stop's report is made: once every member has ended, or was left behind.
+  /// What is settled later is not in it: by a thread that was left behind; by the team's flusher,
+  /// where an aborting stop did not wait for its round; by a caller's call that was closing a
+  /// stream as the team finished; or by nobody, where a claim is dropped with what held it, and
+  /// reads [`Dropped`](OutcomeKind::Dropped). An item that was refused at its send was never the
+  /// team's, and is in no count.
+  pub const fn count(&self, kind: OutcomeKind) -> usize {
+    self.counts[kind.index()]
+  }
+
+  /// A stop that finished `finished` streams, left `detached` threads behind, and settled the
+  /// team's items as `counts` says, each kind at its index.
   #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
-  pub(crate) const fn new(finished: usize, detached: usize) -> Self {
-    Self { finished, detached }
+  pub(crate) const fn new(
+    finished: usize,
+    detached: usize,
+    counts: [usize; OutcomeKind::COUNT],
+  ) -> Self {
+    Self {
+      finished,
+      detached,
+      counts,
+    }
   }
 }
 

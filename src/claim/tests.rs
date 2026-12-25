@@ -10,8 +10,11 @@ use std::{
 };
 
 use super::*;
+#[cfg(not(loom))]
+use crate::{Death, DeathCause, fixtures::KINDS};
 use crate::{
   Displacement, Generation, Loss, LossKind, Member, MemberIndex, OutcomeKind, Priority, Stopping,
+  team::Tally,
 };
 
 /// The name of each outcome a claim was settled with, in order.
@@ -77,7 +80,7 @@ fn unowed(_: Owed<()>, _: After<()>, _: &mut Vec<Caught>) {}
 /// Settles `claim` with `outcome`, and answers the names of the calls that panicked there.
 fn settled(claim: Guarded<Kept>, outcome: Outcome<(), ()>) -> Vec<CallbackKind> {
   let mut caught = Vec::new();
-  claim.settle(outcome, &mut caught);
+  claim.settle(outcome, &Tally::new(), &mut caught);
   caught.iter().map(|caught| caught.call).collect()
 }
 
@@ -88,6 +91,7 @@ fn close(claims: &Claims<Kept>) -> usize {
   for claim in taken {
     claim.settle(
       Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+      &Tally::new(),
       &mut Vec::new(),
     );
   }
@@ -122,6 +126,57 @@ fn elsewhere<R: Send + 'static>(
     let _ = answer.send(door(&claims));
   });
   answered.recv_timeout(Duration::from_secs(10))
+}
+
+/// A claim whose `settle` notes how often its outcome's name was counted by then.
+#[cfg(not(loom))]
+struct Counting {
+  into: Arc<Tally>,
+  noted: Arc<std::sync::Mutex<Vec<(OutcomeKind, usize)>>>,
+}
+
+#[cfg(not(loom))]
+impl Claim for Counting {
+  type Answer = ();
+  type Fault = ();
+  type Origin = ();
+
+  fn origin(&self) {}
+
+  fn settle(self, outcome: Outcome<(), ()>) {
+    let kind = outcome.kind();
+    let count = self.into.read()[kind.index()];
+    self.noted.lock().unwrap().push((kind, count));
+  }
+}
+
+#[cfg(not(loom))]
+#[test]
+fn a_count_stands_before_its_settle() {
+  let loss = lost();
+  let death = Death::new(loss.member(), DeathCause::Downstream);
+  let outcomes = [
+    Outcome::Answered(()),
+    Outcome::Unanswered(Unanswered::Blamed(loss.clone())),
+    Outcome::Unanswered(Unanswered::Quarantined(loss)),
+    Outcome::Unanswered(Unanswered::Displaced(Displacement::Unopened)),
+    Outcome::Unanswered(Unanswered::Faulted(Arc::new(()))),
+    Outcome::Unanswered(Unanswered::Forgotten),
+    Outcome::Unanswered(Unanswered::Withdrawn),
+    Outcome::Unanswered(Unanswered::Stranded(death)),
+    Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+    Outcome::Unanswered(Unanswered::Dropped),
+  ];
+  let (into, noted) = (Arc::new(Tally::new()), Arc::default());
+  for outcome in outcomes {
+    let claim = Guarded::new(Counting {
+      into: Arc::clone(&into),
+      noted: Arc::clone(&noted),
+    });
+    let _ = claim.settle_for_mark(outcome, &into, true, &mut Vec::new());
+  }
+  // A panic inside a `settle` is caught: so what it read is compared here.
+  assert_eq!(*noted.lock().unwrap(), KINDS.map(|kind| (kind, 1)));
 }
 
 #[test]
@@ -194,7 +249,7 @@ fn a_guard_reads_its_origin_once_and_keeps_its_first_place() {
   assert_eq!(guarded.first(), Some(first));
 
   let mut caught = Vec::new();
-  let (owed, _) = guarded.settle_for_mark(Outcome::Answered(()), true, &mut caught);
+  let (owed, _) = guarded.settle_for_mark(Outcome::Answered(()), &Tally::new(), true, &mut caught);
   assert_eq!((*owed.origin(), owed.at()), (7, first));
   assert!(caught.is_empty());
   assert_eq!(origins.load(Ordering::SeqCst), 1);
@@ -237,7 +292,7 @@ impl Claim for Brittle {
 #[test]
 fn an_origin_is_let_go_under_a_catch() {
   let mut caught = Vec::new();
-  Guarded::new(Brittle).settle(Outcome::Answered(()), &mut caught);
+  Guarded::new(Brittle).settle(Outcome::Answered(()), &Tally::new(), &mut caught);
   assert_eq!(caught.len(), 1);
   assert_eq!(caught[0].call, CallbackKind::Drop);
   assert_eq!(
@@ -486,7 +541,7 @@ fn a_reading_runs_outside_the_lock() {
   let (claim, log) = kept(false);
   assert!(claims.lend(&mut vec![claim]).is_none());
   let mut caught = Vec::new();
-  let in_hand = claims.read(0, &mut caught, unowed, |_| {
+  let in_hand = claims.read(0, &Tally::new(), &mut caught, unowed, |_| {
     elsewhere(&claims, Claims::in_hand)
   });
   assert_eq!(in_hand, Some(Ok(1)));
@@ -504,6 +559,7 @@ fn a_claim_read_across_a_settlement_is_settled_by_its_outcome() {
   let mut owed = None;
   let closed = claims.read(
     0,
+    &Tally::new(),
     &mut caught,
     |mark, _, _| owed = Some((mark.at(), mark.fate())),
     |_| elsewhere(&claims, close),
@@ -525,7 +581,7 @@ fn a_reading_that_panics_raises_its_panic_again_with_the_claim_back() {
   assert!(claims.lend(&mut vec![claim]).is_none());
   let mut caught = Vec::new();
   let raised = catch_unwind(AssertUnwindSafe(|| {
-    claims.read(0, &mut caught, unowed, |_| -> bool {
+    claims.read(0, &Tally::new(), &mut caught, unowed, |_| -> bool {
       panic!("a reading that panics")
     })
   }));
@@ -542,7 +598,9 @@ fn a_settle_that_panics_at_a_claims_return_to_a_closed_cell_is_caught() {
   let (claim, log) = kept(true);
   assert!(claims.lend(&mut vec![claim]).is_none());
   let mut caught = Vec::new();
-  let closed = claims.read(0, &mut caught, unowed, |_| elsewhere(&claims, close));
+  let closed = claims.read(0, &Tally::new(), &mut caught, unowed, |_| {
+    elsewhere(&claims, close)
+  });
   assert_eq!(closed, Some(Ok(0)));
   assert_eq!(caught.len(), 1);
   assert_eq!(caught[0].call, CallbackKind::Settle);
@@ -577,7 +635,9 @@ fn a_claim_that_a_reading_settles_reads_its_cell_with_the_lock_let_go() {
   let (claim, log) = reading_its_cell(&claims);
   assert!(claims.lend(&mut vec![claim]).is_none());
   let mut caught = Vec::new();
-  let closed = claims.read(0, &mut caught, unowed, |_| elsewhere(&claims, close));
+  let closed = claims.read(0, &Tally::new(), &mut caught, unowed, |_| {
+    elsewhere(&claims, close)
+  });
   assert_eq!(closed, Some(Ok(0)));
   assert!(caught.is_empty());
   assert_eq!(names(&log), [OutcomeKind::Stopped]);
@@ -597,7 +657,7 @@ fn compact_leaves_every_place_as_it_is_while_a_claim_is_out() {
   assert!(claims.lend(&mut vec![first, second]).is_none());
   let first = claims.take(0).expect("the first claim rests");
   let mut caught = Vec::new();
-  let refused = claims.read(1, &mut caught, unowed, |_| {
+  let refused = claims.read(1, &Tally::new(), &mut caught, unowed, |_| {
     elsewhere(&claims, compact_or_refuse)
   });
   assert_eq!(refused, Some(Ok(cfg!(debug_assertions))));
@@ -641,7 +701,15 @@ fn a_claim_taken_before_its_close_reads_the_closing_outcome() {
   let (claims, claim) = taken(claim);
   assert!(claims.close(closing.clone(), &mut Vec::new()).is_empty());
   let mut caught = Vec::new();
-  let settlement = claims.settle_taken(0, claim, (), Outcome::Answered, |_| {}, &mut caught);
+  let settlement = claims.settle_taken(
+    0,
+    claim,
+    (),
+    Outcome::Answered,
+    |_| {},
+    &Tally::new(),
+    &mut caught,
+  );
   assert_eq!(names(&log), [OutcomeKind::Displaced]);
   assert_eq!(settlement.fate, Fate::GivenUp(OutcomeKind::Displaced));
   assert_eq!(settlement.own, Some(()));
@@ -650,7 +718,15 @@ fn a_claim_taken_before_its_close_reads_the_closing_outcome() {
   // Taken, with no close: the member's own outcome, and nothing comes back.
   let (claim, log) = kept(false);
   let (claims, claim) = taken(claim);
-  let settlement = claims.settle_taken(0, claim, (), Outcome::Answered, |_| {}, &mut caught);
+  let settlement = claims.settle_taken(
+    0,
+    claim,
+    (),
+    Outcome::Answered,
+    |_| {},
+    &Tally::new(),
+    &mut caught,
+  );
   assert_eq!(names(&log), [OutcomeKind::Answered]);
   assert_eq!(settlement.fate, Fate::Whole);
   assert_eq!(settlement.own, None);
@@ -673,6 +749,7 @@ fn one_reading_decides_the_blame_and_the_outcome() {
     blamed.clone(),
     Outcome::Unanswered,
     |_| ran += 1,
+    &Tally::new(),
     &mut Vec::new(),
   );
   assert_eq!(ran, 0);
@@ -693,6 +770,7 @@ fn one_reading_decides_the_blame_and_the_outcome() {
       ran += 1;
       assert!(claims.close(closing.clone(), &mut Vec::new()).is_empty());
     },
+    &Tally::new(),
     &mut Vec::new(),
   );
   assert_eq!(ran, 1);
@@ -706,7 +784,15 @@ fn claims_that_go_let_an_owed_marks_origin_go_under_a_catch() {
   let claims = Claims::new();
   assert!(claims.lend(&mut vec![Guarded::new(Brittle)]).is_none());
   let claim = claims.take(0).expect("the claim rests at its place");
-  let settled = claims.settle_taken(0, claim, (), Outcome::Answered, |_| {}, &mut Vec::new());
+  let settled = claims.settle_taken(
+    0,
+    claim,
+    (),
+    Outcome::Answered,
+    |_| {},
+    &Tally::new(),
+    &mut Vec::new(),
+  );
   assert!(matches!(settled.mark, Owing::InPlace(_)));
   // The claims go while the mark is still owed in its place: its origin's drop panics, under a
   // catch.
@@ -722,7 +808,7 @@ fn a_samples_reading_of_the_claims_walks_no_place_of_the_last_batch() {
     assert!(claims.lend(&mut lent).is_none());
     for at in 0..size {
       let claim = claims.take(at).expect("each claim rests at its place");
-      claim.settle(Outcome::Answered(()), &mut Vec::new());
+      claim.settle(Outcome::Answered(()), &Tally::new(), &mut Vec::new());
     }
     let before = walked();
     assert_eq!(claims.in_hand(), 0);
@@ -743,7 +829,9 @@ fn the_count_in_hand_follows_each_move_of_a_claim() {
   assert_eq!(claims.in_hand(), 4);
 
   // A reading keeps its claim in hand while it is out, and once it is back.
-  let during = claims.read(1, &mut Vec::new(), unowed, |_| claims.in_hand());
+  let during = claims.read(1, &Tally::new(), &mut Vec::new(), unowed, |_| {
+    claims.in_hand()
+  });
   assert_eq!(during, Some(4));
   assert_eq!(claims.in_hand(), 4);
 
@@ -751,7 +839,15 @@ fn the_count_in_hand_follows_each_move_of_a_claim() {
   // move nothing; nor does a second take of the same place.
   let claim = claims.take(0).expect("the claim rests at its place");
   assert_eq!(claims.in_hand(), 3);
-  let settled = claims.settle_taken(0, claim, (), Outcome::Answered, |_| {}, &mut Vec::new());
+  let settled = claims.settle_taken(
+    0,
+    claim,
+    (),
+    Outcome::Answered,
+    |_| {},
+    &Tally::new(),
+    &mut Vec::new(),
+  );
   assert!(matches!(settled.mark, Owing::InPlace(_)));
   assert_eq!(claims.in_hand(), 3);
   assert!(claims.take_mark(0).is_some());
@@ -765,7 +861,7 @@ fn the_count_in_hand_follows_each_move_of_a_claim() {
     let claim = claims
       .take(at)
       .expect("each claim left rests at its new place");
-    claim.settle(Outcome::Answered(()), &mut Vec::new());
+    claim.settle(Outcome::Answered(()), &Tally::new(), &mut Vec::new());
   }
   assert_eq!(claims.in_hand(), 0);
 
@@ -774,7 +870,9 @@ fn the_count_in_hand_follows_each_move_of_a_claim() {
   let mut next: Vec<_> = (0..2).map(|_| kept(false).0).collect();
   assert!(claims.lend(&mut next).is_none());
   assert_eq!(claims.in_hand(), 2);
-  let across = claims.read(0, &mut Vec::new(), unowed, |_| close(&claims));
+  let across = claims.read(0, &Tally::new(), &mut Vec::new(), unowed, |_| {
+    close(&claims)
+  });
   assert_eq!(across, Some(1));
   assert_eq!(claims.in_hand(), 0);
 }

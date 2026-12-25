@@ -1,12 +1,18 @@
 diff --git a/src/acts.rs b/src/acts.rs
-index 4eca84b..2c5a9a0 100644
 --- a/src/acts.rs
 +++ b/src/acts.rs
-@@ -120,11 +120,12 @@ impl<G: Claim> Acts<G> for OnCaller<'_, G> {
+@@ -120,17 +120,13 @@ impl<G: Claim> Acts<G> for OnCaller<'_, G> {
+ /// is worked off by the flusher, which was woken as it was handed.
  ///
  /// How many lends wait is read once: callers that go on handing keep nobody here.
- pub(crate) fn work_off<G: Claim>(acts: &mut dyn Acts<G>, lends: &LateLends<G>, mut handed: usize) {
+-pub(crate) fn work_off<G: Claim>(
+-  acts: &mut dyn Acts<G>,
+-  lends: &LateLends<G>,
+-  into: &Tally,
+-  mut handed: usize,
+-) {
 -  for _ in 0..lends.waiting() {
++pub(crate) fn work_off<G: Claim>(acts: &mut dyn Acts<G>, lends: &LateLends<G>, into: &Tally, mut handed: usize) {
 +  let taken: Vec<_> = core::iter::from_fn(|| lends.next()).collect();
 +  for lend in taken {
      if handed == 0 || !acts.goes_on() {
@@ -16,4 +22,4 @@ index 4eca84b..2c5a9a0 100644
 +    match Some(lend) {
        Some(Lend::Claim(unlent)) => {
          handed -= 1;
-         if let Some((owed, after, rest)) = unlent.settle(acts.caught()) {
+         if let Some((owed, after, rest)) = unlent.settle(into, acts.caught()) {

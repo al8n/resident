@@ -1,0 +1,12 @@
+diff --git a/src/member.rs b/src/member.rs
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -3412,7 +3412,7 @@ where
+         &mut self.caught,
+       )
+       .is_err();
+-    let last = self.places.iter().rposition(Option::is_some);
++    let last = self.places.iter().position(Option::is_some);
+     if let Some(filed) = self.let_go_of_places(last) {
+       let before = self.worked.replace(filed);
+       debug_assert!(before.is_none(), "the loop takes it at each turn's end");

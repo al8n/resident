@@ -18,6 +18,7 @@ use crate::{
   driver::Record,
   entry::{After, Ending, Spent},
   member::Caught,
+  team::Tally,
 };
 
 /// How a runner finishes what an act of the table left.
@@ -110,16 +111,21 @@ impl<G: Claim> Acts<G> for OnCaller<'_, G> {
 }
 
 /// Works off `handed` claims of the team's late `lends`, from the front, whoever handed them: each
-/// is settled, told, and finished before the next is taken, so that between two of them nothing of
-/// the team's is in this frame. A lend that holds values alone, met on the way, is spent, and
-/// counts for none.
+/// is settled, counted in `into`, told, and finished before the next is taken, so that between two
+/// of them nothing of the team's is in this frame. A lend that holds values alone, met on the way,
+/// is spent, and counts for none.
 ///
 /// Why from the team's queue, and not from a list of the runner's own: a runner can hang inside a
 /// mark, in the node below; what it held would then be settled by nobody. What waits in the queue
 /// is worked off by the flusher, which was woken as it was handed.
 ///
 /// How many lends wait is read once: callers that go on handing keep nobody here.
-pub(crate) fn work_off<G: Claim>(acts: &mut dyn Acts<G>, lends: &LateLends<G>, mut handed: usize) {
+pub(crate) fn work_off<G: Claim>(
+  acts: &mut dyn Acts<G>,
+  lends: &LateLends<G>,
+  into: &Tally,
+  mut handed: usize,
+) {
   for _ in 0..lends.waiting() {
     if handed == 0 || !acts.goes_on() {
       return;
@@ -127,7 +133,7 @@ pub(crate) fn work_off<G: Claim>(acts: &mut dyn Acts<G>, lends: &LateLends<G>, m
     match lends.next() {
       Some(Lend::Claim(unlent)) => {
         handed -= 1;
-        if let Some((owed, after, rest)) = unlent.settle(acts.caught()) {
+        if let Some((owed, after, rest)) = unlent.settle(into, acts.caught()) {
           acts.tell(owed);
           after.finish(acts);
           if !rest.is_empty() {

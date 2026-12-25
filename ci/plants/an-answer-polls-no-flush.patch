@@ -1,10 +1,9 @@
 diff --git a/src/member.rs b/src/member.rs
-index 1aa5051..339176e 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1879,9 +1879,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
-       .claims
-       .settle_taken(at, claim, answer, Outcome::Answered, |_| {}, caught);
+@@ -1929,9 +1929,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+       caught,
+     );
      self.after.get_mut().join(after);
 -    if settled_mark::<G, O, D>(self.way, self.claims, at, mark, caught) {
 -      let _ = flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);

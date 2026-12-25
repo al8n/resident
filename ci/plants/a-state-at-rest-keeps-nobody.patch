@@ -1,0 +1,15 @@
+diff --git a/src/entry.rs b/src/entry.rs
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -499,10 +499,7 @@ impl<O, S, B: Between> Words<O, S, B> {
+       !self.swept || self.owes == Owes::Owed
+     } else {
+       self.total.is_some()
+-        && (self.queued > 0
+-          || self.between.holds()
+-          || matches!(self.room, Room::Out(_))
+-          || self.unfinished())
++        && (self.queued > 0 || self.between.holds() || matches!(self.room, Room::Out(_)))
+     }
+   }
+ 

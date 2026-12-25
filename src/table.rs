@@ -51,6 +51,7 @@ use crate::{
   },
   sync::{Arc, Mutex, lock},
   team::StreamReadings,
+  team::Tally,
 };
 
 /// An open stream of a keyed team: `S` is what its entry keeps of its state between two items, and
@@ -574,14 +575,17 @@ impl<K, C, I, G: Claim, S, N: ArraySize, B: Between> Drop for StreamTable<K, C, 
 }
 
 /// The team has finished, and its late lends handed `refused` back: nobody else settles these, and
-/// nobody tells their marks. What each leaves joins `after`.
+/// nobody tells their marks. What each leaves joins `after`. They are counted for nobody: whoever
+/// runs this is a caller's thread, or one that was left behind, and the stop's report leaves both
+/// out.
 fn settle_here<G: Claim>(
   refused: Vec<Unlent<G>>,
   after: &mut After<G::Origin>,
   caught: &mut Vec<Caught>,
 ) {
+  let none = Tally::new();
   for unlent in refused {
-    if let Some((owed, left, rest)) = unlent.settle(caught) {
+    if let Some((owed, left, rest)) = unlent.settle(&none, caught) {
       after.join(left);
       after.spent.push(owed);
       after.spent.join(rest);

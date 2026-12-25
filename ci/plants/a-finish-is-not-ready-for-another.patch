@@ -1,0 +1,12 @@
+diff --git a/src/entry.rs b/src/entry.rs
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -1105,7 +1105,7 @@ impl<Q, O, S, N: ArraySize, B: Between> Cells for Handle<Q, O, S, N, B> {
+ 
+   fn is_ready(&self, _: &Locked) -> bool {
+     let words = lock(&self.words);
+-    words.between.is_ready(words.queued) || words.unfinished()
++    words.between.is_ready(words.queued)
+   }
+ }
+ 

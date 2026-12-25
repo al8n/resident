@@ -1,0 +1,16 @@
+diff --git a/src/keyed/intake.rs b/src/keyed/intake.rs
+--- a/src/keyed/intake.rs
++++ b/src/keyed/intake.rs
+@@ -215,7 +215,11 @@ where
+     let (rested, mut goes) = match state {
+       Some(state) if !finishing => {
+         let rests = M::rest(id.get(), state, &mut self.shelf);
+-        (Some(Rested { rests, tail }), (None, Held::empty()))
++        let rested = Rested {
++          rests,
++          tail: Held::empty(),
++        };
++        (Some(rested), (None, tail))
+       }
+       state => (None, (state, tail)),
+     };

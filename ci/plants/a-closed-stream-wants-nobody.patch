@@ -1,12 +1,12 @@
 diff --git a/src/entry.rs b/src/entry.rs
 --- a/src/entry.rs
 +++ b/src/entry.rs
-@@ -480,7 +480,7 @@ impl<O, S, B: Between> Words<O, S, B> {
+@@ -485,7 +485,7 @@ impl<O, S, B: Between> Words<O, S, B> {
      self.first
        && !matches!(self.room, Room::Out(_))
        && if self.closed {
 -        self.swept && self.owes == Owes::Owed
 +        false
        } else {
-         self.between.is_ready(self.queued)
+         self.between.is_ready(self.queued) || self.unfinished()
        }

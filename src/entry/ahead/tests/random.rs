@@ -18,7 +18,7 @@ use proptest::prelude::*;
 use super::{Fact, Look, Stream, lost, wake};
 use crate::{
   Displacement, Fate, Fault, Member, OutcomeKind, Stopping, Unanswered,
-  entry::{Hears as _, Made},
+  entry::{Hears as _, Made, Room},
   fixtures::{
     Crash, DropsWith, Entry as Logged, Log, Stub, Ticket,
     keyed::{
@@ -505,14 +505,26 @@ impl World {
           words.listing.is_some() || !words.wants(),
           "stream {id}: it has work, and is not listed"
         );
+        let worked = self
+          .advanced
+          .borrow()
+          .iter()
+          .any(|item| sent[item].stream == *id);
+        if words.total.is_some() && worked && matches!(words.room, Room::Empty) {
+          assert!(
+            words.queued == 0 && !words.between.window.holds(),
+            "stream {id}: its state went before its last item"
+          );
+        }
       }
     }
     if rig.table.lists.has_ended() {
       for (id, stream) in self.streams.borrow().iter() {
         let words = lock(&stream.words);
         assert!(
-          words.closed || (words.queued == 0 && !words.between.window.holds()),
-          "stream {id}: the lists have ended over it, and it has work"
+          words.closed
+            || (words.queued == 0 && !words.between.window.holds() && !words.unfinished()),
+          "stream {id}: the lists have ended over it, and it has work, or is owed its finish"
         );
       }
     }
@@ -700,8 +712,9 @@ fn play(ahead: usize, dice: u64, ops: &[u64]) {
 proptest! {
   /// Whatever the producers, the callers, two members, their bodies and the driver do, in whatever
   /// order, and inside whose call: a stream asks exactly where an item is to be prepared, and there
-  /// is room; a closed one holds nothing; the lists do not end over work; and each item is advanced
-  /// in its stream's order, reads one outcome that names its cause, and is told of it last.
+  /// is room; a closed one holds nothing; the lists do not end over work, nor over a stream that is
+  /// owed its `finish`; a stream's state goes behind its last item, at a stop; and each item is
+  /// advanced in its stream's order, reads one outcome that names its cause, and is told of it last.
   #[test]
   #[cfg_attr(miri, ignore)]
   fn the_windows_hold_over_random_doors(

@@ -52,6 +52,32 @@ fn worked(team: &Team<()>, more: usize, ends: bool) -> Stream<()> {
   stream
 }
 
+/// A stream of A's in a team that stops gracefully: its one item was worked and told, its state
+/// rests, and its queue is counted in. And how many times that state was dropped.
+fn at_rest(team: &Team<()>) -> (Stream<()>, Arc<core::sync::atomic::AtomicUsize>) {
+  let stream = worked(team, 0, false);
+  assert!(settle_and_tell(&stream, at(0, false), OutcomeKind::Answered, true).is_none());
+  let (marble, drops) = Marble::new();
+  assert!(!checked_in(stream.check_in(A, Some(marble), false)).0);
+  let (ending, wakes) = counted_in(&stream, 1);
+  assert!(ending.is_none());
+  wake(wakes);
+  wake(team.lists.closing());
+  (stream, drops)
+}
+
+/// `me` checks `stream` out for its `finish`: the state.
+fn finishes(stream: &Stream<()>, me: Member, ticket: Ticket) -> Marble {
+  let (checked, wakes) = stream.check_out(me, ticket);
+  wake(wakes);
+  match checked {
+    Checked::Finish(state) => state,
+    Checked::Stale | Checked::Skip | Checked::Drop(_) | Checked::Work(_) => {
+      panic!("its finish is owed")
+    }
+  }
+}
+
 /// What an ending says: the ordinal of the item that names it, and the fate.
 fn told(ending: Option<Ending<u8>>) -> Option<(u8, Fate)> {
   ending.map(|ending| {
@@ -597,4 +623,86 @@ fn a_queue_wakes_its_producers_under_a_catch() {
     assert_eq!(caught.len(), 1);
     assert_eq!(caught[0].call, CallbackKind::Waker);
   }
+}
+
+#[test]
+fn a_stream_at_rest_is_owed_one_finish() {
+  let team = Team::new();
+  let (stream, drops) = at_rest(&team);
+  assert!(
+    !team.lists.has_ended(),
+    "the lists ended over a stream that is owed its finish"
+  );
+  let (picked, ticket, own) = team.look(A).expect("A's stream is listed for its finish");
+  assert!(own && picked.id() == stream.id());
+  let state = finishes(&stream, A, ticket);
+  assert!(team.look(A).is_none(), "it is out, and is listed nowhere");
+  assert!(!team.lists.has_ended());
+
+  let (closed, rests, ending) = checked_in(stream.check_in(A, None, false));
+  assert!(!closed && rests.is_none() && ending.is_none());
+  assert!(team.lists.has_ended());
+  assert_eq!(stream.listing(), None);
+  drop(state);
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
+  team.finish();
+}
+
+#[test]
+fn a_stream_without_a_state_is_owed_none() {
+  let team = Team::new();
+  // Of one no item was ever committed; and the state of the other was never made.
+  let idle = team.reserve(K, false, Some(A));
+  let stateless = team.reserve(2, false, Some(A));
+  wake(stateless.committed());
+  let (_, ticket, _) = team.look(A).expect("the second is listed with its item");
+  assert!(team.works(&stateless, A, ticket).is_none());
+  assert!(!checked_in(stateless.check_in(A, None, false)).0);
+  for (stream, total) in [(&idle, 0), (&stateless, 1)] {
+    let (ending, wakes) = counted_in(stream, total);
+    assert!(ending.is_none());
+    wake(wakes);
+  }
+  wake(team.lists.closing());
+  assert!(team.lists.has_ended());
+  team.finish();
+}
+
+#[test]
+fn a_passed_over_members_finish_goes_to_another() {
+  let team = Team::new();
+  let (stream, drops) = at_rest(&team);
+  let Some((stale, Some(A))) = stream.listing() else {
+    panic!("A's stream is listed for its finish");
+  };
+  // A was woken, and does not run.
+  team.pass(A);
+  let (_, ticket, own) = team
+    .look(B)
+    .expect("the stream is listed for whoever is free");
+  assert!(!own && team.assign(&stream, B));
+  drop(finishes(&stream, B, ticket));
+  assert_eq!(drops.load(Ordering::SeqCst), 1);
+  let (checked, wakes) = stream.check_out(A, stale);
+  assert!(matches!(checked, Checked::Stale));
+  assert!(wakes.is_none());
+  assert!(!checked_in(stream.check_in(B, None, false)).0);
+  assert!(team.lists.has_ended());
+  team.finish();
+}
+
+#[test]
+fn a_finish_holds_its_streams_fate() {
+  let team = Team::new();
+  let (stream, _) = at_rest(&team);
+  let (_, ticket, _) = team.look(A).expect("A's stream is listed for its finish");
+  let state = finishes(&stream, A, ticket);
+  // Its tail is on its way: the stream's end is told behind it.
+  let ran = team.sweep();
+  assert!(ran.rests.is_empty() && ran.endings.is_empty());
+  let (closed, rests, ending) = checked_in(stream.check_in(A, None, false));
+  assert!(closed && rests.is_none());
+  assert_eq!(told(ending), Some((0, Fate::GivenUp(OutcomeKind::Stopped))));
+  drop(state);
+  team.finish();
 }

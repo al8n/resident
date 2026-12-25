@@ -23,6 +23,7 @@ use crate::{
   member::{Caught, DoorState, Downward, MemberDoors, Stepped},
   stop::{Ends, StopSignal},
   sync::AtomicBool,
+  team::Tally,
 };
 
 /// A body whose items are numbers, answered with numbers. It makes no output: the downstream of
@@ -77,6 +78,7 @@ impl Claim for Kept {
         for claim in cell.close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new()) {
           claim.settle(
             Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+            &Tally::new(),
             &mut Vec::new(),
           );
         }
@@ -91,6 +93,7 @@ impl Claim for Kept {
       for claim in cell.close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new()) {
         claim.settle(
           Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+          &Tally::new(),
           &mut Vec::new(),
         );
       }
@@ -148,7 +151,11 @@ fn drive(claims: &Claims<Kept>, actions: Vec<Action>) {
     match action {
       Action::Settle(at, OutcomeKind::Forgotten) => {
         if let Some(claim) = claims.take(at) {
-          claim.settle(Outcome::Unanswered(Unanswered::Forgotten), &mut Vec::new());
+          claim.settle(
+            Outcome::Unanswered(Unanswered::Forgotten),
+            &Tally::new(),
+            &mut Vec::new(),
+          );
         }
       }
       Action::Report(_) => {}
@@ -275,6 +282,7 @@ fn an_answer_after_a_settlement_by_the_supervisor_is_handed_back() {
   for claim in claims.close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new()) {
     claim.settle(
       Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+      &Tally::new(),
       &mut Vec::new(),
     );
   }
@@ -857,6 +865,7 @@ fn async_turn_predicates_and_answer_match_doors() {
   for claim in claims.close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new()) {
     claim.settle(
       Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+      &Tally::new(),
       &mut Vec::new(),
     );
   }

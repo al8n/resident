@@ -1,8 +1,7 @@
 diff --git a/src/member.rs b/src/member.rs
-index 1aa5051..aacce95 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -3098,33 +3098,7 @@ where
+@@ -3338,34 +3338,7 @@ where
          return;
        }
      };
@@ -17,6 +16,7 @@ index 1aa5051..aacce95 100644
 -        displaced,
 -        Outcome::Unanswered,
 -        |_| {},
+-        &self.shares.record.tally,
 -        &mut self.caught,
 -      );
 -      self.after.join(after);

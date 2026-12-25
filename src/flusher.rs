@@ -722,7 +722,7 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
   for _ in 0..lends.waiting() {
     match lends.next() {
       Some(Lend::Claim(unlent)) => {
-        if let Some((owed, after, left)) = unlent.settle(acts.caught) {
+        if let Some((owed, after, left)) = unlent.settle(&record.tally, acts.caught) {
           acts.mark(owed);
           after.finish::<G>(&mut acts);
           acts.leave(left);

@@ -1,8 +1,7 @@
 diff --git a/src/member.rs b/src/member.rs
-index 1aa5051..4dc1f21 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -2304,17 +2304,12 @@ pub(crate) fn hand_back<G: Claim, D>(
+@@ -2359,20 +2359,12 @@ pub(crate) fn hand_back<G: Claim, D>(
    outcome: &Unanswered<core::convert::Infallible>,
    caught: &mut Vec<Caught>,
  ) {
@@ -12,14 +11,17 @@ index 1aa5051..4dc1f21 100644
 -    // Every claim is settled before the first origin is let go.
 -    let untold: Vec<_> = guards
 -      .drain(..)
--      .map(|guard| guard.settle_for_mark(Outcome::Unanswered(outcome.cast()), true, caught))
+-      .map(|guard| {
+-        let outcome = Outcome::Unanswered(outcome.cast());
+-        guard.settle_for_mark(outcome, &way.record.tally, true, caught)
+-      })
 -      .collect();
 -    for (owed, after) in untold {
 -      owed.let_go(caught);
 -      after.let_go(caught);
 +  let _ = lends;
 +  for guard in guards.drain(..) {
-+    let (owed, _) = guard.settle_for_mark(Outcome::Unanswered(outcome.cast()), true, caught);
++    let (owed, _) = guard.settle_for_mark(Outcome::Unanswered(outcome.cast()), &way.record.tally, true, caught);
 +    match way.cell.owe(owed, way.late) {
 +      Ok(moved) => let_go_untold(ended(way, moved, caught), caught),
 +      Err(owed) => owed.let_go(caught),

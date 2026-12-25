@@ -46,7 +46,7 @@ use crate::{
   stop::StopSignal,
   supervisor::{Action, Change, Input, MemberKind, Supervisor, Timer},
   sync::{Arc, AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering, lock},
-  team::Finished,
+  team::{Finished, Tally},
   ways::{Ends, Ways},
 };
 
@@ -131,6 +131,10 @@ pub(crate) struct Record {
   inputs: AtomicUsize,
   /// The count of the downstream's panics in a row, on any of its clones.
   faults: AtomicUsize,
+  /// How many `finish` hooks returned.
+  pub(crate) finished: Finished,
+  /// How many claims were settled with each outcome.
+  pub(crate) tally: Tally,
   /// Whether a refusal is recorded: what a producer reads first.
   refusing: AtomicBool,
   /// The outcome that every producer answers from the refusal on.
@@ -151,6 +155,8 @@ impl Record {
       changes: Changes::new(),
       inputs: AtomicUsize::new(1),
       faults: AtomicUsize::new(0),
+      finished: Finished::new(),
+      tally: Tally::new(),
       refusing: AtomicBool::new(false),
       refusal: Mutex::new(None),
       published: Mutex::new(Published::empty()),
@@ -233,6 +239,11 @@ impl Record {
   /// Copies the published snapshot rows under the record's lock.
   pub(crate) fn published(&self) -> Published {
     lock(&self.published).clone()
+  }
+
+  /// The stop's report, as the record reads now, with `detached` threads left behind.
+  pub(crate) fn report(&self, detached: usize) -> ShutdownReport {
+    ShutdownReport::new(self.finished.read(), detached, self.tally.read())
   }
 
   /// Marks the published phase stopped and returns the last published detached count.
@@ -681,18 +692,18 @@ impl<G: Claim, D> Letting<G, D> {
   }
 
   /// Settles every claim that the lists hold, each under a catch, before anything of a caller's is
-  /// let go: the origin of each goes to the origins. What a `settle` panicked with goes into
-  /// `caught`.
-  pub(crate) fn settle(&mut self, caught: &mut Vec<Caught>) {
+  /// let go: the origin of each goes to the origins. Each is counted in `into`. What a `settle`
+  /// panicked with goes into `caught`.
+  pub(crate) fn settle(&mut self, into: &Tally, caught: &mut Vec<Caught>) {
     for claim in mem::take(&mut self.claims) {
       let outcome = Outcome::Unanswered(Unanswered::Dropped);
-      let (owed, after) = claim.settle_for_mark(outcome, true, caught);
+      let (owed, after) = claim.settle_for_mark(outcome, into, true, caught);
       self.leave_untold(owed, after);
     }
     for lend in mem::take(&mut self.lends) {
       match lend {
         Lend::Claim(unlent) => {
-          if let Some((owed, after, rest)) = unlent.settle(caught) {
+          if let Some((owed, after, rest)) = unlent.settle(into, caught) {
             self.leave_untold(owed, after);
             self.spend(rest);
           }
@@ -732,10 +743,11 @@ impl<G: Claim, D> Drop for Letting<G, D> {
   /// Never unwinds: what the lists still hold, where no guard took it first, is let go here, each
   /// under a catch, with nobody to tell. The claims are settled first: one of a generation that
   /// never served reads `Dropped`, and one that a late lend handed to the team reads its own
-  /// outcome. Every value of a caller's goes after them.
+  /// outcome. Every value of a caller's goes after them. The stop's report was made before, so what
+  /// is settled here is counted for nobody.
   fn drop(&mut self) {
     let mut caught = Vec::new();
-    self.settle(&mut caught);
+    self.settle(&Tally::new(), &mut caught);
     self.clones.drain(..).for_each(discard);
     self.origins.drain(..).for_each(discard);
     self.replies.drain(..).for_each(discard);
@@ -818,8 +830,8 @@ impl<G: Claim, O, D: Downstream<G::Origin, O>> Acts<G> for OnDriver<'_, G, D, O>
   }
 
   fn help(&mut self, handed: usize) {
-    let lends = self.team.lends;
-    work_off(self, lends, handed);
+    let TeamWords { lends, record, .. } = self.team;
+    work_off(self, lends, &record.tally, handed);
   }
 
   fn spend(&mut self, spent: Spent) {
@@ -834,6 +846,7 @@ impl<G: Claim, O, D: Downstream<G::Origin, O>> Acts<G> for OnDriver<'_, G, D, O>
 /// How the driver's drop, and its frame's, finish what an act leaves: each claim is settled, and no
 /// mark is told. What is left goes to the lists.
 struct OnDrop<'a, G: Claim, D> {
+  record: &'a Record,
   lends: &'a LateLends<G>,
   letting: &'a mut Letting<G, D>,
   caught: &'a mut Vec<Caught>,
@@ -847,8 +860,8 @@ impl<G: Claim, D> Acts<G> for OnDrop<'_, G, D> {
   }
 
   fn help(&mut self, handed: usize) {
-    let lends = self.lends;
-    work_off(self, lends, handed);
+    let (lends, record) = (self.lends, self.record);
+    work_off(self, lends, &record.tally, handed);
   }
 
   fn spend(&mut self, spent: Spent) {
@@ -1101,7 +1114,8 @@ impl<C, G: Claim, D> Reach<C, G, D> {
       Some(outcome) => {
         for claim in answered {
           let outcome = Outcome::Unanswered(outcome.cast());
-          let (mark, after) = claim.settle_for_mark(outcome, true, acts.caught);
+          let tally = &acts.team.record.tally;
+          let (mark, after) = claim.settle_for_mark(outcome, tally, true, acts.caught);
           owed.push(mark);
           afters.join(after);
         }
@@ -1305,10 +1319,11 @@ impl<G: Claim, D> Guard<G, D> {
 
 impl<G: Claim, D, E, B> Drop for Guard<G, D, E, B> {
   /// Never unwinds: every claim left is settled; then every downstream clone goes, before any other
-  /// value of a caller's; then the rest, each under a catch of its own; the observer goes last.
+  /// value of a caller's; then the rest, each under a catch of its own; the observer goes last. The
+  /// stop's report was made before, so what is settled here is counted for nobody.
   fn drop(&mut self) {
     let mut caught = Vec::new();
-    self.letting.settle(&mut caught);
+    self.letting.settle(&Tally::new(), &mut caught);
     for item in caught {
       tell_guard_caught(&self.observer, item);
     }
@@ -1468,7 +1483,6 @@ pub(crate) struct FrameGuard<E, R: RuntimeLite> {
   pub(crate) active: bool,
   pub(crate) services: Arc<ServiceCell>,
   pub(crate) record: Arc<Record>,
-  pub(crate) finished: Arc<Finished>,
   pub(crate) stops: Vec<Option<Arc<Words>>>,
   pub(crate) member_handles: Vec<Option<(Generation, TaskHandle<R>)>>,
   pub(crate) flusher_handle: Option<TaskHandle<R>>,
@@ -1497,7 +1511,7 @@ impl<E, R: RuntimeLite> FrameGuard<E, R> {
     }
     let detached = self.record.mark_stopped_and_detached();
     if let Some(tx) = self.shutdown_tx.take() {
-      let report = ShutdownReport::new(self.finished.read(), detached);
+      let report = self.record.report(detached);
       if let Err(payload) = catch_unwind(AssertUnwindSafe(move || {
         let _ = tx.send(report);
       })) {
@@ -1965,6 +1979,7 @@ impl<R: RuntimeLite, M: DriverMode<W>, W: Ways, D> Driver<R, M, W, D> {
     way.close(
       &mut payloads,
       &mut OnDrop {
+        record: &self.record,
         lends: &self.lends,
         letting: &mut self.letting,
         caught,
@@ -1977,6 +1992,7 @@ impl<R: RuntimeLite, M: DriverMode<W>, W: Ways, D> Driver<R, M, W, D> {
   fn abandon(&mut self, caught: &mut Vec<Caught>) {
     if let Some(way) = self.way.as_ref() {
       way.abandon(&mut OnDrop {
+        record: &self.record,
         lends: &self.lends,
         letting: &mut self.letting,
         caught,
@@ -2008,7 +2024,7 @@ impl<R: RuntimeLite, M: DriverMode<W>, W: Ways, D> Driver<R, M, W, D> {
     }
     self.letting.leave_marks(self.late.close());
     self.letting.lends.extend(self.lends.close());
-    self.letting.settle(caught);
+    self.letting.settle(&self.record.tally, caught);
   }
 
   /// Lets the places go, whose last claims are settled where they rest; then destroys all collected
@@ -3088,7 +3104,7 @@ where
     // Settled here, with every other claim that the driver settles: a reply waits for no thread of
     // the blocking pool, and for no destructor that a guard runs there.
     self.letting.lends.extend(self.lends.close());
-    self.letting.settle(&mut caught);
+    self.letting.settle(&self.record.tally, &mut caught);
     self.tell_caught(caught);
     if let Some(clone) = self.driver_clone.take() {
       self.letting.clones.push(clone);
@@ -3124,7 +3140,7 @@ where
       discard(facts);
     }
 
-    let report = ShutdownReport::new(frame.finished.read(), detached);
+    let report = self.record.report(detached);
     self.tell_event(&Event::Stopped(report.clone()));
     self.publish(now);
     if let Some(tx) = frame.shutdown_tx.take()

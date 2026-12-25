@@ -7,7 +7,8 @@ use futures_channel::oneshot;
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  Effective, Generation, Limit, Loss, MemberIndex, Requests, Service, ShutdownReport, Stopping,
+  Effective, Generation, Limit, Loss, MemberIndex, OutcomeKind, Requests, Service, ShutdownReport,
+  Stopping,
   driver::{PublishedMember, Raised, Record},
   held::Held,
   quarantine::Quarantine,
@@ -227,6 +228,36 @@ impl Finished {
 }
 
 impl Default for Finished {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+/// How many claims were settled with each outcome, for the whole team: whoever settles one adds to
+/// it just before the claim's `settle` is called, and the team's driver reads it once, where it
+/// makes the stop's report.
+pub(crate) struct Tally([AtomicUsize; OutcomeKind::COUNT]);
+
+impl Tally {
+  /// No claim was settled yet. It is no `const fn`, as [`Finished::new`] is none.
+  pub(crate) fn new() -> Self {
+    Self(core::array::from_fn(|_| AtomicUsize::new(0)))
+  }
+
+  /// One claim more is settled with `kind`. Its count saturates: at its largest, it stays there.
+  pub(crate) fn add(&self, kind: OutcomeKind) {
+    self.0[kind.index()].update(Ordering::AcqRel, Ordering::Acquire, |count| {
+      count.saturating_add(1)
+    });
+  }
+
+  /// How many claims were settled with each outcome, each at its kind's index.
+  pub(crate) fn read(&self) -> [usize; OutcomeKind::COUNT] {
+    core::array::from_fn(|at| self.0[at].load(Ordering::Acquire))
+  }
+}
+
+impl Default for Tally {
   fn default() -> Self {
     Self::new()
   }
@@ -919,7 +950,7 @@ impl Team {
     {
       return report;
     }
-    ShutdownReport::new(0, self.record.published().detached)
+    self.record.report(self.record.published().detached)
   }
 }
 

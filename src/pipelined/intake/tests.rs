@@ -5,7 +5,7 @@ use std::{
 
 use super::*;
 use crate::{
-  Fate, Fault, LossKind, OutcomeKind, Unanswered,
+  Fate, Fault, LossKind, Outcome, OutcomeKind, Stopping, Unanswered,
   driver::Fact,
   fixtures::{
     Crash, DropsWith, Entry as Logged, Log,
@@ -15,6 +15,7 @@ use crate::{
   keyed::Movable,
   ledger::Stage,
   member::{End, Mark},
+  team::Tally,
 };
 
 /// The key of these laws, and another.
@@ -201,6 +202,35 @@ fn a_prepare_that_is_lost_twice_is_made_no_third_time() {
   assert_eq!(*calls.lock().unwrap(), 2);
   rig.reclaimer(&b_place, lost())();
   assert!(stream.is_closed());
+}
+
+#[test]
+fn a_prepare_that_cannot_rest_leaves_no_tail() {
+  let mut rig = Team::ahead(2);
+  let (place, mut a) = rig.member(A);
+  let (_stream, stub) = rig.item(of(K), 10);
+  let parked = a.run(
+    |_| {
+      for claim in place
+        .claims()
+        .close(Unanswered::Stopped(Stopping::Aborting), &mut Vec::new())
+      {
+        claim.settle(
+          Outcome::Unanswered(Unanswered::Stopped(Stopping::Aborting)),
+          &Tally::new(),
+          &mut Vec::new(),
+        );
+      }
+      Ok(made())
+    },
+    |_, _| panic!("the item was settled"),
+  );
+  assert!(parked.is_none());
+  assert_eq!(
+    stub.outcome(),
+    Some(Err(Unanswered::Stopped(Stopping::Aborting)))
+  );
+  assert!(a.intake().own.tail().is_none());
 }
 
 #[test]

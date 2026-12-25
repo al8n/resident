@@ -1,9 +1,8 @@
 diff --git a/src/claim.rs b/src/claim.rs
-index d66b1d7..362b6e0 100644
 --- a/src/claim.rs
 +++ b/src/claim.rs
-@@ -528,7 +528,7 @@
-     blame: impl FnOnce(&mut Vec<Caught>),
+@@ -662,7 +662,7 @@ impl<G: Claim> Claims<G> {
+     into: &Tally,
      caught: &mut Vec<Caught>,
    ) -> Settlement<G::Origin, T> {
 -    let closed = self.closed.load(Ordering::SeqCst);

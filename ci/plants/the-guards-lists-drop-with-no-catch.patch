@@ -1,11 +1,10 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 56b6395..bf6cc72 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -730,7 +730,7 @@ impl<G: Claim, D> Drop for Letting<G, D> {
+@@ -748,7 +748,7 @@ impl<G: Claim, D> Drop for Letting<G, D> {
    fn drop(&mut self) {
      let mut caught = Vec::new();
-     self.settle(&mut caught);
+     self.settle(&Tally::new(), &mut caught);
 -    self.clones.drain(..).for_each(discard);
 +    self.clones.drain(..).for_each(drop);
      self.origins.drain(..).for_each(discard);

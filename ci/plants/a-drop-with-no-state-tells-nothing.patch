@@ -1,19 +1,13 @@
 diff --git a/src/keyed/intake.rs b/src/keyed/intake.rs
-index cacc467..5032e1e 100644
+index 1b20a90..f72c0c5 100644
 --- a/src/keyed/intake.rs
 +++ b/src/keyed/intake.rs
-@@ -210,9 +210,11 @@ where
-         if let Some(ending) = ending {
-           acts.tell(Owed::Ended(ending));
+@@ -231,7 +231,7 @@ where
+         if let Some(Rested { rests, tail }) = rests {
+           goes = (M::take(id.get(), rests, &mut self.shelf), tail);
          }
--        if let Some(state) = rests.and_then(|rests| M::take(id.get(), rests, &mut self.shelf)) {
--          let_go(state, CallbackKind::Drop, acts.caught());
--        }
-+        let Some(state) = rests.and_then(|rests| M::take(id.get(), rests, &mut self.shelf)) else {
-+          let_go(stream, CallbackKind::Drop, acts.caught());
-+          return;
-+        };
-+        let_go(state, CallbackKind::Drop, acts.caught());
-         // The table hears of the drop whether there was a state or not: the key's next stream waits
-         // for it.
-         let ((), after) = self.table.act(
+-        true
++        goes.0.is_some()
+       }
+     };
+     let (state, mut tail) = goes;

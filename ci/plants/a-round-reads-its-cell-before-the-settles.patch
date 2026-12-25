@@ -1,13 +1,12 @@
 diff --git a/src/flusher.rs b/src/flusher.rs
-index eb7713e..a276517 100644
 --- a/src/flusher.rs
 +++ b/src/flusher.rs
-@@ -723,8 +723,16 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
+@@ -722,8 +722,16 @@ pub(crate) fn round<G: Claim, O, D: Downstream<G::Origin, O>>(
    for _ in 0..lends.waiting() {
      match lends.next() {
        Some(Lend::Claim(unlent)) => {
 +        let open = acts.is_open();
-         if let Some((owed, after, left)) = unlent.settle(acts.caught) {
+         if let Some((owed, after, left)) = unlent.settle(&record.tally, acts.caught) {
 -          acts.mark(owed);
 +          if open {
 +            let (record, caught) = (acts.record, &mut *acts.caught);

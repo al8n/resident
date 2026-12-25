@@ -7,7 +7,10 @@ use crate::{
   entry::{After, CheckedIn},
   fixtures::{
     DropsWith, Entry as Logged, Stub, Ticket,
-    keyed::{KeyedStream, Parcel, PipelinedRig, Window, answers, lookup, of, room, send, story},
+    keyed::{
+      KeyedStream, Parcel, PipelinedRig, Window, answers, lookup, of, room, send, states_gone,
+      story,
+    },
     table::{A, B, at, lost, wake},
   },
   heartbeat::Standing,
@@ -174,6 +177,34 @@ fn a_team_does_not_end_over_what_its_windows_hold() {
 }
 
 #[test]
+fn a_finish_waits_for_what_its_window_holds() {
+  let mut rig = Team::ahead(2);
+  let (_place, mut a) = rig.member(A);
+  let (stream, _) = rig.item(of(K), 10);
+  assert!(a.run(|_| Ok(made()), |call, _| answers(call)).is_none());
+  assert_eq!(states_gone(), 0);
+  // The stream's state rests, and B prepares its last item as the team stops.
+  let (_, last) = rig.item(of(K), 11);
+  let taken = take(&stream, B);
+  rig.close();
+  let parked = a.run(
+    |_| panic!("nothing is left to prepare"),
+    |_, _| panic!("nothing is prepared"),
+  );
+  assert!(parked.is_none() && !rig.table.lists.has_ended());
+  assert_eq!(states_gone(), 0, "its state stays for its last item");
+
+  rests(&stream, B, taken, Some(made()));
+  let end = a.run(
+    |_| panic!("nothing is left to prepare"),
+    |call, _| answers(call),
+  );
+  assert!(matches!(end, Some(End::Stated(Fact::Exited { .. }))));
+  assert_eq!(last.outcome(), Some(Ok(11)));
+  assert_eq!(states_gone(), 1);
+}
+
+#[test]
 fn a_member_that_leaves_on_its_way_to_an_item_interrupts_its_stream() {
   let mut rig = Team::ahead(2);
   let (place, _a) = rig.member(A);
@@ -285,7 +316,11 @@ fn a_close_hands_out_a_window_in_its_streams_order() {
     assert_eq!(stub.outcome(), displaced(Displacement::GivenUp));
   }
   assert_eq!(zeroth.outcome(), None);
-  zero.settle(crate::Outcome::Answered(10), &mut Vec::new());
+  zero.settle(
+    crate::Outcome::Answered(10),
+    &crate::team::Tally::new(),
+    &mut Vec::new(),
+  );
   assert_eq!(zeroth.outcome(), Some(Ok(10)));
 }
 

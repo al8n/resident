@@ -107,6 +107,11 @@ fn stopped(sim: &Sim) -> Option<(Moment, ShutdownReport)> {
   })
 }
 
+/// The hooks that a stop's report counts, and the threads that it says were left behind.
+const fn counted(report: &ShutdownReport) -> (usize, usize) {
+  (report.finished(), report.detached())
+}
+
 /// Every stall told as out of service, in order.
 fn out_of_service(sim: &Sim) -> Vec<Stall> {
   sim
@@ -426,8 +431,8 @@ fn p24_a_member_frozen_in_a_door_leaves_nothing_behind() {
   sim.end_input();
   sim.advance(secs(62));
   assert_eq!(
-    stopped(&sim).map(|(_, report)| report),
-    Some(ShutdownReport::new(1, 0))
+    stopped(&sim).map(|(_, report)| counted(&report)),
+    Some((1, 0))
   );
   assert_eq!(sim.below().clones(), 0);
   assert!(sim.below().ended());
@@ -639,8 +644,8 @@ fn p22_a_member_that_hangs_in_a_graceful_stop_is_settled() {
     "the member is out of service, and then the team stops"
   );
   assert_eq!(
-    stopped(&sim).map(|(_, report)| report),
-    Some(ShutdownReport::new(0, 0))
+    stopped(&sim).map(|(_, report)| counted(&report)),
+    Some((0, 0))
   );
   assert_eq!(sim.below().clones(), 0);
   assert!(sim.below().ended());
@@ -702,8 +707,8 @@ fn e29_a_grace_between_a_take_and_its_lend_reads_stopped() {
     "the member is left behind"
   );
   assert_eq!(
-    stopped(&sim).map(|(_, report)| report),
-    Some(ShutdownReport::new(0, 1))
+    stopped(&sim).map(|(_, report)| counted(&report)),
+    Some((0, 1))
   );
   assert_eq!((sim.outcome(a), sim.outcome(b)), (None, None));
 
@@ -799,8 +804,8 @@ fn an_aborting_stop_settles_what_is_queued_and_what_is_in_hand() {
   assert_eq!(detached, 1);
   // No hook ran: the member that answered `a` left at its stop signal.
   assert_eq!(
-    stopped(&sim).map(|(_, report)| report),
-    Some(ShutdownReport::new(0, 1))
+    stopped(&sim).map(|(_, report)| counted(&report)),
+    Some((0, 1))
   );
   assert_eq!(sim.below().clones(), 0);
   sim.finished();
@@ -881,8 +886,8 @@ fn a_graceful_stop_serves_what_is_queued() {
       "{kind:?}: the output of `b` reached the node below"
     );
     assert_eq!(
-      stopped(&sim),
-      Some((at(1), ShutdownReport::new(1, 0))),
+      stopped(&sim).map(|(at, report)| (at, counted(&report))),
+      Some((at(1), (1, 0))),
       "{kind:?}"
     );
     assert!(sim.below().ended(), "{kind:?}");
@@ -924,8 +929,8 @@ fn d107_a_stop_report_counts_every_hook_that_returned() {
   assert_eq!(stalls[0].member(), n);
   assert_eq!(stalls[0].in_hand(), 0);
   assert_eq!(
-    stopped(&sim).map(|(_, report)| report),
-    Some(ShutdownReport::new(2, 0))
+    stopped(&sim).map(|(_, report)| counted(&report)),
+    Some((2, 0))
   );
   sim.finished();
 }

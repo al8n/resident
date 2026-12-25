@@ -28,7 +28,7 @@ use crate::{
   intake::Intake,
   keyed::{
     Address, Mobility, Pull,
-    intake::KeyedIntake,
+    intake::{KeyedIntake, RestedAs},
     producer::{Checks, Producer},
     ways::Keyed,
   },
@@ -227,7 +227,7 @@ pub(super) trait Field: Sized + 'static {
   ) {
   }
 
-  /// If `intake` is about to drop a closed stream state whose drop act is `Stall(gate)`, returns
+  /// If `intake` is about to drop a stream's state whose drop act is `Stall(gate)`, returns
   /// that gate.
   fn stream_drop_stall(_intake: &<Self::Way as Ways>::Intake, _ctx: &Ctx<'_>) -> Option<Gate> {
     None
@@ -331,7 +331,13 @@ impl PoolField {
       |_| None,
       Arc::new(()),
     );
-    let way = Pool::new(tx.clone(), rx.clone(), caps, Arc::new(inlet));
+    let way = Pool::new(
+      tx.clone(),
+      rx.clone(),
+      caps,
+      Arc::new(inlet),
+      Arc::clone(&record),
+    );
     Self {
       way: Some(way),
       tx: Some(tx),
@@ -497,7 +503,7 @@ impl Field for PoolField {
 
 /// Type alias for the keyed simulator's shipped stream table.
 pub(super) type KeyedSimTable<M> =
-  StreamTable<u64, u64, Item, Ticket, <M as Mobility<Trace>>::Rests, U2>;
+  StreamTable<u64, u64, Item, Ticket, RestedAs<Ticket, Trace, M>, U2>;
 
 /// Type alias for the keyed simulator's shipped ways.
 pub(super) type KeyedSimWay<M> = Keyed<u64, u64, Item, Ticket, Trace, M, U2>;
@@ -555,7 +561,7 @@ impl<M: Mobility<Trace>> KeyedField<M> {
     } else {
       MobilityKind::Movable
     };
-    let table = StreamTable::<u64, u64, Item, Ticket, M::Rests, U2>::new(
+    let table = StreamTable::<u64, u64, Item, Ticket, RestedAs<Ticket, Trace, M>, U2>::new(
       Shape {
         mobility,
         width,
@@ -743,7 +749,7 @@ impl<M: Mobility<Trace>> Field for KeyedField<M> {
     intake: &KeyedIntake<u64, u64, Item, Ticket, Trace, M, U2>,
     ctx: &Ctx<'_>,
   ) -> Option<Gate> {
-    if !intake.is_current_closed_with_state() {
+    if !intake.drops_the_state_in_hand() {
       return None;
     }
     let stream_id = intake.current_stream()?.get();
@@ -768,7 +774,7 @@ impl<M: Mobility<Trace>> Field for KeyedField<M> {
     plan: &Plan,
     here: &Here<'_>,
   ) {
-    let extra: Vec<Stream<Item, Ticket, M::Rests, U2>> = gens
+    let extra: Vec<Stream<Item, Ticket, RestedAs<Ticket, Trace, M>, U2>> = gens
       .iter()
       .filter_map(|generation| generation.intake().current_handle())
       .collect();

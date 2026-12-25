@@ -1174,6 +1174,21 @@ pub(crate) fn resolved(width: usize, batch: usize) -> Resolved<Priority> {
     .expect("the team resolves")
 }
 
+/// Every outcome's name, in the order in which they are declared.
+#[cfg(not(loom))]
+pub(crate) const KINDS: [OutcomeKind; OutcomeKind::COUNT] = [
+  OutcomeKind::Answered,
+  OutcomeKind::Blamed,
+  OutcomeKind::Quarantined,
+  OutcomeKind::Displaced,
+  OutcomeKind::Faulted,
+  OutcomeKind::Forgotten,
+  OutcomeKind::Withdrawn,
+  OutcomeKind::Stranded,
+  OutcomeKind::Stopped,
+  OutcomeKind::Dropped,
+];
+
 /// A pooled team's channel, as `resolved` made its lanes.
 pub(crate) fn channel(resolved: &Resolved<Priority>) -> (Tx, Rx) {
   fairlane::channel(resolved.bands().clone()).expect("a resolved team's channel is made")
@@ -1199,6 +1214,7 @@ pub(crate) fn pool<I: Send + 'static, G: Claim, Y: Policy<Band<Priority>>>(
     rx,
     crate::sync::Arc::new(Caps::new(resolved)),
     crate::sync::Arc::new(inlet),
+    crate::sync::Arc::clone(record),
   )
 }
 

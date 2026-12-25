@@ -1,20 +1,22 @@
 diff --git a/src/member.rs b/src/member.rs
-index 1aa5051..2d37886 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -2308,13 +2308,8 @@ pub(crate) fn hand_back<G: Claim, D>(
+@@ -2363,16 +2363,8 @@ pub(crate) fn hand_back<G: Claim, D>(
      raise_flusher(way, caught);
    } else {
      // Every claim is settled before the first origin is let go.
 -    let untold: Vec<_> = guards
 -      .drain(..)
--      .map(|guard| guard.settle_for_mark(Outcome::Unanswered(outcome.cast()), true, caught))
+-      .map(|guard| {
+-        let outcome = Outcome::Unanswered(outcome.cast());
+-        guard.settle_for_mark(outcome, &way.record.tally, true, caught)
+-      })
 -      .collect();
 -    for (owed, after) in untold {
 -      owed.let_go(caught);
 -      after.let_go(caught);
 +    for guard in guards.drain(..) {
-+      guard.settle(Outcome::Unanswered(outcome.cast()), caught);
++      guard.settle(Outcome::Unanswered(outcome.cast()), &way.record.tally, caught);
      }
    }
  }

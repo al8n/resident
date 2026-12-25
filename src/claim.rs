@@ -14,6 +14,7 @@ use crate::{
   entry::{After, One, Position, Spent, Streamed},
   member::Caught,
   sync::{AtomicBool, AtomicUsize, Mutex, Ordering, lock},
+  team::Tally,
 };
 
 /// One item's obligation, which the caller implements: it is consumed by the item's one outcome.
@@ -34,6 +35,10 @@ pub trait Claim: Send + 'static {
   /// or in that clone, unwinds through the sender's own call, and the claim is dropped unsettled:
   /// the item, the claim and what `origin` answered are each dropped under a catch first, and the
   /// send's unit of room is given back after them.
+  ///
+  /// One copy is kept past its item's `settled`: that of the last item that a member worked, or, in
+  /// a keyed team, that each open stream's member worked, until the next one is worked or the team
+  /// stops. What a [`finish`](crate::Work::finish) sends is filed under it.
   fn origin(&self) -> Self::Origin;
 
   /// Whether the caller let go of the item. A withdrawn item that has not been worked yet reads
@@ -216,10 +221,15 @@ impl<G: Claim> Guarded<G> {
       .expect("a guarded claim leaves its guard only inside its settle and inside its drop")
   }
 
-  /// Settles the claim with `outcome`, and then lets its mark go, untold, each under a catch: what
-  /// either panicked with goes into `caught`, under the name of its call.
-  pub(crate) fn settle(self, outcome: Outcome<G::Answer, G::Fault>, caught: &mut Vec<Caught>) {
-    let (owed, after) = self.settle_for_mark(outcome, true, caught);
+  /// Settles the claim with `outcome`, counted in `into`, and then lets its mark go, untold, each
+  /// under a catch: what either panicked with goes into `caught`, under the name of its call.
+  pub(crate) fn settle(
+    self,
+    outcome: Outcome<G::Answer, G::Fault>,
+    into: &Tally,
+    caught: &mut Vec<Caught>,
+  ) {
+    let (owed, after) = self.settle_for_mark(outcome, into, true, caught);
     owed.let_go(caught);
     after.let_go(caught);
   }
@@ -231,9 +241,13 @@ impl<G: Claim> Guarded<G> {
   /// The item's stream, where it has one, hears of it BEFORE the claim's `settle`: so a caller that
   /// is answered finds the stream's place in the table given back. What the table's answer leaves
   /// is handed back beside the mark, and is finished once the mark is told.
+  ///
+  /// The outcome is counted in `into`, the team's own, on the line before the claim's `settle`: so
+  /// whoever that call answers finds it counted.
   pub(crate) fn settle_for_mark(
     mut self,
     outcome: Outcome<G::Answer, G::Fault>,
+    into: &Tally,
     counts: bool,
     caught: &mut Vec<Caught>,
   ) -> (Owed<G::Origin>, After<G::Origin>) {
@@ -244,6 +258,7 @@ impl<G: Claim> Guarded<G> {
       stream.settling(at, kind, counts, caught)
     });
     let claim = self.claim.take().expect("a guarded claim is settled once");
+    into.add(kind);
     // The closure owns the claim and its outcome alone: an unwind out of the caller's `settle`
     // leaves nothing of the crate's half written.
     if let Err(payload) = catch_unwind(AssertUnwindSafe(move || claim.settle(outcome))) {
@@ -278,8 +293,8 @@ impl<G: Claim> Guarded<G> {
 }
 
 impl<G: Claim> Drop for Guarded<G> {
-  /// Never unwinds: the claim reads `Dropped`, and its origin, and its handle on its stream, are
-  /// let go, each under a catch. The stream hears nothing: its fate is never told.
+  /// Never unwinds: the claim reads `Dropped`, in no count, and its origin, and its handle on its
+  /// stream, are let go, each under a catch. The stream hears nothing: its fate is never told.
   fn drop(&mut self) {
     if let Some(claim) = self.claim.take()
       && let Err(caught) = catch_unwind(AssertUnwindSafe(move || {
@@ -488,13 +503,14 @@ impl<G: Claim> Claims<G> {
   /// and its place is marked so. `None` where no claim rests at `at`.
   ///
   /// The claim comes back whatever `reading` does. A claim that comes back to a closed cell is
-  /// settled at once, by the outcome that closed it, and what that `settle` panicked with goes into
-  /// `caught`, under the name of its call; its `settled` mark is owed, and is handed to `owe`, with
-  /// what the item's stream left to be finished. A panic of `reading` is raised again once the
-  /// claim is back, and its mark handed on.
+  /// settled at once, by the outcome that closed it, which is counted in `into`; what that `settle`
+  /// panicked with goes into `caught`, under the name of its call; its `settled` mark is owed, and
+  /// is handed to `owe`, with what the item's stream left to be finished. A panic of `reading` is
+  /// raised again once the claim is back, and its mark handed on.
   pub(crate) fn read<R>(
     &self,
     at: usize,
+    into: &Tally,
     caught: &mut Vec<Caught>,
     owe: impl FnOnce(Owed<G::Origin>, After<G::Origin>, &mut Vec<Caught>),
     reading: impl FnOnce(&G) -> R,
@@ -537,7 +553,8 @@ impl<G: Claim> Claims<G> {
       drop(displaced);
     }
     if let Some((claim, outcome)) = closed {
-      let (owed, after) = claim.settle_for_mark(Outcome::Unanswered(outcome.cast()), true, caught);
+      let outcome = Outcome::Unanswered(outcome.cast());
+      let (owed, after) = claim.settle_for_mark(outcome, into, true, caught);
       owe(owed, after, caught);
     }
     match answer {
@@ -633,8 +650,12 @@ impl<G: Claim> Claims<G> {
   ///   `own` is handed back, for its caller to let go, or to hand back to the body.
   ///
   /// It costs one atomic load; the lock, and a clone of the closing outcome, only where the flag is
-  /// set. The claim's `settle` and its origin's are caught as [`Guarded::settle_for_mark`] catches
-  /// them.
+  /// set. The outcome is counted in `into`, and the claim's `settle` and its origin's are caught, as
+  /// [`Guarded::settle_for_mark`] says.
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "one act of the settling member's: what it settles, how, and what hears of it"
+  )]
   pub(crate) fn settle_taken<T>(
     &self,
     at: usize,
@@ -642,6 +663,7 @@ impl<G: Claim> Claims<G> {
     own: T,
     outcome: impl FnOnce(T) -> Outcome<G::Answer, G::Fault>,
     blame: impl FnOnce(&mut Vec<Caught>),
+    into: &Tally,
     caught: &mut Vec<Caught>,
   ) -> Settlement<G::Origin, T> {
     let closed = self.closed.load(Ordering::SeqCst);
@@ -658,7 +680,7 @@ impl<G: Claim> Claims<G> {
       }
     };
     let fate = Fate::of(outcome.kind());
-    let (owed, after) = claim.settle_for_mark(outcome, true, caught);
+    let (owed, after) = claim.settle_for_mark(outcome, into, true, caught);
     Settlement {
       fate,
       mark: self.owe_in_place(at, owed),
@@ -838,24 +860,31 @@ impl<G: Claim> Unlent<G> {
     }
   }
 
-  /// Settles the claim with its outcome, under a catch, as [`Guarded::settle_for_mark`] does.
-  pub(crate) fn settle(mut self, caught: &mut Vec<Caught>) -> Option<Settled<G::Origin>> {
+  /// Settles the claim with its outcome, counted in `into`, under a catch, as
+  /// [`Guarded::settle_for_mark`] does.
+  pub(crate) fn settle(
+    mut self,
+    into: &Tally,
+    caught: &mut Vec<Caught>,
+  ) -> Option<Settled<G::Origin>> {
     let claim = self.claim.take()?;
     let outcome = mem::replace(&mut self.outcome, Unanswered::Dropped);
     let outcome = Outcome::Unanswered(outcome.cast());
-    let (owed, after) = claim.settle_for_mark(outcome, self.counts, caught);
+    let (owed, after) = claim.settle_for_mark(outcome, into, self.counts, caught);
     Some((owed, after, mem::take(&mut self.rest)))
   }
 }
 
 impl<G: Claim> Drop for Unlent<G> {
   /// Never unwinds: the claim is settled with its outcome, and its origin let go, each under a
-  /// catch, with nobody to tell; and then its rest goes, as its own drop does.
+  /// catch, with nobody to tell; and then its rest goes, as its own drop does. The team has
+  /// finished, and its stop's report was made: so the outcome is counted for nobody.
   fn drop(&mut self) {
     if let Some(claim) = self.claim.take() {
       let outcome = mem::replace(&mut self.outcome, Unanswered::Dropped);
       let mut caught = Vec::new();
-      claim.settle(Outcome::Unanswered(outcome.cast()), &mut caught);
+      let outcome = Outcome::Unanswered(outcome.cast());
+      claim.settle(outcome, &Tally::new(), &mut caught);
       for caught in caught {
         dispose(caught.into_payload());
       }

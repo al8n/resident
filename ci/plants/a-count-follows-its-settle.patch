@@ -1,0 +1,17 @@
+diff --git a/src/claim.rs b/src/claim.rs
+--- a/src/claim.rs
++++ b/src/claim.rs
+@@ -254,12 +254,12 @@ impl<G: Claim> Guarded<G> {
+       stream.settling(at, kind, counts, caught)
+     });
+     let claim = self.claim.take().expect("a guarded claim is settled once");
+-    into.add(kind);
+     // The closure owns the claim and its outcome alone: an unwind out of the caller's `settle`
+     // leaves nothing of the crate's half written.
+     if let Err(payload) = catch_unwind(AssertUnwindSafe(move || claim.settle(outcome))) {
+       caught.push(Caught::new(CallbackKind::Settle, payload));
+     }
++    into.add(kind);
+     let origin = self
+       .origin
+       .take()

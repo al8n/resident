@@ -97,6 +97,27 @@ pub enum OutcomeKind {
   Dropped,
 }
 
+impl OutcomeKind {
+  /// How many outcomes have a name.
+  pub(crate) const COUNT: usize = 10;
+
+  /// The place of this one's count among them, in the order in which they are declared.
+  pub(crate) const fn index(self) -> usize {
+    match self {
+      Self::Answered => 0,
+      Self::Blamed => 1,
+      Self::Quarantined => 2,
+      Self::Displaced => 3,
+      Self::Faulted => 4,
+      Self::Forgotten => 5,
+      Self::Withdrawn => 6,
+      Self::Stranded => 7,
+      Self::Stopped => 8,
+      Self::Dropped => 9,
+    }
+  }
+}
+
 impl<A, F> Outcome<A, F> {
   /// This outcome's name.
   #[allow(dead_code, reason = "driven from step 2")]
@@ -160,3 +181,6 @@ impl Unanswered<Infallible> {
     }
   }
 }
+
+#[cfg(all(test, not(loom)))]
+mod tests;

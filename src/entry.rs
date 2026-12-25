@@ -479,28 +479,42 @@ enum Owes {
 }
 
 impl<O, S, B: Between> Words<O, S, B> {
-  /// Whether a member is to look at it: it has an item for a turn, or, once it is swept, a state to
-  /// drop.
+  /// Whether a member is to look at it: it has an item for a turn, or its state for its `finish`;
+  /// or, once it is swept, a state to drop.
   fn wants(&self) -> bool {
     self.first
       && !matches!(self.room, Room::Out(_))
       && if self.closed {
         self.swept && self.owes == Owes::Owed
       } else {
-        self.between.is_ready(self.queued)
+        self.between.is_ready(self.queued) || self.unfinished()
       }
   }
 
   /// Whether it keeps a team that stops gracefully from its end: closed, until it is swept and its
   /// state is dropped; open, once its queue is closed, while an item of it is queued, stands between
-  /// its queue and its turn, or is worked.
+  /// its queue and its turn, or is worked, and while its `finish` is owed.
   fn busy(&self) -> bool {
     if self.closed {
       !self.swept || self.owes == Owes::Owed
     } else {
       self.total.is_some()
-        && (self.queued > 0 || self.between.holds() || matches!(self.room, Room::Out(_)))
+        && (self.queued > 0
+          || self.between.holds()
+          || matches!(self.room, Room::Out(_))
+          || self.unfinished())
     }
+  }
+
+  /// Whether its `finish` is owed: a graceful stop has closed its queue and counted it in, each of
+  /// its items was worked, and its state rests here. The state goes with its `finish`, so no stream
+  /// is finished twice; and a stream that has none worked no item.
+  fn unfinished(&self) -> bool {
+    !self.closed
+      && self.total.is_some()
+      && self.queued == 0
+      && !self.between.holds()
+      && matches!(self.room, Room::Resting(_))
   }
 }
 
@@ -594,6 +608,9 @@ pub(crate) enum Checked<S> {
   Drop(Option<S>),
   /// One item of the stream is this member's to pop, and to work.
   Work(Option<S>),
+  /// The team stops gracefully, and each item of the stream was worked: its state is this member's
+  /// for the stream's `finish`, and then to drop.
+  Finish(S),
 }
 
 /// What a check-in answers.
@@ -743,9 +760,9 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
     wakes
   }
 
-  /// `me` takes what the listing `ticket`, which it picked, was made for: an item, or the drop of a
-  /// closed stream's state. The state comes out to it; and `begin` takes the item out, in the same
-  /// hold, from where the stream keeps it.
+  /// `me` takes what the listing `ticket`, which it picked, was made for: an item, the stream's
+  /// `finish`, or the drop of a closed stream's state. The state comes out to it; and `begin` takes
+  /// the item out, in the same hold, from where the stream keeps it.
   ///
   /// A ticket that is not the stream's listing any more changes nothing: the stream was closed,
   /// handed off, or listed again since.
@@ -772,6 +789,10 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
       begin(&mut words);
       words.in_turn = true;
       Checked::Work(words.lend(me))
+    } else if words.member == Some(me) && words.unfinished() {
+      // It holds the stream's fate until its check-in, as a turn does.
+      words.in_turn = true;
+      words.lend(me).map_or(Checked::Skip, Checked::Finish)
     } else {
       Checked::Skip
     };
@@ -965,8 +986,8 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
 
 // Where nothing stands between: a stream with a window has a take and a front in the place of this.
 impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
-  /// `me` takes what the listing `ticket`, which it picked, was made for: an item, or the drop of a
-  /// closed stream's state. The state comes out to it.
+  /// `me` takes what the listing `ticket`, which it picked, was made for: an item, the stream's
+  /// `finish`, or the drop of a closed stream's state. The state comes out to it.
   ///
   /// A ticket that is not the stream's listing any more changes nothing: the stream was closed,
   /// handed off, or listed again since.
@@ -1084,7 +1105,7 @@ impl<Q, O, S, N: ArraySize, B: Between> Cells for Handle<Q, O, S, N, B> {
 
   fn is_ready(&self, _: &Locked) -> bool {
     let words = lock(&self.words);
-    words.between.is_ready(words.queued)
+    words.between.is_ready(words.queued) || words.unfinished()
   }
 }
 
@@ -1178,6 +1199,14 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
   /// Whether a state rests in it.
   pub(crate) fn holds_a_state(&self) -> bool {
     matches!(lock(&self.words).room, Room::Resting(_))
+  }
+
+  /// What `read` makes of the state that rests in it, where one does. It runs under the words' lock.
+  pub(crate) fn reads_its_state<R>(&self, read: impl FnOnce(Option<&S>) -> R) -> R {
+    match &lock(&self.words).room {
+      Room::Resting(state) => read(Some(state)),
+      Room::Empty | Room::Out(_) => read(None),
+    }
   }
 
   /// Whether a member is to look at it, for an item or for the drop of its state.

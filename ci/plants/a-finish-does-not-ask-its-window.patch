@@ -1,0 +1,11 @@
+diff --git a/src/entry.rs b/src/entry.rs
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -513,7 +513,6 @@ impl<O, S, B: Between> Words<O, S, B> {
+     !self.closed
+       && self.total.is_some()
+       && self.queued == 0
+-      && !self.between.holds()
+       && matches!(self.room, Room::Resting(_))
+   }
+ }
