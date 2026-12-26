@@ -35,7 +35,11 @@ set -eu
 TARGET="${1:-x86_64-unknown-linux-gnu}"
 SANITIZERS="${2:-address}"
 
-export ASAN_OPTIONS="detect_odr_violation=0 detect_leaks=0"
+# A test asks for more memory than there is: by default a sanitizer ends the process, not the request.
+export ASAN_OPTIONS="detect_odr_violation=0 detect_leaks=0 allocator_may_return_null=1"
+export LSAN_OPTIONS="allocator_may_return_null=1"
+export MSAN_OPTIONS="allocator_may_return_null=1"
+export TSAN_OPTIONS="allocator_may_return_null=1"
 
 for san in $SANITIZERS; do
   echo "=== sanitizer: ${san} on ${TARGET} ==="
