@@ -102,6 +102,10 @@ pub(crate) fn discard<T>(value: T) {
 /// payload reads the empty text.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) fn message(payload: &(dyn Any + Send)) -> Utf8Bytes {
+  #[cfg(feature = "tracing")]
+  if let Some(several) = payload.downcast_ref::<crate::traced::Payloads>() {
+    return several.first().map_or_else(Utf8Bytes::new, message);
+  }
   if let Some(message) = payload.downcast_ref::<&'static str>() {
     Utf8Bytes::from_static(message)
   } else if let Some(message) = payload.downcast_ref::<String>() {

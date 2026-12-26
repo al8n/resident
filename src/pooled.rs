@@ -27,7 +27,7 @@ use crate::{
   body::Works,
   claim::{Guarded, discard, dispose, let_go},
   driver::{Counted, DriverMode, Record, TaskMode, ThreadMode},
-  event::{tell, tell_keeping},
+  event::{observed, tell, tell_keeping},
   held::Held,
   launch::{BuiltChannel, LaunchParts, PART_TAKEN},
   ledger::LostBatch,
@@ -1681,8 +1681,10 @@ where
       };
       let caps = Arc::new(Caps::new(&options));
       let ceilings = PerLane::from_fn(|lane| options.batch_ceiling(lane));
-      let observer: std::sync::Arc<dyn Observer> =
-        std::sync::Arc::new(observer_slot.take().expect(PART_TAKEN));
+      let observer = observed(
+        observer_slot.take().expect(PART_TAKEN),
+        options.team().label(),
+      );
       let inlet = Arc::new(Inlet::new(
         tx.clone(),
         Arc::clone(&shared.record),

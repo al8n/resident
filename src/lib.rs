@@ -164,6 +164,8 @@ mod sync;
 mod table;
 mod tail;
 mod team;
+#[cfg(feature = "tracing")]
+mod traced;
 mod ways;
 mod work;
 

@@ -29,6 +29,19 @@ pub trait Observer: Send + Sync + 'static {
 /// An observer that hears nothing.
 impl Observer for () {}
 
+/// The caller's `observer`, as every teller of the team `label` shares it: with the feature
+/// `tracing`, behind the process's subscriber, which is told first.
+#[cfg(feature = "tracing")]
+pub(crate) fn observed<Obs: Observer>(observer: Obs, label: &str) -> std::sync::Arc<dyn Observer> {
+  std::sync::Arc::new(crate::traced::Traced::new(observer, label))
+}
+
+/// The caller's `observer`, as every teller of a team shares it.
+#[cfg(not(feature = "tracing"))]
+pub(crate) fn observed<Obs: Observer>(observer: Obs, _label: &str) -> std::sync::Arc<dyn Observer> {
+  std::sync::Arc::new(observer)
+}
+
 /// Hands `event` to `observer`, under a catch. An `observe` that panics is told once, as
 /// `CallbackPanicked`, to that same observer; what that second call panics with is let go.
 #[allow(dead_code, reason = "driven from step 2")]
