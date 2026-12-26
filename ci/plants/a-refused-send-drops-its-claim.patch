@@ -1,12 +1,12 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index 04d3ef7..86e289a 100644
+index 6fc71ce..6a5f24c 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -945,7 +945,8 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
+@@ -1005,7 +1005,8 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
          return Err(panic);
        }
      };
--    Ok(commit(permit, envelope).map_err(|envelope| self.returned(envelope)))
+-    Ok(commit(permit, envelope).map_err(|barred| self.returned(barred)))
 +    drop(commit(permit, envelope));
 +    Ok(Ok(()))
    }

@@ -1,3 +1,5 @@
+use core::num::NonZeroUsize;
+
 use super::*;
 use crate::Priority;
 
@@ -37,6 +39,10 @@ fn a_fate_names_every_outcome() {
 
 #[test]
 fn a_closed_channel_becomes_downstream_closed() {
-  let closed: DownstreamClosed<()> = fairlane::Closed.into();
-  assert_eq!(closed.into_inner(), ());
+  let (tx, rx) = fairlane::bounded::<()>(NonZeroUsize::MIN).expect("a ring of one item");
+  drop(rx);
+  let Err(closed) = tx.reserve_blocking(fairlane::Single) else {
+    panic!("a channel whose receiver is gone grants no room");
+  };
+  assert_eq!(DownstreamClosed::from(closed).into_inner(), ());
 }

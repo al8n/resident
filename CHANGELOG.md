@@ -49,6 +49,10 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   for a `prepare` that waits for another party.
 - `Downstream::poll_ready` now returns `Poll<Result<(), DownstreamClosed<()>>>` with
   `From<fairlane::Closed> for DownstreamClosed<()>`.
+- `resident::fairlane` is `fairlane` 0.2, with its feature `parking_lot`. An options document whose
+  lane has an `express` of `null` is refused by name.
+- `Event::Defect` also tells of a lane vocabulary that names two indexes for one lane: the message
+  that met it goes into no lane, and its item and claim come back to its producer.
 - `DeathCause::Downstream`: a downstream whose calls panic as many times in a row as the restart
   limit ends the team without passing through `Phase::Dead`.
 - `Team`, `Snapshot`, `MemberSnapshot`, `LaneSnapshot`, `Shutdown`, `Deadline`, `Grace`,

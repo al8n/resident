@@ -31,7 +31,8 @@ impl<'a, I, G: Claim, L: TeamLane> Permit<'a, I, G, L> {
   /// # Errors
   ///
   /// [`Returned`], handing back `item` and `claim` unsettled, where the item's fingerprint is
-  /// quarantined or the team refused the send.
+  /// quarantined or the team refused the send; and where the lane reads another index than it did
+  /// at the reserve, as [`Refused::Stopped`] says.
   #[expect(
     clippy::result_large_err,
     reason = "a send handed back is the cold path, and its type is the public one"
@@ -90,7 +91,8 @@ impl<I, G: Claim, L: TeamLane> OwnedPermit<I, G, L> {
   /// # Errors
   ///
   /// [`Returned`], handing back `item` and `claim` unsettled, where the item's fingerprint is
-  /// quarantined or the team refused the send.
+  /// quarantined or the team refused the send; and where the lane reads another index than it did
+  /// at the reserve, as [`Refused::Stopped`] says.
   #[expect(
     clippy::result_large_err,
     reason = "a send handed back is the cold path, and its type is the public one"
@@ -145,7 +147,9 @@ pub enum Refused {
   Quarantined(Loss),
   /// The team died: no member is left to serve the item.
   Stranded(Death),
-  /// The team is stopping.
+  /// The team is stopping. A message whose lane read another index than its permit's comes back as
+  /// an aborting stop reads too, although the team goes on: the observer hears of that defect, as
+  /// [`Event::Defect`](crate::Event::Defect) says.
   Stopped(Stopping),
 }
 

@@ -1,8 +1,8 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index 04d3ef7..543d8c1 100644
+index 6fc71ce..6ee3c64 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -938,14 +938,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
+@@ -998,14 +998,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
      }
      // The closure makes the envelope alone, which lets go of what it was given before its panic
      // comes back here.
@@ -13,8 +13,8 @@ index 04d3ef7..543d8c1 100644
 -        return Err(panic);
 -      }
 -    };
--    Ok(commit(permit, envelope).map_err(|envelope| self.returned(envelope)))
-+    Ok(commit(permit, Envelope::new(item, claim)).map_err(|envelope| self.returned(envelope)))
+-    Ok(commit(permit, envelope).map_err(|barred| self.returned(barred)))
++    Ok(commit(permit, Envelope::new(item, claim)).map_err(|barred| self.returned(barred)))
    }
  
    /// The loss that blamed `item`'s fingerprint, where the quarantine holds one. The quarantine is

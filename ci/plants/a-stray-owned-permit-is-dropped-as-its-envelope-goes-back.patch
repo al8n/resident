@@ -1,13 +1,13 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index 8871db7..9c2b9e6 100644
+index 6fc71ce..2530e87 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -598,8 +598,6 @@ pub(crate) fn send_owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
+@@ -709,8 +709,6 @@ pub(crate) fn send_owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
    envelope: Envelope<I, G>,
- ) -> Result<(), Envelope<I, G>> {
+ ) -> Result<(), Barred<I, G>> {
    let Band::Work(lane) = permit.lane() else {
 -    // As in `send`: the permit is let go first, under a catch.
 -    discard(permit);
-     return Err(envelope);
+     return Err(Barred::Closed(envelope));
    };
-   caught_send(move || permit.send(Banded::Work(lane, envelope)))
+   caught_send(move || permit.route(Banded::Work(lane, envelope)))

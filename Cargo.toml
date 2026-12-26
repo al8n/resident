@@ -6,7 +6,7 @@ repository = "https://github.com/al8n/resident"
 documentation = "https://docs.rs/resident"
 description = "One node's workers: a team of resident threads, or of tasks, that serves the items of a bounded queue of several lanes, under one rule for a member whose state is lost."
 license = "MIT OR Apache-2.0"
-# smol-bytes' floor. `fairlane`'s own is 1.85.
+# smol-bytes' floor, and `fairlane`'s.
 rust-version = "1.95"
 readme = "README.md"
 keywords = ["workers", "supervisor", "threads", "lanes", "async"]
@@ -18,9 +18,9 @@ exclude = ["/.github/", "/ci/", "/.codecov.yml", "/deny.toml"]
 default = []
 # The runtime 0.1 is tested on: `resident::runtime::TokioRuntime`.
 tokio = ["dep:tokio", "agnostic-lite/tokio"]
-serde = ["dep:serde_core", "smol-bytes/serde", "fairlane/serde"]
+serde = ["dep:serde", "smol-bytes/serde", "fairlane/serde"]
 # The `Tape`.
-replay = ["dep:serde", "smol-bytes/serde"]
+replay = ["dep:serde", "serde?/derive", "smol-bytes/serde"]
 # The test tools; a team's `ManualClock`.
 test-util = ["tokio", "tokio/test-util", "fairlane/test-util"]
 # Each of a team's events is told to the process's `tracing` subscriber too.
@@ -29,7 +29,7 @@ tracing = ["dep:tracing"]
 loom = ["dep:loom", "fairlane/loom"]
 
 [dependencies]
-fairlane = { git = "https://github.com/al8n/fairlane", rev = "d01365c0c515620579483b84a38419f3b6b75c2e", features = ["derive"] }
+fairlane = { version = "0.2", default-features = false, features = ["derive", "parking_lot"] }
 agnostic-lite = { version = "0.7", default-features = false, features = ["std", "time"] }
 futures-channel = { version = "0.3", default-features = false, features = ["std"] }
 # `Utf8Bytes`: the crate's one text carrier. No `String` in a public type.
@@ -40,11 +40,9 @@ typenum = "1"
 hashbrown = { version = "0.17", default-features = false }
 # A duration's text: `fmt::friendly`.
 jiff = { version = "1", default-features = false, features = ["std"] }
-# The options' `Serialize` and `Deserialize`, written by hand. `std`, so that a refusal's message
-# survives in `serde_core::de::value::Error`.
-serde_core = { version = "1", optional = true, default-features = false, features = ["std"] }
-# The `Tape`'s, behind `replay`.
-serde = { version = "1", optional = true, default-features = false, features = ["derive", "std"] }
+# The options' `Serialize` and `Deserialize`, written by hand; and the `Tape`'s, derived, behind
+# `replay`. `std`, so that a refusal's message survives in `serde::de::value::Error`.
+serde = { version = "1", optional = true, default-features = false, features = ["std"] }
 tokio = { version = "1", optional = true, default-features = false, features = ["rt"] }
 tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
 

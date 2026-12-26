@@ -1,7 +1,7 @@
 use core::{fmt::Debug, num::NonZeroU32};
 
 use fairlane::{LaneOptions, Malformed};
-use serde_core::de::DeserializeOwned;
+use serde::de::DeserializeOwned;
 
 use super::*;
 use crate::{Machine, Override, Priority, ResolveError, keyed, pipelined, pooled};
@@ -418,6 +418,15 @@ fn a_null_is_refused_by_name() {
     &json_refusal::<TeamOptions>(r#"{"width":null,"stall_timeout":"30s","build_timeout":"3m"}"#),
     "`width` is `null`, which is no value: write one",
   );
+}
+
+/// A lane's `express` that is `null` is refused by name too: it reads as no lane left as it is.
+#[test]
+fn an_express_of_null_is_refused() {
+  let refusal = json_refusal::<pooled::Options<Priority>>(&format!(
+    "{{\"team\":{SMALL_TEAM},\"lanes\":{{\"interactive\":{{\"capacity\":4,\"express\":null}},\"batch\":{{\"capacity\":4}}}}}}"
+  ));
+  assert_holds(&refusal, "express");
 }
 
 /// In YAML, `null`, `~` and a value left empty are each a `null`, and each is refused by name.

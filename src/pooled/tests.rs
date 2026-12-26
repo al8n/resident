@@ -402,6 +402,119 @@ fn a_send_names_its_permits_lane() {
   );
 }
 
+/// A message names the band it goes to, for each of the caller's lanes too.
+#[test]
+fn a_message_names_its_own_band() {
+  assert_eq!(Message::Suspect(suspect(1)).lane(), Band::Suspect);
+  assert_eq!(Message::Wake.lane(), Band::Wake);
+  for lane in [Priority::Interactive, Priority::Batch] {
+    let message = Message::Work(lane, Envelope::new(1, counted()));
+    assert_eq!(message.lane(), Band::Work(lane));
+  }
+}
+
+std::thread_local! {
+  /// Whether the two lanes of `Turned` have changed places, on this thread.
+  static TURNED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// A vocabulary that breaks `Lane`'s contract: once it is turned, each lane answers the other's
+/// index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turned {
+  First,
+  Second,
+}
+
+impl Lane for Turned {
+  type N = typenum::U2;
+
+  fn index(self) -> usize {
+    (self as usize) ^ usize::from(TURNED.get())
+  }
+
+  fn from_index(index: usize) -> Option<Self> {
+    [Self::First, Self::Second].get(index).copied()
+  }
+
+  fn as_str(self) -> &'static str {
+    match self {
+      Self::First => "first",
+      Self::Second => "second",
+    }
+  }
+}
+
+/// A vocabulary that answers another index at the send than at the reserve: the item and its claim
+/// come back, the observer hears of one defect, and the permit's room goes back.
+#[test]
+fn a_message_of_another_lane_is_a_defect() {
+  let one = NonZeroUsize::MIN;
+  let team = TeamOptions::new(
+    "decode",
+    crate::Width::Fixed(one),
+    Limit::Unlimited,
+    Limit::Unlimited,
+  );
+  let resolved =
+    Options::<Turned>::new(team, fairlane::Options::from_fn(|_| LaneOptions::new(one)))
+      .resolve(&Machine::with_cores(one))
+      .expect("the team resolves");
+  for owning in [false, true] {
+    let (tx, _rx) =
+      fairlane::channel::<Banded<u32, Counted, Turned>, Band<Turned>>(resolved.bands().clone())
+        .expect("a resolved team's channel is made");
+    let (record, input) = Record::new();
+    let hears = std::sync::Arc::new(Hears::default());
+    let observer: std::sync::Arc<dyn Observer> = hears.clone();
+    let inlet = Arc::new(Inlet::new(
+      tx,
+      record,
+      Arc::new(Quarantine::new(8)),
+      |_| None,
+      observer,
+    ));
+    let log = Log::default();
+    let claim = Counted {
+      log: Log::clone(&log),
+      panics: false,
+    };
+
+    let sent = if owning {
+      let mut reserve = core::pin::pin!(Inlet::reserve_owned(&inlet, Turned::First, input));
+      let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+      let core::task::Poll::Ready(Ok(permit)) = reserve.as_mut().poll(&mut cx) else {
+        panic!("the lane has room for an owned permit");
+      };
+      TURNED.set(true);
+      permit.send(1, claim)
+    } else {
+      let permit = inlet
+        .try_reserve(Turned::First)
+        .expect("the lane has room for a permit");
+      TURNED.set(true);
+      inlet.send(permit, 1, claim)
+    };
+    TURNED.set(false);
+
+    let Err(returned) = sent else {
+      panic!("a message of another lane is sent into none");
+    };
+    assert_eq!(returned.item, 1);
+    assert!(names(&log).is_empty());
+    assert!(matches!(
+      returned.refused,
+      Refused::Stopped(Stopping::Aborting)
+    ));
+    assert_eq!(
+      *hears.0.lock().unwrap(),
+      [Event::Defect(Defect::new(WRONG_LANE))]
+    );
+    // The lane holds one item: its room went back.
+    assert!(inlet.try_reserve(Turned::First).is_ok());
+  }
+}
+
 #[test]
 fn a_resend_says_whether_its_lane_was_full() {
   // A team of one member whose ceilings are one: its suspects band holds one suspect.
@@ -470,7 +583,7 @@ fn a_permit_of_another_band_hands_its_envelope_back_whole() {
       Stray::Owned(permit) => send_owned(permit, envelope),
     }));
     // Nothing unwound, and the envelope came back whole, its claim unsettled.
-    let Ok(Err(envelope)) = sent else {
+    let Ok(Err(Barred::Closed(envelope))) = sent else {
       panic!("a permit of another band hands its envelope back, and does not unwind");
     };
     let (item, guard, ()) = envelope.open();

@@ -262,7 +262,7 @@ impl ReserveImpl<SimSvc> for SimServiceReserve {
           }
         }
       }
-      Poll::Ready(Err(fairlane::Closed)) => {
+      Poll::Ready(Err(_closed)) => {
         if let Some(reserve) = self.reserve.take() {
           let_go(reserve, CallbackKind::Waker, caught);
         }

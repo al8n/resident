@@ -2,6 +2,7 @@
 
 use core::{
   any::Any,
+  convert::Infallible,
   fmt,
   future::{Future, poll_fn},
   num::{NonZeroU32, NonZeroUsize},
@@ -15,14 +16,14 @@ use std::panic::{catch_unwind, resume_unwind};
 use agnostic_lite::RuntimeLite;
 use fairlane::{
   Lane, LaneOptions, Malformed, OwnedPermit, PerLane, Permit, Policy, Quota, Receiver,
-  ReserveOwned, SendError, Sender, TryReserveError, TrySendError,
+  ReserveOwned, RouteError, Routed, Sender, TryReserveError, TrySendError,
 };
 use typenum::Unsigned;
 
 use crate::{
   AboveCeiling, AsyncBuild, AsyncWork, Build, CallbackKind, CallbackPanic, Claim, DEFAULT_BATCH,
-  Downstream, Effective, Event, Fingerprint, LaunchFailure, Limit, Loss, Machine, Observer, Parts,
-  Refused, ResolveError, Returned, Staffed, Stopping, TeamLane, TeamOptions, TryRefused,
+  Defect, Downstream, Effective, Event, Fingerprint, LaunchFailure, Limit, Loss, Machine, Observer,
+  Parts, Refused, ResolveError, Returned, Staffed, Stopping, TeamLane, TeamOptions, TryRefused,
   Unanswered, Unstaffed, Work,
   body::Works,
   claim::{Guarded, discard, dispose, let_go},
@@ -61,8 +62,7 @@ use crate::{
 /// lane tables: maps keyed by lane name, each of which names any of the lanes, and a lane it leaves
 /// out keeps its default. A pass limit is a number above zero, and a longest wait a duration;
 /// either may be the word `unlimited`, which takes that rule off the lane. A `null` is refused by
-/// name, as is an unknown field, an unknown lane, or a lane named twice; but inside `lanes` each
-/// value is `fairlane`'s to read, and a lane's `express` that is `null` reads as left out. Every
+/// name, as is an unknown field, an unknown lane, or a lane named twice. Every
 /// field is written, with every lane, but `batch_ceiling`, which holds the lanes that have a
 /// ceiling and is left out where none has. In TOML each field is a table of its own.
 ///
@@ -601,6 +601,19 @@ impl<I, G: Claim, L> Banded<I, G, L> {
   }
 }
 
+impl<I, G: Claim, L: TeamLane> Routed for Banded<I, G, L> {
+  type Lane = Band<L>;
+
+  /// The band the message goes to: it reads the message, and nothing else.
+  fn lane(&self) -> Band<L> {
+    match self {
+      Self::Suspect(_) => Band::Suspect,
+      Self::Work(lane, _) => Band::Work(*lane),
+      Self::Wake => Band::Wake,
+    }
+  }
+}
+
 /// What one take of a member's brings: the messages of a pooled team's channel, as they left it.
 pub(crate) type Batch<I, G, L> = Vec<fairlane::Received<Banded<I, G, L>, Band<L>>>;
 
@@ -610,6 +623,15 @@ pub(crate) struct Unsent<I, G: Claim> {
   pub(crate) envelope: Envelope<I, G>,
   /// Whether its lane was full; where not, the channel was closed.
   pub(crate) full: bool,
+}
+
+/// An envelope that a permit's send handed back.
+pub(crate) enum Barred<I, G: Claim> {
+  /// The channel closed after the permit was granted; or the permit was one of the team's own
+  /// bands.
+  Closed(Envelope<I, G>),
+  /// The message named another lane than its permit's.
+  WrongLane(Envelope<I, G>),
 }
 
 /// Where a member sends a suspect again: the team's channel, with the channel's own types erased.
@@ -630,50 +652,50 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Suspects<I, G>
 /// the band was full.
 ///
 /// This door, [`send`] and [`send_owned`] are the one way a team's own message enters its channel:
-/// each makes its message from its own band.
+/// the message names its own band, and the channel sends it there.
 pub(crate) fn resend<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
   tx: &Sender<Banded<I, G, L>, Band<L>, Y>,
   envelope: Envelope<I, G>,
 ) -> Result<(), Unsent<I, G>> {
-  tx.try_send(Band::Suspect, Banded::Suspect(envelope))
-    .map_err(|refused| {
-      let (message, full) = match refused {
-        TrySendError::Full(message) => (message, true),
-        TrySendError::Closed(message) => (message, false),
-      };
-      Unsent {
-        envelope: handed_back(message),
-        full,
-      }
-    })
+  tx.try_route(Banded::Suspect(envelope)).map_err(|refused| {
+    let (message, full) = match refused {
+      TrySendError::Full(message) => (message, true),
+      TrySendError::Closed(message) => (message, false),
+    };
+    Unsent {
+      envelope: handed_back(message),
+      full,
+    }
+  })
 }
 
 /// An item, through the permit it was reserved with: its band is the permit's own lane, one of the
 /// caller's. A permit of another band is a defect of the crate's own, and hands the envelope back,
 /// once the permit is let go under a catch; so does a lane that closed after its permit was
-/// granted.
+/// granted, and so does a permit whose lane answers another index now than where it was reserved.
 ///
 /// `Ok` says that the envelope has left the caller's hands, and not that its item was queued. The
 /// permit's send runs wakers, which are not the crate's own code, and one that panics unwinds out
 /// of it. That panic is caught here, and its payload is discarded with nobody to tell, since this
 /// door keeps no list of what it caught. The send answers `Ok`, since such a send never leaves the
 /// envelope with the caller. Either its item was committed, and the waker of a receive it made
-/// ready panicked: its member settles its claim. Or its lane had spent its last position: the
-/// close of that lane woke the waker that panicked before the item was handed back, and that
-/// unwind dropped the envelope, whose guard settled the claim `Dropped`. The claim tells which,
+/// ready panicked: its member settles its claim. Or its lane had spent its last position, or its
+/// message named another lane: the close of that lane, or the room given back, woke the waker that
+/// panicked before the item was handed back, and that unwind dropped the envelope, whose guard
+/// settled the claim `Dropped`. The claim tells which,
 /// and no caller has a reason to send the item again. `Err` keeps its meaning: the envelope was
 /// refused, and it is still the caller's.
 pub(crate) fn send<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
   permit: Permit<'_, Banded<I, G, L>, Band<L>, Y>,
   envelope: Envelope<I, G>,
-) -> Result<(), Envelope<I, G>> {
+) -> Result<(), Barred<I, G>> {
   let Band::Work(lane) = permit.lane() else {
     // A permit's drop gives its room back, and wakes the reserve that room is granted to: let go
     // first, so that no waker's unwind drops the envelope on its way back.
     discard(permit);
-    return Err(envelope);
+    return Err(Barred::Closed(envelope));
   };
-  caught_send(move || permit.send(Banded::Work(lane, envelope)))
+  caught_send(move || permit.route(Banded::Work(lane, envelope)))
 }
 
 /// [`send`], through a permit that owns its channel. Its answers mean what `send`'s do, and its
@@ -685,25 +707,26 @@ pub(crate) fn send<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
 pub(crate) fn send_owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
   permit: OwnedPermit<Banded<I, G, L>, Band<L>, Y>,
   envelope: Envelope<I, G>,
-) -> Result<(), Envelope<I, G>> {
+) -> Result<(), Barred<I, G>> {
   let Band::Work(lane) = permit.lane() else {
     // As in `send`: the permit is let go first, under a catch.
     discard(permit);
-    return Err(envelope);
+    return Err(Barred::Closed(envelope));
   };
-  caught_send(move || permit.send(Banded::Work(lane, envelope)))
+  caught_send(move || permit.route(Banded::Work(lane, envelope)))
 }
 
 /// A permit's send of a work item, `send`, run under a catch, and answered as [`send`] says: `Ok`
 /// where it committed its item, or unwound; the envelope, where the channel refused it.
 fn caught_send<I, G: Claim, L>(
-  send: impl FnOnce() -> Result<(), SendError<Banded<I, G, L>>>,
-) -> Result<(), Envelope<I, G>> {
+  send: impl FnOnce() -> Result<(), RouteError<Banded<I, G, L>>>,
+) -> Result<(), Barred<I, G>> {
   // The closure owns the permit and the message alone: an unwind out of the send has committed the
   // item, or dropped it.
   match catch_unwind(AssertUnwindSafe(send)) {
     Ok(Ok(())) => Ok(()),
-    Ok(Err(SendError(message))) => Err(handed_back(message)),
+    Ok(Err(RouteError::Closed(message))) => Err(Barred::Closed(handed_back(message))),
+    Ok(Err(RouteError::WrongLane(message))) => Err(Barred::WrongLane(handed_back(message))),
     Err(payload) => {
       dispose(payload);
       Ok(())
@@ -717,6 +740,14 @@ fn handed_back<I, G: Claim, L>(message: Banded<I, G, L>) -> Envelope<I, G> {
   message
     .into_envelope()
     .expect("a message handed back carries the envelope it was made with")
+}
+
+/// What the observer is told where a message named another lane than its permit's.
+const WRONG_LANE: &str = "a message named another lane than its permit's";
+
+/// A recorded refusal, as a producer reads it; where none is recorded, an aborting stop.
+fn refused_as(refusal: Option<Unanswered<Infallible>>) -> Refused {
+  refusal.map_or(Refused::Stopped(Stopping::Aborting), Refused::of)
 }
 
 /// The one way a caller's item enters a team's channel: the channel's sender, the team's record,
@@ -825,7 +856,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
     }
     match reserved(self.tx().reserve(Band::Work(lane))).await {
       Ok(Ok(permit)) => Ok(InletPermit::new(permit)),
-      Ok(Err(fairlane::Closed)) => Err(self.refused()),
+      Ok(Err(_closed)) => Err(self.refused()),
       Err(panic) => resume_unwind(panic),
     }
   }
@@ -910,7 +941,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
           inlet,
           token,
         }),
-        Ok(Err(fairlane::Closed)) => Err(inlet.refused()),
+        Ok(Err(_closed)) => Err(inlet.refused()),
         Err(panic) => {
           drop(token);
           drop(inlet);
@@ -942,7 +973,8 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   /// quarantine is not empty, the body's fingerprint of `item`, under a catch, and the loss that
   /// blamed it, which refuses the item, and gives its room back; then the envelope, which reads the
   /// claim's origin; then the commit. An envelope that the channel refused is opened, and its guard
-  /// hands the claim back unsettled, with the recorded refusal.
+  /// hands the claim back unsettled, with the recorded refusal; where the message named another
+  /// lane than its permit's, the observer hears of that defect first.
   ///
   /// A claim whose `origin`, or whose origin's clone, panics: the permit gives its room back,
   /// under a catch, since that drop wakes the reserve its room is granted to; and the panic is
@@ -953,7 +985,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
     item: I,
     claim: G,
     permit: P,
-    commit: impl FnOnce(P, Envelope<I, G>) -> Result<(), Envelope<I, G>>,
+    commit: impl FnOnce(P, Envelope<I, G>) -> Result<(), Barred<I, G>>,
   ) -> Result<Result<(), Returned<I, G>>, Box<dyn Any + Send>> {
     if let Some(loss) = self.quarantined(&item) {
       // A permit's drop gives its room back, and wakes the reserve that room is granted to.
@@ -973,7 +1005,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
         return Err(panic);
       }
     };
-    Ok(commit(permit, envelope).map_err(|envelope| self.returned(envelope)))
+    Ok(commit(permit, envelope).map_err(|barred| self.returned(barred)))
   }
 
   /// The loss that blamed `item`'s fingerprint, where the quarantine holds one. The quarantine is
@@ -995,9 +1027,18 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   }
 
   /// An envelope that the channel refused, opened: its item, and its claim, which its guard hands
-  /// back unsettled, with the recorded refusal. What the guard's copy of the origin, or the
-  /// member's, panicked with as it was let go is told to the observer.
-  fn returned(&self, envelope: Envelope<I, G>) -> Returned<I, G> {
+  /// back unsettled, with the recorded refusal. A message that named another lane than its permit's
+  /// is a defect, told to the observer first; the team goes on, so no refusal need be recorded.
+  /// What the guard's copy of the origin, or the member's, panicked with as it was let go is told
+  /// to the observer too.
+  fn returned(&self, barred: Barred<I, G>) -> Returned<I, G> {
+    let (envelope, refused) = match barred {
+      Barred::Closed(envelope) => (envelope, self.refused()),
+      Barred::WrongLane(envelope) => {
+        tell(self.observer(), &Event::Defect(Defect::new(WRONG_LANE)));
+        (envelope, refused_as(self.record.refusal()))
+      }
+    };
     let (item, guard, origin) = envelope.open();
     let mut caught = Vec::new();
     let claim = guard.into_claim(&mut caught);
@@ -1010,7 +1051,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
     Returned {
       item,
       claim,
-      refused: self.refused(),
+      refused,
     }
   }
 
@@ -1022,7 +1063,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
       refusal.is_some(),
       "a team refuses a producer only once its refusal is recorded"
     );
-    refusal.map_or(Refused::Stopped(Stopping::Aborting), Refused::of)
+    refused_as(refusal)
   }
 
   /// The driver's `Refuse`, as a law makes it: every producer answers `outcome` from now on.
@@ -1150,7 +1191,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> ServiceReserve<I, G, L, Y> {
           token,
         }))
       }
-      Poll::Ready(Err(fairlane::Closed)) => {
+      Poll::Ready(Err(_closed)) => {
         let refused = self
           .inlet
           .as_ref()

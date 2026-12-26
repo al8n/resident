@@ -1,4 +1,4 @@
-use serde_core::{
+use serde::{
   Deserialize, Deserializer, Serialize, Serializer, de::DeserializeSeed, ser::SerializeStruct,
 };
 
