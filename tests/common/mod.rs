@@ -154,6 +154,7 @@ impl Claim for Ticket {
     let recorded = match outcome {
       Outcome::Answered(answer) => Ok(answer),
       Outcome::Unanswered(why) => Err(why),
+      other => panic!("unexpected outcome: {other:?}"),
     };
     lock(&self.stub.outcomes).push(recorded);
     if let Some(tx) = lock(&self.stub.notify).take() {
@@ -552,7 +553,7 @@ pub async fn producers_waker_that_blocks_inside_a_take<R: RuntimeLite>(runtime: 
   );
   let lanes = fairlane::Options::<Priority>::from_fn(|lane| match lane {
     Priority::Interactive => LaneOptions::new(nz(16)),
-    Priority::Batch => LaneOptions::new(nz(1)),
+    _ => LaneOptions::new(nz(1)),
   });
   let resolved = pooled::Options::new(team, lanes)
     .resolve(&Machine::with_cores(NonZeroUsize::MIN))
@@ -1654,6 +1655,7 @@ pub async fn keyed_four_threads_eight_producers_64_keys<R: RuntimeLite>(runtime:
       let recorded = match outcome {
         Outcome::Answered(answer) => Ok(answer),
         Outcome::Unanswered(reason) => Err(reason),
+        other => panic!("unexpected outcome: {other:?}"),
       };
       lock(&self.stub.outcomes).push(recorded);
     }

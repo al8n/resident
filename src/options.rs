@@ -38,7 +38,7 @@ pub const DEFAULT_QUARANTINE: usize = 1024;
 /// It has no default: each team kind states its own. A formula is a decision, and the number it
 /// becomes is read at `resolve`, so one options value means one thing on every machine. Each
 /// member's index is a `u32`, so a team has at most 2^32 members: `resolve` refuses a width past
-/// that, of either form, as [`ResolveError::WidthTooLarge`].
+/// that, of any form, as [`ResolveError::WidthTooLarge`].
 ///
 /// # Its document
 ///
@@ -50,6 +50,7 @@ pub const DEFAULT_QUARANTINE: usize = 1024;
 /// width = { cores = { per = 2, at_most = 4 } }
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Width {
   /// So many members.
   Fixed(NonZeroUsize),
@@ -146,6 +147,7 @@ const UNLIMITED: &str = "unlimited";
 ///
 /// [`Display`]: fmt::Display
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Limit {
   /// The limit is this long.
   After(Duration),
@@ -247,6 +249,7 @@ impl std::error::Error for ParseLimitError {}
 /// Where an option's value is written, lowest first. A higher tier's word stands over a lower
 /// one's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum Tier {
   /// The team kind's default: the constructor's own argument.
   Default,
@@ -269,11 +272,12 @@ impl fmt::Display for Tier {
   }
 }
 
-/// The two tiers that a start may write over the team kind's default.
+/// The tiers that a start may write over the team kind's default.
 ///
 /// [`Tier::Live`] is the live tier's alone, and [`Tier::Default`] is the constructor's own
 /// argument: neither can be written through this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum Override {
   /// The declaration of the node that uses that team kind.
   Declaration,
@@ -755,11 +759,12 @@ where
   type Bands = Sum<L::N, U2>;
 }
 
-/// The one lane vocabulary the crate adds: two lanes, neither of them express.
+/// The one lane vocabulary the crate adds: interactive and batch lanes, neither of them express.
 ///
 /// `Interactive` is lane 0, and is served first. `Batch` is lane 1, and the policy keeps it from
 /// starving.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, fairlane::Lane)]
+#[non_exhaustive]
 pub enum Priority {
   /// What someone waits for: lane 0, served first.
   Interactive,

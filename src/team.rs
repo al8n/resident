@@ -513,6 +513,7 @@ impl Grace {
 
 /// How to stop a team through [`Team::shutdown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Shutdown {
   /// Serve what is queued first, refusing new items, up to the given [`Deadline`]. There it
   /// becomes an aborting stop, with the grace that the deadline was given, or with none.

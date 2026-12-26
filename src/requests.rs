@@ -54,6 +54,7 @@ pub trait Calls<K: Service> {}
 
 /// A request that got no answer.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RequestError<E, F> {
   /// The service's body answered with its own error.
   Failed(E),

@@ -123,6 +123,9 @@ mod run {
             self.id
           );
         }
+        other => {
+          panic!("unexpected outcome for item {}: {other:?}", self.id);
+        }
       }
     }
   }

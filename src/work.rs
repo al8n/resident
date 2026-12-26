@@ -157,6 +157,7 @@ pub trait AsyncWork {
 
 /// How a call into the body failed as a whole.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Fault<F> {
   /// The state stands. What the turn left unanswered reads
   /// [`Faulted`](crate::Unanswered::Faulted).
@@ -183,6 +184,7 @@ impl<F: fmt::Debug + fmt::Display> std::error::Error for Fault<F> {}
 /// [`GivenUp`](Self::GivenUp), as with `expect`, loses its member's state, and no other item of the
 /// turn is blamed for it: each is asked again alone where it emitted nothing. A body that hangs on
 /// one of the three leaves the turn's one other item [`Blamed`](crate::Unanswered::Blamed).
+#[non_exhaustive]
 pub enum EmitError<O> {
   /// The item it was made from was already answered.
   Answered(O),

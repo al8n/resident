@@ -165,7 +165,7 @@ impl<I, G> fmt::Display for Returned<I, G> {
 
 impl<I, G> std::error::Error for Returned<I, G> {}
 
-/// Why a team refused an item: the same four words as the outcomes the item would have read.
+/// Why a team refused an item: the same words as the outcomes the item would have read.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Refused {
@@ -213,6 +213,7 @@ impl std::error::Error for Refused {}
 
 /// Why a door that never waits took no room.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum TryRefused {
   /// The lane has no room now.
   Full,
