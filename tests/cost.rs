@@ -26,7 +26,7 @@ mod run {
   use resident::{
     AsyncBuild, AsyncPipelined, Build, Claim, Deadline, Downstream, DownstreamClosed, Event, Fault,
     Fingerprint, Limit, Machine, Member, Observer, Outcome, Parent, Parts, Pipelined, Priority,
-    Shutdown, Staffed, TeamOptions, Turn, Unanswered, Unbuilt, Width, Work,
+    Shutdown, TeamOptions, Turn, Unanswered, Unbuilt, Width, Work,
     fairlane::{self, LaneOptions, PerLane},
     keyed::{self, Address, Movable, Partitioner, Pull},
     pipelined, pooled,
@@ -122,6 +122,9 @@ mod run {
             "unexpected unanswered outcome for item {}: {other:?}",
             self.id
           );
+        }
+        other => {
+          panic!("unexpected outcome for item {}: {other:?}", self.id);
         }
       }
     }
@@ -220,13 +223,14 @@ mod run {
       .resolve(&Machine::with_cores(NonZeroUsize::MIN))
       .expect("options resolve");
 
-    let Staffed { team, producer } = pooled::threads(
+    let (team, producer) = pooled::threads(
       TokioRuntime,
       resolved,
       Parts::new(CostBuild, downstream, NoopObserver),
     )
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
     let tracker = Tracker::new();
 
@@ -324,15 +328,15 @@ mod run {
       .resolve(&Machine::with_cores(NonZeroUsize::MIN))
       .expect("keyed options resolve");
 
-    let Staffed { team, producer } =
-      keyed::threads::<_, _, CostClaim, _, _, _, usize, u64, Movable, Pull>(
-        TokioRuntime,
-        resolved,
-        Partitioner::new(),
-        Parts::new(CostBuild, (), NoopObserver),
-      )
-      .await
-      .expect("keyed launch succeeds");
+    let (team, producer) = keyed::threads::<_, _, CostClaim, _, _, _, usize, u64, Movable, Pull>(
+      TokioRuntime,
+      resolved,
+      Partitioner::new(),
+      Parts::new(CostBuild, (), NoopObserver),
+    )
+    .await
+    .expect("keyed launch succeeds")
+    .into_parts();
 
     let tracker = Tracker::new();
 
@@ -451,7 +455,7 @@ mod run {
       .resolve(&Machine::with_cores(NonZeroUsize::MIN))
       .expect("pipelined options resolve");
 
-    let Staffed { team, producer } =
+    let (team, producer) =
       pipelined::threads::<_, _, CostClaim, _, _, _, usize, u64, Movable, Pull>(
         TokioRuntime,
         resolved,
@@ -459,7 +463,8 @@ mod run {
         Parts::new(CostPipelinedBuild, (), NoopObserver),
       )
       .await
-      .expect("pipelined launch succeeds");
+      .expect("pipelined launch succeeds")
+      .into_parts();
 
     let tracker = Tracker::new();
 
@@ -584,15 +589,15 @@ mod run {
       .resolve(&Machine::with_cores(NonZeroUsize::MIN))
       .expect("pipelined tasks options resolve");
 
-    let Staffed { team, producer } =
-      pipelined::tasks::<_, _, CostClaim, _, _, _, usize, u64, Movable, Pull>(
-        TokioRuntime,
-        resolved,
-        Partitioner::new(),
-        Parts::new(CostAsyncPipelinedBuild, (), NoopObserver),
-      )
-      .await
-      .expect("pipelined tasks launch succeeds");
+    let (team, producer) = pipelined::tasks::<_, _, CostClaim, _, _, _, usize, u64, Movable, Pull>(
+      TokioRuntime,
+      resolved,
+      Partitioner::new(),
+      Parts::new(CostAsyncPipelinedBuild, (), NoopObserver),
+    )
+    .await
+    .expect("pipelined tasks launch succeeds")
+    .into_parts();
 
     let tracker = Tracker::new();
 

@@ -463,18 +463,14 @@ impl Field for PoolField {
         crate::Refused::Stopped(crate::Stopping::Aborting),
         crate::Refused::of,
       );
-      return Err(Returned {
-        item,
-        claim: ticket,
-        refused,
-      });
+      return Err(Returned::new(item, ticket, refused));
     }
     let Some(tx) = self.tx.as_ref() else {
-      return Err(Returned {
+      return Err(Returned::new(
         item,
-        claim: ticket,
-        refused: crate::Refused::Stopped(crate::Stopping::Aborting),
-      });
+        ticket,
+        crate::Refused::Stopped(crate::Stopping::Aborting),
+      ));
     };
     let permit = tx
       .try_reserve(Band::Work(lane))
@@ -1204,11 +1200,7 @@ where
     let permit = match self.producer.try_reserve(&address, lane) {
       Ok(permit) => permit,
       Err(crate::TryRefused::Refused(refused)) => {
-        return Err(Returned {
-          item,
-          claim: ticket,
-          refused,
-        });
+        return Err(Returned::new(item, ticket, refused));
       }
       Err(crate::TryRefused::Full) => {
         panic!("a law sends into a stream queue that has room");

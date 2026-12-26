@@ -281,6 +281,7 @@ impl LossKind {
 
 /// Which stop is under way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Stopping {
   /// A graceful stop: what is queued is served first, until the stop's deadline.
   Graceful,

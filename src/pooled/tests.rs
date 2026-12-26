@@ -500,10 +500,10 @@ fn a_message_of_another_lane_is_a_defect() {
     let Err(returned) = sent else {
       panic!("a message of another lane is sent into none");
     };
-    assert_eq!(returned.item, 1);
+    assert_eq!(*returned.item(), 1);
     assert!(names(&log).is_empty());
     assert!(matches!(
-      returned.refused,
+      returned.refused(),
       Refused::Stopped(Stopping::Aborting)
     ));
     assert_eq!(
@@ -786,11 +786,8 @@ fn a_send_into_a_refusing_team_hands_back_the_item_and_the_claim() {
   inlet.close(&mut Vec::new());
 
   match inlet.send(permit, crate::fixtures::Item::new(7), ticket) {
-    Err(Returned {
-      item,
-      claim,
-      refused: Refused::Stopped(Stopping::Graceful),
-    }) => {
+    Err(returned) if matches!(returned.refused(), Refused::Stopped(Stopping::Graceful)) => {
+      let (item, claim, _) = returned.into_parts();
       assert_eq!(item.id, 7);
       drop(claim);
     }
@@ -823,10 +820,10 @@ fn a_quarantined_item_is_refused_at_the_send() {
     .expect("the lane has room");
   let item = crate::fixtures::Item::new(1).with_fingerprint(3);
   match inlet.send(permit, item, ticket) {
-    Err(Returned {
-      refused: Refused::Quarantined(loss),
-      ..
-    }) => assert_eq!(loss, blamed()),
+    Err(returned) => match returned.refused() {
+      Refused::Quarantined(loss) => assert_eq!(*loss, blamed()),
+      other => panic!("a quarantined item is refused: {other:?}"),
+    },
     other => panic!("a quarantined item is refused: {other:?}"),
   }
   assert_eq!(stub.outcome(), None);

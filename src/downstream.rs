@@ -153,6 +153,7 @@ impl<Origin> Downstream<Origin, Infallible> for () {
 /// What became of an item, as the node below is told it with the item's
 /// [`settled`](Downstream::settled) mark; or of a stream, with its [`ended`](Downstream::ended).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Fate {
   /// The body answered the item, and every output it made of the item went below.
   Whole,
@@ -298,20 +299,19 @@ impl<Origin> Copy for Parent<'_, Origin> {}
 /// The downstream takes nothing more in for the item's lane: the output that was not sent, handed
 /// back.
 ///
-/// A downstream's [`poll_ready`](Downstream::poll_ready) answers `Err(DownstreamClosed(()))`, and
-/// its [`send`](Downstream::send) answers `Err(DownstreamClosed(output))`.
-pub struct DownstreamClosed<O>(pub O);
+/// A downstream's [`poll_ready`](Downstream::poll_ready) answers `Err(DownstreamClosed::new(()))`,
+/// and its [`send`](Downstream::send) answers `Err(DownstreamClosed::new(output))`.
+#[derive(vitrina::View)]
+#[view(view = none, new(const), get(by = ref, const))]
+pub struct DownstreamClosed<O>(
+  /// The output that was not sent.
+  #[view(into)]
+  O,
+);
 
 impl From<fairlane::Closed> for DownstreamClosed<()> {
   fn from(_: fairlane::Closed) -> Self {
     Self(())
-  }
-}
-
-impl<O> DownstreamClosed<O> {
-  /// The output that was not sent.
-  pub fn into_inner(self) -> O {
-    self.0
   }
 }
 

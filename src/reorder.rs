@@ -327,7 +327,7 @@ where
     ) {
       Gate::Open => Poll::Ready(Ok(())),
       Gate::Wait => Poll::Pending,
-      Gate::Closed => Poll::Ready(Err(DownstreamClosed(()))),
+      Gate::Closed => Poll::Ready(Err(DownstreamClosed::new(()))),
     }
   }
 
@@ -346,7 +346,7 @@ where
         output,
         parent.origin(),
       )
-      .map_err(DownstreamClosed)
+      .map_err(DownstreamClosed::new)
   }
 
   fn begun(&mut self, parent: Parent<'_, Origin>) {

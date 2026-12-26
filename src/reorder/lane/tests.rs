@@ -437,7 +437,7 @@ impl Downstream<u64, TrackedOut> for ScriptedEdge {
     match action {
       Action::Ready => Poll::Ready(Ok(())),
       Action::Pending => Poll::Pending,
-      Action::Closed => Poll::Ready(Err(DownstreamClosed(()))),
+      Action::Closed => Poll::Ready(Err(DownstreamClosed::new(()))),
       Action::Panic(payload) => panic_any(payload),
     }
   }
@@ -488,7 +488,7 @@ impl Downstream<u64, TrackedOut> for ScriptedEdge {
     };
     match action {
       Action::Ok => Ok(()),
-      Action::Refuse(output) => Err(DownstreamClosed(output)),
+      Action::Refuse(output) => Err(DownstreamClosed::new(output)),
       Action::Panic(output, payload) => {
         drop(output);
         panic_any(payload);
@@ -1691,7 +1691,7 @@ fn no_caller_code_runs_under_a_lock() {
       self.state.touch();
       let room = self.state.room.load(Ordering::SeqCst);
       if room == 0 {
-        Poll::Ready(Err(DownstreamClosed(())))
+        Poll::Ready(Err(DownstreamClosed::new(())))
       } else {
         Poll::Ready(Ok(()))
       }

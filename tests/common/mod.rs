@@ -21,7 +21,7 @@ use agnostic_lite::RuntimeLite;
 use resident::{
   Activity, AsyncBuild, AsyncTurn, AsyncWork, Build, Calls, Claim, Deadline, Downstream,
   DownstreamClosed, Event, Fate, Fault, Grace, Limit, LossKind, Machine, Member, Observer, Outcome,
-  Parent, Parts, Phase, Priority, Reply, Requests, Service, Shutdown, Staffed, TeamOptions, Turn,
+  Parent, Parts, Phase, Priority, Reply, Requests, Service, Shutdown, TeamOptions, Turn,
   Unanswered, Unbuilt, Width, Work,
   fairlane::{self, LaneOptions, PerLane},
   keyed::{self, Address, Movable, Partitioner, Pull},
@@ -154,6 +154,7 @@ impl Claim for Ticket {
     let recorded = match outcome {
       Outcome::Answered(answer) => Ok(answer),
       Outcome::Unanswered(why) => Err(why),
+      other => panic!("unexpected outcome: {other:?}"),
     };
     lock(&self.stub.outcomes).push(recorded);
     if let Some(tx) = lock(&self.stub.notify).take() {
@@ -552,16 +553,17 @@ pub async fn producers_waker_that_blocks_inside_a_take<R: RuntimeLite>(runtime: 
   );
   let lanes = fairlane::Options::<Priority>::from_fn(|lane| match lane {
     Priority::Interactive => LaneOptions::new(nz(16)),
-    Priority::Batch => LaneOptions::new(nz(1)),
+    _ => LaneOptions::new(nz(1)),
   });
   let resolved = pooled::Options::new(team, lanes)
     .resolve(&Machine::with_cores(NonZeroUsize::MIN))
     .expect("options resolve");
 
-  let Staffed { team, producer } =
+  let (team, producer) =
     pooled::threads(runtime, resolved, Parts::new(build, below.edge(), observer))
       .await
-      .expect("launch succeeds");
+      .expect("launch succeeds")
+      .into_parts();
 
   // Park all three members on setup items so we can fill `Priority::Batch` (capacity 1) and park a
   // producer reserve whose waker blocks on `waker_gate`.
@@ -692,10 +694,11 @@ pub async fn member_frozen_in_a_door_leaves_no_clone<R: RuntimeLite>(runtime: R)
     .resolve(&Machine::with_cores(NonZeroUsize::MIN))
     .expect("options resolve");
 
-  let Staffed { team, producer } =
+  let (team, producer) =
     pooled::threads(runtime, resolved, Parts::new(build, below.edge(), observer))
       .await
-      .expect("launch succeeds");
+      .expect("launch succeeds")
+      .into_parts();
 
   let (ticket1, stub1) = Ticket::new(1, None);
   producer
@@ -789,10 +792,11 @@ pub async fn hung_threads_way_to_the_node_below<R: RuntimeLite>(runtime: R) {
     .resolve(&Machine::with_cores(NonZeroUsize::MIN))
     .expect("options resolve");
 
-  let Staffed { team, producer } =
+  let (team, producer) =
     pooled::threads(runtime, resolved, Parts::new(build, below.edge(), observer))
       .await
-      .expect("launch succeeds");
+      .expect("launch succeeds")
+      .into_parts();
 
   // Send two items so one occupies member 0 briefly and the other is guaranteed to reach member 1.
   let (ticket1, stub1) = Ticket::new(1, None);
@@ -963,10 +967,11 @@ pub async fn woken_task_that_is_not_run_is_passed_over<R: RuntimeLite>(runtime: 
     .resolve(&Machine::with_cores(NonZeroUsize::MIN))
     .expect("options resolve");
 
-  let Staffed { team, producer } =
+  let (team, producer) =
     pooled::tasks(runtime, resolved, Parts::new(build, below.edge(), observer))
       .await
-      .expect("launch succeeds");
+      .expect("launch succeeds")
+      .into_parts();
 
   // Run one setup item on each of the 3 members so all 3 are enlisted and then park idle in the
   // receive line.
@@ -1181,10 +1186,10 @@ pub async fn task_that_holds_the_supervisors_wake<R: RuntimeLite>(runtime: R) {
     .resolve(&Machine::with_cores(NonZeroUsize::MIN))
     .expect("options resolve");
 
-  let Staffed { team, producer } =
-    pooled::tasks(runtime, resolved, Parts::new(build, (), observer))
-      .await
-      .expect("launch succeeds");
+  let (team, producer) = pooled::tasks(runtime, resolved, Parts::new(build, (), observer))
+    .await
+    .expect("launch succeeds")
+    .into_parts();
 
   // Trigger fatal loss on gen 0 so gen 1 builds and will send `Fact::Recovered` after item 2.
   let (ticket1, _stub1) = Ticket::new(1, None);
@@ -1323,10 +1328,11 @@ pub async fn stop_from_a_caller_that_then_hangs<R: RuntimeLite>(runtime: R) {
     .resolve(&Machine::with_cores(NonZeroUsize::MIN))
     .expect("options resolve");
 
-  let Staffed { team, producer } =
+  let (team, producer) =
     pooled::tasks::<_, _, Ticket, _, _, _>(runtime, resolved, Parts::new(IdleBuild, (), observer))
       .await
-      .expect("launch succeeds");
+      .expect("launch succeeds")
+      .into_parts();
 
   // Ensure the supervisor is parked in `race(facts_rx.recv(), sleep(200ms))`.
   assert_eq!(team.snapshot().phase(), Phase::Running);
@@ -1475,16 +1481,15 @@ pub async fn services_end_of_input<R: RuntimeLite + Clone>(runtime: R) {
     .resolve(&Machine::with_cores(NonZeroUsize::MIN))
     .expect("service options resolve");
 
-  let Staffed {
-    team: svc_team,
-    producer: svc_producer,
-  } = pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
-    runtime,
-    svc_resolved,
-    Parts::new(SvcBuild, (), svc_obs),
-  )
-  .await
-  .expect("service team launches");
+  let (svc_team, svc_producer) =
+    pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
+      runtime,
+      svc_resolved,
+      Parts::new(SvcBuild, (), svc_obs),
+    )
+    .await
+    .expect("service team launches")
+    .into_parts();
 
   let called_service = Gate::new();
   let hang_gate = Gate::new();
@@ -1505,10 +1510,7 @@ pub async fn services_end_of_input<R: RuntimeLite + Clone>(runtime: R) {
 
   let (caller_obs, caller_events_rx) = ChannelObserver::new();
   // Move the sole `Requests` handle into the caller team with no spare clone kept outside.
-  let Staffed {
-    team: caller_team,
-    producer: caller_producer,
-  } = pooled::threads::<_, _, Ticket, _, _, _>(
+  let (caller_team, caller_producer) = pooled::threads::<_, _, Ticket, _, _, _>(
     runtime,
     caller_resolved,
     Parts::new(
@@ -1522,7 +1524,8 @@ pub async fn services_end_of_input<R: RuntimeLite + Clone>(runtime: R) {
     .with_service(EchoSvc, Requests::over(svc_producer)),
   )
   .await
-  .expect("caller team launches");
+  .expect("caller team launches")
+  .into_parts();
 
   // Item 1 calls the service and then hangs on `hang_gate`.
   let (ticket1, stub1) = Ticket::new(1, None);
@@ -1652,6 +1655,7 @@ pub async fn keyed_four_threads_eight_producers_64_keys<R: RuntimeLite>(runtime:
       let recorded = match outcome {
         Outcome::Answered(answer) => Ok(answer),
         Outcome::Unanswered(reason) => Err(reason),
+        other => panic!("unexpected outcome: {other:?}"),
       };
       lock(&self.stub.outcomes).push(recorded);
     }
@@ -1834,15 +1838,15 @@ pub async fn keyed_four_threads_eight_producers_64_keys<R: RuntimeLite>(runtime:
     .expect("keyed stress options resolve");
 
   let (observer, _events_rx) = ChannelObserver::new();
-  let Staffed { team, producer } =
-    keyed::threads::<_, _, StressClaim, _, _, _, u64, u64, Movable, Pull>(
-      runtime,
-      resolved,
-      Partitioner::new(),
-      Parts::new(KeyedStressBuild, downstream.clone(), observer),
-    )
-    .await
-    .expect("keyed stress team launches");
+  let (team, producer) = keyed::threads::<_, _, StressClaim, _, _, _, u64, u64, Movable, Pull>(
+    runtime,
+    resolved,
+    Partitioner::new(),
+    Parts::new(KeyedStressBuild, downstream.clone(), observer),
+  )
+  .await
+  .expect("keyed stress team launches")
+  .into_parts();
 
   // 8 producers across 64 keys: keys 0..32 are exclusive (4 per producer) so every logical stream
   // carries a unique `tagged_stream`; keys 32..64 are shared across all 8 producers for contention.

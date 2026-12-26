@@ -103,7 +103,7 @@ fn road_a_refusal_interrupts_the_stream() {
     let err = sim
       .send_reserved(2)
       .expect_err("quarantined send hands item back");
-    assert!(matches!(err.refused, Refused::Quarantined(_)));
+    assert!(matches!(err.refused(), Refused::Quarantined(_)));
     sim.open(g1);
     sim.settle();
 
@@ -584,7 +584,7 @@ fn road_g_permit_sent_after_last_item_reads_ended() {
     .send_reserved(1)
     .expect_err("send after last item must be refused as Ended");
   assert!(matches!(
-    err.refused,
+    err.refused(),
     Refused::Displaced(Displacement::Ended)
   ));
   end(&mut sim);
@@ -1435,7 +1435,7 @@ fn every_callers_door_owes_its_fate_in_its_hold() {
         }
       });
       let err = sim.send_reserved(2).expect_err("blamed send refused");
-      assert!(matches!(err.refused, Refused::Quarantined(_)));
+      assert!(matches!(err.refused(), Refused::Quarantined(_)));
     }
     assert_eq!(
       seen.get(),

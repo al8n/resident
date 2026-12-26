@@ -27,8 +27,8 @@ use agnostic_lite::{
 use resident::{
   AsyncBuild, AsyncPipelined, AsyncTurn, AsyncWork, CallbackKind, Deadline, Displacement,
   Downstream, DownstreamClosed, Event, Fate, Fault, Grace, Limit, LossKind, Machine, Member,
-  MemberIndex, OutcomeKind, Parent, Parts, Priority, Shutdown, Staffed, TeamOptions, Unanswered,
-  Unbuilt, Width,
+  MemberIndex, OutcomeKind, Parent, Parts, Priority, Shutdown, TeamOptions, Unanswered, Unbuilt,
+  Width,
   fairlane::{self, LaneOptions, PerLane},
   keyed::{self, Address, Members, Movable, Partitioner, Pinned, Placer, Pull},
   pipelined, pooled,
@@ -746,10 +746,10 @@ fn cancelled_task_settles_nothing_twice(name: &'static str, inline: bool) {
       .resolve(&Machine::with_cores(NonZeroUsize::MIN))
       .expect("options resolve");
 
-    let Staffed { team, producer } =
-      pooled::tasks(StrictRuntime, resolved, Parts::new(build, (), observer))
-        .await
-        .expect("launch succeeds");
+    let (team, producer) = pooled::tasks(StrictRuntime, resolved, Parts::new(build, (), observer))
+      .await
+      .expect("launch succeeds")
+      .into_parts();
 
     // Phase 1: gen 0 stalls while parked, is fenced and cancelled, and gen 1 rebuilds cleanly.
     let (s1_tx, s1_rx) = mpsc::channel();
@@ -967,10 +967,10 @@ fn a_graces_end_settles_every_item_before_it_drops_a_member() {
       entered: Mutex::new(entered_tx),
       total: Arc::new(AtomicUsize::new(0)),
     };
-    let Staffed { team, producer } =
-      pooled::tasks(StrictRuntime, resolved, Parts::new(build, (), ()))
-        .await
-        .expect("launch succeeds");
+    let (team, producer) = pooled::tasks(StrictRuntime, resolved, Parts::new(build, (), ()))
+      .await
+      .expect("launch succeeds")
+      .into_parts();
     let mut stubs = Vec::new();
     for id in 1..=2 {
       let (ticket, stub) = Ticket::new(id, Some(settled_tx.clone()));
@@ -1085,13 +1085,14 @@ fn no_handle_is_dropped_plainly() {
           .resolve(&Machine::with_cores(NonZeroUsize::MIN))
           .expect("resolve 1");
 
-        let Staffed { team, producer } = pooled::tasks(
+        let (team, producer) = pooled::tasks(
           StrictRuntime,
           resolved,
           Parts::new(SimpleBuild { stall_first: true }, (), ()),
         )
         .await
-        .expect("launch 1");
+        .expect("launch 1")
+        .into_parts();
 
         let (s1_tx, s1_rx) = mpsc::channel();
         let (ticket1, stub1) = Ticket::new(1, Some(s1_tx));
@@ -1148,13 +1149,14 @@ fn no_handle_is_dropped_plainly() {
           .resolve(&Machine::with_cores(NonZeroUsize::MIN))
           .expect("resolve 2");
 
-        let Staffed { team, producer } = pooled::tasks::<_, _, Ticket, _, _, _>(
+        let (team, producer) = pooled::tasks::<_, _, Ticket, _, _, _>(
           StrictRuntime,
           resolved,
           Parts::new(SimpleBuild { stall_first: false }, (), ()),
         )
         .await
-        .expect("launch 2");
+        .expect("launch 2")
+        .into_parts();
         (team, producer)
       });
       rt.shutdown_timeout(LIMIT);
@@ -1257,10 +1259,10 @@ fn a_teardown_with_an_item_whose_drop_panics() {
       let build = HoldFirstBuild {
         entered_tx: Arc::new(Mutex::new(Some(entered_tx))),
       };
-      let Staffed { team, producer } =
-        pooled::tasks(StrictRuntime, resolved, Parts::new(build, (), ()))
-          .await
-          .expect("launch teardown");
+      let (team, producer) = pooled::tasks(StrictRuntime, resolved, Parts::new(build, (), ()))
+        .await
+        .expect("launch teardown")
+        .into_parts();
 
       // Park the sole member in its first turn so the 40 items stay queued in the channel.
       let (blocker_ticket, _blocker_stub) = Ticket::new(0, None);
@@ -1474,13 +1476,14 @@ fn a_crash_on_a_task_team() {
     let build = AnswerBuild {
       served_by: Arc::clone(&served_by),
     };
-    let Staffed { team, producer } = pooled::tasks(
+    let (team, producer) = pooled::tasks(
       StrictRuntime,
       resolved,
       Parts::new(build, downstream, observer),
     )
     .await
-    .expect("launch crash");
+    .expect("launch crash")
+    .into_parts();
 
     let (s1_tx, s1_rx) = mpsc::channel();
     let (ticket1, stub1) = Ticket::new(1, Some(s1_tx));
@@ -1600,15 +1603,15 @@ fn a_keyed_teams_handles_are_ended() {
           .resolve(&Machine::with_cores(NonZeroUsize::MIN))
           .expect("resolve 1");
 
-        let Staffed { team, producer } =
-          keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
-            StrictRuntime,
-            resolved,
-            Partitioner::new(),
-            Parts::new(KeyedSimpleBuild { stall_first: true }, (), ()),
-          )
-          .await
-          .expect("launch 1");
+        let (team, producer) = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+          StrictRuntime,
+          resolved,
+          Partitioner::new(),
+          Parts::new(KeyedSimpleBuild { stall_first: true }, (), ()),
+        )
+        .await
+        .expect("launch 1")
+        .into_parts();
 
         let (s1_tx, s1_rx) = mpsc::channel();
         let (ticket1, stub1) = Ticket::new(1, Some(s1_tx));
@@ -1678,15 +1681,15 @@ fn a_keyed_teams_handles_are_ended() {
           .resolve(&Machine::with_cores(NonZeroUsize::MIN))
           .expect("resolve 2");
 
-        let Staffed { team, producer } =
-          keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Pinned, Pull>(
-            StrictRuntime,
-            resolved,
-            Partitioner::new().pinned(),
-            Parts::new(KeyedSimpleBuild { stall_first: false }, (), ()),
-          )
-          .await
-          .expect("launch 2");
+        let (team, producer) = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Pinned, Pull>(
+          StrictRuntime,
+          resolved,
+          Partitioner::new().pinned(),
+          Parts::new(KeyedSimpleBuild { stall_first: false }, (), ()),
+        )
+        .await
+        .expect("launch 2")
+        .into_parts();
         (team, producer)
       });
       rt.shutdown_timeout(LIMIT);
@@ -1892,7 +1895,7 @@ fn a_cancelled_keyed_task_dropped_inside_its_abort_leaves_nothing() {
       .resolve(&Machine::with_cores(NonZeroUsize::MIN))
       .expect("options resolve");
 
-    let Staffed { team, producer } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Pinned, Pull>(
+    let (team, producer) = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Pinned, Pull>(
       StrictRuntime,
       resolved,
       Partitioner::new().pinned(),
@@ -1907,7 +1910,8 @@ fn a_cancelled_keyed_task_dropped_inside_its_abort_leaves_nothing() {
       ),
     )
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
     // Gen 0: complete item 10 on key 11 (non-ending) so its state rests on Gen 0's pinned shelf,
     // then stall item 1 on key 10 (non-ending) so the supervisor fences and aborts Gen 0 inline.
@@ -2399,7 +2403,7 @@ fn cancelled_pipelined_task_leaves_nothing(name: &'static str, inline: bool) {
         .resolve(&Machine::with_cores(NonZeroUsize::MIN))
         .expect("options resolve");
 
-      let Staffed { team, producer } =
+      let (team, producer) =
         pipelined::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, FixedPlacer>(
           StrictRuntime,
           resolved,
@@ -2422,7 +2426,8 @@ fn cancelled_pipelined_task_leaves_nothing(name: &'static str, inline: bool) {
           ),
         )
         .await
-        .expect("pipelined tasks launch succeeds");
+        .expect("pipelined tasks launch succeeds")
+        .into_parts();
 
       // Phase 1: member 0 gen 0 parks inside advance(12) on stream 10 while member 1 prepares
       // items 13, 14, and 15 into stream 10's window.
