@@ -9997,6 +9997,148 @@ async fn keyed_a_doom_crosses_two_teams_in_order() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg_attr(miri, ignore)]
+async fn keyed_a_graceful_stop_finishes_each_open_stream_once() {
+  struct FinishBuild {
+    done_tx: std::sync::mpsc::Sender<u64>,
+    finished: Arc<Mutex<Vec<u64>>>,
+  }
+
+  struct FinishWork {
+    done_tx: std::sync::mpsc::Sender<u64>,
+    finished: Arc<Mutex<Vec<u64>>>,
+  }
+
+  impl Build for FinishBuild {
+    type State = FinishWork;
+    type Error = core::convert::Infallible;
+
+    fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(FinishWork {
+        done_tx: self.done_tx.clone(),
+        finished: Arc::clone(&self.finished),
+      })
+    }
+  }
+
+  impl Work for FinishWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = u64;
+
+    fn work(
+      &mut self,
+      stream: &mut u64,
+      turn: &mut Turn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let id = turn.items()[0].id;
+      *stream = id;
+      turn.answer(0, id).expect("answer succeeds");
+      let _ = self.done_tx.send(id);
+      Ok(())
+    }
+
+    fn finish(&mut self, stream: &mut u64, tail: &mut Tail<'_, Self::Output>) {
+      lock(&self.finished).push(*stream);
+      tail.emit((*stream, 1)).expect("tail emit succeeds");
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(16, &log);
+  let finished = Arc::new(Mutex::new(Vec::new()));
+  let (done_tx, done_rx) = std::sync::mpsc::channel();
+  let opts = resolve_keyed_opts(
+    team_opts(2, Limit::Unlimited, Limit::Unlimited).with_sample_period(Duration::from_millis(20)),
+    8,
+    None,
+  );
+  let Staffed { team, producer } =
+    keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+      TokioRuntime,
+      opts,
+      Partitioner::new(),
+      Parts::new(
+        FinishBuild {
+          done_tx,
+          finished: Arc::clone(&finished),
+        },
+        below.edge(),
+        EventLog::new(),
+      ),
+    )
+    .await
+    .expect("keyed launch succeeds");
+
+  // Two open streams that worked an item, one whose last item came, and one given up.
+  let mut stubs = Vec::new();
+  for (key, id, ending) in [
+    (1_u64, 10_u64, false),
+    (2, 20, false),
+    (3, 30, true),
+    (4, 40, false),
+  ] {
+    let mut addr = Address::new(key);
+    if ending {
+      addr = addr.ending();
+    }
+    let (ticket, stub) = Ticket::new(id, &log);
+    producer
+      .reserve(&addr, Priority::Batch)
+      .await
+      .expect("reserve")
+      .send(Item::new(id), ticket)
+      .expect("send");
+    stubs.push((id, stub));
+  }
+  for _ in 0..4 {
+    done_rx
+      .recv_timeout(Duration::from_secs(10))
+      .expect("item completes");
+  }
+  assert!(producer.give_up(&Address::new(4_u64)));
+
+  drop(producer);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!((report.finished(), report.detached()), (2, 0));
+  for (id, stub) in stubs {
+    assert_eq!(stub.outcome(), Some(Ok(id)));
+  }
+
+  let mut hooks = lock(&finished).clone();
+  hooks.sort_unstable();
+  assert_eq!(hooks, [10, 20]);
+
+  let mut sent: Vec<_> = below.sent().into_iter().map(|(_, out)| out).collect();
+  sent.sort_unstable();
+  assert_eq!(sent, [(10, 1), (20, 1)]);
+
+  let entries = log.entries();
+  let tails: Vec<_> = entries
+    .iter()
+    .filter(|entry| matches!(entry, Entry::Tail(_)))
+    .collect();
+  assert_eq!(tails.len(), 2, "two tails total: {entries:?}");
+  let stopped = Fate::GivenUp(OutcomeKind::Stopped);
+  for origin in [10_u64, 20] {
+    let tail = entries
+      .iter()
+      .position(|entry| matches!(entry, Entry::Tail(f) if f.origin == origin));
+    let ended = entries
+      .iter()
+      .position(|entry| matches!(entry, Entry::Ended(fate, f) if *fate == stopped && f.origin == origin));
+    assert!(
+      matches!((tail, ended), (Some(tail), Some(ended)) if tail < ended),
+      "tail stands before its stream's ended for item {origin}: {entries:?}"
+    );
+  }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(miri, ignore)]
 async fn task_keyed_a_streams_items_are_answered_in_order_on_one_state() {
   static NEXT_STATE: AtomicUsize = AtomicUsize::new(1);
 
@@ -11698,6 +11840,147 @@ async fn task_a_pinned_streams_state_stays_with_its_task() {
     s20.iter().all(|&(_, st, m)| st == state20 && m == member20),
     "key 20's stream must stay on its task and state: {s20:?}"
   );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(miri, ignore)]
+async fn task_keyed_a_graceful_stop_finishes_each_open_stream_once() {
+  struct FinishBuild {
+    done_tx: std::sync::mpsc::Sender<u64>,
+    finished: Arc<Mutex<Vec<u64>>>,
+  }
+
+  struct FinishWork {
+    done_tx: std::sync::mpsc::Sender<u64>,
+    finished: Arc<Mutex<Vec<u64>>>,
+  }
+
+  impl AsyncBuild for FinishBuild {
+    type State = FinishWork;
+    type Error = core::convert::Infallible;
+
+    async fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(FinishWork {
+        done_tx: self.done_tx.clone(),
+        finished: Arc::clone(&self.finished),
+      })
+    }
+  }
+
+  impl AsyncWork for FinishWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = u64;
+
+    async fn work(
+      &mut self,
+      stream: &mut u64,
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let id = turn.items()[0].id;
+      *stream = id;
+      turn.answer(0, id).expect("answer succeeds");
+      let _ = self.done_tx.send(id);
+      Ok(())
+    }
+
+    async fn finish(&mut self, stream: &mut u64, tail: &mut AsyncTail<'_, Self::Output>) {
+      lock(&self.finished).push(*stream);
+      tail.emit((*stream, 1)).await.expect("tail emit succeeds");
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(16, &log);
+  let finished = Arc::new(Mutex::new(Vec::new()));
+  let (done_tx, done_rx) = std::sync::mpsc::channel();
+  let opts = resolve_keyed_opts(
+    team_opts(2, Limit::Unlimited, Limit::Unlimited).with_sample_period(Duration::from_millis(20)),
+    8,
+    None,
+  );
+  let Staffed { team, producer } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(
+      FinishBuild {
+        done_tx,
+        finished: Arc::clone(&finished),
+      },
+      below.edge(),
+      EventLog::new(),
+    ),
+  )
+  .await
+  .expect("keyed task launch succeeds");
+
+  // Two open streams that worked an item, one whose last item came, and one given up.
+  let mut stubs = Vec::new();
+  for (key, id, ending) in [
+    (1_u64, 10_u64, false),
+    (2, 20, false),
+    (3, 30, true),
+    (4, 40, false),
+  ] {
+    let mut addr = Address::new(key);
+    if ending {
+      addr = addr.ending();
+    }
+    let (ticket, stub) = Ticket::new(id, &log);
+    producer
+      .reserve(&addr, Priority::Batch)
+      .await
+      .expect("reserve")
+      .send(Item::new(id), ticket)
+      .expect("send");
+    stubs.push((id, stub));
+  }
+  for _ in 0..4 {
+    done_rx
+      .recv_timeout(Duration::from_secs(10))
+      .expect("item completes");
+  }
+  assert!(producer.give_up(&Address::new(4_u64)));
+
+  drop(producer);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!((report.finished(), report.detached()), (2, 0));
+  for (id, stub) in stubs {
+    assert_eq!(stub.outcome(), Some(Ok(id)));
+  }
+
+  let mut hooks = lock(&finished).clone();
+  hooks.sort_unstable();
+  assert_eq!(hooks, [10, 20]);
+
+  let mut sent: Vec<_> = below.sent().into_iter().map(|(_, out)| out).collect();
+  sent.sort_unstable();
+  assert_eq!(sent, [(10, 1), (20, 1)]);
+
+  let entries = log.entries();
+  let tails: Vec<_> = entries
+    .iter()
+    .filter(|entry| matches!(entry, Entry::Tail(_)))
+    .collect();
+  assert_eq!(tails.len(), 2, "two tails total: {entries:?}");
+  let stopped = Fate::GivenUp(OutcomeKind::Stopped);
+  for origin in [10_u64, 20] {
+    let tail = entries
+      .iter()
+      .position(|entry| matches!(entry, Entry::Tail(f) if f.origin == origin));
+    let ended = entries
+      .iter()
+      .position(|entry| matches!(entry, Entry::Ended(fate, f) if *fate == stopped && f.origin == origin));
+    assert!(
+      matches!((tail, ended), (Some(tail), Some(ended)) if tail < ended),
+      "tail stands before its stream's ended for item {origin}: {entries:?}"
+    );
+  }
 }
 
 #[tokio::test(start_paused = true)]
