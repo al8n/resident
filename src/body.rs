@@ -187,13 +187,18 @@ impl<T: Pipelined<Fault: Send> + 'static> OnThread for Stages<T> {
   }
 
   fn finish(
-    _body: &mut T,
-    _stream: &mut T::Stream,
-    _doors: &mut (dyn TailDoors<T::Output> + Send),
-    _member: &MemberWaker,
-    _waker: &Waker,
+    body: &mut T,
+    stream: &mut T::Stream,
+    doors: &mut (dyn TailDoors<T::Output> + Send),
+    member: &MemberWaker,
+    waker: &Waker,
   ) -> FinishEnd {
-    FinishEnd::Returned
+    let mut tail = Tail::new(doors, member, waker);
+    // The closure runs the body's `finish` alone.
+    match catch_unwind(AssertUnwindSafe(|| body.finish(stream, &mut tail))) {
+      Ok(()) => FinishEnd::Returned,
+      Err(payload) => FinishEnd::Panicked(Held::new(payload)),
+    }
   }
 }
 
@@ -394,16 +399,23 @@ where
   }
 
   async fn finish<D, O>(
-    _body: &mut T,
-    _stream: &mut T::Stream,
-    _doors: &mut (dyn TailDoors<T::Output> + Send),
-    _around: Around<'_, D, O>,
+    body: &mut T,
+    stream: &mut T::Stream,
+    doors: &mut (dyn TailDoors<T::Output> + Send),
+    around: Around<'_, D, O>,
   ) -> FinishEnd
   where
     D: Clone + Send + 'static,
     O: Clone + Send + Sync + 'static,
   {
-    FinishEnd::Returned
+    let mut tail = AsyncTail::new(doors, around.ends);
+    let given = (body, stream, &mut tail);
+    // The closure makes the hook's future alone.
+    let future = catch_once(move || {
+      let (body, stream, tail) = given;
+      body.finish(stream, tail)
+    });
+    finished(drive(future, around).await)
   }
 }
 

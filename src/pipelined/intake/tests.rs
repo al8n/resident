@@ -1,3 +1,4 @@
+use core::task::{Context, Poll, Waker};
 use std::{
   panic::panic_any,
   sync::{Arc, Mutex as StdMutex},
@@ -9,13 +10,14 @@ use crate::{
   driver::Fact,
   fixtures::{
     Crash, DropsWith, Entry as Logged, Log,
-    keyed::{Call, PipelinedRig, Place, Prepared, answers, of, the_next_default_panics},
+    keyed::{Call, PipelinedRig, Place, Prepared, answers, filed, of, story, the_next_default_panics},
     table::{A, B, lost},
   },
   keyed::Movable,
   ledger::Stage,
   member::{End, Mark},
   team::Tally,
+  work::Emit,
 };
 
 /// The key of these laws, and another.
@@ -364,4 +366,57 @@ fn a_call_is_told_of_its_stage() {
       "{end:?}"
     );
   }
+}
+
+#[test]
+fn a_pipelined_streams_finish_follows_its_last_advance() {
+  let mut rig = PipelinedRig::<Movable>::ahead(2);
+  let (_at_a, mut a) = rig.member(A);
+  let (_at_b, mut b) = rig.member(B);
+  rig.item(of(1), 10);
+  assert!(a.run(|_| Ok(made()), |call, _| answers(call)).is_none());
+  let mut hooks = 0;
+  a.hook = Some(Box::new(move |_, doors| {
+    hooks += 1;
+    assert_eq!(hooks, 1, "a stream is finished once");
+    let mut emit = Emit::new(0, 90);
+    let sent = doors.poll_emit(&mut Context::from_waker(Waker::noop()), &mut emit);
+    assert!(matches!(sent, Poll::Ready(Ok(()))), "{sent:?}");
+  }));
+
+  // The stream's state rests with `A`, and `B` prepares its last item as the team stops.
+  let (_, last) = rig.item(of(1), 11);
+  let parked = b.run(
+    |_| {
+      rig.close();
+      let parked = a.run(
+        |_| panic!("nothing is left to prepare"),
+        |_, _| panic!("nothing is prepared"),
+      );
+      assert!(parked.is_none(), "its owner waits for that item");
+      Ok(made())
+    },
+    |_, _| panic!("`B` has no stream"),
+  );
+  assert!(parked.is_none());
+  let end = a.run(
+    |_| panic!("nothing is left to prepare"),
+    |call, _| answers(call),
+  );
+  assert!(matches!(end, Some(End::Stated(Fact::Exited { .. }))));
+  assert_eq!(last.outcome(), Some(Ok(11)));
+  assert_eq!(rig.record.finished.read(), 1);
+  let below: Vec<_> = story(&rig.log)
+    .into_iter()
+    .filter(|entry| matches!(entry, Logged::Mark(Mark::Settled(_), _) | Logged::Tail(_)))
+    .collect();
+  let whole = Mark::Settled(Fate::Whole);
+  assert_eq!(
+    below,
+    [
+      Logged::Mark(whole, filed(10, 0)),
+      Logged::Mark(whole, filed(11, 1)),
+      Logged::Tail(filed(11, 1)),
+    ]
+  );
 }
