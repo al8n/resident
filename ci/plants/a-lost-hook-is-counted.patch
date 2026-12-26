@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index 3ae843c..c1f899a 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -4471,7 +4471,7 @@ where
+         };
+         let ask = self.write(Activity::Working, None, false, false, then);
+         // A `finish` that came back to the fence is counted by nobody.
+-        if matches!(self.phase, Phase::Boundary { .. })
++        if matches!(self.phase, Phase::Boundary { .. } | Phase::After)
+           && let Some(hands) = self.hands.as_ref()
+         {
+           hands.shares.record.finished.add();

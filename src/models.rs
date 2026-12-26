@@ -29,7 +29,7 @@ use crate::{
   acts::Acts,
   cell::Took,
   entry::Spent,
-  intake::Intake,
+  intake::{Finishing, Intake},
   ledger::TurnKind,
   member::{Caught, Filed, Opened},
   pooled::Suspects,
@@ -130,6 +130,10 @@ impl<G: Claim> Intake for Bare<G> {
 
   fn worked(&mut self, filed: Filed<G::Origin>, caught: &mut Vec<Caught>) {
     filed.let_go(caught);
+  }
+
+  fn finishing(&mut self) -> Option<Finishing<'_, Self>> {
+    None
   }
 
   fn boundary(&mut self, _cause: Option<Displacement>, _acts: &mut dyn Acts<G>) {}

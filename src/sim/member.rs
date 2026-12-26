@@ -2,6 +2,7 @@
 //! steps, driven by the `Sim`'s scripted body, gates, freezes, holds and wake counter.
 
 use core::{
+  any::Any,
   mem,
   task::{Context, Waker},
 };
@@ -28,14 +29,16 @@ use crate::{
   driver::{Fact, Reach, Record},
   fixtures::{Below, Counter, Edge, Item, LABEL, Ticket, fingerprint},
   heartbeat::Reading,
+  held::Held,
   intake::Intake,
   ledger::Stage,
-  member::{Ask, BuildEnd, CallEnd, Caught, End, Ended, Hands, Loop, Outbox, Shares, Stepped},
+  member::{
+    Ask, BuildEnd, CallEnd, Caught, End, Ended, FinishEnd, Hands, Loop, Outbox, Shares, Stepped,
+  },
   park::{self, MemberWaker},
   quarantine::Quarantine,
   requests::{Request, RequestDrive, ServiceCell},
   supervisor::MemberKind,
-  team::Finished,
   ways::Ways,
   work::{Doors, Emit},
 };
@@ -50,9 +53,10 @@ pub(super) struct Ctx<'a> {
   pub(super) facts: &'a mut VecDeque<Fact>,
   /// What the step tells the observer.
   pub(super) told: &'a mut Vec<Event>,
-  pub(super) finished: &'a Finished,
   /// The hooks that returned.
   pub(super) hooks: &'a mut usize,
+  /// What each tail's `emit` answered, in order, with the member whose hook asked.
+  pub(super) tail_replies: &'a mut Vec<(Member, Result<(), EmitError<Out>>)>,
   /// The items of each turn whose call returned `Recoverable`.
   pub(super) faulted: &'a mut BTreeSet<u64>,
   /// Replies of each item's `emit` doors, in order.
@@ -131,10 +135,11 @@ enum Script {
   SpinAnswer,
   /// Spin on an undeclared `request` for the current item, one try per step.
   SpinRequestUndeclared,
-  /// Scripted graceful-stop finish hook before `DropState`.
+  /// Run the scripted `finish` (`Ask::Finish`).
   Hook,
   HookStall(Gate),
-  HookWrite,
+  /// Run one step of the tail's open `emit` door.
+  HookStep,
   /// Drop the body's state (`Ask::DropState`).
   DropState,
   DropStall(Gate),
@@ -291,6 +296,10 @@ pub(super) struct Gen<F: Field = PoolField> {
   /// Whether a resumed task poll inside a call must first run [`park::begin_call_poll`].
   task_write: bool,
   call: Option<Call<<<F::Way as Ways>::Intake as Intake>::Made>>,
+  /// The door of the hook in hand's tail, where it is open.
+  tail: Option<Emit<Out>>,
+  /// Whether its hook returned, and the machine's step that follows was not made yet.
+  hook_returned: bool,
   pub(super) frozen: bool,
   pub(super) freeze_asked: bool,
   pub(super) held: bool,
@@ -378,6 +387,8 @@ impl<F: Field> Gen<F> {
       resume: Script::Machine,
       task_write: false,
       call: None,
+      tail: None,
+      hook_returned: false,
       frozen: false,
       freeze_asked: false,
       held: false,
@@ -488,6 +499,10 @@ impl<F: Field> Gen<F> {
       | Script::DropState
       | Script::DropStall(_)
       | Script::StreamDropStall(_) => true,
+      Script::HookStep => match &self.tail {
+        Some(emit) => emit.is_at_poll(),
+        None => false,
+      },
       Script::DoorStep => match &self.call {
         Some(call) => match &call.door {
           Some(emit) => emit.is_at_poll(),
@@ -502,7 +517,7 @@ impl<F: Field> Gen<F> {
         },
         None => false,
       },
-      Script::Leave | Script::HookWrite | Script::Ended => false,
+      Script::Leave | Script::Ended => false,
     }
   }
 
@@ -575,7 +590,7 @@ impl<F: Field> Gen<F> {
       self.reach.waker().run().enter();
       let kept = self.machine.beat().reading();
       if self.kind == MemberKind::Task
-        && self.call.is_some()
+        && (self.call.is_some() || self.tail.is_some())
         && kept.call
         && kept.activity != Activity::Working
       {
@@ -586,8 +601,12 @@ impl<F: Field> Gen<F> {
     }
     if mem::take(&mut self.task_write) {
       if park::begin_call_poll(self.reach.heartbeat(), self.machine.beat()).is_err() {
-        self.call = None;
-        self.machine.called(CallEnd::Fenced);
+        if self.tail.take().is_some() {
+          self.machine.finish_ended(FinishEnd::Fenced);
+        } else {
+          self.call = None;
+          self.machine.called(CallEnd::Fenced);
+        }
         self.script = Script::Machine;
       }
       return;
@@ -671,21 +690,20 @@ impl<F: Field> Gen<F> {
       Script::SpinAnswer => self.spin_answer_step(ctx),
       Script::SpinRequestUndeclared => self.spin_request_step(ctx),
       Script::Hook => match ctx.plan.hook_of(self.member.index()) {
-        HookAct::Returns => Script::HookWrite,
+        HookAct::Returns => self.hook_returns(),
         HookAct::Stall(gate) => Script::HookStall(gate),
-      },
-      Script::HookStall(_) => Script::HookWrite,
-      Script::HookWrite => match self.machine.progress() {
-        Ok(()) => {
-          ctx.finished.add();
-          *ctx.hooks += 1;
-          Script::DropState
+        HookAct::Emits(output) => {
+          self.tail = Some(Emit::new(0, output));
+          Script::HookStep
         }
-        Err(_) => {
-          self.machine.abort_to_let_go();
+        HookAct::Panics => {
+          let payload = Held::new(Box::new(PANIC) as Box<dyn Any + Send>);
+          self.machine.finish_ended(FinishEnd::Panicked(payload));
           Script::Machine
         }
       },
+      Script::HookStall(_) => self.hook_returns(),
+      Script::HookStep => self.hook_step(ctx),
       Script::DropState => {
         let act = ctx.plan.drop_of(self.member);
         if !self.machine.is_letting_go()
@@ -728,6 +746,7 @@ impl<F: Field> Gen<F> {
   /// Steps [`Loop`] once and maps its [`Ask`] to the runner's next script state.
   fn step_machine_now(&mut self, field: &mut F, ctx: &mut Ctx<'_>) -> Script {
     let mut out = Outbox::default();
+    let returned = mem::take(&mut self.hook_returned);
     let _trace_guard = F::enter_step_ctx(
       self.member,
       self.machine.intake(),
@@ -737,6 +756,10 @@ impl<F: Field> Gen<F> {
     let ask = self.machine.step(&mut out);
     drop(_trace_guard);
     forward_outbox(out, ctx);
+    if returned && !self.reach.heartbeat().is_fenced() {
+      // The step behind a hook's return wrote the heartbeat, and did not meet the fence.
+      *ctx.hooks += 1;
+    }
     match ask {
       Ask::Go | Ask::Yield => Script::Machine,
       Ask::Park => self.park(Wait::Machine, Script::Machine),
@@ -767,13 +790,8 @@ impl<F: Field> Gen<F> {
         }
         Script::Act
       }
-      Ask::DropState => {
-        if self.machine.is_graceful_end() {
-          Script::Hook
-        } else {
-          Script::DropState
-        }
-      }
+      Ask::Finish => Script::Hook,
+      Ask::DropState => Script::DropState,
       Ask::End(end) => {
         match end {
           End::Stated(fact) => ctx.facts.push_back(fact),
@@ -792,6 +810,7 @@ impl<F: Field> Gen<F> {
     self.parked = false;
     self.task_write = false;
     self.call = None;
+    self.tail = None;
     let mut out = Outbox::default();
     let _trace_guard = F::enter_step_ctx(
       self.member,
@@ -1063,6 +1082,42 @@ impl<F: Field> Gen<F> {
           call.forget = true;
         }
         Script::Act
+      }
+    }
+  }
+
+  /// Its hook returns.
+  fn hook_returns(&mut self) -> Script {
+    self.hook_returned = true;
+    self.machine.finish_ended(FinishEnd::Returned);
+    Script::Machine
+  }
+
+  /// One step of the open door of its hook's tail.
+  fn hook_step(&mut self, ctx: &mut Ctx<'_>) -> Script {
+    let mut emit = self.tail.take().expect("a hook's step has its emit");
+    let mut cx = Context::from_waker(&self.waker);
+    let stepped = {
+      let mut lent = self
+        .machine
+        .lend_tail()
+        .expect("a hook emits through its doors");
+      let (_, doors) = lent.split();
+      Doors::<Out, u64>::emit_step(doors, &mut cx, &mut emit)
+    };
+    self.drain_machine(ctx);
+    match stepped {
+      Stepped::Go => {
+        self.tail = Some(emit);
+        Script::HookStep
+      }
+      Stepped::Done(reply) => {
+        ctx.tail_replies.push((self.member, reply));
+        self.hook_returns()
+      }
+      Stepped::Park => {
+        self.tail = Some(emit);
+        self.park(Wait::Door, Script::HookStep)
       }
     }
   }

@@ -1,0 +1,12 @@
+diff --git a/src/intake.rs b/src/intake.rs
+index 65cd687..5022d00 100644
+--- a/src/intake.rs
++++ b/src/intake.rs
+@@ -179,6 +179,7 @@ impl<I: Send + 'static, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Intake
+         return polled;
+       }
+       self.ended = true;
++      return Poll::Ready(Took::Finish);
+     }
+     Poll::Ready(if self.last.get().is_some() {
+       Took::Finish

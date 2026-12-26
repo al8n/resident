@@ -6,8 +6,8 @@
 //! and every type of this crate that takes such code in links here. **Caller code** is:
 //!
 //! - what you implement: [`Build`] and [`AsyncBuild`]; [`Work`], [`AsyncWork`], [`Pipelined`] and
-//!   [`AsyncPipelined`], a [`fingerprint`](Work::fingerprint) included; [`Claim`]; [`Downstream`],
-//!   and its `clone`;
+//!   [`AsyncPipelined`], a [`fingerprint`](Work::fingerprint) and a [`finish`](Work::finish)
+//!   included; [`Claim`]; [`Downstream`], and its `clone`;
 //!   [`Observer`]; [`keyed::Placer::place`]; the closure of [`keyed::Producer::release`]; a key's
 //!   `Hash` and `Eq`, a scope's `Ord`, and a stream state's `Default`; the `Display` of a build's
 //!   error and of a fault; and a lane vocabulary's methods;
@@ -67,9 +67,10 @@
 //! stop, room or event of a team that runs it, whose thread or task it holds meanwhile. That
 //! includes the very operation that runs it: another value's drop, or a later wake, that the team
 //! is still to run there. No order that a team could choose makes such a wait safe in general: it
-//! may never end. A turn's own doors are no such wait: an awaited door, and
-//! [`AsyncTurn::stopping`], which ends as an aborting stop begins. No stop waits for that wait
-//! itself; a graceful stop waits for the turn that holds it.
+//! may never end. The doors of a turn, and of a [`finish`](AsyncWork::finish), are no such wait: an
+//! awaited door, and [`AsyncTurn::stopping`] or [`AsyncTail::stopping`], which end as an aborting
+//! stop begins. No stop waits for that wait itself; a graceful stop waits for the call that holds
+//! it.
 //!
 //! Four kinds of caller code are bound more tightly. A waker calls into no team and no channel, as
 //! [`pooled::Producer`] says. A [`Claim::settle`] and an [`Observer::observe`] do not block.
@@ -110,13 +111,12 @@ pub use outcome::{Displacement, Outcome, OutcomeKind, Unanswered};
 pub use permit::{OwnedPermit, Permit, Refused, Returned, TryRefused};
 pub use pipelined::body::{AsyncPipelined, Pipelined};
 pub use requests::{Calls, Reply, RequestError, Requests, Service};
+pub use tail::{AsyncTail, Tail};
 pub use team::{
   Activity, BuildFailure, Deadline, Grace, LaneSnapshot, LaunchFailure, LiveOptions, MemberFailure,
   MemberSnapshot, MemberState, Parts, Phase, Shutdown, Snapshot, Staffed, Team, Unstaffed,
 };
-pub use work::{
-  AlreadySettled, AsyncTail, AsyncTurn, AsyncWork, EmitError, Fault, Fingerprint, Tail, Turn, Work,
-};
+pub use work::{AlreadySettled, AsyncTurn, AsyncWork, EmitError, Fault, Fingerprint, Turn, Work};
 
 pub mod keyed;
 pub mod pipelined;
@@ -162,6 +162,7 @@ mod streams;
 mod supervisor;
 mod sync;
 mod table;
+mod tail;
 mod team;
 mod ways;
 mod work;

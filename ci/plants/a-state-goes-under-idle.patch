@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index 1b02707..03257a8 100644
+index 3ae843c..033d39f 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -3926,7 +3926,7 @@ where
+@@ -4253,7 +4253,7 @@ where
            }
            Poll::Ready(Took::State) => {
              self.takes_this_poll = self.takes_this_poll.saturating_add(1);
@@ -10,4 +10,4 @@ index 1b02707..03257a8 100644
 +            self.phase = Phase::Boundary { flush: false };
              Ask::Go
            }
-           Poll::Ready(Took::Ended) => {
+           Poll::Ready(Took::Finish) => {

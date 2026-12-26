@@ -1,0 +1,13 @@
+diff --git a/src/pipelined/intake.rs b/src/pipelined/intake.rs
+index 8693dd9..97798be 100644
+--- a/src/pipelined/intake.rs
++++ b/src/pipelined/intake.rs
+@@ -241,7 +241,7 @@ where
+         Checked::Finish(rested) => {
+           self.own.hold(stream, Some(rested));
+           self.own.finishing = true;
+-          Took::Finish
++          Took::State
+         }
+       };
+       wakes.wake(caught);

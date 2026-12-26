@@ -98,14 +98,25 @@ pub(crate) trait Intake: 'static {
   /// `finish` sends, until the next one is worked. What it replaces is let go under a catch.
   fn worked(&mut self, filed: Filed<<Self::Claim as Claim>::Origin>, caught: &mut Vec<Caught>);
 
-  /// The turn has ended: the stream in hand is interrupted where the turn gave a `cause`, and then
-  /// checked in.
+  /// What a `finish` is lent: its stream's state, and what the stream's last worked item was filed
+  /// under. `None`: no `finish` is owed.
+  fn finishing(&mut self) -> Option<Finishing<'_, Self>>;
+
+  /// The turn has ended, or a `finish`: the stream in hand is interrupted where the turn gave a
+  /// `cause`, and then checked in.
   fn boundary(&mut self, cause: Option<Displacement>, acts: &mut dyn Acts<Self::Claim>);
 
   /// The member lets go of every stream's state that it keeps, and of what a `finish` would have
   /// been filed under, each under a catch, and tells nobody.
   fn let_go(&mut self, caught: &mut Vec<Caught>);
 }
+
+/// What a `finish` is lent, out of the intake `N`: its stream's state, and what the stream's last
+/// worked item was filed under.
+pub(crate) type Finishing<'a, N> = (
+  &'a mut <N as Intake>::Stream,
+  &'a Filed<<<N as Intake>::Claim as Claim>::Origin>,
+);
 
 /// The receiver cell that a pooled member's intake shares with its supervisor's driver.
 pub(crate) type LoopReceiver<I, G, L, Y> = Arc<ReceiverCell<Banded<I, G, L>, Band<L>, Y>>;
@@ -126,6 +137,9 @@ pub(crate) struct PooledIntake<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> {
   batch: Batch<I, G, L>,
   /// What the last item that this member worked was filed under. Held: its drop is a caller's.
   last: Held<Filed<G::Origin>>,
+  /// Whether the channel's end was read: it is asked no more, and the member's `finish` follows,
+  /// where it worked an item.
+  ended: bool,
   /// What a pooled body is lent in the place of a stream's state.
   stream: (),
 }
@@ -150,15 +164,27 @@ impl<I: Send + 'static, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Intake
       quota,
       batch: Vec::new(),
       last: Held::empty(),
+      ended: false,
       stream: (),
     }
   }
 
   fn poll_take(&mut self, cx: &mut Context<'_>, caught: &mut Vec<Caught>) -> Poll<Took> {
-    let (version, quota) = self.quota.take(&self.caps);
-    self
-      .receiver
-      .poll_take(cx, &mut self.batch, quota, version, caught)
+    if !self.ended {
+      let (version, quota) = self.quota.take(&self.caps);
+      let polled = self
+        .receiver
+        .poll_take(cx, &mut self.batch, quota, version, caught);
+      if polled != Poll::Ready(Took::Ended) {
+        return polled;
+      }
+      self.ended = true;
+    }
+    Poll::Ready(if self.last.get().is_some() {
+      Took::Finish
+    } else {
+      Took::Ended
+    })
   }
 
   fn holds(&self) -> bool {
@@ -179,7 +205,14 @@ impl<I: Send + 'static, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Intake
     }
   }
 
-  fn boundary(&mut self, _cause: Option<Displacement>, _acts: &mut dyn Acts<G>) {}
+  fn finishing(&mut self) -> Option<Finishing<'_, Self>> {
+    Some((&mut self.stream, self.last.get()?))
+  }
+
+  /// A pooled member comes here behind its `finish` alone, or in its place: no other one follows.
+  fn boundary(&mut self, _cause: Option<Displacement>, acts: &mut dyn Acts<G>) {
+    self.let_go(acts.caught());
+  }
 
   fn let_go(&mut self, caught: &mut Vec<Caught>) {
     if let Some(filed) = self.last.take() {

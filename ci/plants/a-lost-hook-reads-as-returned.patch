@@ -1,0 +1,16 @@
+diff --git a/src/member.rs b/src/member.rs
+index 3ae843c..00cf6f2 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -4677,10 +4677,7 @@ where
+       FinishEnd::Fenced => Phase::LetGo,
+       FinishEnd::Returned => Phase::FinishEnd,
+       FinishEnd::Panicked(payload) => {
+-        self.lost = true;
+-        if let Some(hands) = self.hands.as_mut() {
+-          hands.finish_panicked(payload);
+-        }
++        drop(payload);
+         Phase::FinishEnd
+       }
+     };

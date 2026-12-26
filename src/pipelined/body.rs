@@ -3,7 +3,7 @@
 use core::future::Future;
 
 use super::{AsyncTurn, Turn};
-use crate::{Fault, Fingerprint};
+use crate::{AsyncTail, Fault, Fingerprint, Tail};
 
 /// The contract of a body whose work on an item has two stages, on a resident thread: one that
 /// needs nothing of the item's stream, and one that needs the stream's state.
@@ -134,6 +134,14 @@ pub trait Pipelined {
     let _ = item;
     None
   }
+
+  /// The hook at a graceful stop, for the output that a stream's state still holds back: once for
+  /// each stream that is still open and had an item advanced, as
+  /// [`Work::finish`](crate::Work::finish) says. An item that was prepared as the stop began is
+  /// advanced before it.
+  fn finish(&mut self, stream: &mut Self::Stream, tail: &mut Tail<'_, Self::Output>) {
+    let _ = (stream, tail);
+  }
 }
 
 /// The contract of [`Pipelined`], awaited: the body of a pipelined team's task member. One call at a
@@ -196,5 +204,16 @@ pub trait AsyncPipelined {
   fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
     let _ = item;
     None
+  }
+
+  /// The hook at a graceful stop, awaited, as [`Pipelined::finish`] says. One that awaits a future
+  /// of its own holds [`AsyncTail::stopping`] beside it.
+  fn finish(
+    &mut self,
+    stream: &mut Self::Stream,
+    tail: &mut AsyncTail<'_, Self::Output>,
+  ) -> impl Future<Output = ()> + Send {
+    let _ = (stream, tail);
+    core::future::ready(())
   }
 }

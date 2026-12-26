@@ -3,10 +3,10 @@ use core::{
   future::Future,
   pin::pin,
   sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-  task::{Context, Poll},
+  task::{Context, Poll, Waker},
 };
 use std::{
-  panic::{AssertUnwindSafe, catch_unwind},
+  panic::{AssertUnwindSafe, catch_unwind, panic_any},
   rc::Rc,
   sync::Mutex,
   task::Wake,
@@ -14,11 +14,11 @@ use std::{
 
 use super::*;
 use crate::{
-  Activity, CallbackKind, Displacement, EmitError, Fate, Fault, OutcomeKind,
+  Activity, CallbackKind, Displacement, EmitError, Fate, Fault, LossKind, OutcomeKind,
   cell::Taken,
   driver::Fact,
   fixtures::{
-    DropsWith, Entry as Logged, Filing, Standing as Said,
+    Crash, DropsWith, Entry as Logged, Filing, Standing as Said,
     keyed::{
       Call, DEPTH, Rig, Worked, answers, as_a_state_goes, filed, lookup, of, room, send,
       states_gone, story, the_next_default_panics, told,
@@ -29,7 +29,7 @@ use crate::{
   keyed::{Movable, Pinned},
   lists::Look,
   member::{End, Mark},
-  work::Emit,
+  work::{Doors, Emit},
 };
 
 /// The key of most laws' stream.
@@ -56,6 +56,26 @@ fn ends_of(entries: &[Logged], filing: Filing) -> usize {
     .iter()
     .filter(|entry| matches!(entry, Logged::Ended(_, under) if *under == filing))
     .count()
+}
+
+/// What a `finish` does that sends `output`, for which there is room.
+fn sends(doors: &mut dyn Doors<u64, u64>, output: u64) {
+  let mut emit = Emit::new(0, output);
+  let sent = doors.poll_emit(&mut Context::from_waker(Waker::noop()), &mut emit);
+  assert!(matches!(sent, Poll::Ready(Ok(()))), "{sent:?}");
+}
+
+/// The end of each stream, as it was told: its fate, and the item that names it, by the items.
+fn fates(entries: &[Logged]) -> Vec<(u64, Fate)> {
+  let mut fates: Vec<_> = entries
+    .iter()
+    .filter_map(|entry| match entry {
+      Logged::Ended(fate, filing) => Some((filing.origin, *fate)),
+      _ => None,
+    })
+    .collect();
+  fates.sort_by_key(|&(origin, _)| origin);
+  fates
 }
 
 #[test]
@@ -234,14 +254,128 @@ fn a_last_hand_out_lets_its_state_go_behind_its_check_in() {
   rig.close();
   assert!(!rig.table.lists.has_ended());
 
-  // The take's write, the take, the write of `Working`, and the boundary.
-  a.steps(4);
+  let mut hooks = 0;
+  a.hook = Some(Box::new(move |_, _| {
+    hooks += 1;
+    assert_eq!(hooks, 1, "a stream's state is handed out once");
+  }));
+  let end = a.run(answers);
+  assert!(matches!(end, Some(End::Stated(Fact::Exited { .. }))));
   assert!(!stream.holds_a_state(), "it rests nowhere again");
   assert_eq!(*seen.borrow(), [(Activity::Working, true)]);
   as_a_state_goes(|| {});
-  let end = a.run(answers);
-  assert!(matches!(end, Some(End::Stated(Fact::Exited { .. }))));
   assert_eq!(states_gone(), 1);
+}
+
+#[test]
+fn a_close_finishes_each_open_stream_once() {
+  let mut rig = Rig::<Movable>::new();
+  let (_at_a, mut a) = rig.member(A);
+  let (_at_b, mut b) = rig.member(B);
+  // Two streams worked their items; one ended; one lost its only item before its call; and one was
+  // given up while it rested.
+  for (asks, id) in [
+    (of(1), 10),
+    (of(1), 11),
+    (of(2), 20),
+    (of(3).ending(), 30),
+    (of(4), 40),
+    (of(5), 50),
+  ] {
+    let (_, stub) = rig.item(asks, id);
+    if id == 40 {
+      stub.let_go();
+    }
+  }
+  assert!(a.run(answers).is_none());
+  assert!(rig.table.give_up(&StdArc::new(5), None, &mut Vec::new()));
+  assert!(a.run(answers).is_none());
+  rig.close();
+
+  // The member that worked them was woken, and does not run: the other one takes both.
+  assert!(rig.drive(|way, acts| way.pass_over(&(), A, acts)).is_some());
+  let mut hooks = 0;
+  b.hook = Some(Box::new(move |_, doors| {
+    hooks += 1;
+    assert!(hooks <= 2, "a stream is finished once");
+    sends(doors, 90);
+  }));
+  for member in [&mut b, &mut a] {
+    let end = member.run(answers);
+    assert!(matches!(end, Some(End::Stated(Fact::Exited { .. }))));
+  }
+  assert_eq!(rig.record.finished.read(), 2);
+  rig.drive(|way, acts| way.sweep(&Unanswered::Stopped(Stopping::Graceful), acts));
+
+  let finished = [filed(11, 1), filed(20, 0)];
+  let entries = rig.log.entries();
+  let place = |wanted: Logged| entries.iter().position(|entry| *entry == wanted);
+  let stopped = Fate::GivenUp(OutcomeKind::Stopped);
+  for filing in finished {
+    let (tail, ended) = (
+      place(Logged::Tail(filing)),
+      place(Logged::Ended(stopped, filing)),
+    );
+    assert!(
+      matches!((tail, ended), (Some(tail), Some(ended)) if tail < ended),
+      "a tail stands before its stream's end: {filing:?}"
+    );
+  }
+  let said = |origin| Said {
+    origin,
+    last: false,
+    tail: true,
+    by: Some(B),
+    streamed: true,
+  };
+  let mut tails = rig.below.standings();
+  tails.retain(|said| said.tail);
+  tails.sort_by_key(|said| said.origin);
+  assert_eq!(tails, [said(11), said(20)]);
+}
+
+#[test]
+fn a_member_lost_in_a_hook_leaves_the_other_streams() {
+  let mut rig = Rig::<Movable>::new();
+  let (at_a, mut a) = rig.member(A);
+  let (_at_b, mut b) = rig.member(B);
+  let stubs = [10, 20, 30].map(|id| {
+    let key = u8::try_from(id).expect("a key of a law's");
+    rig.item(of(key).on(A), id).1
+  });
+  assert!(a.run(answers).is_none());
+  rig.close();
+
+  a.hook = Some(Box::new(|_, _| panic_any(Crash)));
+  let end = a.run(answers);
+  assert!(
+    matches!(
+      end,
+      Some(End::Stated(Fact::Lost {
+        kind: LossKind::Panicked,
+        left: 0,
+        blamed: false,
+        ..
+      }))
+    ),
+    "{end:?}"
+  );
+  rig.reclaimer(&at_a, lost())();
+  let end = b.run(answers);
+  assert!(matches!(end, Some(End::Stated(Fact::Exited { .. }))));
+  assert_eq!(rig.record.finished.read(), 2);
+  rig.drive(|way, acts| way.sweep(&Unanswered::Stopped(Stopping::Graceful), acts));
+
+  let mut fates: Vec<_> = fates(&rig.log.entries())
+    .into_iter()
+    .map(|(_, fate)| fate)
+    .collect();
+  fates.sort_by_key(|fate| *fate != GIVEN_UP);
+  let stopped = Fate::GivenUp(OutcomeKind::Stopped);
+  assert_eq!(fates, [GIVEN_UP, stopped, stopped]);
+  for (stub, id) in stubs.iter().zip([10, 20, 30]) {
+    assert_eq!(stub.outcome(), Some(Ok(id)));
+  }
 }
 
 #[test]
