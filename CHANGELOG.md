@@ -45,6 +45,8 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - `Pipelined`, `pipelined::Turn` and `pipelined::threads`: a keyed team whose body works each item
   in two stages, `prepare` on any free member and `advance` on the stream's owner.
   `Snapshot::preparable` and `Snapshot::prepared` count what waits for each.
+- `AsyncPipelined`, `pipelined::AsyncTurn` and `pipelined::tasks`: the same team on runtime tasks,
+  for a `prepare` that waits for another party.
 - `Downstream::poll_ready` now returns `Poll<Result<(), DownstreamClosed<()>>>` with
   `From<fairlane::Closed> for DownstreamClosed<()>`.
 - `DeathCause::Downstream`: a downstream whose calls panic as many times in a row as the restart

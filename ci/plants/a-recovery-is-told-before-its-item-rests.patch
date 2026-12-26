@@ -1,0 +1,24 @@
+diff --git a/src/ledger.rs b/src/ledger.rs
+index 0b2707b..64f46c8 100644
+--- a/src/ledger.rs
++++ b/src/ledger.rs
+@@ -282,6 +282,9 @@ impl Ledger {
+     let Some(turn) = self.end() else {
+       return;
+     };
++    if ok && let Some(fact) = self.recovered(turn.kind) {
++      actions.push(Action::Report(fact));
++    }
+     if turn.kind == TurnKind::Prepare {
+       actions.push(Action::Rest);
+     } else {
+@@ -298,9 +301,6 @@ impl Ledger {
+         }
+       }
+     }
+-    if ok && let Some(fact) = self.recovered(turn.kind) {
+-      actions.push(Action::Report(fact));
+-    }
+   }
+ 
+   /// The state is lost, by a panic or by the body's own word. The claims left are dealt with

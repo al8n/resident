@@ -16,7 +16,9 @@ use fairlane::{DefaultPolicy, Lane, Moment, Sender};
 
 use super::*;
 use crate::{
-  Event, Limit, LossKind, LossReport, Phase, Priority, Stopping, TeamOptions, Width,
+  AsyncTurn, AsyncWork, Event, Limit, LossKind, LossReport, Phase, Priority, Stopping, TeamOptions,
+  Width,
+  body::Works,
   cell::ReceiverCell,
   claim::Lend,
   fixtures::{
@@ -4375,9 +4377,8 @@ fn member_loop_steps_build_enlist_turn_and_graceful_exit() {
     let mut lent = machine.lend().expect("call lends its doors");
     let cleanup = lent.cleanup();
     assert_send(&cleanup);
-    let (items, _, doors) = lent.split();
-    assert_eq!(items.len(), 1);
-    assert!(Doors::<u64, u64>::answer(doors, 0, 7).is_ok());
+    assert_eq!(lent.items().len(), 1);
+    assert!(Doors::<u64, u64>::answer(lent.doors(), 0, 7).is_ok());
   }
   machine.called(CallEnd::Ended(Ended::returned(Ok(()))));
 
@@ -4706,8 +4707,7 @@ fn member_loop_yields_after_recovered_and_at_takes_per_poll() {
         calls += 1;
         {
           let mut lent = machine.lend().expect("call lends doors");
-          let (_, _, doors) = lent.split();
-          assert!(Doors::<u64, u64>::answer(doors, 0, calls as u64).is_ok());
+          assert!(Doors::<u64, u64>::answer(lent.doors(), 0, calls as u64).is_ok());
         }
         machine.called(CallEnd::Ended(Ended::returned(Ok(()))));
         if calls < total {
@@ -4752,10 +4752,9 @@ fn member_loop_waits_for_refill_after_vacate_and_crashes_when_closed_unmarked() 
   bench.below.panic_next_send();
   {
     let mut lent = machine.lend().expect("call lends doors");
-    let (_, _, doors) = lent.split();
     let cx = &mut Context::from_waker(Waker::noop());
     assert!(matches!(
-      doors.poll_emit(cx, &mut Emit::new(0, 10)),
+      lent.doors().poll_emit(cx, &mut Emit::new(0, 10)),
       Poll::Ready(Ok(()))
     ));
   }
@@ -6450,9 +6449,13 @@ where
     build: Arc::new(build),
     launch_error: None,
   };
-  let task = Box::pin(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _>(
-    args,
-  ));
+  let task = Box::pin(task_loop::<
+    agnostic_lite::tokio::TokioRuntime,
+    _,
+    Works<_>,
+    _,
+    _,
+  >(args));
   (
     task,
     HandTask {
@@ -6811,9 +6814,13 @@ fn p33_a_door_that_is_let_go_leaves_nothing_behind() {
     }),
     launch_error: None,
   };
-  let mut task = pin!(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _>(
-    args
-  ));
+  let mut task = pin!(task_loop::<
+    agnostic_lite::tokio::TokioRuntime,
+    _,
+    Works<_>,
+    _,
+    _,
+  >(args));
   let stub1 = enqueue_hand_item(&tx, 1, &log);
 
   let (_, rt_waker) = Counter::waker();
@@ -6963,9 +6970,13 @@ fn a_fenced_generation_neither_starts_nor_repolls_its_build() {
       }),
       launch_error: None,
     };
-    let mut task = pin!(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _>(
-      args
-    ));
+    let mut task = pin!(task_loop::<
+      agnostic_lite::tokio::TokioRuntime,
+      _,
+      Works<_>,
+      _,
+      _,
+    >(args));
     let (_, rt_waker) = Counter::waker();
     let mut cx = Context::from_waker(&rt_waker);
 
@@ -7035,9 +7046,13 @@ fn a_fenced_generation_neither_starts_nor_repolls_its_build() {
       }),
       launch_error: None,
     };
-    let mut task = pin!(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _>(
-      args
-    ));
+    let mut task = pin!(task_loop::<
+      agnostic_lite::tokio::TokioRuntime,
+      _,
+      Works<_>,
+      _,
+      _,
+    >(args));
     let (_, rt_waker) = Counter::waker();
     let mut cx = Context::from_waker(&rt_waker);
 
@@ -7785,9 +7800,13 @@ fn a_caught_door_unwind_flushes_and_releases_panics_before_pending() {
     build: Arc::new(CatchDoorUnwindBuild),
     launch_error: None,
   };
-  let mut task = pin!(task_loop::<agnostic_lite::tokio::TokioRuntime, _, _, _>(
-    args
-  ));
+  let mut task = pin!(task_loop::<
+    agnostic_lite::tokio::TokioRuntime,
+    _,
+    Works<_>,
+    _,
+    _,
+  >(args));
   let stub1 = enqueue_hand_item(&tx, 1, &log);
   stub1.panic_in_settle();
 

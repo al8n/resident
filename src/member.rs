@@ -24,11 +24,11 @@ use hybrid_array::Array;
 use smol_bytes::Utf8Bytes;
 
 use crate::{
-  Activity, AlreadySettled, AsyncBuild, AsyncTurn, AsyncWork, Build, BuildFailure, CallbackKind,
-  CallbackPanic, Claim, Defect, Displacement, Downstream, DownstreamClosed, EmitError, Event, Fate,
-  Fault, Fingerprint, Loss, Observer, Outcome, OutcomeKind, Parent, Stopping, Unanswered, Unbuilt,
+  Activity, AlreadySettled, AsyncBuild, Build, BuildFailure, CallbackKind, CallbackPanic, Claim,
+  Defect, Displacement, Downstream, DownstreamClosed, EmitError, Event, Fate, Fault, Fingerprint,
+  Loss, Observer, Outcome, OutcomeKind, Parent, Stopping, Unanswered, Unbuilt,
   acts::{self, Acts, work_off},
-  body::{Call, Given, OnThread},
+  body::{Around, Call, Given, OnTask, OnThread},
   cell::{Back, DownstreamCell, LateMarks, Looked, Moved, Owed, Taken, Took, clone_waker, keep},
   claim::{Claims, Guarded, LateLends, Owing, Settlement, discard, dispose, let_go, message},
   driver::{Fact, Record, Words, send_end},
@@ -38,7 +38,7 @@ use crate::{
   held::Held,
   intake::Intake,
   ledger::{Action, Input, Ledger, LostBatch, Stage, TurnKind},
-  park::{Called, MemberWaker, Pinned, attended, in_call, park, rest},
+  park::{MemberWaker, Pinned, attended, park, rest},
   pooled::{Envelope, Suspects, Unsent},
   quarantine::Quarantine,
   requests::{
@@ -3699,6 +3699,27 @@ impl<D, Origin> Clone for Cleanup<'_, D, Origin> {
 impl<D, Origin> Copy for Cleanup<'_, D, Origin> {}
 
 impl<'a, D, Origin> Cleanup<'a, D, Origin> {
+  #[cfg(test)]
+  pub(crate) const fn new(
+    heartbeat: &'a Heartbeat,
+    beat: &'a Beat,
+    way: Downward<'a, D, Origin>,
+    dropped: &'a AtomicBool,
+    vacated: &'a AtomicBool,
+    request: &'a GenRequestCell,
+    request_dropped: &'a AtomicBool,
+  ) -> Self {
+    Self {
+      heartbeat,
+      beat,
+      way,
+      dropped,
+      vacated,
+      request,
+      request_dropped,
+    }
+  }
+
   pub(crate) const fn heartbeat(&self) -> &'a Heartbeat {
     self.heartbeat
   }
@@ -3844,20 +3865,6 @@ impl<'a, N: Intake, D> Lending<'a, N, D> {
       given,
     };
     Some((call, &mut self.doors))
-  }
-
-  /// The turn's items, its stream's state, and a mutable borrow of its doors, for building a
-  /// [`Turn`](crate::Turn). The state was made before the call began, where the turn has one: only a
-  /// `prepare` has none.
-  pub(crate) fn split(
-    &mut self,
-  ) -> (
-    &'a [N::Item],
-    Option<&mut N::Stream>,
-    &mut MemberDoors<'a, N::Claim, D>,
-  ) {
-    let stream = self.intake.stream(self.caught);
-    (self.items, stream, &mut self.doors)
   }
 
   /// Shared cleanup handle for [`park::in_call`](crate::park::in_call), copying only shared
@@ -4994,7 +5001,7 @@ impl<G: Claim, D: Downstream<G::Origin, O>, O> Doors<O, G::Answer> for ObservedD
 }
 
 /// Tells `observer` about one caught panic of a caller's callback.
-fn tell_caught(observer: &Held<std::sync::Arc<dyn Observer>>, caught: Caught) {
+pub(crate) fn tell_caught(observer: &Held<std::sync::Arc<dyn Observer>>, caught: Caught) {
   let call = caught.call;
   let panicked = CallbackPanic::caught(call, caught.into_payload());
   if let Some(observer) = observer.get() {
@@ -5273,9 +5280,6 @@ pub(crate) struct TaskArgs<B: AsyncBuild, N: Intake, D> {
   pub(crate) launch_error: Option<Arc<LaunchSlot<B::Error>>>,
 }
 
-/// Loop state machine parameterized over an [`AsyncBuild`] factory's output type.
-type TaskLoop<B, N, D> = Loop<N, D, <<B as AsyncBuild>::State as AsyncWork>::Output>;
-
 /// Owned state held inside a task member's attended loop.
 ///
 /// Its `Drop` guarantees ordered cleanup on every exit path (normal completion, external abort,
@@ -5283,33 +5287,34 @@ type TaskLoop<B, N, D> = Loop<N, D, <<B as AsyncBuild>::State as AsyncWork>::Out
 /// batch and its hands, caught panics and defects flush to the observer, any built body state is
 /// let go under a catch, and `build`, `facts`, and `observer` drop through [`Held`] without
 /// unwinding.
-struct TaskState<B, N, D>
+struct TaskState<B, C, N, D>
 where
   B: AsyncBuild,
-  B::State: AsyncWork,
-  <B::State as AsyncWork>::Fault: fmt::Display,
+  C: OnTask<Body = B::State>,
+  C::Fault: fmt::Display,
   N: Intake,
-  N::Claim: Claim<Fault = <B::State as AsyncWork>::Fault>,
-  D: Downstream<<N::Claim as Claim>::Origin, <B::State as AsyncWork>::Output>,
+  N::Claim: Claim<Fault = C::Fault>,
+  D: Downstream<<N::Claim as Claim>::Origin, C::Output>,
 {
   member: Member,
-  machine: TaskLoop<B, N, D>,
+  machine: Loop<N, D, C::Output>,
   outbox: Outbox,
   body: Held<B::State>,
   launch_error: Option<Arc<LaunchSlot<B::Error>>>,
   build: Held<std::sync::Arc<B>>,
   facts: Held<UnboundedSender<Fact>>,
   observer: Held<std::sync::Arc<dyn Observer>>,
+  _call: PhantomData<fn() -> C>,
 }
 
-impl<B, N, D> Drop for TaskState<B, N, D>
+impl<B, C, N, D> Drop for TaskState<B, C, N, D>
 where
   B: AsyncBuild,
-  B::State: AsyncWork,
-  <B::State as AsyncWork>::Fault: fmt::Display,
+  C: OnTask<Body = B::State>,
+  C::Fault: fmt::Display,
   N: Intake,
-  N::Claim: Claim<Fault = <B::State as AsyncWork>::Fault>,
-  D: Downstream<<N::Claim as Claim>::Origin, <B::State as AsyncWork>::Output>,
+  N::Claim: Claim<Fault = C::Fault>,
+  D: Downstream<<N::Claim as Claim>::Origin, C::Output>,
 {
   fn drop(&mut self) {
     self.machine.let_go(&mut self.outbox);
@@ -5393,23 +5398,23 @@ async fn run_build<B: AsyncBuild>(
 
 /// Runs a single-shot closure under [`catch_unwind`], constraining closure-kind inference to
 /// `FnOnce` before wrapping in [`AssertUnwindSafe`].
-fn catch_once<R>(f: impl FnOnce() -> R) -> Result<R, Box<dyn Any + Send>> {
+pub(crate) fn catch_once<R>(f: impl FnOnce() -> R) -> Result<R, Box<dyn Any + Send>> {
   catch_unwind(AssertUnwindSafe(f))
 }
 
 /// Steps one task member's loop inside [`attended`], returning how its generation ended.
-async fn drive_task<R, B, N, D>(mut state: TaskState<B, N, D>) -> End
+async fn drive_task<R, B, C, N, D>(mut state: TaskState<B, C, N, D>) -> End
 where
   R: RuntimeLite,
   B: AsyncBuild,
-  B::State: AsyncWork<Item = N::Item, Stream = N::Stream>,
-  <B::State as AsyncWork>::Fault: fmt::Display + Send + Sync,
+  C: OnTask<Body = B::State, Item = N::Item, Stream = N::Stream, Made = N::Made>,
+  C::Fault: fmt::Display,
   B::Error: fmt::Display + Send + 'static,
   N: Intake + Send,
   N::Item: Sync,
   N::Stream: Send,
-  N::Claim: Claim<Answer = <B::State as AsyncWork>::Answer, Fault = <B::State as AsyncWork>::Fault>,
-  D: Downstream<<N::Claim as Claim>::Origin, <B::State as AsyncWork>::Output>,
+  N::Claim: Claim<Answer = C::Answer, Fault = C::Fault>,
+  D: Downstream<<N::Claim as Claim>::Origin, C::Output>,
 {
   loop {
     let ask = state.machine.step(&mut state.outbox);
@@ -5469,44 +5474,21 @@ where
             state.machine.called(CallEnd::Fenced);
             continue;
           };
-          let cleanup = lending.cleanup();
-          let ends = lending.ends();
-          let last = lending.is_last();
-          let (items, stream, doors) = lending.split();
-          let Some(stream) = stream else {
-            // No turn of a body of one stage is without one.
-            drop(lending);
-            state
-              .machine
-              .called(CallEnd::Ended(Ended::returned(Ok(()))));
-            continue;
+          let around = Around {
+            cleanup: lending.cleanup(),
+            ends: lending.ends(),
+            observer: &state.observer,
           };
-          let mut observed = ObservedDoors::new(doors, &state.observer);
-          let mut turn = AsyncTurn::<B::State>::new(items, last, &mut observed, ends);
-          let call_args = (body, stream, &mut turn);
-          // The closure constructs the body's call future alone; no crate state is mutated.
-          match catch_once(move || {
-            let (body, stream, turn) = call_args;
-            body.work(stream, turn)
-          }) {
-            Ok(future) => {
-              let observer = &state.observer;
-              let called = in_call(
-                cleanup.heartbeat(),
-                cleanup.beat(),
-                || cleanup.run(|caught| tell_caught(observer, caught)),
-                future,
-              )
-              .await;
-              match called {
-                Called::Returned(returned) => CallEnd::Ended(Ended::Returned(returned)),
-                Called::Panicked(payload) => CallEnd::Ended(Ended::Panicked(payload)),
-                Called::Fenced => CallEnd::Fenced,
-              }
+          // `lending`'s drop returns what its doors caught.
+          match lending.call() {
+            Some((call, doors)) => {
+              let mut observed = ObservedDoors::new(doors, &state.observer);
+              C::call(body, call, &mut observed, around).await
             }
-            Err(payload) => CallEnd::Ended(Ended::panicked(payload)),
+            None => CallEnd::Ended(Ended::returned(Ok(()))),
           }
         };
+        // Nothing is awaited between a call's end and this.
         state.machine.called(ended);
       }
       Ask::DropState => {
@@ -5529,18 +5511,18 @@ struct TaskRunner<F> {
 }
 
 /// Runs one generation of a task member to completion, inside [`attended`].
-pub(crate) fn task_loop<R, B, N, D>(args: TaskArgs<B, N, D>) -> impl Future<Output = ()> + Send
+pub(crate) fn task_loop<R, B, C, N, D>(args: TaskArgs<B, N, D>) -> impl Future<Output = ()> + Send
 where
   R: RuntimeLite,
   B: AsyncBuild,
-  B::State: AsyncWork<Item = N::Item, Stream = N::Stream>,
-  <B::State as AsyncWork>::Fault: fmt::Display + Send + Sync,
+  C: OnTask<Body = B::State, Item = N::Item, Stream = N::Stream, Made = N::Made>,
+  C::Fault: fmt::Display,
   B::Error: fmt::Display + Send + 'static,
   N: Intake + Send,
   N::Item: Sync,
   N::Stream: Send,
-  N::Claim: Claim<Answer = <B::State as AsyncWork>::Answer, Fault = <B::State as AsyncWork>::Fault>,
-  D: Downstream<<N::Claim as Claim>::Origin, <B::State as AsyncWork>::Output>,
+  N::Claim: Claim<Answer = C::Answer, Fault = C::Fault>,
+  D: Downstream<<N::Claim as Claim>::Origin, C::Output>,
 {
   let TaskArgs {
     member,
@@ -5573,8 +5555,9 @@ where
     build: Held::new(build),
     facts: Held::new(facts),
     observer: Held::new(observer),
+    _call: PhantomData,
   };
-  let task = attended(member_waker, drive_task::<R, B, N, D>(state));
+  let task = attended(member_waker, drive_task::<R, B, C, N, D>(state));
   let runner = TaskRunner {
     task: Some(task),
     exit_guard,

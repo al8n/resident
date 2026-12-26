@@ -622,12 +622,10 @@ impl<M: Mobility<Kept>> Runner<Takes<M>> {
 fn call<'c, N: Intake<Item = Parcel, Claim = Ticket>>(
   lent: &'c mut Lending<'_, N, Edge<u64>>,
 ) -> Call<'c> {
-  let last = lent.is_last();
-  let (items, _, doors) = lent.split();
   Call {
-    id: items[0].id,
-    last,
-    doors,
+    id: lent.items()[0].id,
+    last: lent.is_last(),
+    doors: lent.doors(),
   }
 }
 

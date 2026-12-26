@@ -781,6 +781,17 @@ an-ask-wakes-nobody.patch sim::pipelined::tests::two_kinds_of_listing_wake_two_m
 r14-a-take-asks-for-no-next.patch wiring::tests::pipelined_one_stream_is_prepared_by_two_threads
 a-snapshot-reads-one-count-twice.patch wiring::tests::pipelined_a_snapshot_reads_its_windows
 a-launch-tries-no-lanes-queue.patch wiring::tests::pipelined_a_launch_that_cannot_have_its_queues_is_refused
+an-awaited-prepares-fault-ends-its-call.patch body::tests::an_awaited_stage_ends_as_its_body_says
+a-stages-future-is-wrapped.patch body::tests::a_stages_future_that_panics_in_its_drop_costs_nothing
+an-awaited-pipelined-turn-gives-up-no-stream.patch pipelined::turn::tests::an_awaited_turn_works_through_its_items_doors
+a-pipelined-turns-stop-is-never-heard.patch pipelined::turn::tests::an_awaited_turn_works_through_its_items_doors
+a-recovery-is-told-before-its-item-rests.patch sim::pipelined::tests::a_task_rests_what_it_prepared_before_it_yields
+r17-a-heartbeat-is-written-with-a-plain-store.patch sim::pipelined::tests::a_prepare_that_returns_behind_its_fence_rests_nothing
+r14-a-take-asks-for-no-next.patch wiring::tests::task_pipelined_one_stream_is_prepared_by_two_tasks
+a-snapshot-reads-one-count-twice.patch wiring::tests::task_pipelined_a_snapshot_reads_its_windows
+r14-a-take-asks-for-no-next.patch wiring::tests::task_pipelined_a_window_of_answers_waits_on_one_stream
+a-close-leaves-its-window.patch wiring::tests::task_pipelined_a_prepare_that_never_answers_is_cancelled
+a-raise-wakes-its-member-alone.patch wiring::tests::task_pipelined_a_stop_reaches_an_advance_that_waits
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress
@@ -797,6 +808,8 @@ a-blocking-handle-is-dropped-at-finish.patch no_handle_is_dropped_plainly strict
 p35-an-envelope-drops-its-payload-with-no-catch.patch a_teardown_with_an_item_whose_drop_panics strict
 r7-an-exit-guard-reads-every-drop-by-the-mark.patch a_crash_on_a_task_team strict
 a-body-goes-before-its-streams.patch a_cancelled_keyed_task_dropped_inside_its_abort_leaves_nothing strict
+a-wrapper-lets-its-future-go-with-no-catch.patch a_cancelled_pipelined_task_leaves_nothing strict
+a-wrapper-lets-its-future-go-with-no-catch.patch a_cancelled_pipelined_task_dropped_inside_its_abort_leaves_nothing strict
 r1-an-answer-looks-and-then-takes.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r1-a-door-answers-ok-over-the-closing-outcome.patch models::claims::r1_of_an_answer_and_a_settlement_one_settles loom
 r12-explain-reads-and-then-sets.patch models::lost_batch::r12_one_suspect_explains_a_lost_batch loom

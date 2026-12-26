@@ -1,8 +1,23 @@
+diff --git a/src/body.rs b/src/body.rs
+index 63a7723..de0840b 100644
+--- a/src/body.rs
++++ b/src/body.rs
+@@ -289,7 +289,9 @@ async fn drive<F: Future, D: Clone, O>(
+ /// How an awaited call ended that deals with its turn's items itself: `work`, or `advance`.
+ fn awaited<F, M>(called: Called<Result<(), Fault<F>>>) -> CallEnd<F, M> {
+   match called {
+-    Called::Returned(returned) => CallEnd::Ended(Ended::Returned(returned)),
++    Called::Returned(returned) => {
++      CallEnd::Ended(Ended::Returned(returned.into_inner().unwrap_or(Ok(()))))
++    }
+     Called::Panicked(payload) => CallEnd::Ended(Ended::Panicked(payload)),
+     Called::Fenced => CallEnd::Fenced,
+   }
 diff --git a/src/member.rs b/src/member.rs
-index cb0d3ef..2124574 100644
+index c1478a1..842db86 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -2489,7 +2489,7 @@ pub(crate) enum Lent {
+@@ -2512,7 +2512,7 @@ pub(crate) enum Lent {
  #[allow(dead_code, reason = "driven from step 2")]
  pub(crate) enum Ended<F> {
    /// It returned, with the body's own words.
@@ -11,7 +26,7 @@ index cb0d3ef..2124574 100644
    /// It panicked, with this payload.
    Panicked(Held<Box<dyn Any + Send>>),
    /// A `prepare` returned, and the state stands: with a value, where `whole`, or with a fault. The
-@@ -2504,7 +2504,7 @@ pub(crate) enum Ended<F> {
+@@ -2527,7 +2527,7 @@ pub(crate) enum Ended<F> {
  impl<F> Ended<F> {
    /// The end of a call that returned `returned`.
    pub(crate) const fn returned(returned: Result<(), Fault<F>>) -> Self {
@@ -20,7 +35,7 @@ index cb0d3ef..2124574 100644
    }
  
    /// The end of a call that panicked with `payload`.
-@@ -2960,7 +2960,7 @@ where
+@@ -2986,7 +2986,7 @@ where
    pub(crate) fn conclude(&mut self, ended: Ended<G::Fault>) {
      self.back_to_their_places();
      let ended = match ended {
@@ -29,7 +44,7 @@ index cb0d3ef..2124574 100644
        Ended::Panicked(payload) => Err(payload),
        Ended::Made { whole } => {
          // The fault is the item's `advance`'s to read: no claim takes a share of it.
-@@ -4442,7 +4442,7 @@ where
+@@ -4502,7 +4502,7 @@ where
        CallEnd::Ended(ended) => {
          self.lost = match &ended {
            Ended::Panicked(_) => true,
@@ -38,14 +53,3 @@ index cb0d3ef..2124574 100644
            Ended::Made { .. } => false,
          };
          self.ended = Some(ended);
-@@ -5409,7 +5409,9 @@ where
-               )
-               .await;
-               match called {
--                Called::Returned(returned) => CallEnd::Ended(Ended::Returned(returned)),
-+                Called::Returned(returned) => {
-+                  CallEnd::Ended(Ended::Returned(returned.into_inner().unwrap_or(Ok(()))))
-+                }
-                 Called::Panicked(payload) => CallEnd::Ended(Ended::Panicked(payload)),
-                 Called::Fenced => CallEnd::Fenced,
-               }

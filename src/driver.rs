@@ -22,12 +22,12 @@ use smol_bytes::Utf8Bytes;
 #[cfg(feature = "replay")]
 use crate::replay::{Launch, Tape};
 use crate::{
-  Activity, AsyncBuild, AsyncWork, Build, BuildFailure, CallbackKind, CallbackPanic, Claim, Defect,
+  Activity, AsyncBuild, Build, BuildFailure, CallbackKind, CallbackPanic, Claim, Defect,
   Downstream, Effective, Event, Fingerprint, Generation, LaunchFailure, Limit, Loss, LossKind,
   Member, MemberFailure, MemberIndex, MemberState, Observer, Outcome, Phase, Reassignment,
   ShutdownReport, Stopping, TeamOptions, Tiered, Unanswered, Unbuilt, Unstaffed,
   acts::{self, Acts, work_off},
-  body::OnThread,
+  body::{OnTask, OnThread},
   cell::{DownstreamCell, LateMarks, Owed},
   claim::{Claims, Guarded, LateLends, Lend, discard, dispose, let_go, wake_caught},
   entry::{After, Spent},
@@ -1718,16 +1718,18 @@ where
 }
 
 /// [`DriverMode`] for a team of runtime tasks.
-pub(crate) struct TaskMode<B>(PhantomData<fn() -> B>);
+pub(crate) struct TaskMode<B, C>(PhantomData<fn() -> (B, C)>);
 
-impl<B, W> DriverMode<W> for TaskMode<B>
+impl<B, C, W> DriverMode<W> for TaskMode<B, C>
 where
   B: AsyncBuild,
-  B::State: AsyncWork<
+  C: OnTask<
+      Body = B::State,
       Item = W::Item,
       Answer = <W::Claim as Claim>::Answer,
       Fault = <W::Claim as Claim>::Fault,
       Stream = <W::Intake as Intake>::Stream,
+      Made = <W::Intake as Intake>::Made,
     >,
   <W::Claim as Claim>::Fault: fmt::Display + Send + Sync,
   B::Error: fmt::Display + Send + 'static,
@@ -1737,7 +1739,7 @@ where
   <W::Intake as Intake>::Stream: Send,
 {
   type Build = B;
-  type Output = <B::State as AsyncWork>::Output;
+  type Output = C::Output;
   type Error = B::Error;
 
   fn kind() -> MemberKind {
@@ -1745,7 +1747,7 @@ where
   }
 
   fn fingerprint(item: &W::Item) -> Option<Fingerprint> {
-    <B::State as AsyncWork>::fingerprint(item)
+    C::fingerprint(item)
   }
 
   fn spawn<R, D>(
@@ -1811,7 +1813,7 @@ where
       build,
       launch_error,
     };
-    let future = task_loop::<R, B, W::Intake, D>(args);
+    let future = task_loop::<R, B, C, W::Intake, D>(args);
     // The closure submits the member's task to the runtime alone; a panic drops `future` cleanly
     // with an unfenced `ExitGuard` that sends no end fact.
     match catch_unwind(AssertUnwindSafe(move || R::spawn(future))) {

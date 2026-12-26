@@ -1,0 +1,15 @@
+diff --git a/src/pipelined/turn.rs b/src/pipelined/turn.rs
+index 03756d0..6967c5f 100644
+--- a/src/pipelined/turn.rs
++++ b/src/pipelined/turn.rs
+@@ -261,9 +261,7 @@ impl<'t, W: AsyncPipelined + ?Sized> AsyncTurn<'t, W> {
+   }
+ 
+   /// Gives this item's stream up, as [`Turn::give_up_stream`] does.
+-  pub fn give_up_stream(&mut self) {
+-    self.inner.give_up_stream();
+-  }
++  pub fn give_up_stream(&mut self) {}
+ }
+ 
+ impl<W: AsyncPipelined + ?Sized> fmt::Debug for AsyncTurn<'_, W> {

@@ -346,8 +346,9 @@ Where each item of a keyed stream has a heavy stage that needs nothing of the st
 followed by a stateful stage that must run in stream order, build a pipelined team with
 `pipelined::threads`, `Pipelined`, `pipelined::Turn`, and `pipelined::Options`. Any free member
 runs `prepare` side by side up to each stream's window, while the stream's owner runs `advance`
-over what was prepared, one item at a time in the stream's order. A free member advances what is
-ready before it prepares another item, and items enter through a keyed `Producer`.
+over what was prepared, one item at a time in the stream's order. A free member advances what is ready before it prepares another item, and items enter through a
+keyed `Producer`. For an async `prepare` that waits for another party, build the same team on
+runtime tasks with `pipelined::tasks`, `AsyncPipelined`, and `pipelined::AsyncTurn`.
 
 ### Requests
 
