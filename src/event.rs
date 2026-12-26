@@ -112,7 +112,8 @@ pub enum Event {
   Detached(Member),
   /// One of the caller's own calls panicked, and the team caught it.
   CallbackPanicked(CallbackPanic),
-  /// A defect of the crate's own was met, where the design says that it cannot come.
+  /// A defect of the crate's own was met, where the design says that it cannot come; or a lane
+  /// vocabulary that names two indexes for one lane.
   Defect(Defect),
   /// The team stopped.
   Stopped(ShutdownReport),
@@ -698,7 +699,8 @@ pub enum CallbackKind {
   StreamDefault,
 }
 
-/// A defect of the crate's own, met where the design says that it cannot come.
+/// A defect of the crate's own, met where the design says that it cannot come; or one of a lane
+/// vocabulary that names two indexes for one lane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Defect {
   what: &'static str,

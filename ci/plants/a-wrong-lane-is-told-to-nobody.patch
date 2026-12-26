@@ -1,0 +1,12 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 6fc71ce..98f3239 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -1035,7 +1035,6 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
+     let (envelope, refused) = match barred {
+       Barred::Closed(envelope) => (envelope, self.refused()),
+       Barred::WrongLane(envelope) => {
+-        tell(self.observer(), &Event::Defect(Defect::new(WRONG_LANE)));
+         (envelope, refused_as(self.record.refusal()))
+       }
+     };

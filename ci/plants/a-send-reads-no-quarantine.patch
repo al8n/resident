@@ -1,10 +1,10 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index 04d3ef7..3fee8b2 100644
+index 6fc71ce..9525342 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -927,7 +927,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
+@@ -987,7 +987,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
      permit: P,
-     commit: impl FnOnce(P, Envelope<I, G>) -> Result<(), Envelope<I, G>>,
+     commit: impl FnOnce(P, Envelope<I, G>) -> Result<(), Barred<I, G>>,
    ) -> Result<Result<(), Returned<I, G>>, Box<dyn Any + Send>> {
 -    if let Some(loss) = self.quarantined(&item) {
 +    if let Some(loss) = None::<Loss> {

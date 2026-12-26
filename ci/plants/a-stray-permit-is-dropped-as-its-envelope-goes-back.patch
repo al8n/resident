@@ -1,14 +1,14 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index 85341f7..6d45995 100644
+index 6fc71ce..274810c 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -679,9 +679,6 @@ pub(crate) fn send<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
+@@ -690,9 +690,6 @@ pub(crate) fn send<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
    envelope: Envelope<I, G>,
- ) -> Result<(), Envelope<I, G>> {
+ ) -> Result<(), Barred<I, G>> {
    let Band::Work(lane) = permit.lane() else {
 -    // A permit's drop gives its room back, and wakes the reserve that room is granted to: let go
 -    // first, so that no waker's unwind drops the envelope on its way back.
 -    discard(permit);
-     return Err(envelope);
+     return Err(Barred::Closed(envelope));
    };
    caught_send(move || permit.route(Banded::Work(lane, envelope)))
