@@ -420,6 +420,15 @@ fn a_null_is_refused_by_name() {
   );
 }
 
+/// A lane's `express` that is `null` is refused by name too: it reads as no lane left as it is.
+#[test]
+fn an_express_of_null_is_refused() {
+  let refusal = json_refusal::<pooled::Options<Priority>>(&format!(
+    "{{\"team\":{SMALL_TEAM},\"lanes\":{{\"interactive\":{{\"capacity\":4,\"express\":null}},\"batch\":{{\"capacity\":4}}}}}}"
+  ));
+  assert_holds(&refusal, "express");
+}
+
 /// In YAML, `null`, `~` and a value left empty are each a `null`, and each is refused by name.
 #[test]
 fn a_null_in_yaml_is_refused_by_name() {
