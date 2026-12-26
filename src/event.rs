@@ -13,6 +13,11 @@ use crate::{
 /// Who hears a team's own facts, as they happen.
 ///
 /// Its call and its drop are [caller code](crate#caller-code).
+///
+/// With the feature `tracing`, the process's `tracing` subscriber is told each event first. An
+/// event reaches the subscriber that is current on the thread that tells it: the global one on a
+/// team's own threads. A subscriber that is set for one thread alone hears what that thread tells,
+/// and no more.
 pub trait Observer: Send + Sync + 'static {
   /// Hears one fact. It must not block.
   ///
@@ -661,7 +666,8 @@ pub enum CallbackKind {
   Settle,
   /// [`Claim::is_withdrawn`](crate::Claim::is_withdrawn).
   IsWithdrawn,
-  /// [`Observer::observe`].
+  /// [`Observer::observe`]. With the feature `tracing`, also a panic of the process's `tracing`
+  /// subscriber, whose text is the reason where both panicked.
   Observe,
   /// [`Downstream::poll_flush`](crate::Downstream::poll_flush).
   PollFlush,

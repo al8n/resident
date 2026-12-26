@@ -18,7 +18,9 @@
 //! - a [`Waker`](core::task::Waker)'s `wake`, `wake_by_ref`, `clone` and `drop`: that of a task
 //!   that waits on a team, and that of a body that polls an awaited door, or waits for a stop;
 //! - the doors of the [`runtime`] that a team runs on: `spawn`, `spawn_blocking`,
-//!   `abort`, `detach`, and its timers.
+//!   `abort`, `detach`, and its timers;
+//! - with the feature `tracing`, the process's `tracing` subscriber, which is told each event of a
+//!   team, and is bound as an [`Observer`] is.
 //!
 //! ## What a team guarantees
 //!
@@ -81,6 +83,17 @@
 //! the runtime runs the team. And a runtime whose `abort` drops a parked future at once runs that
 //! member's destructors, a body's locals among them, on the team's supervisor's task: they hold
 //! every decision of the team until they return.
+//!
+//! # A team's events in `tracing`
+//!
+//! With the feature `tracing`, each event of a team is told to the process's `tracing` subscriber,
+//! and then to the team's [`Observer`]: neither keeps the other from hearing. An event reaches the
+//! subscriber that is current on the thread that tells it: the global one on a team's own threads.
+//! A subscriber that is set for one thread alone hears what that thread tells, and no more.
+//!
+//! Each event stands in a span `team`, which holds the team's label. The span is made at the
+//! launch, by the subscriber that is current there: one that is installed later hears the events
+//! with no span.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(docsrs, allow(unused_attributes))]
 #![deny(missing_docs)]

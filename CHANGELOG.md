@@ -80,3 +80,5 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - `replay::Tape`, `replay::Replay`, and `Parts::with_tape` (behind the `replay` feature): record a
   team's supervisor launch and inputs, serialize and deserialize them as a versioned document, and
   replay them through the supervisor to reproduce its events and a trace of its actions.
+- The feature `tracing`: each of a team's events is told to the process's `tracing` subscriber too,
+  before the observer hears it, under a span `team` with the team's label.

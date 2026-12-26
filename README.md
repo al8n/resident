@@ -529,6 +529,7 @@ progress. The crate's documentation has the whole contract, under *Caller code*.
 | `serde` | no | `Serialize` and `Deserialize` for the options, `TeamOptions` and each kind's `Options`, in JSON, YAML or TOML. A `Limit` is its one string: `unlimited`, or a duration in `jiff`'s friendly format |
 | `replay` | no | `replay::Tape` and `replay::Replay`, attached through `Parts::with_tape`: records one team's supervisor launch and inputs, serializes them with `serde`, and replays them through the supervisor |
 | `test-util` | no | The `test_util` module (`Gate`, `Stepper`, `Script`, `Scripted`, `ScriptedBuild`, `Recorder`), `Parts::with_clock`, and `Parts::with_stepper`. It turns on `tokio` |
+| `tracing` | no | Each of a team's events is told to the process's `tracing` subscriber too, under a span `team` with the team's label |
 | `loom` | no | Builds `fairlane` on loom, for the models. It takes effect only under `--cfg loom` |
 
 The crate is std-only: it starts threads, so it has no `alloc` or `no_std` tier.
