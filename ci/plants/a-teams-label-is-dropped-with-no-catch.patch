@@ -1,0 +1,13 @@
+diff --git a/src/options.rs b/src/options.rs
+index aa807d6..7b417a3 100644
+--- a/src/options.rs
++++ b/src/options.rs
+@@ -458,7 +458,7 @@ fn owned(label: impl AsRef<str>) -> Utf8Bytes {
+   let copy = catch_unwind(AssertUnwindSafe(|| {
+     Utf8Bytes::copy_from_str(label.as_ref())
+   }));
+-  discard(label);
++  drop(label);
+   copy.unwrap_or_else(|panic| resume_unwind(panic))
+ }
+ 

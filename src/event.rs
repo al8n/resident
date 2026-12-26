@@ -3,7 +3,7 @@
 use core::{any::Any, fmt, panic::AssertUnwindSafe, time::Duration};
 use std::panic::catch_unwind;
 
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 use crate::{
   Effective, Limit, Member, OutcomeKind,

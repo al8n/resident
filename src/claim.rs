@@ -6,7 +6,7 @@ use std::{
   panic::{catch_unwind, resume_unwind},
 };
 
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 use crate::{
   CallbackKind, Fate, Outcome, Unanswered,
@@ -109,7 +109,7 @@ pub(crate) fn message(payload: &(dyn Any + Send)) -> Utf8Bytes {
   if let Some(message) = payload.downcast_ref::<&'static str>() {
     Utf8Bytes::from_static(message)
   } else if let Some(message) = payload.downcast_ref::<String>() {
-    Utf8Bytes::from(message.as_str())
+    Utf8Bytes::copy_from_str(message)
   } else {
     Utf8Bytes::new()
   }

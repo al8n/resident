@@ -10,12 +10,12 @@ use jiff::fmt::{
   StdFmtWrite,
   friendly::{SpanParser, SpanPrinter},
 };
+use packvec::Utf8Bytes;
 use serde::{
   Deserialize, Deserializer, Serialize, Serializer,
   de::{self, DeserializeSeed, MapAccess, Visitor},
   ser::{self, SerializeMap, SerializeStruct},
 };
-use smol_bytes::Utf8Bytes;
 use typenum::Unsigned;
 
 use super::{Limit, ParseLimitError, Share, TeamOptions, Tier, Tiered, UNLIMITED, Width};

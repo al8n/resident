@@ -99,7 +99,7 @@ fn loss(member: Member, kind: LossKind, in_hand: usize, reason: &str) -> Loss {
     member,
     kind,
     in_hand,
-    Utf8Bytes::from(reason),
+    Utf8Bytes::copy_from_str(reason),
   )
 }
 

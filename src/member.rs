@@ -21,7 +21,7 @@ use std::{
 use agnostic_lite::RuntimeLite;
 use futures_channel::mpsc::UnboundedSender;
 use hybrid_array::Array;
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 use crate::{
   Activity, AlreadySettled, AsyncBuild, Build, BuildFailure, CallbackKind, CallbackPanic, Claim,

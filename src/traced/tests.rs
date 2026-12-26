@@ -10,7 +10,7 @@ use std::{
   sync::{Arc, Mutex},
 };
 
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 use tracing::subscriber::with_default;
 
 use super::{Payloads, Traced};

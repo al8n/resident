@@ -11,11 +11,11 @@ fn member(index: u32) -> Member {
 
 fn loss(label: &str, kind: LossKind, reason: &str) -> Loss {
   Loss::new(
-    Utf8Bytes::from(label),
+    Utf8Bytes::copy_from_str(label),
     member(2),
     kind,
     1,
-    Utf8Bytes::from(reason),
+    Utf8Bytes::copy_from_str(reason),
   )
 }
 

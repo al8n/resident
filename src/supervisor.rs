@@ -5,7 +5,7 @@
 use core::{convert::Infallible, mem, num::NonZeroUsize, time::Duration};
 
 use fairlane::Moment;
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 use crate::{
   Activity, Built, Death, DeathCause, Defect, Displacement, Event, Generation, Limit, Loss,

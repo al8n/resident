@@ -6,8 +6,8 @@ repository = "https://github.com/al8n/resident"
 documentation = "https://docs.rs/resident"
 description = "One node's workers: a team of resident threads, or of tasks, that serves the items of a bounded queue of several lanes, under one rule for a member whose state is lost."
 license = "MIT OR Apache-2.0"
-# smol-bytes' floor, and `fairlane`'s.
-rust-version = "1.95"
+# packvec's floor.
+rust-version = "1.100"
 readme = "README.md"
 keywords = ["workers", "supervisor", "threads", "lanes", "async"]
 categories = ["concurrency", "asynchronous"]
@@ -18,9 +18,9 @@ exclude = ["/.github/", "/ci/", "/.codecov.yml", "/deny.toml"]
 default = []
 # The runtime 0.1 is tested on: `resident::runtime::TokioRuntime`.
 tokio = ["dep:tokio", "agnostic-lite/tokio"]
-serde = ["dep:serde", "smol-bytes/serde", "fairlane/serde"]
+serde = ["dep:serde", "packvec/serde", "fairlane/serde"]
 # The `Tape`.
-replay = ["dep:serde", "serde?/derive", "smol-bytes/serde"]
+replay = ["dep:serde", "serde?/derive", "packvec/serde"]
 # The test tools; a team's `ManualClock`.
 test-util = ["tokio", "tokio/test-util", "fairlane/test-util"]
 # Each of a team's events is told to the process's `tracing` subscriber too.
@@ -33,7 +33,7 @@ fairlane = { version = "0.2", default-features = false, features = ["derive", "p
 agnostic-lite = { version = "0.7", default-features = false, features = ["std", "time"] }
 futures-channel = { version = "0.3", default-features = false, features = ["std"] }
 # `Utf8Bytes`: the crate's one text carrier. No `String` in a public type.
-smol-bytes = "0.2"
+packvec = { version = "0.2", default-features = false, features = ["std"] }
 # `TeamLane::Bands`.
 hybrid-array = "0.4"
 typenum = "1"

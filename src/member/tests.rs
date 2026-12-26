@@ -840,7 +840,7 @@ fn loss(kind: LossKind, in_hand: usize, reason: &str) -> Loss {
     member(),
     kind,
     in_hand,
-    Utf8Bytes::from(reason),
+    Utf8Bytes::copy_from_str(reason),
   )
 }
 
@@ -1986,12 +1986,12 @@ struct Owners {
   dropped_unwinding: AtomicUsize,
 }
 
-/// The owner of a label's bytes, whose drop panics, but never in a drop that an unwind runs.
+/// The owner of a label's text, whose drop panics, but never in a drop that an unwind runs.
 struct Owner(Arc<Owners>);
 
-impl AsRef<[u8]> for Owner {
-  fn as_ref(&self) -> &[u8] {
-    LABEL.as_bytes()
+impl AsRef<str> for Owner {
+  fn as_ref(&self) -> &str {
+    LABEL
   }
 }
 
@@ -2006,19 +2006,64 @@ impl Drop for Owner {
   }
 }
 
+/// A label that panics where its text is read, and counts its drop.
+struct Unreadable(Arc<Owners>);
+
+impl AsRef<str> for Unreadable {
+  fn as_ref(&self) -> &str {
+    panic!("a label that panics where it is read")
+  }
+}
+
+impl Drop for Unreadable {
+  fn drop(&mut self) {
+    self.0.dropped.fetch_add(1, Ordering::SeqCst);
+    if std::thread::panicking() {
+      self.0.dropped_unwinding.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+}
+
+/// The panic of a label's reading reaches the caller, and the label is let go outside it: a label
+/// whose drop panics too does not end the process.
+#[test]
+fn a_label_that_panics_where_it_is_read_is_let_go_before_its_panic_goes_on() {
+  let owners = Arc::new(Owners::default());
+  let label = Unreadable(Arc::clone(&owners));
+  let made = catch_unwind(AssertUnwindSafe(move || {
+    TeamOptions::new(
+      label,
+      Width::Fixed(NonZeroUsize::MIN),
+      Limit::Unlimited,
+      Limit::Unlimited,
+    )
+  }));
+  let Err(payload) = made else {
+    panic!("the label's panic reaches its caller");
+  };
+  assert_eq!(
+    crate::claim::message(&*payload).as_str(),
+    "a label that panics where it is read"
+  );
+  assert_eq!(owners.dropped.load(Ordering::SeqCst), 1);
+  assert_eq!(owners.dropped_unwinding.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn a_label_held_through_a_callers_owner_is_let_go_where_the_team_takes_it() {
   let owners = Arc::new(Owners::default());
-  let bytes = smol_bytes::Bytes::from_owner(Owner(Arc::clone(&owners)));
-  let Ok(label) = Utf8Bytes::from_utf8(bytes) else {
-    panic!("the owner's bytes are text");
+  let label = Utf8Bytes::from_owner(Owner(Arc::clone(&owners)));
+  let made = catch_unwind(AssertUnwindSafe(move || {
+    TeamOptions::new(
+      label,
+      Width::Fixed(NonZeroUsize::MIN),
+      Limit::After(Duration::from_secs(60)),
+      Limit::Unlimited,
+    )
+  }));
+  let Ok(team) = made else {
+    panic!("a panic of the label's owner is let go with the label");
   };
-  let team = TeamOptions::new(
-    label,
-    Width::Fixed(NonZeroUsize::MIN),
-    Limit::After(Duration::from_secs(60)),
-    Limit::Unlimited,
-  );
   // The caller's handle was let go where the team took it, once, and its panic with it.
   assert_eq!(owners.dropped.load(Ordering::SeqCst), 1);
   assert_eq!(team.label().as_str(), LABEL);
