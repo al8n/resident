@@ -13796,6 +13796,81 @@ async fn task_pipelined_a_stop_reaches_an_advance_that_waits() {
   assert_eq!(stub.outcome(), Some(Ok(42)));
 }
 
+/// A team of tasks tells its events on the one thread of this runtime: a subscriber that is set for
+/// that thread hears each of them, in the order of the observer.
+#[cfg(feature = "tracing")]
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn a_task_team_tells_its_subscriber_what_it_tells_its_observer() {
+  use crate::fixtures::listener::{Heard, Listener};
+
+  struct PanicWork;
+  impl AsyncWork for PanicWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    async fn work(
+      &mut self,
+      _stream: &mut (),
+      _turn: &mut AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      panic!("a body panics");
+    }
+  }
+  struct PanicBuild;
+  impl AsyncBuild for PanicBuild {
+    type State = PanicWork;
+    type Error = &'static str;
+
+    fn build(
+      &self,
+      _who: Member,
+    ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+      ready(Ok(PanicWork))
+    }
+  }
+
+  let heard = Arc::new(Heard::default());
+  let _current = tracing::subscriber::set_default(Listener::new(&heard));
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
+  let parts = Parts::new(PanicBuild, below.edge(), observer.clone());
+  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds");
+  let _stub = send_item(&producer, Priority::Batch, 1, &log).await;
+  settle().await;
+  let _ = shutdown_after(team, Shutdown::Abort(Grace::after(Duration::ZERO)), 2).await;
+
+  let lines = heard.take();
+  assert!(lines[0].starts_with(&format!(
+    "span ERROR resident team root=true label={LABEL:?}"
+  )));
+  let words: Vec<&str> = lines
+    .iter()
+    .filter_map(|line| line.split_once(" event=\"")?.1.split('"').next())
+    .collect();
+  let told: Vec<&str> = observer
+    .events()
+    .iter()
+    .map(|event| match event {
+      Event::Watched(_) => "watched",
+      Event::Built(_) => "built",
+      Event::Lost(_) => "lost",
+      Event::Stopped(_) => "stopped",
+      other => panic!("not of this law: {other:?}"),
+    })
+    .collect();
+  assert_eq!(words, told);
+  assert!(told.contains(&"lost"));
+  assert_eq!(told.last(), Some(&"stopped"));
+}
+
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_member_left_behind_in_a_flush_does_not_keep_the_last_flush_waiting() {

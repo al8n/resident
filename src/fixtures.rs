@@ -1319,6 +1319,8 @@ pub(crate) fn pool<I: Send + 'static, G: Claim, Y: Policy<Band<Priority>>>(
 
 #[cfg(not(loom))]
 pub(crate) mod keyed;
+#[cfg(all(feature = "tracing", not(loom)))]
+pub(crate) mod listener;
 pub(crate) mod table;
 #[cfg(not(loom))]
 mod tests;

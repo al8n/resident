@@ -1,0 +1,13 @@
+diff --git a/src/traced.rs b/src/traced.rs
+index e1c6cb5..8688f26 100644
+--- a/src/traced.rs
++++ b/src/traced.rs
+@@ -67,7 +67,7 @@ impl<Obs> Drop for Traced<Obs> {
+   /// The span goes first, under a catch: its close runs the subscriber. So a panic of the
+   /// observer's own drop, which comes after, unwinds past nothing that can panic again.
+   fn drop(&mut self) {
+-    discard(mem::replace(&mut self.span, Span::none()));
++    drop(mem::replace(&mut self.span, Span::none()));
+   }
+ }
+ 

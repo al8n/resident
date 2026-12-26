@@ -13,6 +13,11 @@ use crate::{
 /// Who hears a team's own facts, as they happen.
 ///
 /// Its call and its drop are [caller code](crate#caller-code).
+///
+/// With the feature `tracing`, the process's `tracing` subscriber is told each event first. An
+/// event reaches the subscriber that is current on the thread that tells it: the global one on a
+/// team's own threads. A subscriber that is set for one thread alone hears what that thread tells,
+/// and no more.
 pub trait Observer: Send + Sync + 'static {
   /// Hears one fact. It must not block.
   ///
@@ -28,6 +33,19 @@ pub trait Observer: Send + Sync + 'static {
 
 /// An observer that hears nothing.
 impl Observer for () {}
+
+/// The caller's `observer`, as every teller of the team `label` shares it: with the feature
+/// `tracing`, behind the process's subscriber, which is told first.
+#[cfg(feature = "tracing")]
+pub(crate) fn observed<Obs: Observer>(observer: Obs, label: &str) -> std::sync::Arc<dyn Observer> {
+  std::sync::Arc::new(crate::traced::Traced::new(observer, label))
+}
+
+/// The caller's `observer`, as every teller of a team shares it.
+#[cfg(not(feature = "tracing"))]
+pub(crate) fn observed<Obs: Observer>(observer: Obs, _label: &str) -> std::sync::Arc<dyn Observer> {
+  std::sync::Arc::new(observer)
+}
 
 /// Hands `event` to `observer`, under a catch. An `observe` that panics is told once, as
 /// `CallbackPanicked`, to that same observer; what that second call panics with is let go.
@@ -648,7 +666,8 @@ pub enum CallbackKind {
   Settle,
   /// [`Claim::is_withdrawn`](crate::Claim::is_withdrawn).
   IsWithdrawn,
-  /// [`Observer::observe`].
+  /// [`Observer::observe`]. With the feature `tracing`, also a panic of the process's `tracing`
+  /// subscriber, whose text is the reason where both panicked.
   Observe,
   /// [`Downstream::poll_flush`](crate::Downstream::poll_flush).
   PollFlush,

@@ -18,6 +18,7 @@ use crate::{
   body::Works,
   driver::{DriverMode, TaskMode, ThreadMode},
   entry::Queue,
+  event::observed,
   held::Held,
   intake::Intake,
   launch::{BuiltChannel, LaunchParts, PART_TAKEN},
@@ -477,8 +478,10 @@ where
         shared.lends,
         shared.flusher,
       );
-      let observer: std::sync::Arc<dyn Observer> =
-        std::sync::Arc::new(observer_slot.take().expect(PART_TAKEN));
+      let observer = observed(
+        observer_slot.take().expect(PART_TAKEN),
+        options.team().label(),
+      );
       let checks = std::sync::Arc::new(producer::Checks::new(
         Arc::clone(&shared.record),
         shared.quarantine,

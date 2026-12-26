@@ -1,0 +1,20 @@
+diff --git a/src/traced.rs b/src/traced.rs
+index e1c6cb5..e1adda2 100644
+--- a/src/traced.rs
++++ b/src/traced.rs
+@@ -58,7 +58,14 @@ impl<Obs: Observer> Observer for Traced<Obs> {
+       [Some(payload), None, None] | [None, Some(payload), None] | [None, None, Some(payload)] => {
+         resume_unwind(payload)
+       }
+-      several => resume_unwind(Box::new(Payloads(several))),
++      several => {
++        let mut several = several.into_iter().flatten();
++        let first = several.next();
++        several.for_each(dispose);
++        if let Some(first) = first {
++          resume_unwind(first)
++        }
++      }
+     }
+   }
+ }
