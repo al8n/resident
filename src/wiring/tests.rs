@@ -17,10 +17,10 @@ use agnostic_lite::tokio::TokioRuntime;
 use fairlane::Lane as _;
 
 use super::{
-  AsyncGate, ControlledDownstream, EventLog, FnBuild, FnWork, OpenAsyncOnDrop, OpenOnDrop,
-  OpenSyncOnDrop, SyncGate, advance_secs, answer_build, async_answer_build, lock, member, nz,
-  resolve_keyed_opts, resolve_opts, resolve_pipelined_opts, send_item, settle, shutdown_after,
-  team_opts, wait_until, wait_until_async,
+  AsyncGate, ControlledDownstream, EventLog, FnBuild, FnWork, HANG_GUARD, OpenAsyncOnDrop,
+  OpenOnDrop, OpenSyncOnDrop, SyncGate, advance_secs, answer_build, async_answer_build, lock,
+  member, nz, resolve_keyed_opts, resolve_opts, resolve_pipelined_opts, send_item, settle,
+  shutdown_after, team_opts, wait_until, wait_until_async,
 };
 use crate::{
   AboveCeiling, Activity, AsyncBuild, AsyncTurn, AsyncWork, Build, BuildFailure, CallbackKind,
@@ -7103,7 +7103,7 @@ async fn a_request_is_the_services_time() {
   let below = Below::<(u64, u64)>::new(8, &log);
   let caller_obs = EventLog::new();
   let caller_resolved = resolve_opts(
-    team_opts(1, Limit::After(Duration::from_secs(3)), Limit::Unlimited),
+    team_opts(1, Limit::Unlimited, Limit::Unlimited).with_stall_notice(None),
     1,
     1,
     4,
@@ -7126,6 +7126,33 @@ async fn a_request_is_the_services_time() {
     "service entered work",
   )
   .await;
+
+  // The service has the request before the caller's thread parks on its reply, and the paused clock
+  // waits for no thread: no limit is set until a sample reads the caller parked.
+  let start = std::time::Instant::now();
+  loop {
+    advance_secs(1).await;
+    let snapshot = caller_team.snapshot();
+    let caller = &snapshot.members()[0];
+    if caller.activity() == Activity::Requesting
+      && caller.in_poll_for().is_none()
+      && caller.woken_for().is_none()
+    {
+      break;
+    }
+    assert!(
+      start.elapsed() < HANG_GUARD,
+      "hung waiting for: the caller parks on its reply"
+    );
+    std::thread::sleep(Duration::from_millis(1));
+  }
+  let limit = Limit::After(Duration::from_secs(3));
+  let live = caller_team.live();
+  live.set_stall_timeout(limit);
+  live.set_stall_notice(Some(Duration::from_secs(3)));
+  drop(live);
+  advance_secs(1).await;
+  assert_eq!(caller_team.snapshot().stall_timeout().value(), limit);
 
   // Wait 4x the caller's stall timeout while the service holds the request.
   advance_secs(12).await;
