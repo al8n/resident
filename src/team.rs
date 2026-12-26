@@ -429,12 +429,20 @@ impl<B, D, Obs> fmt::Debug for Parts<B, D, Obs> {
 }
 
 /// A team that stands, and the way into it.
-#[derive(Debug)]
+#[derive(Debug, vitrina::View)]
+#[view(view = none, new(vis = pub(crate)), get(by = ref, const))]
 pub struct Staffed<In> {
   /// Handle to the running team: snapshots, live options, and shutdown.
-  pub team: Team,
+  team: Team,
   /// Producer handle through which items enter the team.
-  pub producer: In,
+  producer: In,
+}
+
+impl<In> Staffed<In> {
+  /// The team, and the way into it.
+  pub fn into_parts(self) -> (Team, In) {
+    (self.team, self.producer)
+  }
 }
 
 /// How long a graceful stop may wait for queued work before becoming an aborting stop, and the

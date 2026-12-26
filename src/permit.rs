@@ -112,13 +112,41 @@ impl<I, G: Claim, L: TeamLane> fmt::Debug for OwnedPermit<I, G, L> {
 }
 
 /// An item and its claim, handed back with the reason the team refused them.
+#[derive(vitrina::View)]
+#[view(view = none, new(vis = pub(crate)), get(by = ref, const))]
 pub struct Returned<I, G> {
   /// The item that was not sent.
-  pub item: I,
+  item: I,
   /// Its claim, unsettled.
-  pub claim: G,
+  claim: G,
   /// Why the team refused it.
-  pub refused: Refused,
+  refused: Refused,
+}
+
+impl<I, G> Returned<I, G> {
+  /// The item, its claim, and why the team refused it.
+  ///
+  /// ```
+  /// use resident::{Claim, Permit, Priority, Refused};
+  ///
+  /// fn send_or_keep<I, G: Claim>(
+  ///   permit: Permit<'_, I, G, Priority>,
+  ///   item: I,
+  ///   claim: G,
+  /// ) -> Option<(I, G)> {
+  ///   let Err(returned) = permit.send(item, claim) else {
+  ///     return None;
+  ///   };
+  ///   let (item, claim, refused) = returned.into_parts();
+  ///   match refused {
+  ///     Refused::Quarantined(_) => None,
+  ///     _ => Some((item, claim)),
+  ///   }
+  /// }
+  /// ```
+  pub fn into_parts(self) -> (I, G, Refused) {
+    (self.item, self.claim, self.refused)
+  }
 }
 
 impl<I, G> fmt::Debug for Returned<I, G> {

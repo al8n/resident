@@ -298,20 +298,19 @@ impl<Origin> Copy for Parent<'_, Origin> {}
 /// The downstream takes nothing more in for the item's lane: the output that was not sent, handed
 /// back.
 ///
-/// A downstream's [`poll_ready`](Downstream::poll_ready) answers `Err(DownstreamClosed(()))`, and
-/// its [`send`](Downstream::send) answers `Err(DownstreamClosed(output))`.
-pub struct DownstreamClosed<O>(pub O);
+/// A downstream's [`poll_ready`](Downstream::poll_ready) answers `Err(DownstreamClosed::new(()))`,
+/// and its [`send`](Downstream::send) answers `Err(DownstreamClosed::new(output))`.
+#[derive(vitrina::View)]
+#[view(view = none, new(const), get(by = ref, const))]
+pub struct DownstreamClosed<O>(
+  /// The output that was not sent.
+  #[view(into)]
+  O,
+);
 
 impl From<fairlane::Closed> for DownstreamClosed<()> {
   fn from(_: fairlane::Closed) -> Self {
     Self(())
-  }
-}
-
-impl<O> DownstreamClosed<O> {
-  /// The output that was not sent.
-  pub fn into_inner(self) -> O {
-    self.0
   }
 }
 

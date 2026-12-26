@@ -233,7 +233,7 @@ where
     Ok(Ok(())) => {
       services_guard.armed = false;
       let team = Team::new(record, quarantine, shutdown_rx, channel_view);
-      Ok(Staffed { team, producer })
+      Ok(Staffed::new(team, producer))
     }
     Ok(Err(unstaffed)) => Err(
       unstaffed

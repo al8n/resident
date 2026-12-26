@@ -207,11 +207,7 @@ impl<I> Checks<I> {
     let claim = guard.into_claim(&mut caught);
     let_go(origin, CallbackKind::Drop, &mut caught);
     self.tell_caught(caught);
-    Returned {
-      item,
-      claim,
-      refused,
-    }
+    Returned::new(item, claim, refused)
   }
 }
 
@@ -306,11 +302,7 @@ impl<I, G: Claim> Joined<I, G> {
       checks.tell_caught(caught);
       drop(token);
       discard(stream);
-      return Err(Returned {
-        item,
-        claim,
-        refused: Refused::Quarantined(loss),
-      });
+      return Err(Returned::new(item, claim, Refused::Quarantined(loss)));
     }
 
     let envelope = match catch_unwind(AssertUnwindSafe(|| {

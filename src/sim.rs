@@ -736,8 +736,9 @@ impl<F: Field> Sim<F> {
         self.note_commits();
       }
       Err(returned) => {
+        let (_item, _claim, refused) = returned.into_parts();
         self.unsent.insert(id);
-        self.refusals.insert(id, returned.refused);
+        self.refusals.insert(id, refused);
       }
     }
     id

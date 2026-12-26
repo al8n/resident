@@ -40,6 +40,7 @@ typenum = "1"
 hashbrown = { version = "0.17", default-features = false }
 # A duration's text: `fmt::friendly`.
 jiff = { version = "1", default-features = false, features = ["std"] }
+vitrina = { version = "0.1.5", default-features = false, features = ["derive"] }
 # The options' `Serialize` and `Deserialize`, written by hand; and the `Tape`'s, derived, behind
 # `replay`. `std`, so that a refusal's message survives in `serde::de::value::Error`.
 serde = { version = "1", optional = true, default-features = false, features = ["std"] }
