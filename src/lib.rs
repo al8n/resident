@@ -110,13 +110,12 @@ pub use outcome::{Displacement, Outcome, OutcomeKind, Unanswered};
 pub use permit::{OwnedPermit, Permit, Refused, Returned, TryRefused};
 pub use pipelined::body::{AsyncPipelined, Pipelined};
 pub use requests::{Calls, Reply, RequestError, Requests, Service};
+pub use tail::{AsyncTail, Tail};
 pub use team::{
   Activity, BuildFailure, Deadline, Grace, LaneSnapshot, LaunchFailure, LiveOptions, MemberFailure,
   MemberSnapshot, MemberState, Parts, Phase, Shutdown, Snapshot, Staffed, Team, Unstaffed,
 };
-pub use work::{
-  AlreadySettled, AsyncTail, AsyncTurn, AsyncWork, EmitError, Fault, Fingerprint, Tail, Turn, Work,
-};
+pub use work::{AlreadySettled, AsyncTurn, AsyncWork, EmitError, Fault, Fingerprint, Turn, Work};
 
 pub mod keyed;
 pub mod pipelined;
@@ -162,6 +161,7 @@ mod streams;
 mod supervisor;
 mod sync;
 mod table;
+mod tail;
 mod team;
 mod ways;
 mod work;

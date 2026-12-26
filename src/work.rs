@@ -3,12 +3,11 @@
 use core::{
   fmt,
   future::{Future, poll_fn},
-  marker::PhantomData,
   task::{Context, Poll, Waker},
 };
 
 use crate::{
-  Calls, RequestError, Service,
+  AsyncTail, Calls, RequestError, Service, Tail,
   claim::discard,
   member::Stepped,
   park::{MemberWaker, park},
@@ -1107,30 +1106,6 @@ impl<'t, W: AsyncWork + ?Sized> AsyncTurn<'t, W> {
 impl<W: AsyncWork + ?Sized> fmt::Debug for AsyncTurn<'_, W> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("AsyncTurn").finish_non_exhaustive()
-  }
-}
-
-/// What a body may still send in a [`finish`](Work::finish): it answers nothing, since no item
-/// is in hand.
-pub struct Tail<'t, O> {
-  _marker: PhantomData<fn() -> (&'t (), O)>,
-}
-
-impl<O> fmt::Debug for Tail<'_, O> {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("Tail").finish_non_exhaustive()
-  }
-}
-
-/// What a task member's body may still send in a [`finish`](AsyncWork::finish): as [`Tail`],
-/// awaited.
-pub struct AsyncTail<'t, O> {
-  _marker: PhantomData<fn() -> (&'t (), O)>,
-}
-
-impl<O> fmt::Debug for AsyncTail<'_, O> {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("AsyncTail").finish_non_exhaustive()
   }
 }
 

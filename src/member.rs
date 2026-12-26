@@ -1193,6 +1193,10 @@ pub(crate) struct MemberDoors<'t, G: Claim, D> {
   after: RefCell<After<G::Origin>>,
   /// Why the turn's stream is interrupted at its boundary, where a door gave it up.
   cause: Option<Displacement>,
+  /// Whether these are a `finish`'s doors. An output goes below as a tail, filed under the one
+  /// entry of `filed`, whose item was settled before: no claim is read for it, the ledger hears
+  /// nothing, and the clone goes out for an act that names no item.
+  tail: bool,
 }
 
 #[allow(dead_code, reason = "driven from step 2")]
@@ -1224,7 +1228,14 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
       caught: RefCell::new(Vec::new()),
       after: RefCell::new(After::default()),
       cause: None,
+      tail: false,
     }
+  }
+
+  /// The same doors, for a `finish`: `filed` has the one entry that its outputs are filed under.
+  pub(crate) const fn of_a_tail(mut self) -> Self {
+    self.tail = true;
+    self
   }
 
   /// Whether the item at `at` is one of a stream's.
@@ -1241,10 +1252,15 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
   /// A stream's item whose output could not go below gives its stream up too, at the turn's
   /// boundary: what follows it would be emitted past a gap. One that a stop gave up does not: what
   /// is queued behind it is the stop's.
+  ///
+  /// A tail has no item in hand: nothing is given up for it.
   fn give_up<O>(&mut self, at: usize, outcome: Unanswered<G::Fault>)
   where
     D: Downstream<G::Origin, O>,
   {
+    if self.tail {
+      return;
+    }
     let Some(claim) = self.claims.take(at) else {
       return;
     };
@@ -1420,8 +1436,13 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
         }
       };
     };
-    // The clone is out for this item's emit: a reclaim that closes the cell meanwhile names it.
-    let place = self.filed.get(at).map(|filed| filed.first);
+    // The clone is out for this item's emit: a reclaim that closes the cell meanwhile names it. A
+    // tail's item was settled before, and its mark waits for no act.
+    let place = self
+      .filed
+      .get(at)
+      .map(|filed| filed.first)
+      .filter(|_| !self.tail);
     let mut out = match Out::of(self.way, place) {
       Taken::Held(out) => out,
       Taken::Nothing => {
@@ -1460,7 +1481,12 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
       emit.step = EmitStep::ClosedCellWrite;
       return Stepped::Go;
     };
-    let parent = filed.parent();
+    let parent = if self.tail {
+      // Under the hook's own member: in a keyed team, another may have worked the item.
+      Parent::filed(&filed.origin, filed.first, self.way.by).after_the_last()
+    } else {
+      filed.parent()
+    };
     // Should the downstream's own code unwind, the clone goes back as one that this door's wait
     // may be pending in.
     if let Err(panic) = out.attend(cx.waker(), caught) {
@@ -1567,14 +1593,18 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
       Err(payload) => {
         self.way.record.faulted();
         caught.push(Caught::new(CallbackKind::Send, payload));
-        emitted(self.ledger, at);
+        if !self.tail {
+          emitted(self.ledger, at);
+        }
         out.vacate(caught);
         self.vacated.store(true, Ordering::Relaxed);
         emit.step = EmitStep::PanickedWrite;
         return Stepped::Go;
       }
     }
-    emitted(self.ledger, at);
+    if !self.tail {
+      emitted(self.ledger, at);
+    }
     // The send has ended, and the wait that this door's `poll_ready` answered `Ready` from is
     // spent. Its waker comes off the clone, and the clone goes back first, which ends the act that
     // named the item; only then is the waker let go. Its drop is another party's code: a reclaim
@@ -1966,7 +1996,8 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
     let stage = self.ledger.stage();
     match emit.step {
       EmitStep::Begin => {
-        if !self.claims.holds(at)
+        if !self.tail
+          && !self.claims.holds(at)
           && let Some(output) = emit.output.take()
         {
           return Stepped::Done(Err(if self.ledger.is_answered(at) {
