@@ -804,6 +804,10 @@ a-thread-skips-its-hook.patch wiring::tests::a_graceful_stop_finishes_the_member
 a-task-skips-its-hook.patch wiring::tests::task_a_graceful_stop_finishes_the_member_that_worked
 a-tail-let-go-notes-nothing.patch wiring::tests::task_a_tail_that_is_let_go_leaves_no_wait
 a-raise-wakes-its-member-alone.patch wiring::tests::task_a_finish_that_waits_for_the_stop_ends_at_an_abort
+a-hook-runs-under-idle.patch sim::tests::a_hook_that_hangs_is_fenced_and_blames_nobody
+a-tail-reads-a-claim.patch sim::tests::a_tail_waits_on_the_node_belows_time
+a-stopped-emit-keeps-its-output.patch sim::tests::an_abort_hands_a_waiting_tail_back
+a-deadline-forgets-its-grace.patch sim::tests::a_deadlines_grace_lets_a_hook_return
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress
