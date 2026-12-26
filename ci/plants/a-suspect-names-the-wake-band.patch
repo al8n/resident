@@ -1,0 +1,13 @@
+diff --git a/src/pooled.rs b/src/pooled.rs
+index 85341f7..44a5afb 100644
+--- a/src/pooled.rs
++++ b/src/pooled.rs
+@@ -606,7 +606,7 @@ impl<I, G: Claim, L: TeamLane> Routed for Banded<I, G, L> {
+   /// The band the message goes to: it reads the message, and nothing else.
+   fn lane(&self) -> Band<L> {
+     match self {
+-      Self::Suspect(_) => Band::Suspect,
++      Self::Suspect(_) => Band::Wake,
+       Self::Work(lane, _) => Band::Work(*lane),
+       Self::Wake => Band::Wake,
+     }

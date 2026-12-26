@@ -1,8 +1,8 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index 8871db7..7f616d1 100644
+index 85341f7..6d45995 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -578,9 +578,6 @@ pub(crate) fn send<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
+@@ -679,9 +679,6 @@ pub(crate) fn send<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
    envelope: Envelope<I, G>,
  ) -> Result<(), Envelope<I, G>> {
    let Band::Work(lane) = permit.lane() else {
@@ -11,4 +11,4 @@ index 8871db7..7f616d1 100644
 -    discard(permit);
      return Err(envelope);
    };
-   caught_send(move || permit.send(Banded::Work(lane, envelope)))
+   caught_send(move || permit.route(Banded::Work(lane, envelope)))

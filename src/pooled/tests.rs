@@ -402,6 +402,17 @@ fn a_send_names_its_permits_lane() {
   );
 }
 
+/// A message names the band it goes to, for each of the caller's lanes too.
+#[test]
+fn a_message_names_its_own_band() {
+  assert_eq!(Message::Suspect(suspect(1)).lane(), Band::Suspect);
+  assert_eq!(Message::Wake.lane(), Band::Wake);
+  for lane in [Priority::Interactive, Priority::Batch] {
+    let message = Message::Work(lane, Envelope::new(1, counted()));
+    assert_eq!(message.lane(), Band::Work(lane));
+  }
+}
+
 #[test]
 fn a_resend_says_whether_its_lane_was_full() {
   // A team of one member whose ceilings are one: its suspects band holds one suspect.

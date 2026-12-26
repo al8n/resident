@@ -15,7 +15,7 @@ use std::panic::{catch_unwind, resume_unwind};
 use agnostic_lite::RuntimeLite;
 use fairlane::{
   Lane, LaneOptions, Malformed, OwnedPermit, PerLane, Permit, Policy, Quota, Receiver,
-  ReserveOwned, SendError, Sender, TryReserveError, TrySendError,
+  ReserveOwned, RouteError, Routed, Sender, TryReserveError, TrySendError,
 };
 use typenum::Unsigned;
 
@@ -600,6 +600,19 @@ impl<I, G: Claim, L> Banded<I, G, L> {
   }
 }
 
+impl<I, G: Claim, L: TeamLane> Routed for Banded<I, G, L> {
+  type Lane = Band<L>;
+
+  /// The band the message goes to: it reads the message, and nothing else.
+  fn lane(&self) -> Band<L> {
+    match self {
+      Self::Suspect(_) => Band::Suspect,
+      Self::Work(lane, _) => Band::Work(*lane),
+      Self::Wake => Band::Wake,
+    }
+  }
+}
+
 /// What one take of a member's brings: the messages of a pooled team's channel, as they left it.
 pub(crate) type Batch<I, G, L> = Vec<fairlane::Received<Banded<I, G, L>, Band<L>>>;
 
@@ -629,22 +642,21 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Suspects<I, G>
 /// the band was full.
 ///
 /// This door, [`send`] and [`send_owned`] are the one way a team's own message enters its channel:
-/// each makes its message from its own band.
+/// the message names its own band, and the channel sends it there.
 pub(crate) fn resend<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
   tx: &Sender<Banded<I, G, L>, Band<L>, Y>,
   envelope: Envelope<I, G>,
 ) -> Result<(), Unsent<I, G>> {
-  tx.try_send(Band::Suspect, Banded::Suspect(envelope))
-    .map_err(|refused| {
-      let (message, full) = match refused {
-        TrySendError::Full(message) => (message, true),
-        TrySendError::Closed(message) => (message, false),
-      };
-      Unsent {
-        envelope: handed_back(message),
-        full,
-      }
-    })
+  tx.try_route(Banded::Suspect(envelope)).map_err(|refused| {
+    let (message, full) = match refused {
+      TrySendError::Full(message) => (message, true),
+      TrySendError::Closed(message) => (message, false),
+    };
+    Unsent {
+      envelope: handed_back(message),
+      full,
+    }
+  })
 }
 
 /// An item, through the permit it was reserved with: its band is the permit's own lane, one of the
@@ -672,7 +684,7 @@ pub(crate) fn send<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
     discard(permit);
     return Err(envelope);
   };
-  caught_send(move || permit.send(Banded::Work(lane, envelope)))
+  caught_send(move || permit.route(Banded::Work(lane, envelope)))
 }
 
 /// [`send`], through a permit that owns its channel. Its answers mean what `send`'s do, and its
@@ -690,19 +702,21 @@ pub(crate) fn send_owned<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>>(
     discard(permit);
     return Err(envelope);
   };
-  caught_send(move || permit.send(Banded::Work(lane, envelope)))
+  caught_send(move || permit.route(Banded::Work(lane, envelope)))
 }
 
 /// A permit's send of a work item, `send`, run under a catch, and answered as [`send`] says: `Ok`
 /// where it committed its item, or unwound; the envelope, where the channel refused it.
 fn caught_send<I, G: Claim, L>(
-  send: impl FnOnce() -> Result<(), SendError<Banded<I, G, L>>>,
+  send: impl FnOnce() -> Result<(), RouteError<Banded<I, G, L>>>,
 ) -> Result<(), Envelope<I, G>> {
   // The closure owns the permit and the message alone: an unwind out of the send has committed the
   // item, or dropped it.
   match catch_unwind(AssertUnwindSafe(send)) {
     Ok(Ok(())) => Ok(()),
-    Ok(Err(SendError(message))) => Err(handed_back(message)),
+    Ok(Err(RouteError::Closed(message) | RouteError::WrongLane(message))) => {
+      Err(handed_back(message))
+    }
     Err(payload) => {
       dispose(payload);
       Ok(())
