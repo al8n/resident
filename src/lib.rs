@@ -79,10 +79,11 @@
 //! Neither does the drop of a [`Downstream`]'s clone, since another may wait for the room that it
 //! holds: beside a waker and a handle on a team's input, it is the one value of yours that a team's
 //! supervisor drops on its own task, as the last thing of a pass or of a reclaim, and at a finish
-//! once the report is out. It leaves every other to a thread of the runtime's blocking pool, while
-//! the runtime runs the team. And a runtime whose `abort` drops a parked future at once runs that
-//! member's destructors, a body's locals among them, on the team's supervisor's task: they hold
-//! every decision of the team until they return.
+//! once the report is out. A [`Reorder`] holds outputs and origins of yours, and drops with its
+//! last clone what it still holds: there, their drops do not block either. It leaves every other to
+//! a thread of the runtime's blocking pool, while the runtime runs the team. And a runtime whose
+//! `abort` drops a parked future at once runs that member's destructors, a body's locals among
+//! them, on the team's supervisor's task: they hold every decision of the team until they return.
 //!
 //! # A team's events in `tracing`
 //!

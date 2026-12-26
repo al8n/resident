@@ -45,9 +45,11 @@ pub struct Arrival;
 ///
 /// # Inner failures, stops, and doors
 ///
-/// - An inner call that never returns stops its lane for every member, and stops the team's last
-///   flush. An inner that answers closed closes its lane alone: every `settled` mark of that lane
-///   still goes below in order, and the other lanes go on.
+/// - The lanes of an order share one flush. So an inner call that never returns stops the team:
+///   every member waits at its next emit or at its turn's end, whatever lane it works, and the
+///   team's last flush waits too. A lane that waits for room below holds the members in the same
+///   way, for as long as it waits. An inner that answers closed closes its lane alone: every
+///   `settled` mark of that lane still goes below in order, and the other lanes go on.
 /// - An item whose output was refused, lost in a panic of the inner downstream, or let go when its
 ///   lane closed reads [`Fate::GivenUp`] below, whatever its caller read. An inner call that
 ///   panics costs the one output it was called for. The team hears of one such panic for each
@@ -63,11 +65,17 @@ pub struct Arrival;
 /// - A body that lets go of an emit whose flush was pending leaves that flush to the team, which
 ///   goes on from it at once. One that keeps the emit without polling it leaves its lane's place
 ///   in the line below unattended until its next door, its answer, or its turn's end, and for two
-///   sample periods at most.
+///   sample periods at most while the body's task rests. A body that is polled for another reason
+///   more often than that keeps it unattended until its next door.
 /// - An item that is told no `settled` ([`Downstream`] names the kinds) holds back what stands
 ///   behind it until the end, where it is let go. [`begun`](Downstream::begun) and
 ///   [`requeued`](Downstream::requeued) go below at once, so they may arrive before an earlier
 ///   item's outputs.
+/// - A tail leaves after its parent's `settled`: a tail that a panic costs changes no fate.
+/// - An order drops what it is done with where it is flushed: on a member, or on the team's
+///   flusher. At the end of a team, what it still holds is dropped with its last clone, which may
+///   be on the supervisor's own task; a panic of such a drop is told to nobody. So the drop of an
+///   origin or of an output that goes through an order must not block.
 ///
 /// The inner downstream and its values are [caller code](crate#caller-code).
 pub struct Reorder<S, Origin, O, Q = Arrival> {
@@ -82,8 +90,9 @@ impl<S, Origin, O> Reorder<S, Origin, O>
 where
   S: Downstream<Origin, O>,
 {
-  /// Orders what goes into `inner` in [`Arrival`] order, letting a member send up to `window`
-  /// ordinals past the oldest open ordinal of a lane while another member holds it.
+  /// Orders what goes into `inner` in [`Arrival`] order, letting a member send for the `window`
+  /// ordinals from the oldest open one of a lane on, itself included, while another member holds
+  /// that one.
   ///
   /// # Examples
   ///
@@ -262,8 +271,9 @@ impl<S, Origin, O, Q> Reorder<S, Origin, O, Q> {
   /// Sets how many panics of the inner downstream in a row close a lane, or `None` for no limit.
   ///
   /// The limit is the order's, and one for every clone: calling this on any clone, at any time,
-  /// sets it for all clones and for lanes that are open already. Each lane counts its own run of
-  /// consecutive panics, reset by an output whose inner `send` returns `Ok`.
+  /// sets it for all clones and for lanes that are open already, from the next flush on: one that
+  /// is running keeps the limit it read. Each lane counts its own run of consecutive panics, reset
+  /// by an output whose inner `send` returns `Ok`.
   #[must_use]
   pub fn with_panic_limit(self, panic_limit: Option<NonZeroU32>) -> Self {
     self.shared.set_panic_limit(panic_limit);
