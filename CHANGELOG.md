@@ -49,6 +49,9 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   for a `prepare` that waits for another party.
 - `Downstream::poll_ready` now returns `Poll<Result<(), DownstreamClosed<()>>>` with
   `From<fairlane::Closed> for DownstreamClosed<()>`.
+- Every text of a team's is packvec's `Utf8Bytes`: a team's label, `Loss::reason`,
+  `CallbackPanic::reason`, `BuildFailure`, `RetirementCause` and `ParseLimitError`.
+  `TeamOptions::new` takes any `AsRef<str>` as its label. The minimum Rust is 1.100, packvec's.
 - `resident::fairlane` is `fairlane` 0.2, with its feature `parking_lot`. An options document whose
   lane has an `express` of `null` is refused by name.
 - `Event::Defect` also tells of a lane vocabulary that names two indexes for one lane: the message

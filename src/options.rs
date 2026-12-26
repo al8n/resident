@@ -473,6 +473,16 @@ impl TeamOptions {
   /// label that the team, a member or a report holds runs the caller's code, whatever owns the
   /// text of the one handed in.
   ///
+  /// ```
+  /// use resident::{Limit, TeamOptions, Width};
+  ///
+  /// let width = Width::Fixed(core::num::NonZeroUsize::MIN);
+  /// let name = String::from("decode");
+  /// let borrowed = TeamOptions::new(name.as_str(), width, Limit::Unlimited, Limit::Unlimited);
+  /// let given = TeamOptions::new(name, width, Limit::Unlimited, Limit::Unlimited);
+  /// assert_eq!(borrowed.label(), given.label());
+  /// ```
+  ///
   /// # Panics
   ///
   /// Where `label` panics as its text is read. The label is let go first.
