@@ -507,7 +507,7 @@ pub(crate) struct Closing<D> {
 /// A downstream cell's word, as one sample reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Word {
-  /// A door's wait is parked in the clone that rests there.
+  /// A door's wait is parked in the clone that rests there, or its member waits there for a flush.
   pub(crate) parked: bool,
   /// The cell was vacated, and is not filled again yet.
   pub(crate) vacated: bool,
@@ -914,7 +914,10 @@ impl<D, Origin> DownstreamCell<D, Origin> {
       Down::Empty { .. } | Down::Resting(..) | Down::Out(..) | Down::Closed(_) => (false, false),
     };
     Word {
-      parked: matches!(&*state, Down::Resting(_, Some(_), _)),
+      parked: matches!(
+        &*state,
+        Down::Resting(_, Some(_), _) | Down::Resting(_, _, Some(_))
+      ),
       vacated,
       refill,
     }

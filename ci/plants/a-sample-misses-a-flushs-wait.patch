@@ -1,0 +1,13 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 7cad0c3..b479b15 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -916,7 +916,7 @@ impl<D, Origin> DownstreamCell<D, Origin> {
+     Word {
+       parked: matches!(
+         &*state,
+-        Down::Resting(_, Some(_), _) | Down::Resting(_, _, Some(_))
++        Down::Resting(_, Some(_), _)
+       ),
+       vacated,
+       refill,

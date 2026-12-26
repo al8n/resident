@@ -1,9 +1,9 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 56b6395..894d399 100644
+index 082bd5f..b6b6468 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -1050,9 +1050,7 @@ impl<C, G: Claim, D> Reach<C, G, D> {
-     if woken || passed.is_some() {
+@@ -1073,9 +1073,7 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+     if woken || passed.is_some() || self.downstream.has_waiter() {
        wake_caught(acts.team.flusher, acts.caught);
      }
 -    if let Some(old) = passed {

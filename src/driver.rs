@@ -1027,7 +1027,10 @@ impl<C, G: Claim, D> Reach<C, G, D> {
   /// `make_clone` makes from the driver's own, under a catch, takes the old one's place; a fresh one
   /// that is refused goes to the lists. Then
   /// the request cell's parked reserve is passed on, and the team's flusher waker is called: always
-  /// for `Woken`, and else only where a clone was changed. It wakes no member itself: the cells do.
+  /// for `Woken`, and else only where a clone was changed, or where a waiter rests in the member's
+  /// downstream cell: for a flush, whose grant, over a downstream that the team's clones share, the
+  /// flusher's round uses; or for a clone, which costs a round for nothing. It wakes no member
+  /// itself: the cells do.
   /// A clone that panics moves the team's count in its record, and goes into `caught`, as a
   /// `Clone`: that step does nothing more. Last, the old clone is let go here, under a catch: the
   /// unit of room that it may hold goes on in its drop, and waits for no other thread. What that
@@ -1067,7 +1070,7 @@ impl<C, G: Claim, D> Reach<C, G, D> {
       }
     }
     self.request.pass_on(acts.caught);
-    if woken || passed.is_some() {
+    if woken || passed.is_some() || self.downstream.has_waiter() {
       wake_caught(acts.team.flusher, acts.caught);
     }
     if let Some(old) = passed {

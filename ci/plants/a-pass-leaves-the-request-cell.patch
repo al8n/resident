@@ -1,12 +1,12 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 56b6395..ac96459 100644
+index 082bd5f..a3a6e0b 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -1046,7 +1046,6 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+@@ -1069,7 +1069,6 @@ impl<C, G: Claim, D> Reach<C, G, D> {
          }
        }
      }
 -    self.request.pass_on(acts.caught);
-     if woken || passed.is_some() {
+     if woken || passed.is_some() || self.downstream.has_waiter() {
        wake_caught(acts.team.flusher, acts.caught);
      }

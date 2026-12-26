@@ -1,0 +1,13 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 082bd5f..b4eba9f 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -1070,7 +1070,7 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+       }
+     }
+     self.request.pass_on(acts.caught);
+-    if woken || passed.is_some() || self.downstream.has_waiter() {
++    if woken || passed.is_some() {
+       wake_caught(acts.team.flusher, acts.caught);
+     }
+     if let Some(old) = passed {

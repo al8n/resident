@@ -3104,3 +3104,87 @@ fn a_member_reclaimed_as_it_joins_the_line_comes_back() {
   until_parked(&place);
   assert_eq!(second.outcome(), Some(Ok(20)));
 }
+
+#[test]
+fn a_sample_reads_a_member_that_waits_for_a_flush() {
+  let member = Member::new(MemberIndex::new(0), Generation::new(0));
+  let (heartbeat, run) = (Heartbeat::new(), RunWord::new());
+  let claims = Claims::<Ticket>::new();
+  let request = GenRequestCell::new();
+  let late = LateMarks::new();
+  let cell = DownstreamCell::<u32, u32>::new();
+  assert_eq!(cell.fill(1, &mut Vec::new()), Ok(()));
+  for (waiter, parked) in [(Some(Waker::noop().clone()), true), (None, false)] {
+    assert!(matches!(cell.take(None), Taken::Held(_)));
+    assert!(cell.put_flushed(1, None, waiter, &late).is_ok());
+    let sampled = sample(member, &heartbeat, &run, &cell, &request, &late, &claims, 0);
+    assert_eq!(sampled.sample.parked, parked);
+    assert!(!cell.is_parked(), "no door waits in the clone");
+  }
+}
+
+#[test]
+fn a_pass_calls_the_flusher_where_the_member_waits_for_a_flush() {
+  for (standing, waits) in [
+    (Standing::InPoll, true),
+    (Standing::Parked, true),
+    (Standing::InPoll, false),
+    (Standing::Parked, false),
+  ] {
+    let log = crate::fixtures::Log::default();
+    let below = crate::fixtures::Below::new(8, &log);
+    let flusher = flusher_of(&below);
+    let resolved = crate::fixtures::resolved(1, 4);
+    let (tx, rx) = crate::fixtures::channel(&resolved);
+    let way = way(tx, rx);
+    let lends = LateLends::new();
+    let mut own = below.edge();
+    let reach = generation();
+    let (record, _input) = Record::new();
+    let mut letting = Letting::default();
+    let mut caught = Vec::new();
+    assert!(matches!(
+      enlist(
+        &reach,
+        &way,
+        flusher.cell(),
+        below.edge(),
+        &mut letting,
+        &mut caught
+      ),
+      Enlisted::Done
+    ));
+    let (wakes, waker) = crate::fixtures::Counter::waker();
+    let Taken::Held((clone, _)) = reach.downstream().take(None) else {
+      panic!("the clone rests in its cell");
+    };
+    assert!(
+      reach
+        .downstream()
+        .put_flushed(clone, None, waits.then_some(waker), &LateMarks::new())
+        .is_ok()
+    );
+    let clones = below.clones();
+    assert!(!flusher.words().is_raised());
+    reach.pass_on(
+      &way,
+      standing,
+      |_| below.edge(),
+      &mut OnDriver::<_, _, u64>::new(
+        Some(&mut own),
+        TeamWords {
+          flusher: flusher.waker(),
+          record: &record,
+          lends: &lends,
+        },
+        &mut letting,
+        &mut caught,
+      ),
+    );
+    assert_eq!(flusher.words().is_raised(), waits, "{standing:?}");
+    assert_eq!(reach.downstream().has_waiter(), waits, "the wait stays");
+    assert_eq!(wakes.wakes(), 0, "a pass wakes no member itself");
+    assert_eq!(below.clones(), clones, "no clone was changed");
+    assert!(caught.is_empty() && letting.is_empty());
+  }
+}

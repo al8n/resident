@@ -796,6 +796,8 @@ a-flush-takes-its-like-out-unwoken.patch reorder::lane::tests::two_flushes_with_
 a-flush-takes-its-like-out-unwoken.patch reorder::lane::tests::a_flush_that_found_the_inner_out_is_told_by_its_like
 a-flush-takes-an-older-waiter-for-its-own.patch reorder::lane::tests::two_flushes_with_one_waker_are_both_told
 a-flush-wakes-itself.patch reorder::lane::tests::a_flush_that_finishes_alone_wakes_nobody
+a-sample-misses-a-flushs-wait.patch driver::tests::a_sample_reads_a_member_that_waits_for_a_flush
+a-pass-leaves-a-flush-to-its-member.patch driver::tests::a_pass_calls_the_flusher_where_the_member_waits_for_a_flush
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress
