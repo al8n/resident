@@ -68,6 +68,10 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - A downstream that answers closed closes the lane of the item it was asked for, and not every
   lane: a member goes on sending in its other lanes. A downstream that is wholly closed is asked
   once for each lane.
+- `Reorder` and `Arrival`: a downstream that passes a pooled team's outputs on in the order in
+  which their items were committed, lane by lane.
+- `Reorder::with_panic_limit`: how many panics of the inner downstream in a row close a lane. By
+  default none do, and each panic costs one output.
 - `test_util` (behind `test-util`): `Gate`, `Stepper`, `member`, `Script`, `Act`, `Scripted`,
   `BuildAct`, `ScriptedBuild`, `Recorder`, `Recorded`, `Record`, `Settlement`, `Passage`,
   `Parts::with_clock`, and `Parts::with_stepper` for deterministic tests over resident threads and

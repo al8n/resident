@@ -84,6 +84,163 @@ where
 {
   /// Orders what goes into `inner` in [`Arrival`] order, letting a member send up to `window`
   /// ordinals past the oldest open ordinal of a lane while another member holds it.
+  ///
+  /// # Examples
+  ///
+  /// An edge with one concrete `Downstream<FrameId, Frame>` fixes both types by itself:
+  ///
+  /// ```
+  /// use core::{
+  ///   num::NonZeroUsize,
+  ///   task::{Context, Poll},
+  /// };
+  /// use resident::{Downstream, DownstreamClosed, Parent, Reorder};
+  ///
+  /// #[derive(Clone, Copy)]
+  /// struct FrameId;
+  /// struct Frame;
+  ///
+  /// #[derive(Clone)]
+  /// struct Edge;
+  ///
+  /// impl Downstream<FrameId, Frame> for Edge {
+  ///   fn poll_ready(
+  ///     &mut self,
+  ///     _: &mut Context<'_>,
+  ///     _: Parent<'_, FrameId>,
+  ///   ) -> Poll<Result<(), DownstreamClosed<()>>> {
+  ///     Poll::Ready(Ok(()))
+  ///   }
+  ///
+  ///   fn send(&mut self, _: Parent<'_, FrameId>, _: Frame) -> Result<(), DownstreamClosed<Frame>> {
+  ///     Ok(())
+  ///   }
+  /// }
+  ///
+  /// let window = NonZeroUsize::new(8).unwrap();
+  /// let ordered = Reorder::new(window, Edge);
+  /// # drop(ordered);
+  /// ```
+  ///
+  /// An edge generic over its origin takes the origin from the team it is handed to:
+  ///
+  /// ```
+  /// use core::{
+  ///   convert::Infallible,
+  ///   num::NonZeroUsize,
+  ///   task::{Context, Poll},
+  /// };
+  /// use resident::{
+  ///   Build, Claim, Downstream, DownstreamClosed, Fault, Member, Outcome, Parent, Parts, Priority,
+  ///   Reorder, Staffed, Turn, Unbuilt, Work, pooled, runtime::RuntimeLite,
+  /// };
+  ///
+  /// #[derive(Clone, Copy)]
+  /// struct FrameId;
+  /// struct Frame;
+  /// struct Reply(FrameId);
+  ///
+  /// impl Claim for Reply {
+  ///   type Answer = ();
+  ///   type Fault = &'static str;
+  ///   type Origin = FrameId;
+  ///
+  ///   fn origin(&self) -> FrameId {
+  ///     self.0
+  ///   }
+  ///
+  ///   fn is_withdrawn(&self) -> bool {
+  ///     false
+  ///   }
+  ///
+  ///   fn settle(self, _: Outcome<(), &'static str>) {}
+  /// }
+  ///
+  /// #[derive(Clone)]
+  /// struct Edge;
+  ///
+  /// impl<Origin> Downstream<Origin, Frame> for Edge {
+  ///   fn poll_ready(
+  ///     &mut self,
+  ///     _: &mut Context<'_>,
+  ///     _: Parent<'_, Origin>,
+  ///   ) -> Poll<Result<(), DownstreamClosed<()>>> {
+  ///     Poll::Ready(Ok(()))
+  ///   }
+  ///
+  ///   fn send(&mut self, _: Parent<'_, Origin>, _: Frame) -> Result<(), DownstreamClosed<Frame>> {
+  ///     Ok(())
+  ///   }
+  /// }
+  ///
+  /// struct Maker;
+  /// struct Worker;
+  ///
+  /// impl Build for Maker {
+  ///   type State = Worker;
+  ///   type Error = Infallible;
+  ///
+  ///   fn build(&self, _: Member) -> Result<Worker, Unbuilt<Infallible>> {
+  ///     Ok(Worker)
+  ///   }
+  /// }
+  ///
+  /// impl Work for Worker {
+  ///   type Item = u64;
+  ///   type Output = Frame;
+  ///   type Answer = ();
+  ///   type Fault = &'static str;
+  ///   type Stream = ();
+  ///
+  ///   fn work(&mut self, _: &mut (), turn: &mut Turn<'_, Self>) -> Result<(), Fault<&'static str>> {
+  ///     let _ = turn.emit(0, Frame);
+  ///     Ok(())
+  ///   }
+  /// }
+  ///
+  /// async fn wire<R: RuntimeLite>(runtime: R, resolved: pooled::Resolved<Priority>) {
+  ///   let window = NonZeroUsize::new(8).unwrap();
+  ///   let ordered = Reorder::new(window, Edge);
+  ///   let launched: Result<Staffed<pooled::Producer<u64, Reply, Priority>>, _> =
+  ///     pooled::threads(runtime, resolved, Parts::new(Maker, ordered, ())).await;
+  ///   drop(launched);
+  /// }
+  /// ```
+  ///
+  /// Constructed apart from a team, a generic edge names the origin explicitly:
+  ///
+  /// ```
+  /// use core::{
+  ///   num::NonZeroUsize,
+  ///   task::{Context, Poll},
+  /// };
+  /// use resident::{Downstream, DownstreamClosed, Parent, Reorder};
+  ///
+  /// #[derive(Clone, Copy)]
+  /// struct FrameId;
+  /// struct Frame;
+  ///
+  /// #[derive(Clone)]
+  /// struct Edge;
+  ///
+  /// impl<Origin> Downstream<Origin, Frame> for Edge {
+  ///   fn poll_ready(
+  ///     &mut self,
+  ///     _: &mut Context<'_>,
+  ///     _: Parent<'_, Origin>,
+  ///   ) -> Poll<Result<(), DownstreamClosed<()>>> {
+  ///     Poll::Ready(Ok(()))
+  ///   }
+  ///
+  ///   fn send(&mut self, _: Parent<'_, Origin>, _: Frame) -> Result<(), DownstreamClosed<Frame>> {
+  ///     Ok(())
+  ///   }
+  /// }
+  ///
+  /// let window = NonZeroUsize::new(8).unwrap();
+  /// let ordered = Reorder::<_, FrameId, _>::new(window, Edge);
+  /// # drop(ordered);
+  /// ```
   pub fn new(window: NonZeroUsize, inner: S) -> Self {
     Self {
       inner,
