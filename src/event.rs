@@ -708,7 +708,10 @@ pub struct ShutdownReport {
 }
 
 impl ShutdownReport {
-  /// How many streams finished: each stream whose [`finish`](crate::Work::finish) hook returned.
+  /// How many [`finish`](crate::Work::finish) hooks returned: one for each stream that a graceful
+  /// stop found open and that had worked an item; in a pooled team, one for each member that had. A
+  /// hook that panicked, or that came back once its member had been taken out of service, is not
+  /// counted.
   pub const fn finished(&self) -> usize {
     self.finished
   }

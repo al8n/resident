@@ -57,6 +57,11 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   graceful stop's deadline a time to return in; without it they have none.
 - `ShutdownReport::count`: how many of a team's items were settled with each outcome, from its
   launch to its stop.
+- `Work::finish` and `AsyncWork::finish` run at a graceful stop: once for each open stream that
+  worked an item, or, in a pooled team, for each member that did. `Tail::emit`, `Tail::is_stopping`
+  and, awaited, `AsyncTail`'s, with `AsyncTail::stopping`: what a hook sends goes below under the
+  last item worked, and `Parent::is_tail` reads `true`. `ShutdownReport::finished` counts the hooks
+  that returned.
 - `Reply`, `Requests` (`over`, `call`, `call_blocking`), `Parts::with_service`, `Turn::request`,
   `AsyncTurn::request`, and `RequestError::Undeclared`: send requests between teams. A request is
   withdrawn on a stop, or once its member is given up; its wait counts as the service's time; and a

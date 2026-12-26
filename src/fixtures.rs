@@ -230,8 +230,10 @@ pub(crate) enum Entry {
   Mark(Mark, Filing),
   /// The node below was told that a stream ended, with its fate, under the item that names it.
   Ended(Fate, Filing),
-  /// The node below took an output in, filed so.
+  /// The node below took an item's output in, filed so.
   Sent(Filing),
+  /// The node below took a tail in: an output that a `finish` sent, filed so.
+  Tail(Filing),
   /// The node below was polled for a flush.
   Flush,
   /// A ticket was settled: its id, and the outcome's name.
@@ -467,7 +469,8 @@ struct Node<O> {
   sent: Vec<(Filing, O)>,
   /// Every mark it was told, in order.
   marks: Vec<(Mark, Filing)>,
-  /// What the parent of each mark, and of each stream's end, said beside its filing, in order.
+  /// What the parent of each mark, of each tail, and of each stream's end, said beside its filing, in
+  /// order.
   standings: Vec<Standing>,
   /// The waker of each poll of a flush, in order.
   flushes: Vec<Waker>,
@@ -834,7 +837,8 @@ impl<O> Below<O> {
     lock(&self.node).marks.clone()
   }
 
-  /// What the parent of each mark, and of each stream's end, said beside its filing, in order.
+  /// What the parent of each mark, of each tail, and of each stream's end, said beside its filing, in
+  /// order.
   pub(crate) fn standings(&self) -> Vec<Standing> {
     lock(&self.node).standings.clone()
   }
@@ -1037,9 +1041,16 @@ impl<O: Send + 'static> Downstream<u64, O> for Edge<O> {
       );
       node.held += 1;
       node.sent.push((filing, output));
+      if parent.is_tail() {
+        node.standings.push(Standing::of(parent));
+      }
       mem::take(&mut node.panic_next_send)
     };
-    self.log.push(Entry::Sent(filing));
+    self.log.push(if parent.is_tail() {
+      Entry::Tail(filing)
+    } else {
+      Entry::Sent(filing)
+    });
     // The output is taken in, and stays below.
     if panics {
       panic!("a send that panics");

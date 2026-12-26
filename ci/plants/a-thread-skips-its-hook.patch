@@ -1,0 +1,18 @@
+diff --git a/src/member.rs b/src/member.rs
+index 3ae843c..0126329 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -5450,12 +5450,7 @@ where
+         }
+         Ask::Finish => {
+           let ended = match (state.get_mut(), machine.lend_tail()) {
+-            (Some(body), Some(mut lending)) => {
+-              // `lending`'s drop returns what its doors caught.
+-              let (stream, doors) = lending.split();
+-              let mut observed = ObservedDoors::new(doors, &observer);
+-              C::finish(body, stream, &mut observed, &member_waker, &waker)
+-            }
++            (Some(_), Some(_)) => FinishEnd::Returned,
+             (None, _) => FinishEnd::Returned,
+             (Some(_), None) => FinishEnd::Fenced,
+           };

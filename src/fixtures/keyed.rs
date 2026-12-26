@@ -39,7 +39,8 @@ use crate::{
   },
   ledger::Stage,
   member::{
-    Ask, BuildEnd, CallEnd, Caught, End, Ended, Hands, Lending, Loop, Mark, Outbox, Shares,
+    Ask, BuildEnd, CallEnd, Caught, End, Ended, FinishEnd, Hands, Lending, Loop, Mark, Outbox,
+    Shares,
   },
   park::MemberWaker,
   pipelined::intake::PipelinedIntake,
@@ -497,6 +498,7 @@ where
       machine,
       out: Outbox::default(),
       body: None,
+      hook: None,
     };
     (place, runner)
   }
@@ -574,6 +576,9 @@ pub(crate) fn answers(call: Call<'_>) -> Worked {
 /// What a call of `prepare` answers.
 pub(crate) type Prepared = Result<super::DropsWith, Fault<&'static str>>;
 
+/// What a body does in its `finish`: with its stream's state, and through its doors.
+pub(crate) type Hook<S> = Box<dyn FnMut(&mut S, &mut dyn Doors<u64, u64>)>;
+
 /// A member's loop, whose runner a law is.
 pub(crate) struct Runner<N: Intake<Item = Parcel, Claim = Ticket>> {
   machine: Loop<N, Edge<u64>, u64>,
@@ -581,6 +586,8 @@ pub(crate) struct Runner<N: Intake<Item = Parcel, Claim = Ticket>> {
   pub(crate) out: Outbox,
   /// What the member's body keeps, where a law gave it something: it goes with the body's state.
   pub(crate) body: Option<super::DropsWith>,
+  /// What the member's body does in its `finish`, where a law says so.
+  pub(crate) hook: Option<Hook<N::Stream>>,
 }
 
 impl<M: Mobility<Kept>> Runner<TakesOf<M>> {
@@ -648,6 +655,26 @@ impl<N: Intake<Item = Parcel, Claim = Ticket>> Runner<N> {
             Err(payload) => resume_unwind(payload),
           };
           self.machine.called(end);
+        }
+        Ask::Finish => {
+          let hook = &mut self.hook;
+          let ended = {
+            let mut lent = self
+              .machine
+              .lend_tail()
+              .expect("a `finish` has its stream's state");
+            let (stream, doors) = lent.split();
+            catch_unwind(AssertUnwindSafe(|| {
+              if let Some(hook) = hook {
+                hook(stream, doors);
+              }
+            }))
+          };
+          self.machine.finish_ended(match ended {
+            Ok(()) => FinishEnd::Returned,
+            Err(payload) if payload.is::<Crash>() => FinishEnd::Panicked(Held::new(payload)),
+            Err(payload) => resume_unwind(payload),
+          });
         }
         Ask::DropState => {
           drop(self.body.take());

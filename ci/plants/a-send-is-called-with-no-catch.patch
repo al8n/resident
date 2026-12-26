@@ -1,8 +1,8 @@
 diff --git a/src/member.rs b/src/member.rs
-index 145dbef..b4a100f 100644
+index 853e4e7..012785b 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1487,10 +1487,9 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+@@ -1579,10 +1579,9 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
        return Stepped::Go;
      }
      // The closure holds the clone, which is vacated on panic, and the output, which the send takes.
@@ -16,19 +16,21 @@ index 145dbef..b4a100f 100644
          self.way.record.sent();
          close_lane(self.closed, parent.lane_index());
          out.refused(caught);
-@@ -1498,15 +1497,6 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+@@ -1590,17 +1589,6 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
          emit.step = EmitStep::ClosedWrite;
          return Stepped::Go;
        }
 -      Err(payload) => {
 -        self.way.record.faulted();
 -        caught.push(Caught::new(CallbackKind::Send, payload));
--        emitted(self.ledger, at);
+-        if !self.tail {
+-          emitted(self.ledger, at);
+-        }
 -        out.vacate(caught);
 -        self.vacated.store(true, Ordering::Relaxed);
 -        emit.step = EmitStep::PanickedWrite;
 -        return Stepped::Go;
 -      }
      }
-     emitted(self.ledger, at);
-     // The send has ended, and the wait that this door's `poll_ready` answered `Ready` from is
+     if !self.tail {
+       emitted(self.ledger, at);

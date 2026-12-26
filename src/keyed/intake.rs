@@ -22,7 +22,7 @@ use crate::{
   claim::{dispose, let_go},
   entry::{Checked, CheckedIn},
   held::Held,
-  intake::Intake,
+  intake::{Finishing, Intake},
   keyed::Mobility,
   ledger::TurnKind,
   lists::{Look, Looked},
@@ -131,6 +131,13 @@ impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize, B: Between>
       M::take(stream.id().get(), rests, &mut self.shelf)
     });
     self.current = Some((stream, state));
+  }
+
+  /// The state in hand, and what its stream's last worked item was filed under. `None`: no stream
+  /// is in hand, or it has no state.
+  pub(crate) fn state_and_tail(&mut self) -> Option<(&mut S, &Filed<G::Origin>)> {
+    let (_, state) = self.current.as_mut()?;
+    Some((state.as_mut()?, self.tail.get()?))
   }
 
   /// The turn over the stream in hand worked an item, which was filed under `filed`. What it
@@ -329,7 +336,7 @@ where
         Checked::Finish(rested) => {
           self.hold(stream, Some(rested));
           self.finishing = true;
-          return Poll::Ready(Took::State);
+          return Poll::Ready(Took::Finish);
         }
       }
     }
@@ -355,6 +362,10 @@ where
 
   fn worked(&mut self, filed: Filed<G::Origin>, caught: &mut Vec<Caught>) {
     self.files(filed, caught);
+  }
+
+  fn finishing(&mut self) -> Option<Finishing<'_, Self>> {
+    self.state_and_tail()
   }
 
   fn boundary(&mut self, cause: Option<Displacement>, acts: &mut dyn Acts<G>) {

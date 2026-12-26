@@ -7,6 +7,7 @@ use core::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::Out;
 use crate::{
   Fingerprint, Limit, Machine, Member, MemberIndex, Priority, TeamOptions, Width,
   fixtures::{Item, LABEL},
@@ -91,6 +92,10 @@ pub(super) enum HookAct {
   Returns,
   /// It does not return until its gate is opened.
   Stall(Gate),
+  /// It sends this through its tail, polled to its end, and then returns.
+  Emits(Out),
+  /// It panics, with [`PANIC`].
+  Panics,
 }
 
 /// What a state's drop does.

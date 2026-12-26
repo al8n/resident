@@ -1,7 +1,8 @@
 diff --git a/src/intake.rs b/src/intake.rs
+index 65cd687..d21593f 100644
 --- a/src/intake.rs
 +++ b/src/intake.rs
-@@ -174,9 +174,8 @@ impl<I: Send + 'static, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Intake
+@@ -200,9 +200,8 @@ impl<I: Send + 'static, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Intake
    }
  
    fn worked(&mut self, filed: Filed<G::Origin>, caught: &mut Vec<Caught>) {
@@ -12,4 +13,4 @@ diff --git a/src/intake.rs b/src/intake.rs
 +    drop(self.last.replace(filed));
    }
  
-   fn boundary(&mut self, _cause: Option<Displacement>, _acts: &mut dyn Acts<G>) {}
+   fn finishing(&mut self) -> Option<Finishing<'_, Self>> {

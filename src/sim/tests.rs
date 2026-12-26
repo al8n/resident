@@ -12,7 +12,7 @@ use super::{
   Out, Sim,
   freeze::landings,
   member::{At, Gen},
-  plan::{Act, DropAct, FAIL, Gate, PANIC, Plan},
+  plan::{Act, DropAct, FAIL, Gate, HookAct, PANIC, Plan},
   run::{Script, Timed},
 };
 use crate::{
@@ -936,6 +936,154 @@ fn d107_a_stop_report_counts_every_hook_that_returned() {
     Some((2, 0))
   );
   sim.finished();
+}
+
+/// A team of one member of `kind`, over a node below with no room: it worked the item 1, and its
+/// hook does `act`. Its input has not ended.
+fn hooked(kind: MemberKind, act: HookAct) -> (Sim, Member) {
+  let x = 1;
+  let mut sim = Sim::new(Plan::standing(kind, 1).room(0));
+  sim.launch();
+  sim.send(Priority::Batch, x);
+  sim.settle();
+  assert_eq!(sim.outcome(x), Some(Ok(x)));
+  let member = sim.worker(x).expect("the member worked its item");
+  sim.set_hook(member.index(), act);
+  (sim, member)
+}
+
+/// When the team stopped, how many hooks its report counts, and how many threads were left behind.
+fn ended(sim: &Sim) -> Option<(Moment, (usize, usize))> {
+  stopped(sim).map(|(when, report)| (when, counted(&report)))
+}
+
+#[test]
+fn a_hook_that_hangs_is_fenced_and_blames_nobody() {
+  both(|kind| {
+    let (mut sim, member) = hooked(kind, HookAct::Stall(Gate(1)));
+    sim.end_input();
+    sim.advance(secs(60));
+    assert_eq!(ended(&sim), None, "{kind:?}");
+    sim.advance(secs(62));
+    // A thread's fence is told as its stall, and a task's as its loss.
+    let fenced: Vec<_> = match kind {
+      MemberKind::Thread => out_of_service(&sim)
+        .iter()
+        .map(|stall| {
+          assert!(!stall.is_in_poll(), "a hook is the body's own call");
+          (stall.member(), stall.in_hand())
+        })
+        .collect(),
+      MemberKind::Task => losses(&sim)
+        .iter()
+        .map(|(_, report)| (report.loss().member(), report.loss().in_hand()))
+        .collect(),
+    };
+    assert_eq!(fenced, [(member, 0)], "{kind:?}");
+    assert!(nobody_blamed(&sim, &[1]));
+    assert_eq!(
+      ended(&sim).map(|(_, counted)| counted),
+      Some((0, 0)),
+      "{kind:?}"
+    );
+    sim.finished();
+  });
+}
+
+#[test]
+fn a_tail_waits_on_the_node_belows_time() {
+  both(|kind| {
+    let output = (1, 30);
+    let (mut sim, member) = hooked(kind, HookAct::Emits(output));
+    sim.end_input();
+    // Two stall timeouts pass, and the node below has no room.
+    sim.advance(secs(121));
+    assert!(out_of_service(&sim).is_empty(), "{kind:?}");
+    assert_eq!(ended(&sim), None, "{kind:?}");
+    sim.below().widen(1);
+    sim.settle();
+    let sent: Vec<_> = sim.below().sent().into_iter().map(|sent| sent.1).collect();
+    assert_eq!(sent, [output], "{kind:?}");
+    assert!(
+      matches!(sim.tail_replies(), [(by, Ok(()))] if *by == member),
+      "{kind:?}: {:?}",
+      sim.tail_replies()
+    );
+    assert_eq!(
+      ended(&sim).map(|(_, counted)| counted),
+      Some((1, 0)),
+      "{kind:?}"
+    );
+    sim.finished();
+  });
+}
+
+#[test]
+fn an_abort_hands_a_waiting_tail_back() {
+  both(|kind| {
+    let output = (1, 30);
+    let (mut sim, _) = hooked(kind, HookAct::Emits(output));
+    sim.end_input();
+    sim.advance(secs(2));
+    assert_eq!(sim.below().permits(), 1, "its hook waits for room");
+    sim.stop(Stopping::Aborting, Some(secs(10)));
+    sim.advance(secs(3));
+    assert!(
+      matches!(sim.tail_replies(), [(_, Err(EmitError::Stopping(back)))] if *back == output),
+      "{kind:?}: {:?}",
+      sim.tail_replies()
+    );
+    assert_eq!(ended(&sim), Some((at(3), (1, 0))), "{kind:?}");
+    sim.finished();
+  });
+}
+
+#[test]
+fn a_deadline_leaves_a_hook_no_time() {
+  both(|kind| {
+    let output = (1, 30);
+    let (mut sim, _) = hooked(kind, HookAct::Emits(output));
+    // Read at 1 s: its deadline is at 3 s.
+    sim.stop(Stopping::Graceful, Some(secs(2)));
+    sim.advance(secs(2));
+    assert_eq!(sim.below().permits(), 1, "its hook waits for room");
+    assert_eq!(ended(&sim), None, "{kind:?}");
+    sim.advance(secs(3));
+    let left = usize::from(kind == MemberKind::Thread);
+    assert_eq!(ended(&sim), Some((at(3), (0, left))), "{kind:?}");
+    match kind {
+      // Cancelled where it waited: its output went with it.
+      MemberKind::Task => assert!(sim.tail_replies().is_empty()),
+      // Left behind: it runs on, and its cell is closed.
+      MemberKind::Thread => assert!(
+        matches!(sim.tail_replies(), [(_, Err(EmitError::GivenUp(back)))] if *back == output),
+        "{:?}",
+        sim.tail_replies()
+      ),
+    }
+    sim.finished();
+  });
+}
+
+#[test]
+fn a_deadlines_grace_lets_a_hook_return() {
+  both(|kind| {
+    let output = (1, 30);
+    let (mut sim, _) = hooked(kind, HookAct::Emits(output));
+    // Read at 1 s: its deadline is at 3 s, and its grace is over at 5 s.
+    sim.stop_by(secs(2), secs(2));
+    sim.advance(secs(2));
+    assert_eq!(sim.below().permits(), 1, "its hook waits for room");
+    sim.advance(secs(3));
+    // Woken at the deadline, the hook has its output again, and returns.
+    assert!(
+      matches!(sim.tail_replies(), [(_, Err(EmitError::Stopping(back)))] if *back == output),
+      "{kind:?}: {:?}",
+      sim.tail_replies()
+    );
+    assert_eq!(ended(&sim), Some((at(3), (1, 0))), "{kind:?}");
+    sim.finished();
+  });
 }
 
 #[test]

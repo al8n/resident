@@ -1,12 +1,12 @@
 diff --git a/src/member.rs b/src/member.rs
-index 41b64f3..51bedf8 100644
+index 853e4e7..e8699d0 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1473,6 +1473,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+@@ -1996,6 +1996,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
      let stage = self.ledger.stage();
      match emit.step {
        EmitStep::Begin => {
 +        let _ = self.heartbeat.progress(self.beat);
-         if !self.claims.holds(at)
+         if !self.tail
+           && !self.claims.holds(at)
            && let Some(output) = emit.output.take()
-         {

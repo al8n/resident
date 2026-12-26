@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index 3ae843c..8eefd0f 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -4445,7 +4445,7 @@ where
+         if self
+           .words
+           .heartbeat()
+-          .set(&self.beat, Activity::Working, None, true, false)
++          .set(&self.beat, Activity::Idle, None, true, false)
+           .is_err()
+         {
+           self.phase = Phase::LetGo;

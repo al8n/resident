@@ -4384,19 +4384,23 @@ fn member_loop_steps_build_enlist_turn_and_graceful_exit() {
 
   // Close the channel so the next take ends gracefully.
   assert!(bench.tx.close());
-  let mut dropped = false;
+  let mut asked = Vec::new();
   let end = loop {
     match machine.step(&mut out) {
       Ask::Go | Ask::Yield => {}
+      Ask::Finish => {
+        asked.push("Finish");
+        machine.finish_ended(FinishEnd::Returned);
+      }
       Ask::DropState => {
-        dropped = true;
+        asked.push("DropState");
         machine.state_dropped();
       }
       Ask::End(end) => break end,
       other => panic!("unexpected ask at graceful end: {other:?}"),
     }
   };
-  assert!(dropped);
+  assert_eq!(asked, ["Finish", "DropState"]);
   assert_eq!(
     end,
     End::Stated(Fact::Exited {
@@ -4490,6 +4494,164 @@ fn a_tail_is_filed_under_the_last_item_worked() {
     let filed = machine.intake.last().expect("the turn worked an item");
     let parent = filed.parent();
     assert_eq!((*parent.origin(), parent.ordinal()), (last, last - 1));
+  }
+}
+
+#[test]
+fn a_recovery_keeps_what_its_last_item_was_filed_under() {
+  /// A payload that notes its drop by its item's id.
+  struct Noted {
+    id: u64,
+    dropped: Arc<Mutex<Vec<u64>>>,
+  }
+
+  impl Drop for Noted {
+    fn drop(&mut self) {
+      lock(&self.dropped).push(self.id);
+    }
+  }
+
+  // First: no prior turn on this generation. Second: a recoverable fault already filed an older
+  // item before the generation's first `Ok`.
+  for had_older in [false, true] {
+    let gen1 = Member::new(MemberIndex::new(0), Generation::new(1));
+    let log = Log::default();
+    let below = Below::new(8, &log);
+    let resolved = fixtures::resolved(1, 4);
+    let (tx, rx) = fairlane::channel(resolved.bands().clone()).expect("a team's channel is made");
+    let cell = Arc::new(DownstreamCell::new());
+    assert!(cell.fill(below.edge(), &mut Vec::new()).is_ok());
+    let receiver = Arc::new(ReceiverCell::new());
+    assert!(receiver.fill(rx).is_ok());
+    let shares = Shares {
+      claims: Arc::new(Claims::new()),
+      downstream: cell,
+      request: Arc::new(crate::requests::GenRequestCell::new()),
+      services: Arc::new(ServiceCell::empty()),
+      quarantine: Arc::new(Quarantine::new(8)),
+      suspects: Box::new(Nowhere),
+      flusher: Waker::noop().clone(),
+      late: Arc::new(LateMarks::new()),
+      lends: Arc::new(LateLends::new()),
+      record: record(),
+      fingerprint: |_| None,
+    };
+    let hands: Hands<Noted, Ticket, Edge<u64>, u64> =
+      Hands::new(gen1, Utf8Bytes::from(LABEL), shares);
+    let mut machine = Loop::<PooledIntake<_, _, _, _>, _, _>::new(
+      gen1,
+      MemberKind::Task,
+      Arc::new(crate::driver::Words::new(Waker::noop().clone())),
+      Waker::noop().clone(),
+      PooledSeed {
+        receiver,
+        caps: Arc::new(Caps::new(&resolved)),
+      },
+      hands,
+    );
+    let mut out = Outbox::default();
+    assert_eq!(machine.step(&mut out), Ask::Build);
+    machine.built(BuildEnd::Built);
+    assert_eq!(machine.step(&mut out), Ask::Go);
+    assert_eq!(machine.step(&mut out), Ask::Yield);
+    assert_eq!(out.facts, [Fact::Built(gen1)]);
+    out.facts.clear();
+
+    let dropped = Arc::new(Mutex::new(Vec::new()));
+    let send = |id: u64| {
+      let (ticket, _stub) = Ticket::new(id, &log);
+      let room = tx
+        .try_reserve(Band::Work(Priority::Batch))
+        .expect("the batch lane has room");
+      let item = Noted {
+        id,
+        dropped: Arc::clone(&dropped),
+      };
+      assert!(pooled::send(room, Envelope::new(item, ticket)).is_ok());
+    };
+
+    if had_older {
+      send(1);
+      loop {
+        match machine.step(&mut out) {
+          Ask::Go | Ask::Yield => {}
+          Ask::Park => break,
+          Ask::Call => {
+            let lent = machine.lend().expect("a call has its turn");
+            assert_eq!(lent.items().len(), 1);
+            drop(lent);
+            machine.called(CallEnd::Ended(Ended::returned(Err(Fault::Recoverable(
+              "try again",
+            )))));
+          }
+          other => panic!("a recoverable turn asks for nothing else: {other:?}"),
+        }
+      }
+      assert!(out.facts.is_empty(), "a faulted turn recovers nothing");
+      let older = machine
+        .intake
+        .last()
+        .map(|filed| (*filed.parent().origin(), filed.parent().ordinal()));
+      assert_eq!(older, Some((1, 0)));
+      lock(&dropped).clear();
+    }
+
+    let (first, second, second_ordinal) = if had_older { (2, 3, 2) } else { (1, 2, 1) };
+    send(first);
+    send(second);
+
+    let mut recovered = 0;
+    let mut dropped_before_recovered = Vec::new();
+    loop {
+      match machine.step(&mut out) {
+        Ask::Go => assert!(out.facts.is_empty()),
+        Ask::Yield => {
+          for fact in out.facts.drain(..) {
+            assert_eq!(
+              fact,
+              Fact::Recovered {
+                member: gen1,
+                stage: crate::ledger::Stage::Work,
+              }
+            );
+            recovered += 1;
+            dropped_before_recovered = lock(&dropped).clone();
+          }
+        }
+        Ask::Park => {
+          assert!(out.facts.is_empty());
+          break;
+        }
+        Ask::Call => {
+          let mut lent = machine.lend().expect("a call has its turn");
+          assert_eq!(lent.items().len(), 2);
+          for (at, item) in lent.items().iter().enumerate() {
+            assert!(Doors::<u64, u64>::answer(lent.doors(), at, item.id).is_ok());
+          }
+          drop(lent);
+          machine.called(CallEnd::Ended(Ended::returned(Ok(()))));
+        }
+        other => panic!("a recovery turn asks for nothing else: {other:?}"),
+      }
+    }
+
+    assert_eq!(recovered, 1, "had_older={had_older}");
+    assert_eq!(
+      dropped_before_recovered,
+      [first, second],
+      "both payloads go before Recovered is told (had_older={had_older})"
+    );
+    let last = machine
+      .intake
+      .last()
+      .map(|filed| (*filed.parent().origin(), filed.parent().ordinal()));
+    assert_eq!(
+      last,
+      Some((second, second_ordinal)),
+      "had_older={had_older}"
+    );
+    assert!(out.caught.is_empty());
+    assert!(out.defects.is_empty());
   }
 }
 
@@ -4621,6 +4783,285 @@ fn a_replaced_origin_goes_after_the_marks() {
   );
   // The member goes on.
   assert_eq!(turn(3), (true, Vec::new()));
+}
+
+/// A member whose work has come to its end: its loop, parked behind one turn of the items `ids`, each
+/// answered with its id, over `bench`; and a channel with nothing in it that no end sends into.
+fn worked(bench: &Bench, ids: &[u64]) -> (Stepping<Ticket, Edge<u64>>, Vec<Arc<Stub>>) {
+  let (mut machine, tx) = stepping(&bench.resolved, bench.hands());
+  let stubs = ids
+    .iter()
+    .map(|&id| {
+      let (ticket, stub) = Ticket::new(id, &bench.log);
+      let room = tx
+        .try_reserve(Band::Work(Priority::Batch))
+        .expect("the batch lane has room");
+      assert!(pooled::send(room, Envelope::new(Item::new(id), ticket)).is_ok());
+      stub
+    })
+    .collect();
+  answers_until_it_parks(&mut machine, &mut Outbox::default());
+  drop(tx);
+  (machine, stubs)
+}
+
+/// Steps `machine` until its hook is asked for, or to its end.
+fn to_its_hook<G, D>(machine: &mut Stepping<G, D>, out: &mut Outbox) -> Ask
+where
+  G: Claim<Answer = u64, Fault = &'static str>,
+  D: Downstream<G::Origin, u64>,
+{
+  loop {
+    match machine.step(out) {
+      Ask::Go | Ask::Yield => {}
+      ask => return ask,
+    }
+  }
+}
+
+/// Steps `machine` to its end. `finish` is its body's hook, and `did` is told of it, and of the drop
+/// of the body's state.
+fn to_its_end<G, D>(
+  machine: &mut Stepping<G, D>,
+  out: &mut Outbox,
+  mut finish: impl FnMut(&mut Stepping<G, D>) -> FinishEnd,
+  mut did: impl FnMut(&'static str),
+) -> End
+where
+  G: Claim<Answer = u64, Fault = &'static str>,
+  D: Downstream<G::Origin, u64>,
+{
+  let mut hooks = 0;
+  loop {
+    match to_its_hook(machine, out) {
+      Ask::Finish => {
+        hooks += 1;
+        assert_eq!(hooks, 1, "a member's hook comes once");
+        did("Finish");
+        let ended = finish(machine);
+        machine.finish_ended(ended);
+      }
+      Ask::DropState => {
+        did("DropState");
+        machine.state_dropped();
+      }
+      Ask::End(end) => return end,
+      other => panic!("a member whose work has ended asks for nothing else: {other:?}"),
+    }
+  }
+}
+
+/// One `emit` of `output` through the tail that `machine` lends, polled once.
+fn emits_a_tail(
+  machine: &mut Stepping<Ticket, Edge<u64>>,
+  output: u64,
+) -> Poll<Result<(), EmitError<u64>>> {
+  let mut lent = machine.lend_tail().expect("a `finish` is lent its doors");
+  let (_, doors) = lent.split();
+  let mut emit = Emit::new(0, output);
+  Doors::<u64, u64>::poll_emit(doors, &mut Context::from_waker(Waker::noop()), &mut emit)
+}
+
+#[test]
+fn a_hook_comes_once_at_the_end_of_the_work() {
+  for (ids, asked, finished) in [
+    (&[1][..], &["Finish", "DropState"][..], 1),
+    (&[], &["DropState"], 0),
+  ] {
+    let bench = Bench::new(None);
+    let (mut machine, _stubs) = worked(&bench, ids);
+    let mut did = Vec::new();
+    let end = to_its_end(
+      &mut machine,
+      &mut Outbox::default(),
+      |_| FinishEnd::Returned,
+      |what| did.push(what),
+    );
+    assert_eq!(did, asked);
+    assert_eq!(
+      end,
+      End::Stated(Fact::Exited {
+        member: member(),
+        stopping: Stopping::Graceful,
+      })
+    );
+    assert_eq!(bench.record.finished.read(), finished);
+  }
+}
+
+#[test]
+fn a_tail_goes_below_after_its_last_item() {
+  let bench = Bench::new(None);
+  let (mut machine, _stubs) = worked(&bench, &[1, 2]);
+  let mut answer = None;
+  to_its_end(
+    &mut machine,
+    &mut Outbox::default(),
+    |machine| {
+      answer = Some(emits_a_tail(machine, 30));
+      FinishEnd::Returned
+    },
+    |_| {},
+  );
+  assert!(matches!(answer, Some(Poll::Ready(Ok(())))), "{answer:?}");
+  let below: Vec<_> = bench
+    .log
+    .entries()
+    .into_iter()
+    .filter(|entry| {
+      matches!(
+        entry,
+        Entry::Mark(Mark::Settled(_), _) | Entry::Sent(_) | Entry::Tail(_)
+      )
+    })
+    .collect();
+  assert_eq!(
+    below,
+    [
+      Entry::Mark(Mark::Settled(Fate::Whole), filing(1, 0)),
+      Entry::Mark(Mark::Settled(Fate::Whole), filing(2, 1)),
+      Entry::Tail(filing(2, 1)),
+    ]
+  );
+  assert_eq!(bench.below.sent(), [(filing(2, 1), 30)]);
+}
+
+#[test]
+fn a_refused_tail_comes_back() {
+  type Break = fn(&Bench, &mut Stepping<Ticket, Edge<u64>>);
+  let refusals: [(&str, usize, Break); 4] = [
+    ("Closed", 1, |bench, _| bench.below.close()),
+    ("Stopping", 0, |_, machine| {
+      machine.words.stop().raise(&mut Vec::new());
+    }),
+    ("GivenUp", 1, |bench, _| {
+      drop(bench.cell.close(&mut Vec::new()));
+    }),
+    ("GivenUp", 1, |bench, _| bench.below.panic_next_ready()),
+  ];
+  for (refusal, room, breaks) in refusals {
+    let bench = Bench::with_room(room, None);
+    let (mut machine, stubs) = worked(&bench, &[1]);
+    assert_eq!(
+      to_its_hook(&mut machine, &mut Outbox::default()),
+      Ask::Finish
+    );
+    breaks(&bench, &mut machine);
+    let marks = bench.marks();
+    let (name, output) = match emits_a_tail(&mut machine, 30) {
+      Poll::Ready(Err(EmitError::Answered(output))) => ("Answered", output),
+      Poll::Ready(Err(EmitError::Stopping(output))) => ("Stopping", output),
+      Poll::Ready(Err(EmitError::Closed(output))) => ("Closed", output),
+      Poll::Ready(Err(EmitError::GivenUp(output))) => ("GivenUp", output),
+      other => panic!("this tail does not go below: {other:?}"),
+    };
+    assert_eq!((name, output), (refusal, 30));
+    assert_eq!(bench.marks(), marks, "no mark is told for a tail");
+    assert_eq!(stubs[0].outcomes().len(), 1, "and no claim is settled");
+    assert_eq!(bench.record.finished.read(), 0);
+  }
+}
+
+#[test]
+fn a_hook_that_panics_loses_its_state_and_blames_nobody() {
+  let did = Did::default();
+  let says = Arc::clone(&did);
+  let payloads: [Box<dyn Any + Send>; 2] = [
+    Box::new("the hook broke"),
+    Box::new(DropsWith::new(move || lock(&says).push(("payload", 0)))),
+  ];
+  for (payload, reason) in payloads.into_iter().zip(["the hook broke", ""]) {
+    lock(&did).clear();
+    let bench = Bench::new(None);
+    let (mut machine, stubs) = worked(&bench, &[1]);
+    let mut payload = Some(payload);
+    let end = to_its_end(
+      &mut machine,
+      &mut Outbox::default(),
+      |_| FinishEnd::Panicked(Held::new(payload.take().expect("one hook"))),
+      |what| lock(&did).push((what, 0)),
+    );
+    assert_eq!(
+      end,
+      End::Stated(Fact::Lost {
+        member: member(),
+        kind: LossKind::Panicked,
+        turn: TurnKind::Fresh,
+        left: 0,
+        blamed: false,
+        explains: None,
+        reason: Utf8Bytes::from_static(reason),
+      })
+    );
+    let names: Vec<_> = lock(&did).iter().map(|&(what, _)| what).collect();
+    let expected: &[&str] = if reason.is_empty() {
+      &["Finish", "DropState", "payload"]
+    } else {
+      &["Finish", "DropState"]
+    };
+    assert_eq!(names, expected);
+    assert_eq!(bench.record.finished.read(), 0);
+    assert_eq!(stubs[0].outcomes(), [Ok(1)]);
+  }
+}
+
+#[test]
+fn a_hook_back_at_the_fence_is_counted_by_nobody() {
+  for (kind, fact) in [
+    (MemberKind::Thread, Fact::Late(member())),
+    (MemberKind::Task, Fact::Crashed(member())),
+  ] {
+    let bench = Bench::new(None);
+    let (mut machine, _stubs) = worked(&bench, &[1]);
+    machine.kind = kind;
+    let end = to_its_end(
+      &mut machine,
+      &mut Outbox::default(),
+      |machine| {
+        let heartbeat = machine.words.heartbeat();
+        let reading = heartbeat.read();
+        assert!(reading.call, "a hook is the body's call");
+        assert!(heartbeat.fence(reading));
+        FinishEnd::Returned
+      },
+      |_| {},
+    );
+    assert_eq!(end, End::Stated(fact));
+    assert_eq!(bench.record.finished.read(), 0);
+  }
+}
+
+#[test]
+fn a_stop_raised_at_the_end_of_the_work_gives_no_hook() {
+  let bench = Bench::new(None);
+  let (mut machine, _stubs) = worked(&bench, &[1]);
+  let mut out = Outbox::default();
+  while !matches!(machine.phase, super::Phase::TakePoll) {
+    assert_eq!(machine.step(&mut out), Ask::Go);
+  }
+  // Its last write read the stop clear, and the take comes behind this.
+  machine.words.stop().raise(&mut Vec::new());
+  while !matches!(machine.phase, super::Phase::EndWrite) {
+    assert_eq!(machine.step(&mut out), Ask::Go, "no hook is called");
+  }
+  assert!(
+    machine.intake.last().is_none(),
+    "what it was to be filed under went as a closed stream's does"
+  );
+  let end = to_its_end(
+    &mut machine,
+    &mut out,
+    |_| FinishEnd::Returned,
+    |what| assert_eq!(what, "DropState"),
+  );
+  assert_eq!(
+    end,
+    End::Stated(Fact::Exited {
+      member: member(),
+      stopping: Stopping::Aborting,
+    })
+  );
+  assert_eq!(bench.record.finished.read(), 0);
 }
 
 #[test]

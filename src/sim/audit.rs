@@ -321,7 +321,8 @@ impl<F: Field> Sim<F> {
     );
   }
 
-  /// No item is told `settled` twice; no output and no mark follows `settled`; an item is told
+  /// No item is told `settled` twice; no output and no mark follows `settled`, but for a tail,
+  /// which comes once its item's ticket is settled; an item is told
   /// `begun` only while no member has it begun and unsettled; `requeued`, only after its `begun`;
   /// every `settled` mark arrives only after its ticket is settled and carries the fate of that
   /// outcome; and in a keyed team no mark or output of a stream follows its one `ended`.
@@ -353,6 +354,14 @@ impl<F: Field> Sim<F> {
               filing.origin
             );
           }
+        }
+        Entry::Tail(filing) => {
+          let item = marked.entry(filing.origin).or_default();
+          assert!(
+            item.ticket_outcome.is_some(),
+            "a tail of item {} comes behind its outcome, {here}",
+            filing.origin
+          );
         }
         Entry::Mark(mark, filing) => {
           if let Some(stream) = field.item_stream(filing.origin) {
@@ -786,7 +795,7 @@ impl<F: Field> Sim<F> {
     let report = stopped.expect("the finish told `Stopped`");
     assert_eq!(
       report.finished(),
-      self.hooks,
+      self.hooks_at_finish,
       "the stop's report counts the hooks that returned"
     );
     assert_eq!(

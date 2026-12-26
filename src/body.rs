@@ -12,13 +12,15 @@ use core::{
 use std::panic::catch_unwind;
 
 use crate::{
-  AsyncPipelined, AsyncTurn, AsyncWork, Fault, Fingerprint, Observer, Pipelined, Turn, Work,
+  AsyncPipelined, AsyncTail, AsyncTurn, AsyncWork, Fault, Fingerprint, Observer, Pipelined, Tail,
+  Turn, Work,
   claim::discard,
   held::Held,
-  member::{CallEnd, Cleanup, Ended, catch_once, tell_caught},
+  member::{CallEnd, Cleanup, Ended, FinishEnd, catch_once, tell_caught},
   park::{Called, MemberWaker, in_call},
   pipelined,
   stop::Ends,
+  tail::TailDoors,
   work::Doors,
 };
 
@@ -71,6 +73,16 @@ pub(crate) trait OnThread: 'static {
     member: &MemberWaker,
     waker: &Waker,
   ) -> CallEnd<Self::Fault, Self::Made>;
+
+  /// Calls the body's `finish` for `stream`, under a catch. Its door parks on `member`, and is
+  /// polled with `waker`.
+  fn finish(
+    body: &mut Self::Body,
+    stream: &mut Self::Stream,
+    doors: &mut (dyn TailDoors<Self::Output> + Send),
+    member: &MemberWaker,
+    waker: &Waker,
+  ) -> FinishEnd;
 }
 
 /// A body of one stage, which is `work`: a pooled team's, and a keyed team's.
@@ -107,6 +119,21 @@ impl<T: Work + 'static> OnThread for Works<T> {
     ended(catch_unwind(AssertUnwindSafe(|| {
       body.work(stream, &mut turn)
     })))
+  }
+
+  fn finish(
+    body: &mut T,
+    stream: &mut T::Stream,
+    doors: &mut (dyn TailDoors<T::Output> + Send),
+    member: &MemberWaker,
+    waker: &Waker,
+  ) -> FinishEnd {
+    let mut tail = Tail::new(doors, member, waker);
+    // The closure runs the body's `finish` alone.
+    match catch_unwind(AssertUnwindSafe(|| body.finish(stream, &mut tail))) {
+      Ok(()) => FinishEnd::Returned,
+      Err(payload) => FinishEnd::Panicked(Held::new(payload)),
+    }
   }
 }
 
@@ -156,6 +183,21 @@ impl<T: Pipelined<Fault: Send> + 'static> OnThread for Stages<T> {
           body.advance(stream, made, &mut turn)
         })))
       }
+    }
+  }
+
+  fn finish(
+    body: &mut T,
+    stream: &mut T::Stream,
+    doors: &mut (dyn TailDoors<T::Output> + Send),
+    member: &MemberWaker,
+    waker: &Waker,
+  ) -> FinishEnd {
+    let mut tail = Tail::new(doors, member, waker);
+    // The closure runs the body's `finish` alone.
+    match catch_unwind(AssertUnwindSafe(|| body.finish(stream, &mut tail))) {
+      Ok(()) => FinishEnd::Returned,
+      Err(payload) => FinishEnd::Panicked(Held::new(payload)),
     }
   }
 }
@@ -215,6 +257,17 @@ pub(crate) trait OnTask: 'static {
   where
     D: Clone + Send + 'static,
     O: Clone + Send + Sync + 'static;
+
+  /// Calls the body's `finish` for `stream`, and awaits it, as a [`call`](Self::call) is awaited.
+  fn finish<D, O>(
+    body: &mut Self::Body,
+    stream: &mut Self::Stream,
+    doors: &mut (dyn TailDoors<Self::Output> + Send),
+    around: Around<'_, D, O>,
+  ) -> impl Future<Output = FinishEnd> + Send
+  where
+    D: Clone + Send + 'static,
+    O: Clone + Send + Sync + 'static;
 }
 
 impl<T> OnTask for Works<T>
@@ -254,6 +307,26 @@ where
       body.work(stream, turn)
     });
     awaited(drive(future, around).await)
+  }
+
+  async fn finish<D, O>(
+    body: &mut T,
+    stream: &mut T::Stream,
+    doors: &mut (dyn TailDoors<T::Output> + Send),
+    around: Around<'_, D, O>,
+  ) -> FinishEnd
+  where
+    D: Clone + Send + 'static,
+    O: Clone + Send + Sync + 'static,
+  {
+    let mut tail = AsyncTail::new(doors, around.ends);
+    let given = (body, stream, &mut tail);
+    // The closure makes the hook's future alone.
+    let future = catch_once(move || {
+      let (body, stream, tail) = given;
+      body.finish(stream, tail)
+    });
+    finished(drive(future, around).await)
   }
 }
 
@@ -324,6 +397,26 @@ where
       }
     }
   }
+
+  async fn finish<D, O>(
+    body: &mut T,
+    stream: &mut T::Stream,
+    doors: &mut (dyn TailDoors<T::Output> + Send),
+    around: Around<'_, D, O>,
+  ) -> FinishEnd
+  where
+    D: Clone + Send + 'static,
+    O: Clone + Send + Sync + 'static,
+  {
+    let mut tail = AsyncTail::new(doors, around.ends);
+    let given = (body, stream, &mut tail);
+    // The closure makes the hook's future alone.
+    let future = catch_once(move || {
+      let (body, stream, tail) = given;
+      body.finish(stream, tail)
+    });
+    finished(drive(future, around).await)
+  }
 }
 
 /// Drives the future of one call to its end, inside the wrapper of a task's call. `future`: what the
@@ -352,6 +445,15 @@ async fn drive<F: Future, D: Clone, O>(
       .await
     }
     Err(payload) => Called::Panicked(Held::new(payload)),
+  }
+}
+
+/// How an awaited `finish` ended.
+fn finished(called: Called<()>) -> FinishEnd {
+  match called {
+    Called::Returned(_) => FinishEnd::Returned,
+    Called::Panicked(payload) => FinishEnd::Panicked(payload),
+    Called::Fenced => FinishEnd::Fenced,
   }
 }
 

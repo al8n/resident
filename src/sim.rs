@@ -172,6 +172,8 @@ struct Sim<F: Field = PoolField> {
   guard: VecDeque<GuardBatch>,
   gates: BTreeSet<Gate>,
   hooks: usize,
+  /// What each tail's `emit` answered, in order, with the member whose hook asked.
+  tail_replies: Vec<(Member, Result<(), EmitError<Out>>)>,
   faulted: BTreeSet<u64>,
   emit_replies: BTreeMap<u64, Vec<Result<(), EmitError<Out>>>>,
   answer_replies: BTreeMap<u64, Vec<Result<(), u64>>>,
@@ -208,6 +210,8 @@ struct Sim<F: Field = PoolField> {
   told_at_finish: Option<usize>,
   /// How many tickets had read each outcome as the stop's report was made.
   read_at_finish: [usize; OutcomeKind::COUNT],
+  /// How many hooks had returned then.
+  hooks_at_finish: usize,
   /// Whether each `Lost` fact the driver took explains another loss, in order.
   explained: Vec<bool>,
   // The freeze law.
@@ -633,6 +637,7 @@ impl<F: Field> Sim<F> {
       guard: VecDeque::new(),
       gates: BTreeSet::new(),
       hooks: 0,
+      tail_replies: Vec::new(),
       faulted: BTreeSet::new(),
       emit_replies: BTreeMap::new(),
       answer_replies: BTreeMap::new(),
@@ -663,6 +668,7 @@ impl<F: Field> Sim<F> {
       last_settled_at: 0,
       told_at_finish: None,
       read_at_finish: [0; OutcomeKind::COUNT],
+      hooks_at_finish: 0,
       explained: Vec::new(),
       clauses: None,
       label: String::new(),
@@ -960,6 +966,11 @@ impl<F: Field> Sim<F> {
       .get(&id)
       .map(Vec::as_slice)
       .unwrap_or_default()
+  }
+
+  /// What each tail's `emit` answered, in order, with the member whose hook asked.
+  fn tail_replies(&self) -> &[(Member, Result<(), EmitError<Out>>)] {
+    &self.tail_replies
   }
 
   /// Raises the stop's flag. Two stops raised before one sample merge in it: an abort over a
@@ -1593,6 +1604,7 @@ impl<F: Field> Sim<F> {
     self.way = None;
     self.field.finish();
     self.read_at_finish = self.outcomes_so_far();
+    self.hooks_at_finish = self.hooks;
     let report = self.record.report(detached);
     self.tell(Event::Stopped(report));
     let mut caught = Vec::new();
@@ -1706,8 +1718,8 @@ impl<F: Field> Sim<F> {
         trace_log: trace_log.as_ref(),
         facts: &mut self.facts,
         told: &mut told,
-        finished: &self.record.finished,
         hooks: &mut self.hooks,
+        tail_replies: &mut self.tail_replies,
         faulted: &mut self.faulted,
         emit_replies: &mut self.emit_replies,
         answer_replies: &mut self.answer_replies,
@@ -1873,8 +1885,8 @@ impl<F: Field> Sim<F> {
           trace_log: self.field.trace_log(),
           facts: &mut self.facts,
           told: &mut told,
-          finished: &self.record.finished,
           hooks: &mut self.hooks,
+          tail_replies: &mut self.tail_replies,
           faulted: &mut self.faulted,
           emit_replies: &mut self.emit_replies,
           answer_replies: &mut self.answer_replies,
