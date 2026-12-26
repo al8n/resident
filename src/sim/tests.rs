@@ -5,8 +5,8 @@ use std::{
 };
 
 use fairlane::{Lane, Moment};
+use packvec::Utf8Bytes;
 use proptest::{prelude::*, test_runner::RngSeed};
-use smol_bytes::Utf8Bytes;
 
 use super::{
   Out, Sim,
@@ -65,7 +65,7 @@ fn loss(member: Member, kind: LossKind, in_hand: usize, reason: &str) -> Loss {
     member,
     kind,
     in_hand,
-    Utf8Bytes::from(reason),
+    Utf8Bytes::copy_from_str(reason),
   )
 }
 

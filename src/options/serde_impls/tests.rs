@@ -208,6 +208,24 @@ fn odd_team(label: &str) -> TeamOptions {
   .with_stack_size(Some(cap(1 << 20)))
 }
 
+/// A label goes out as a string and comes back equal: a short one, one of 200 bytes, and one that
+/// is not ASCII. A number in its place is refused.
+#[test]
+fn a_label_reads_and_writes_as_a_text() {
+  let long = "l".repeat(200);
+  for label in ["decode", long.as_str(), "d\u{e9}codage \u{2713}"] {
+    let written = serde_json::to_value(odd_team(label)).expect("a team's options are written");
+    assert_eq!(written["label"], label);
+    let read: TeamOptions = json(&written.to_string());
+    assert_eq!(read.label(), label);
+    assert_eq!(read, odd_team(label));
+  }
+  assert_holds(
+    &json_refusal::<TeamOptions>(&team_with(r#""label":3"#)),
+    "invalid type: integer `3`, expected a string",
+  );
+}
+
 /// A pooled team with every number off its default: lane `interactive` express, a ceiling on
 /// `batch` alone, and no pass limit on one lane and no longest wait on the other.
 fn odd_pooled() -> pooled::Options<Priority> {

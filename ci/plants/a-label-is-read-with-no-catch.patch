@@ -1,0 +1,19 @@
+diff --git a/src/options.rs b/src/options.rs
+index aa807d6..5202bc8 100644
+--- a/src/options.rs
++++ b/src/options.rs
+@@ -454,12 +454,9 @@ pub struct TeamOptions {
+ /// crate's own. A panic of the reading goes on to the caller once the label is let go, and a panic
+ /// of its drop is discarded, with nobody to tell.
+ fn owned(label: impl AsRef<str>) -> Utf8Bytes {
+-  // The closure reads the label alone, and writes nothing of the crate's.
+-  let copy = catch_unwind(AssertUnwindSafe(|| {
+-    Utf8Bytes::copy_from_str(label.as_ref())
+-  }));
++  let copy = Utf8Bytes::copy_from_str(label.as_ref());
+   discard(label);
+-  copy.unwrap_or_else(|panic| resume_unwind(panic))
++  copy
+ }
+ 
+ impl TeamOptions {

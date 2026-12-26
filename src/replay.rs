@@ -36,12 +36,12 @@ use core::{
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use fairlane::Moment;
+use packvec::Utf8Bytes;
 use serde::{
   Deserialize, Deserializer, Serialize, Serializer,
   de::{self, MapAccess, SeqAccess, Visitor},
   ser::SerializeStruct,
 };
-use smol_bytes::Utf8Bytes;
 
 use crate::{
   Activity, Event, Generation, Limit, LossKind, Member, MemberIndex, Stopping, Tier, Tiered,

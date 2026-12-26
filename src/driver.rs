@@ -17,7 +17,7 @@ use futures_channel::{
   mpsc::{UnboundedReceiver, UnboundedSender},
   oneshot,
 };
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 #[cfg(feature = "replay")]
 use crate::replay::{Launch, Tape};

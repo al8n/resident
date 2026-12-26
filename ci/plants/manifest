@@ -247,7 +247,8 @@ a-sent-doors-flush-puts-its-clone-back-unparked.patch member::tests::a_doors_flu
 a-withdrawal-read-holds-the-doors-buffer.patch member::tests::a_claim_that_reads_its_siblings_withdrawal_through_the_same_doors_is_answered
 a-send-is-called-with-no-catch.patch member::tests::a_cell_closed_inside_a_send_that_panics_lets_its_clone_go_outside_the_unwind
 a-parked-wait-let-go-is-dropped.patch cell::tests::a_parked_wait_that_is_let_go_lets_its_receiver_go_outside_any_unwind
-a-teams-label-is-kept-as-given.patch member::tests::a_label_held_through_a_callers_owner_is_let_go_where_the_team_takes_it
+a-teams-label-is-dropped-with-no-catch.patch member::tests::a_label_held_through_a_callers_owner_is_let_go_where_the_team_takes_it
+a-label-is-read-with-no-catch.patch member::tests::a_label_that_panics_where_it_is_read_is_let_go_before_its_panic_goes_on
 the-hands-drop-their-flushers-waker-with-no-catch.patch member::tests::hands_that_are_let_go_let_their_flushers_waker_go_under_a_catch
 a-stray-permit-is-dropped-as-its-envelope-goes-back.patch pooled::tests::a_permit_of_another_band_hands_its_envelope_back_whole
 a-stray-owned-permit-is-dropped-as-its-envelope-goes-back.patch pooled::tests::a_permit_of_another_band_hands_its_envelope_back_whole

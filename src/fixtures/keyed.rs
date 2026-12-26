@@ -18,7 +18,7 @@ use std::{
 
 use fairlane::{DefaultPolicy, OwnedPermit, Single};
 use hybrid_array::Array;
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 use typenum::U2;
 
 use super::{Below, Crash, Edge, Entry, Filing, LABEL, Log, Stub, Ticket, table::wake};

@@ -1,12 +1,13 @@
 //! A team's options, in their tiers, and the words they are written in.
 
-use core::{fmt, num::NonZeroUsize, str::FromStr, time::Duration};
+use core::{fmt, num::NonZeroUsize, panic::AssertUnwindSafe, str::FromStr, time::Duration};
+use std::panic::{catch_unwind, resume_unwind};
 
 use jiff::fmt::{
   StdFmtWrite,
   friendly::{SpanParser, SpanPrinter},
 };
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 use typenum::{Sum, U2};
 
 use crate::claim::discard;
@@ -447,14 +448,18 @@ pub struct TeamOptions {
   stack_size: Option<NonZeroUsize>,
 }
 
-/// A copy of `label` that the crate owns. A `Utf8Bytes` may hold its bytes through an owner of the
-/// caller's, whose drop is the caller's code, and runs wherever its last handle goes. So the
-/// caller's handle is let go here, under a catch, with nobody to tell: every label that a team
-/// keeps, and hands its members and its reports, is the crate's own.
-fn owned(label: Utf8Bytes) -> Utf8Bytes {
-  let copy = Utf8Bytes::from(label.as_str());
+/// A copy of `label` that the crate owns. The label handed in is a value of the caller's: the
+/// reading of its text, and its drop, are the caller's code. So it is read and let go here, each
+/// under a catch: every label that a team keeps, and hands its members and its reports, is the
+/// crate's own. A panic of the reading goes on to the caller once the label is let go, and a panic
+/// of its drop is discarded, with nobody to tell.
+fn owned(label: impl AsRef<str>) -> Utf8Bytes {
+  // The closure reads the label alone, and writes nothing of the crate's.
+  let copy = catch_unwind(AssertUnwindSafe(|| {
+    Utf8Bytes::copy_from_str(label.as_ref())
+  }));
   discard(label);
-  copy
+  copy.unwrap_or_else(|panic| resume_unwind(panic))
 }
 
 impl TeamOptions {
@@ -462,18 +467,33 @@ impl TeamOptions {
   /// team kind's own `stall_timeout` and `build_timeout`, each a time or [`Limit::Unlimited`] by
   /// name. The two timeouts are their first tier, [`Tier::Default`].
   ///
-  /// `label` names the team in its threads' names and in its events. The team keeps a copy of its
-  /// own: the label handed in is let go here, and a panic of its drop is let go with it. So no drop
-  /// of a label that the team, a member or a report holds runs the caller's code, whatever owns
-  /// the bytes of the one handed in.
+  /// `label` names the team in its threads' names and in its events. It is any text: a `&str`, a
+  /// `String`, or a value of another crate's that reads as one. The team keeps a copy of its own:
+  /// the label handed in is let go here, and a panic of its drop is let go with it. So no drop of a
+  /// label that the team, a member or a report holds runs the caller's code, whatever owns the
+  /// text of the one handed in.
+  ///
+  /// ```
+  /// use resident::{Limit, TeamOptions, Width};
+  ///
+  /// let width = Width::Fixed(core::num::NonZeroUsize::MIN);
+  /// let name = String::from("decode");
+  /// let borrowed = TeamOptions::new(name.as_str(), width, Limit::Unlimited, Limit::Unlimited);
+  /// let given = TeamOptions::new(name, width, Limit::Unlimited, Limit::Unlimited);
+  /// assert_eq!(borrowed.label(), given.label());
+  /// ```
+  ///
+  /// # Panics
+  ///
+  /// Where `label` panics as its text is read. The label is let go first.
   pub fn new(
-    label: impl Into<Utf8Bytes>,
+    label: impl AsRef<str>,
     width: Width,
     stall_timeout: Limit,
     build_timeout: Limit,
   ) -> Self {
     Self {
-      label: owned(label.into()),
+      label: owned(label),
       width,
       restart_limit: DEFAULT_RESTART_LIMIT,
       backoff: DEFAULT_BACKOFF,

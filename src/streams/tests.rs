@@ -8,8 +8,8 @@ use std::{
   rc::Rc,
 };
 
+use packvec::Utf8Bytes;
 use proptest::prelude::*;
-use smol_bytes::Utf8Bytes;
 
 use super::{
   Dropper::{Anyone, Nobody},

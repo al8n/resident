@@ -4,7 +4,7 @@
 use core::{fmt, time::Duration};
 
 use futures_channel::oneshot;
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 use crate::{
   Effective, Generation, Limit, Loss, MemberIndex, OutcomeKind, Requests, Service, ShutdownReport,

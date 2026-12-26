@@ -31,7 +31,7 @@ use std::{
 };
 
 use fairlane::{Elapsed, FirstOf, Lane, Moment, PassLimit, Receiver, Sender};
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 use self::{
   field::{

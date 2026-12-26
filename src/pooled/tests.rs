@@ -766,11 +766,11 @@ fn queued(rx: &crate::fixtures::Rx) -> usize {
 /// A loss of the tests'.
 fn blamed() -> Loss {
   Loss::new(
-    smol_bytes::Utf8Bytes::from(crate::fixtures::LABEL),
+    packvec::Utf8Bytes::from(crate::fixtures::LABEL),
     crate::Member::new(crate::MemberIndex::new(0), crate::Generation::new(0)),
     crate::LossKind::Panicked,
     1,
-    smol_bytes::Utf8Bytes::from("a loss"),
+    packvec::Utf8Bytes::from("a loss"),
   )
 }
 

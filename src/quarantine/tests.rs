@@ -1,4 +1,4 @@
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 use super::*;
 use crate::{Generation, LossKind, Member, MemberIndex};

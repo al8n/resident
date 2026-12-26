@@ -9,7 +9,7 @@ use loom::{
   },
   thread,
 };
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 use super::{Bare, model};
 use crate::{

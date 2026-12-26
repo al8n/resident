@@ -9,7 +9,7 @@ use core::{convert::Infallible, hash::BuildHasher, num::NonZeroUsize, task::Wake
 use std::sync::Weak;
 
 use hybrid_array::Array;
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 use typenum::U1;
 
 use crate::{
