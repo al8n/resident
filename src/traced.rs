@@ -220,3 +220,6 @@ fn emit(event: &Event) {
     ),
   }
 }
+
+#[cfg(all(test, not(loom)))]
+mod tests;

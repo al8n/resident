@@ -1,0 +1,13 @@
+diff --git a/src/traced.rs b/src/traced.rs
+index e1c6cb5..3cb2ee1 100644
+--- a/src/traced.rs
++++ b/src/traced.rs
+@@ -123,7 +123,7 @@ fn emit(event: &Event) {
+     ),
+     Event::Lost(report) => tracing::event!(
+       target: "resident",
+-      Level::WARN,
++      Level::INFO,
+       event = "lost",
+       member = report.loss().member().index().get(),
+       generation = report.loss().member().generation().get(),

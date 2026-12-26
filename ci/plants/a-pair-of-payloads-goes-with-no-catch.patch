@@ -1,0 +1,13 @@
+diff --git a/src/traced.rs b/src/traced.rs
+index e1c6cb5..ff08c1c 100644
+--- a/src/traced.rs
++++ b/src/traced.rs
+@@ -92,7 +92,7 @@ impl Drop for Payloads {
+     mem::take(&mut self.0)
+       .into_iter()
+       .flatten()
+-      .for_each(dispose);
++      .for_each(drop);
+   }
+ }
+ 
