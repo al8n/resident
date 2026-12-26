@@ -1,0 +1,16 @@
+diff --git a/src/reorder.rs b/src/reorder.rs
+index 38fac56..57ef2c6 100644
+--- a/src/reorder.rs
++++ b/src/reorder.rs
+@@ -109,8 +109,9 @@ impl<S, Origin, O, Q> Reorder<S, Origin, O, Q> {
+   /// consecutive panics, reset by an output whose inner `send` returns `Ok`.
+   #[must_use]
+   pub fn with_panic_limit(self, panic_limit: Option<NonZeroU32>) -> Self {
+-    self.shared.set_panic_limit(panic_limit);
+-    self
++    let shared = Arc::new(Shared::new(self.shared.window()));
++    shared.set_panic_limit(panic_limit);
++    Self { shared, ..self }
+   }
+ }
+ 

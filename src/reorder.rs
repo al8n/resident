@@ -1,5 +1,235 @@
-#![allow(dead_code, reason = "driven from the lane")]
 //! The fan-in that keeps each lane's order of arrival.
+
+use core::{
+  fmt,
+  marker::PhantomData,
+  num::{NonZeroU32, NonZeroUsize},
+  task::{Context, Poll},
+};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Weak;
+
+use crate::{Downstream, DownstreamClosed, Fate, Parent};
+use lane::{Gate, Shared, Thrown};
 
 pub(crate) mod lane;
 mod ordinals;
+
+/// The order a [`Reorder`] keeps: that in which a lane's items were committed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Arrival;
+
+/// A [`Downstream`] that passes a pooled team's outputs on in the order in which their items were
+/// committed, lane by lane.
+///
+/// Each lane keeps an order of its own: an item's outputs and its
+/// [`settled`](Downstream::settled) mark leave only after every earlier item of the same lane has
+/// settled and its outputs are out. Over a keyed or a pipelined team, where each stream keeps its
+/// own order already, `Reorder` is its inner downstream and orders nothing.
+///
+/// One `Reorder` belongs to one team, for one launch. Each team counts its items from zero, so a
+/// second team over a clone of it, or a second launch over a clone that was kept, finds its first
+/// ordinals passed on already: their doors read closed, and their items are given up. Give each
+/// team a `Reorder` of its own, over clones of one inner downstream where they share one.
+///
+/// # Window and memory
+///
+/// The window passed to [`new`](Self::new) counts from the oldest open ordinal of a lane, itself
+/// included: a window of 1 lets the oldest open item alone send while another member holds it. A
+/// member waits only on an ordinal held by another member, never on itself and never on an item
+/// that is only queued, so a batch larger than the window and a window of 1 still make progress.
+/// An item that sends no output never waits at the window, so while one earlier item is slow the
+/// `settled` marks of items behind it rest here, each with a clone of its origin, bounded only by
+/// the slow item's stall timeout.
+///
+/// # Inner failures, stops, and doors
+///
+/// - An inner call that never returns stops its lane for every member, and stops the team's last
+///   flush. An inner that answers closed closes its lane alone: every `settled` mark of that lane
+///   still goes below in order, and the other lanes go on.
+/// - An item whose output was refused, lost in a panic of the inner downstream, or let go when its
+///   lane closed reads [`Fate::GivenUp`] below, whatever its caller read. An inner call that
+///   panics costs the one output it was called for. The team hears of one such panic for each
+///   flush that finishes, as a panic of [`poll_flush`](crate::CallbackKind::PollFlush), perhaps on
+///   another member's turn: where several were met before one finishes, the first is told and the
+///   rest are dropped; at an aborting stop, perhaps none.
+/// - By default, a team whose inner downstream panics at every call loses every output one by one
+///   and does not end itself, since each output that `Reorder` accepted resets the team's own
+///   count of consecutive downstream panics. Use [`with_panic_limit`](Self::with_panic_limit) to
+///   close a lane after a run of consecutive inner panics.
+/// - After an aborting stop, an item whose caller read [`Outcome::Answered`](crate::Outcome::Answered)
+///   may have outputs that never left and a `settled` mark that was never told.
+/// - A body that lets go of an emit whose flush was pending leaves that flush to the team, which
+///   goes on from it at once. One that keeps the emit without polling it leaves its lane's place
+///   in the line below unattended until its next door, its answer, or its turn's end, and for two
+///   sample periods at most.
+/// - An item that is told no `settled` ([`Downstream`] names the kinds) holds back what stands
+///   behind it until the end, where it is let go. [`begun`](Downstream::begun) and
+///   [`requeued`](Downstream::requeued) go below at once, so they may arrive before an earlier
+///   item's outputs.
+///
+/// The inner downstream and its values are [caller code](crate#caller-code).
+pub struct Reorder<S, Origin, O, Q = Arrival> {
+  inner: S,
+  shared: Arc<Shared<S, Origin, O>>,
+  order: PhantomData<fn() -> Q>,
+}
+
+// The bound carries the inference from `S`, and `Q` is fixed to `Arrival` since a default type
+// parameter is not inferred in an expression.
+impl<S, Origin, O> Reorder<S, Origin, O>
+where
+  S: Downstream<Origin, O>,
+{
+  /// Orders what goes into `inner` in [`Arrival`] order, letting a member send up to `window`
+  /// ordinals past the oldest open ordinal of a lane while another member holds it.
+  pub fn new(window: NonZeroUsize, inner: S) -> Self {
+    Self {
+      inner,
+      shared: Arc::new(Shared::new(window)),
+      order: PhantomData,
+    }
+  }
+}
+
+#[cfg(test)]
+impl<S, Origin, O, Q> Reorder<S, Origin, O, Q> {
+  /// What the clones share, held weakly: a strong handle would keep the lanes' inners alive.
+  pub(crate) fn lanes(&self) -> Weak<Shared<S, Origin, O>> {
+    Arc::downgrade(&self.shared)
+  }
+}
+
+impl<S, Origin, O, Q> Reorder<S, Origin, O, Q> {
+  /// Sets how many panics of the inner downstream in a row close a lane, or `None` for no limit.
+  ///
+  /// The limit is the order's, and one for every clone: calling this on any clone, at any time,
+  /// sets it for all clones and for lanes that are open already. Each lane counts its own run of
+  /// consecutive panics, reset by an output whose inner `send` returns `Ok`.
+  #[must_use]
+  pub fn with_panic_limit(self, panic_limit: Option<NonZeroU32>) -> Self {
+    self.shared.set_panic_limit(panic_limit);
+    self
+  }
+}
+
+// By hand: a clone needs nothing of `Origin`, `O` or `Q`.
+impl<S: Clone, Origin, O, Q> Clone for Reorder<S, Origin, O, Q> {
+  fn clone(&self) -> Self {
+    Self {
+      inner: self.inner.clone(),
+      shared: Arc::clone(&self.shared),
+      order: PhantomData,
+    }
+  }
+}
+
+impl<S, Origin, O, Q> fmt::Debug for Reorder<S, Origin, O, Q> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let panic_limit = self.shared.panic_limit();
+    f.debug_struct("Reorder")
+      .field("window", &self.shared.window())
+      .field("panic_limit", &panic_limit)
+      .finish_non_exhaustive()
+  }
+}
+
+impl<S, Origin, O> Downstream<Origin, O> for Reorder<S, Origin, O>
+where
+  S: Downstream<Origin, O>,
+  Origin: Clone + Send + 'static,
+  O: Send + 'static,
+{
+  fn poll_ready(
+    &mut self,
+    cx: &mut Context<'_>,
+    parent: Parent<'_, Origin>,
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
+    let (by, streamed) = parent.turn();
+    if streamed {
+      return self.inner.poll_ready(cx, parent);
+    }
+    match self.shared.gate(
+      parent.lane_index(),
+      parent.ordinal(),
+      parent.is_tail(),
+      by,
+      parent.origin(),
+      cx,
+    ) {
+      Gate::Open => Poll::Ready(Ok(())),
+      Gate::Wait => Poll::Pending,
+      Gate::Closed => Poll::Ready(Err(DownstreamClosed(()))),
+    }
+  }
+
+  fn send(&mut self, parent: Parent<'_, Origin>, output: O) -> Result<(), DownstreamClosed<O>> {
+    let (by, streamed) = parent.turn();
+    if streamed {
+      return self.inner.send(parent, output);
+    }
+    self
+      .shared
+      .send(
+        parent.lane_index(),
+        parent.ordinal(),
+        parent.is_tail(),
+        by,
+        output,
+        parent.origin(),
+      )
+      .map_err(DownstreamClosed)
+  }
+
+  fn begun(&mut self, parent: Parent<'_, Origin>) {
+    let (by, streamed) = parent.turn();
+    if streamed {
+      return self.inner.begun(parent);
+    }
+    let mut thrown = Thrown::new();
+    thrown.catch(|| {
+      self
+        .shared
+        .begun(parent.lane_index(), parent.ordinal(), by, parent.origin());
+    });
+    thrown.catch(|| self.inner.begun(parent));
+    thrown.finish();
+  }
+
+  fn requeued(&mut self, parent: Parent<'_, Origin>) {
+    let (_, streamed) = parent.turn();
+    if streamed {
+      return self.inner.requeued(parent);
+    }
+    let mut thrown = Thrown::new();
+    thrown.catch(|| {
+      self
+        .shared
+        .requeued(parent.lane_index(), parent.ordinal(), parent.origin());
+    });
+    thrown.catch(|| self.inner.requeued(parent));
+    thrown.finish();
+  }
+
+  fn settled(&mut self, parent: Parent<'_, Origin>, fate: Fate) {
+    let (_, streamed) = parent.turn();
+    if streamed {
+      return self.inner.settled(parent, fate);
+    }
+    self
+      .shared
+      .settled(parent.lane_index(), parent.ordinal(), fate, parent.origin());
+  }
+
+  fn ended(&mut self, parent: Parent<'_, Origin>, fate: Fate) {
+    self.inner.ended(parent, fate);
+  }
+
+  fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    self.shared.poll_flush(cx, &mut self.inner)
+  }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests;

@@ -108,8 +108,6 @@ impl Drop for TrackedPayload {
 #[derive(Clone, Copy)]
 enum ReadyPlan {
   Ok,
-  Pending,
-  Closed,
   Panic,
 }
 
@@ -416,12 +414,6 @@ impl Downstream<u64, TrackedOut> for ScriptedEdge {
             }
             Action::Ready
           }
-          ReadyPlan::Pending => {
-            node.line.retain(|(id, _)| *id != self.id);
-            node.line.push_back((self.id, cx.waker().clone()));
-            Action::Pending
-          }
-          ReadyPlan::Closed => Action::Closed,
           ReadyPlan::Panic => Action::Panic(node.next_payload()),
         }
       } else if node.closed {

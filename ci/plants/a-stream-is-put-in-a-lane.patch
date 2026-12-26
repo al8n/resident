@@ -1,0 +1,52 @@
+diff --git a/src/reorder.rs b/src/reorder.rs
+index 38fac56..a72ed85 100644
+--- a/src/reorder.rs
++++ b/src/reorder.rs
+@@ -146,7 +146,8 @@ where
+     cx: &mut Context<'_>,
+     parent: Parent<'_, Origin>,
+   ) -> Poll<Result<(), DownstreamClosed<()>>> {
+-    let (by, streamed) = parent.turn();
++    let (by, _) = parent.turn();
++    let streamed = false;
+     if streamed {
+       return self.inner.poll_ready(cx, parent);
+     }
+@@ -165,7 +166,8 @@ where
+   }
+ 
+   fn send(&mut self, parent: Parent<'_, Origin>, output: O) -> Result<(), DownstreamClosed<O>> {
+-    let (by, streamed) = parent.turn();
++    let (by, _) = parent.turn();
++    let streamed = false;
+     if streamed {
+       return self.inner.send(parent, output);
+     }
+@@ -183,7 +185,8 @@ where
+   }
+ 
+   fn begun(&mut self, parent: Parent<'_, Origin>) {
+-    let (by, streamed) = parent.turn();
++    let (by, _) = parent.turn();
++    let streamed = false;
+     if streamed {
+       return self.inner.begun(parent);
+     }
+@@ -198,7 +201,7 @@ where
+   }
+ 
+   fn requeued(&mut self, parent: Parent<'_, Origin>) {
+-    let (_, streamed) = parent.turn();
++    let streamed = false;
+     if streamed {
+       return self.inner.requeued(parent);
+     }
+@@ -213,7 +216,7 @@ where
+   }
+ 
+   fn settled(&mut self, parent: Parent<'_, Origin>, fate: Fate) {
+-    let (_, streamed) = parent.turn();
++    let streamed = false;
+     if streamed {
+       return self.inner.settled(parent, fate);
+     }

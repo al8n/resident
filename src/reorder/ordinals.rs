@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "driven from the lane")]
 //! One lane's order, as a pure machine.
 //!
 //! - The window counts from the oldest open ordinal, itself included: a window of 1 lets the

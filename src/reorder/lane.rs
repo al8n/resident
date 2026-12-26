@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "driven from the lane")]
 //! A lane that a team's members share: the table of lanes, each lane's lock, its waiters, and
 //! the flush loop that drives its inner downstream.
 //!
@@ -93,15 +92,15 @@ enum Entry<S, Origin, O> {
 
 /// The first panic caught in one call: kept in a `Held` so that an uncaught unwind never drops it
 /// without a catch; any later panic in the same call is disposed of.
-struct Thrown(Held<Box<dyn Any + Send>>);
+pub(super) struct Thrown(Held<Box<dyn Any + Send>>);
 
 impl Thrown {
-  const fn new() -> Self {
+  pub(super) const fn new() -> Self {
     Self(Held::empty())
   }
 
   /// Runs `f` under a catch, keeping the first panic and disposing of any later one.
-  fn catch<R>(&mut self, f: impl FnOnce() -> R) -> Option<R> {
+  pub(super) fn catch<R>(&mut self, f: impl FnOnce() -> R) -> Option<R> {
     match catch_unwind(AssertUnwindSafe(f)) {
       Ok(value) => Some(value),
       Err(payload) => {
@@ -141,7 +140,7 @@ impl Thrown {
   }
 
   /// Resumes unwinding with the kept payload, if any.
-  fn finish(mut self) {
+  pub(super) fn finish(mut self) {
     if let Some(payload) = self.0.take() {
       resume_unwind(payload);
     }
@@ -287,6 +286,18 @@ impl<S, Origin, O> Shared<S, Origin, O> {
       Some(None) => Entry::Empty,
       Some(Some(lane)) => Entry::Lane(Arc::clone(lane), table.panic_limit),
     }
+  }
+}
+
+#[cfg(test)]
+impl<S, Origin, O> Shared<S, Origin, O> {
+  /// How many lanes hold an inner of their own now. The table's lock is let go before a lane's.
+  pub(crate) fn inners(&self) -> usize {
+    let lanes: Vec<_> = lock(&self.table).lanes.iter().flatten().cloned().collect();
+    lanes
+      .iter()
+      .filter(|lane| matches!(lock(&lane.state).inner, Inner::In(_)))
+      .count()
   }
 }
 
