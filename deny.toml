@@ -25,9 +25,8 @@ include-dev = true
 multiple-versions = "warn"
 
 [sources]
-# crates.io, and `fairlane` by git until its 0.1 is on crates.io: no other registry, and no other
-# git dependency.
+# crates.io alone: no other registry, and no git dependency.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/al8n/fairlane"]
+allow-git = []
