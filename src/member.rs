@@ -26,7 +26,7 @@ use smol_bytes::Utf8Bytes;
 use crate::{
   Activity, AlreadySettled, AsyncBuild, Build, BuildFailure, CallbackKind, CallbackPanic, Claim,
   Defect, Displacement, Downstream, DownstreamClosed, EmitError, Event, Fate, Fault, Fingerprint,
-  Loss, Observer, Outcome, OutcomeKind, Parent, Stopping, Unanswered, Unbuilt,
+  Loss, LossKind, Observer, Outcome, OutcomeKind, Parent, Stopping, Unanswered, Unbuilt,
   acts::{self, Acts, work_off},
   body::{Around, Call, Given, OnTask, OnThread},
   cell::{Back, DownstreamCell, LateMarks, Looked, Moved, Owed, Taken, Took, clone_waker, keep},
@@ -48,6 +48,7 @@ use crate::{
   stop::{Ends, StopSignal},
   supervisor::MemberKind,
   sync::{Arc, AtomicBool, Mutex, Ordering, lock},
+  tail::TailDoors,
   work::{Doors, Emit, EmitStep},
 };
 
@@ -1236,6 +1237,25 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
   pub(crate) const fn of_a_tail(mut self) -> Self {
     self.tail = true;
     self
+  }
+
+  /// Shared cleanup handle for [`park::in_call`](crate::park::in_call), copying only shared
+  /// references.
+  const fn cleanup(&self) -> Cleanup<'t, D, G::Origin> {
+    Cleanup {
+      heartbeat: self.heartbeat,
+      beat: self.beat,
+      way: self.way,
+      dropped: self.dropped,
+      vacated: self.vacated,
+      request: self.request,
+      request_dropped: self.request_dropped,
+    }
+  }
+
+  /// What tells the body that its member is to end, copying only shared references.
+  const fn ends(&self) -> Ends<'t> {
+    Ends::new(self.stop, self.heartbeat)
   }
 
   /// Whether the item at `at` is one of a stream's.
@@ -3075,6 +3095,27 @@ where
     }
   }
 
+  /// A `finish` panicked with `payload`: the member's state is lost, with nothing in hand. No turn is
+  /// in flight, so the ledger is not asked. What follows is what follows a call's loss: the state's
+  /// drop, the payload's, the report, the end.
+  pub(crate) fn finish_panicked(&mut self, payload: Held<Box<dyn Any + Send>>) {
+    self.reason = payload
+      .get()
+      .map_or_else(Utf8Bytes::default, |payload| message(&**payload));
+    self.panic = payload;
+    let lost = Fact::Lost {
+      member: self.member,
+      kind: LossKind::Panicked,
+      turn: TurnKind::Fresh,
+      left: 0,
+      blamed: false,
+      explains: None,
+      reason: Utf8Bytes::new(),
+    };
+    // The next action stands last.
+    self.actions = vec![Action::Exit, Action::Report(lost), Action::DropState];
+  }
+
   /// One poll of the flush that follows a turn that returned: the clone is out for one poll of
   /// `poll_flush`, under a catch, and goes back with the waker it came out with, as `flush_once`
   /// puts it back. A flush lets no wait go: a clone that a door left its wait in, where the body
@@ -3670,6 +3711,9 @@ pub(crate) enum Ask {
   /// The body is called. The runner lends the turn's items and doors through [`Loop::lend`], runs
   /// the body's call under a catch, and reports how it ended through [`Loop::called`].
   Call,
+  /// The body's `finish` is called. The runner lends it through [`Loop::lend_tail`], runs it under
+  /// a catch, and reports how it ended through [`Loop::finish_ended`].
+  Finish,
   /// The body's state is dropped, under a catch. The runner reports completion through
   /// [`Loop::state_dropped`].
   DropState,
@@ -3704,6 +3748,17 @@ pub(crate) enum CallEnd<F, M = Infallible> {
   Made(M),
   /// On a task, a write inside a poll of the call met the fence: the body's future was let go, and
   /// the machine goes straight to letting go.
+  Fenced,
+}
+
+/// How a body's `finish` ended, handed back to [`Loop::finish_ended`].
+pub(crate) enum FinishEnd {
+  /// It returned.
+  Returned,
+  /// It panicked, with this payload.
+  Panicked(Held<Box<dyn Any + Send>>),
+  /// On a task, a write inside a poll of it met the fence: the body's future was let go, and the
+  /// machine goes straight to letting go.
   Fenced,
 }
 
@@ -3901,21 +3956,13 @@ impl<'a, N: Intake, D> Lending<'a, N, D> {
   /// Shared cleanup handle for [`park::in_call`](crate::park::in_call), copying only shared
   /// references so the borrow of `self` ends at once.
   pub(crate) const fn cleanup(&self) -> Cleanup<'a, D, <N::Claim as Claim>::Origin> {
-    Cleanup {
-      heartbeat: self.doors.heartbeat,
-      beat: self.doors.beat,
-      way: self.doors.way,
-      dropped: self.doors.dropped,
-      vacated: self.doors.vacated,
-      request: self.doors.request,
-      request_dropped: self.doors.request_dropped,
-    }
+    self.doors.cleanup()
   }
 
   /// What tells the body that its member is to end, copying only shared references so the borrow of
   /// `self` ends at once.
   pub(crate) const fn ends(&self) -> Ends<'a> {
-    Ends::new(self.doors.stop, self.doors.heartbeat)
+    self.doors.ends()
   }
 }
 
@@ -3926,6 +3973,40 @@ impl<N: Intake, D> Drop for Lending<'_, N, D> {
     if let Some(cause) = self.doors.cause.take() {
       note(self.cause, cause);
     }
+  }
+}
+
+/// What a `finish` is lent by [`Loop::lend_tail`]: its stream's state, and its doors. Its drop hands
+/// back to the machine what the doors caught, as a [`Lending`]'s does. A tail's doors settle nothing
+/// and give nothing up: nothing else comes back.
+pub(crate) struct TailLending<'a, S, G: Claim, D> {
+  stream: &'a mut S,
+  doors: MemberDoors<'a, G, D>,
+  caught: &'a mut Vec<Caught>,
+}
+
+impl<'a, S, G: Claim, D> TailLending<'a, S, G, D> {
+  /// The stream's state, and a mutable borrow of the doors, for building a [`Tail`](crate::Tail).
+  pub(crate) const fn split(&mut self) -> (&mut S, &mut MemberDoors<'a, G, D>) {
+    (&mut *self.stream, &mut self.doors)
+  }
+
+  /// Shared cleanup handle for [`park::in_call`](crate::park::in_call), copying only shared
+  /// references so the borrow of `self` ends at once.
+  pub(crate) const fn cleanup(&self) -> Cleanup<'a, D, G::Origin> {
+    self.doors.cleanup()
+  }
+
+  /// What tells the body that its member is to end, copying only shared references so the borrow of
+  /// `self` ends at once.
+  pub(crate) const fn ends(&self) -> Ends<'a> {
+    self.doors.ends()
+  }
+}
+
+impl<S, G: Claim, D> Drop for TailLending<'_, S, G, D> {
+  fn drop(&mut self) {
+    self.caught.append(&mut self.doors.caught());
   }
 }
 
@@ -3954,7 +4035,11 @@ enum Phase {
   CallEnd,
   Conclude,
   After,
-  /// The end of a turn, or of a take, in a stream. `flush`: a call came, so its flush follows.
+  FinishBegin,
+  Finishing,
+  FinishEnd,
+  /// The end of a turn, or of a take, in a stream; or of a `finish`. `flush`: a call came, so its
+  /// flush follows.
   Boundary {
     flush: bool,
   },
@@ -4000,7 +4085,6 @@ pub(crate) struct Loop<N: Intake, D, O> {
   dropped: AtomicBool,
   request_dropped: AtomicBool,
   state_built: bool,
-  called: bool,
   aborting: bool,
   lost: bool,
   crashing: bool,
@@ -4056,7 +4140,6 @@ where
       dropped: AtomicBool::new(false),
       request_dropped: AtomicBool::new(false),
       state_built: false,
-      called: false,
       aborting: false,
       lost: false,
       crashing: false,
@@ -4173,6 +4256,17 @@ where
             self.phase = Phase::StateWrite;
             Ask::Go
           }
+          Poll::Ready(Took::Finish) => {
+            self.takes_this_poll = self.takes_this_poll.saturating_add(1);
+            // An aborting stop gives no hook: the state goes as a closed stream's does, and the next
+            // take reads the stop.
+            self.phase = if self.words.stop().is_raised() {
+              Phase::StateWrite
+            } else {
+              Phase::FinishBegin
+            };
+            Ask::Go
+          }
           Poll::Ready(Took::Ended) => {
             self.aborting = false;
             self.phase = Phase::EndWrite;
@@ -4285,7 +4379,6 @@ where
             Ask::Go
           }
           Ran::Call => {
-            self.called = true;
             self.lost = false;
             self.phase = Phase::CallBegin;
             Ask::Go
@@ -4347,6 +4440,43 @@ where
         let ran = hands.run(self.words.heartbeat(), &self.beat);
         drain_hands(hands, out);
         self.after(ran, out)
+      }
+      Phase::FinishBegin => {
+        if self
+          .words
+          .heartbeat()
+          .set(&self.beat, Activity::Working, None, true, false)
+          .is_err()
+        {
+          self.phase = Phase::LetGo;
+          Ask::Go
+        } else {
+          self.phase = Phase::Finishing;
+          Ask::Finish
+        }
+      }
+      Phase::Finishing => {
+        debug_assert!(
+          false,
+          "runner must report `finish_ended` before stepping again"
+        );
+        self.phase = Phase::Finishing;
+        Ask::Finish
+      }
+      Phase::FinishEnd => {
+        let then = if self.lost {
+          Phase::After
+        } else {
+          Phase::Boundary { flush: true }
+        };
+        let ask = self.write(Activity::Working, None, false, false, then);
+        // A `finish` that came back to the fence is counted by nobody.
+        if matches!(self.phase, Phase::Boundary { .. })
+          && let Some(hands) = self.hands.as_ref()
+        {
+          hands.shares.record.finished.add();
+        }
+        ask
       }
       Phase::Boundary { flush } => {
         let Some(hands) = self.hands.as_mut() else {
@@ -4505,6 +4635,55 @@ where
       self.state_built = true;
     }
     self.phase = Phase::BuildWrite(built);
+  }
+
+  /// Lends a `finish` its stream's state and its doors, after [`Ask::Finish`]. It has no items.
+  pub(crate) fn lend_tail(&mut self) -> Option<TailLending<'_, N::Stream, N::Claim, D>> {
+    let hands = self.hands.as_mut()?;
+    let finishing = self.intake.finishing();
+    debug_assert!(
+      finishing.is_some(),
+      "a take that owes a `finish` has a state, and an item that was worked"
+    );
+    let (stream, filed) = finishing?;
+    let state = DoorState {
+      heartbeat: self.words.heartbeat(),
+      beat: &self.beat,
+      stop: self.words.stop(),
+      closed: self.closed.as_mut_slice(),
+      vacated: &self.vacated,
+      dropped: &self.dropped,
+      request: &hands.shares.request,
+      services: &hands.shares.services,
+      request_dropped: &self.request_dropped,
+    };
+    Some(TailLending {
+      stream,
+      doors: MemberDoors::new(
+        &mut hands.ledger,
+        &hands.shares.claims,
+        hands.shares.way(self.member),
+        core::slice::from_ref(filed),
+        state,
+      )
+      .of_a_tail(),
+      caught: &mut hands.caught,
+    })
+  }
+
+  /// Reports how the body's `finish` ended after [`Ask::Finish`].
+  pub(crate) fn finish_ended(&mut self, ended: FinishEnd) {
+    self.phase = match ended {
+      FinishEnd::Fenced => Phase::LetGo,
+      FinishEnd::Returned => Phase::FinishEnd,
+      FinishEnd::Panicked(payload) => {
+        self.lost = true;
+        if let Some(hands) = self.hands.as_mut() {
+          hands.finish_panicked(payload);
+        }
+        Phase::FinishEnd
+      }
+    };
   }
 
   /// Lends the turn's items and doors for one call into the body, after [`Ask::Call`].
@@ -4717,6 +4896,7 @@ where
         | Phase::Begin
         | Phase::Before
         | Phase::Calling
+        | Phase::Finishing
         | Phase::After
         | Phase::Boundary { .. }
         | Phase::DroppingState
@@ -4764,28 +4944,10 @@ where
     matches!(self.phase, Phase::TakeWrite)
   }
 
-  /// Whether the machine just asked `DropState` at a graceful end of work after calling the body.
-  #[cfg(test)]
-  pub(crate) const fn is_graceful_end(&self) -> bool {
-    !self.aborting && self.called && matches!(self.phase, Phase::EndDropping)
-  }
-
   /// Whether the machine just asked `DropState` while letting go.
   #[cfg(test)]
   pub(crate) const fn is_letting_go(&self) -> bool {
     matches!(self.phase, Phase::LetGoDropping)
-  }
-
-  /// Moves the heartbeat count by one, for a test's scripted finish hook.
-  #[cfg(test)]
-  pub(crate) fn progress(&mut self) -> Result<(), Fenced> {
-    self.words.heartbeat().progress(&self.beat)
-  }
-
-  /// Moves the machine to letting go after a test's scripted hook or task-poll write met the fence.
-  #[cfg(test)]
-  pub(crate) fn abort_to_let_go(&mut self) {
-    self.phase = Phase::LetGo;
   }
 
   /// Drains caught panics and defects from the hands into `out` after a test's step inside a call.
@@ -5031,6 +5193,24 @@ impl<G: Claim, D: Downstream<G::Origin, O>, O> Doors<O, G::Answer> for ObservedD
   }
 }
 
+impl<G: Claim, D: Downstream<G::Origin, O>, O> TailDoors<O> for ObservedDoors<'_, '_, G, D> {
+  fn is_stopping(&self) -> bool {
+    <Self as Doors<O, G::Answer>>::is_stopping(self)
+  }
+
+  fn door_dropped(&self) {
+    <Self as Doors<O, G::Answer>>::door_dropped(self);
+  }
+
+  fn emit_step(
+    &mut self,
+    cx: &mut Context<'_>,
+    emit: &mut Emit<O>,
+  ) -> Stepped<Result<(), EmitError<O>>> {
+    <Self as Doors<O, G::Answer>>::emit_step(self, cx, emit)
+  }
+}
+
 /// Tells `observer` about one caught panic of a caller's callback.
 pub(crate) fn tell_caught(observer: &Held<std::sync::Arc<dyn Observer>>, caught: Caught) {
   let call = caught.call;
@@ -5267,6 +5447,19 @@ where
             }
           };
           machine.called(ended);
+        }
+        Ask::Finish => {
+          let ended = match (state.get_mut(), machine.lend_tail()) {
+            (Some(body), Some(mut lending)) => {
+              // `lending`'s drop returns what its doors caught.
+              let (stream, doors) = lending.split();
+              let mut observed = ObservedDoors::new(doors, &observer);
+              C::finish(body, stream, &mut observed, &member_waker, &waker)
+            }
+            (None, _) => FinishEnd::Returned,
+            (Some(_), None) => FinishEnd::Fenced,
+          };
+          machine.finish_ended(ended);
         }
         Ask::DropState => {
           if let Some(body) = state.take() {
@@ -5521,6 +5714,25 @@ where
         };
         // Nothing is awaited between a call's end and this.
         state.machine.called(ended);
+      }
+      Ask::Finish => {
+        let ended = match (state.body.get_mut(), state.machine.lend_tail()) {
+          (Some(body), Some(mut lending)) => {
+            let around = Around {
+              cleanup: lending.cleanup(),
+              ends: lending.ends(),
+              observer: &state.observer,
+            };
+            // `lending`'s drop returns what its doors caught.
+            let (stream, doors) = lending.split();
+            let mut observed = ObservedDoors::new(doors, &state.observer);
+            C::finish(body, stream, &mut observed, around).await
+          }
+          (None, _) => FinishEnd::Returned,
+          (Some(_), None) => FinishEnd::Fenced,
+        };
+        // Nothing is awaited between a call's end and this.
+        state.machine.finish_ended(ended);
       }
       Ask::DropState => {
         if let Some(body) = state.body.take() {

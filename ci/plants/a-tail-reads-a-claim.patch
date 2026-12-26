@@ -1,0 +1,14 @@
+diff --git a/src/member.rs b/src/member.rs
+index 3ae843c..6293c3e 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -2016,8 +2016,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+     let stage = self.ledger.stage();
+     match emit.step {
+       EmitStep::Begin => {
+-        if !self.tail
+-          && !self.claims.holds(at)
++        if !self.claims.holds(at)
+           && let Some(output) = emit.output.take()
+         {
+           return Stepped::Done(Err(if self.ledger.is_answered(at) {

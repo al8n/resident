@@ -234,13 +234,16 @@ fn a_last_hand_out_lets_its_state_go_behind_its_check_in() {
   rig.close();
   assert!(!rig.table.lists.has_ended());
 
-  // The take's write, the take, the write of `Working`, and the boundary.
-  a.steps(4);
+  let mut hooks = 0;
+  a.hook = Some(Box::new(move |_, _| {
+    hooks += 1;
+    assert_eq!(hooks, 1, "a stream's state is handed out once");
+  }));
+  let end = a.run(answers);
+  assert!(matches!(end, Some(End::Stated(Fact::Exited { .. }))));
   assert!(!stream.holds_a_state(), "it rests nowhere again");
   assert_eq!(*seen.borrow(), [(Activity::Working, true)]);
   as_a_state_goes(|| {});
-  let end = a.run(answers);
-  assert!(matches!(end, Some(End::Stated(Fact::Exited { .. }))));
   assert_eq!(states_gone(), 1);
 }
 

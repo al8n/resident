@@ -14,7 +14,7 @@ use crate::{
   cell::Took,
   claim::{dispose, let_go},
   entry::{After, Ahead, Checked, Claimed, Kept, Made, One},
-  intake::Intake,
+  intake::{Finishing, Intake},
   keyed::{
     Mobility,
     intake::{KeyedIntake, KeyedSeed, RestedAs},
@@ -323,6 +323,10 @@ where
       return;
     }
     self.own.files(filed, caught);
+  }
+
+  fn finishing(&mut self) -> Option<Finishing<'_, Self>> {
+    self.own.state_and_tail()
   }
 
   /// A turn that prepared has no stream's state to check in: its item rests by now, or is settled.

@@ -316,7 +316,7 @@ impl<F: Field> Sim<F> {
             filing.origin
           );
         }
-        Entry::Flush | Entry::Envelope => {}
+        Entry::Flush | Entry::Envelope | Entry::Tail(_) => {}
       }
     }
     *read = entries.len();

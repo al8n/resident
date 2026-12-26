@@ -1276,6 +1276,9 @@ pub(crate) enum Took {
   /// brings none.
   #[allow(dead_code, reason = "brought by a keyed team's take")]
   State,
+  /// A `finish` is owed: an open stream's, or, in a pooled team, this member's. A channel's take
+  /// brings none.
+  Finish,
   /// The channel is closed, and empty: the end of the member's work.
   Ended,
   /// The cell is closed: the generation was reclaimed.
@@ -1583,7 +1586,13 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
     match answer {
       Poll::Ready(Took::Work) if !batch.is_empty() => Poll::Ready(Took::Work),
       Poll::Ready(
-        Took::Work | Took::State | Took::Ended | Took::Closed | Took::Unfilled | Took::Defect,
+        Took::Work
+        | Took::State
+        | Took::Finish
+        | Took::Ended
+        | Took::Closed
+        | Took::Unfilled
+        | Took::Defect,
       )
       | Poll::Pending => Poll::Ready(Took::Closed),
     }

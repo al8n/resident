@@ -1,11 +1,12 @@
 diff --git a/src/keyed/intake.rs b/src/keyed/intake.rs
+index 5187d81..5d97401 100644
 --- a/src/keyed/intake.rs
 +++ b/src/keyed/intake.rs
-@@ -329,7 +329,6 @@ where
+@@ -335,7 +335,6 @@ where
          }
          Checked::Finish(rested) => {
            self.hold(stream, Some(rested));
 -          self.finishing = true;
-           return Poll::Ready(Took::State);
+           return Poll::Ready(Took::Finish);
          }
        }

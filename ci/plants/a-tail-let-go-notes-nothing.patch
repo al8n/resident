@@ -1,0 +1,15 @@
+diff --git a/src/tail.rs b/src/tail.rs
+index d2658f4..54676f0 100644
+--- a/src/tail.rs
++++ b/src/tail.rs
+@@ -259,9 +259,7 @@ struct TailDrop<'d, O> {
+ 
+ impl<O> Drop for TailDrop<'_, O> {
+   fn drop(&mut self) {
+-    if self.active {
+-      self.doors.door_dropped();
+-    }
++    let _ = (&self.doors, self.active);
+     // `self.emit` drops right after this, letting any unsent output go under a catch.
+   }
+ }

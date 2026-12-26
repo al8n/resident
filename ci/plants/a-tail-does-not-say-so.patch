@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index 3ae843c..9c2f025 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1503,7 +1503,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+     };
+     let parent = if self.tail {
+       // Under the hook's own member: in a keyed team, another may have worked the item.
+-      Parent::filed(&filed.origin, filed.first, self.way.by).after_the_last()
++      Parent::filed(&filed.origin, filed.first, self.way.by)
+     } else {
+       filed.parent()
+     };

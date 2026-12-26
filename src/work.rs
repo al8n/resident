@@ -64,10 +64,35 @@ pub trait Work {
     None
   }
 
-  /// The hook at a graceful stop: once for each stream still open on this member that worked an
-  /// item; where `Stream = ()`, once for a member that worked one. A stream that worked no item has
-  /// nothing to file a tail under, and is given no hook. What it sends goes downstream through
-  /// `tail`.
+  /// The hook at a graceful stop, for the output that this state still holds back. It goes
+  /// downstream through `tail`.
+  ///
+  /// In a keyed team it comes once for each stream that is still open and worked an item, after the
+  /// last of its items: on the member that has the stream, or on the one that takes it for this.
+  /// Other streams may still be worked after it, by the same member too. A stream that ended, that
+  /// was given up, or that worked no item has none. Nor has a member that left the team before the
+  /// stop, or a stream whose state went with such a member: what rests with a stream is finished by
+  /// whoever takes it, and what is pinned to a member ends with it. In a pooled team, whose
+  /// `Stream` is `()`, it comes once for each member that worked an item, as that member's last
+  /// call.
+  ///
+  /// What it sends is filed under the last item that was worked, and goes below after that item's
+  /// `settled`. One case apart: where that mark was owed to the team, since the downstream had
+  /// panicked under the item's member, the tail may come first. A team keeps a copy of one settled
+  /// item's [origin](crate::Claim::origin) for each open stream, or for each member of a pooled
+  /// team.
+  ///
+  /// An aborting stop gives no hook that has not begun, and leaves one that runs its grace to
+  /// return in. At a graceful stop's deadline a hook has the grace that
+  /// [`Deadline::with_grace`](crate::Deadline::with_grace) gives, and none without it: then its
+  /// member is taken out as the deadline comes, a task cancelled and a thread left behind, and what
+  /// the hook still held back is lost.
+  ///
+  /// A hook is the body's call, like any other: one that hangs is taken out at the stall timeout,
+  /// and one that panics loses its member's state, which is told as a loss. No item is blamed for
+  /// either. What a thread that was taken out of service, or left behind at a stop's end, has in a
+  /// [`send`](crate::Downstream::send) meanwhile may still arrive below, after its stream's end was
+  /// told.
   fn finish(&mut self, stream: &mut Self::Stream, tail: &mut Tail<'_, Self::Output>) {
     let _ = (stream, tail);
   }
@@ -117,10 +142,9 @@ pub trait AsyncWork {
     None
   }
 
-  /// The hook at a graceful stop: once for each stream still open on this member that worked an
-  /// item; where `Stream = ()`, once for a member that worked one. A stream that worked no item has
-  /// nothing to file a tail under, and is given no hook. What it sends goes downstream through
-  /// `tail`.
+  /// The hook at a graceful stop, awaited: what it sends, when it comes and what it costs is what
+  /// [`Work::finish`] says. One that awaits a future of its own holds
+  /// [`AsyncTail::stopping`] beside it.
   fn finish(
     &mut self,
     stream: &mut Self::Stream,

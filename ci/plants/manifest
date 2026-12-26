@@ -792,6 +792,18 @@ a-snapshot-reads-one-count-twice.patch wiring::tests::task_pipelined_a_snapshot_
 r14-a-take-asks-for-no-next.patch wiring::tests::task_pipelined_a_window_of_answers_waits_on_one_stream
 a-close-leaves-its-window.patch wiring::tests::task_pipelined_a_prepare_that_never_answers_is_cancelled
 a-raise-wakes-its-member-alone.patch wiring::tests::task_pipelined_a_stop_reaches_an_advance_that_waits
+a-member-without-work-is-finished.patch member::tests::a_hook_comes_once_at_the_end_of_the_work
+a-tail-reads-a-claim.patch member::tests::a_tail_goes_below_after_its_last_item
+a-tail-does-not-say-so.patch member::tests::a_tail_goes_below_after_its_last_item
+a-stopped-emit-keeps-its-output.patch member::tests::a_refused_tail_comes_back
+a-lost-hook-is-counted.patch member::tests::a_hook_that_panics_loses_its_state_and_blames_nobody
+a-lost-hook-reads-as-returned.patch member::tests::a_hook_that_panics_loses_its_state_and_blames_nobody
+a-fenced-hook-is-counted.patch member::tests::a_hook_back_at_the_fence_is_counted_by_nobody
+a-raised-stop-still-finishes.patch member::tests::a_stop_raised_at_the_end_of_the_work_gives_no_hook
+a-thread-skips-its-hook.patch wiring::tests::a_graceful_stop_finishes_the_member_that_worked
+a-task-skips-its-hook.patch wiring::tests::task_a_graceful_stop_finishes_the_member_that_worked
+a-tail-let-go-notes-nothing.patch wiring::tests::task_a_tail_that_is_let_go_leaves_no_wait
+a-raise-wakes-its-member-alone.patch wiring::tests::task_a_finish_that_waits_for_the_stop_ends_at_an_abort
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress
