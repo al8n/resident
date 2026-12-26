@@ -10,7 +10,7 @@ use jiff::fmt::{
   StdFmtWrite,
   friendly::{SpanParser, SpanPrinter},
 };
-use serde_core::{
+use serde::{
   Deserialize, Deserializer, Serialize, Serializer,
   de::{self, DeserializeSeed, MapAccess, Visitor},
   ser::{self, SerializeMap, SerializeStruct},

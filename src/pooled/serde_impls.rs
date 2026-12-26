@@ -4,7 +4,7 @@ use core::{
   num::{NonZeroU32, NonZeroUsize},
 };
 
-use serde_core::{
+use serde::{
   Deserialize, Deserializer, Serialize, Serializer,
   de::{self, MapAccess, Visitor},
   ser::SerializeStruct,

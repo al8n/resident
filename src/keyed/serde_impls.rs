@@ -5,7 +5,7 @@ use core::{
 };
 
 use fairlane::PerLane;
-use serde_core::{
+use serde::{
   Deserialize, Deserializer, Serialize, Serializer,
   de::{self, DeserializeSeed, MapAccess, Visitor},
   ser::SerializeStruct,

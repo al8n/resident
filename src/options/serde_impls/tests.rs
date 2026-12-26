@@ -1,7 +1,7 @@
 use core::{fmt::Debug, num::NonZeroU32};
 
 use fairlane::{LaneOptions, Malformed};
-use serde_core::de::DeserializeOwned;
+use serde::de::DeserializeOwned;
 
 use super::*;
 use crate::{Machine, Override, Priority, ResolveError, keyed, pipelined, pooled};

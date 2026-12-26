@@ -18,9 +18,9 @@ exclude = ["/.github/", "/ci/", "/.codecov.yml", "/deny.toml"]
 default = []
 # The runtime 0.1 is tested on: `resident::runtime::TokioRuntime`.
 tokio = ["dep:tokio", "agnostic-lite/tokio"]
-serde = ["dep:serde_core", "smol-bytes/serde", "fairlane/serde"]
+serde = ["dep:serde", "smol-bytes/serde", "fairlane/serde"]
 # The `Tape`.
-replay = ["dep:serde", "smol-bytes/serde"]
+replay = ["dep:serde", "serde?/derive", "smol-bytes/serde"]
 # The test tools; a team's `ManualClock`.
 test-util = ["tokio", "tokio/test-util", "fairlane/test-util"]
 # Each of a team's events is told to the process's `tracing` subscriber too.
@@ -40,11 +40,9 @@ typenum = "1"
 hashbrown = { version = "0.17", default-features = false }
 # A duration's text: `fmt::friendly`.
 jiff = { version = "1", default-features = false, features = ["std"] }
-# The options' `Serialize` and `Deserialize`, written by hand. `std`, so that a refusal's message
-# survives in `serde_core::de::value::Error`.
-serde_core = { version = "1", optional = true, default-features = false, features = ["std"] }
-# The `Tape`'s, behind `replay`.
-serde = { version = "1", optional = true, default-features = false, features = ["derive", "std"] }
+# The options' `Serialize` and `Deserialize`, written by hand; and the `Tape`'s, derived, behind
+# `replay`. `std`, so that a refusal's message survives in `serde::de::value::Error`.
+serde = { version = "1", optional = true, default-features = false, features = ["std"] }
 tokio = { version = "1", optional = true, default-features = false, features = ["rt"] }
 tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
 
