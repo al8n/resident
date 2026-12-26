@@ -803,6 +803,19 @@ a-let-go-flush-is-called-in-the-bodys-time.patch member::tests::a_flush_that_its
 an-order-keeps-begun-to-itself.patch reorder::tests::begun_and_requeued_go_below_at_once
 a-limit-splits-the-clones.patch reorder::tests::the_limit_is_one_for_every_clone
 a-stream-is-put-in-a-lane.patch reorder::tests::a_stream_goes_past_the_order
+a-flush-takes-its-like-out-unwoken.patch wiring::tests::a_member_left_behind_in_a_flush_does_not_keep_the_last_flush_waiting
+a-sample-misses-a-flushs-wait.patch sim::tests::p32_c_a_unit_granted_to_a_lane_whose_flush_is_left_unpolled_is_used
+a-pass-leaves-a-flush-to-its-member.patch sim::tests::p32_c_a_unit_granted_to_a_lane_whose_flush_is_left_unpolled_is_used
+a-sample-misses-a-flushs-wait.patch sim::tests::ordered_p32_one_member_frozen_at_each_instant_of_a_short_run
+a-pass-leaves-a-flush-to-its-member.patch sim::tests::ordered_p32_one_member_frozen_at_each_instant_of_a_short_run
+a-let-go-flush-is-nobodys.patch sim::tests::p32_c_a_unit_granted_to_a_lane_whose_emit_was_let_go_is_used
+a-let-go-flush-is-nobodys.patch sim::tests::p32_c_a_unit_granted_to_a_lane_is_used_while_its_body_waits_at_another_window
+reorder-any-settled-item-leaves.patch sim::tests::an_ordered_team_that_loses_a_turn_releases_every_output_in_order
+reorder-a-member-waits-on-itself.patch sim::tests::an_ordered_batch_above_the_window_completes
+an-ordered-requeue-is-not-heard.patch sim::tests::an_ordered_team_whose_member_retired_completes
+an-unwound-reserve-puts-its-output-back.patch sim::tests::an_idle_ordered_team_leaves_nothing_behind_an_unwind
+a-closed-lane-closes-every-lane.patch sim::tests::a_lane_at_its_panic_limit_stops_no_other
+a-stream-is-put-in-a-lane.patch sim::keyed::tests::keyed_team_a_reorder_is_its_inner_downstream
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress

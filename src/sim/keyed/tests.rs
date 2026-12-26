@@ -1597,6 +1597,49 @@ pub(super) fn run_a_body_gives_up_its_stream_and_keeps_its_state(kind: MemberKin
   end(&mut sim);
 }
 
+/// A stream keeps its order by itself, so an order between a keyed team and its downstream orders
+/// nothing: whatever its window, the node below is told what it is told with none, call by call.
+#[test]
+fn keyed_team_a_reorder_is_its_inner_downstream() {
+  for kind in [MemberKind::Thread, MemberKind::Task] {
+    let told = |window: Option<usize>| {
+      // Two streams of one lane, each of which counts its items from 0. The first one's first item
+      // stands still behind its output, while the other stream is answered to its end.
+      let gate = Gate(1);
+      let mut plan = Plan::standing(kind, 2)
+        .address(1, 10, None, false)
+        .address(2, 20, None, false)
+        .address(3, 10, None, true)
+        .address(4, 20, None, true)
+        .acts(1, &[Act::Emit, Act::Stall(gate)]);
+      for id in 2..=4 {
+        plan = plan.acts(id, &[Act::Emit]);
+      }
+      if let Some(window) = window {
+        plan = plan.ordered(window);
+      }
+      let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+      sim.launch();
+      for id in 1..=4 {
+        sim.send(Priority::Batch, id);
+      }
+      sim.settle();
+      assert_eq!(sim.outcome(1), None, "{kind:?}, {window:?}");
+      assert_eq!(sim.outcome(4), Some(Ok(4)), "{kind:?}, {window:?}");
+      sim.open(gate);
+      sim.settle();
+      assert_eq!(sim.outcome(3), Some(Ok(3)), "{kind:?}, {window:?}");
+      end(&mut sim);
+      sim.calls_below()
+    };
+    let plain = told(None);
+    assert!(!plain.is_empty());
+    for window in [1, 2] {
+      assert_eq!(told(Some(window)), plain, "{kind:?}, a window of {window}");
+    }
+  }
+}
+
 #[test]
 fn a_body_gives_up_its_stream_and_keeps_its_state() {
   run_a_body_gives_up_its_stream_and_keeps_its_state(MemberKind::Thread);
