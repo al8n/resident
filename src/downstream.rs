@@ -201,16 +201,8 @@ pub struct Parent<'a, Origin> {
   last: bool,
   tail: bool,
   /// The member in whose turn it is told, where it is told in one.
-  #[allow(
-    dead_code,
-    reason = "read where a team sends into another team's streams"
-  )]
   by: Option<Member>,
   /// Whether the item has a stream.
-  #[allow(
-    dead_code,
-    reason = "read where a team sends into another team's streams"
-  )]
   streamed: bool,
 }
 
@@ -286,7 +278,6 @@ impl<'a, Origin> Parent<'a, Origin> {
   }
 }
 
-#[cfg(test)]
 impl<Origin> Parent<'_, Origin> {
   /// The member in whose turn it is told, where it is told in one; and whether the item has a
   /// stream.

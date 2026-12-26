@@ -1,8 +1,8 @@
 diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
-index 7849bb6..3390ab0 100644
+index 9c0c869..ef8ab4e 100644
 --- a/src/reorder/lane.rs
 +++ b/src/reorder/lane.rs
-@@ -215,8 +215,11 @@ impl<S, Origin, O> State<S, Origin, O> {
+@@ -202,8 +202,11 @@ impl<S, Origin, O> State<S, Origin, O> {
      spent: &mut Vec<Spent<Origin, O>>,
      wakes: &mut Vec<Waker>,
    ) {
@@ -14,5 +14,5 @@ index 7849bb6..3390ab0 100644
 +      .saturating_add(1);
 +    if panic_limit.is_some_and(|limit| panics >= limit.get()) {
        self.ordinals.close(spent);
-       self.take(&[For::Window], None, wakes);
+       self.take(&[For::Window], wakes);
      }

@@ -54,6 +54,16 @@ pub(super) struct Marked {
   pub(super) history: Vec<Mark>,
 }
 
+/// What an order tells below of an item one of whose outputs it lost.
+const LOST: Fate = Fate::GivenUp(OutcomeKind::Displaced);
+
+/// The calls of a downstream that `log` holds: its outputs, and its marks.
+fn calls_of(log: &Log) -> Vec<Entry> {
+  let mut entries = log.entries();
+  entries.retain(|entry| matches!(entry, Entry::Sent(_) | Entry::Mark(..) | Entry::Ended(..)));
+  entries
+}
+
 impl<F: Field> Sim<F> {
   /// The readings after every step. `actor` names who made it.
   pub(super) fn audit(&mut self, actor: &str) {
@@ -84,6 +94,14 @@ impl<F: Field> Sim<F> {
       &mut self.log_read,
       &here,
     );
+    if self.ordered.is_some() && !F::STREAMS {
+      Self::an_ordered_lane_is_in_order(
+        &self.below_log,
+        &mut self.below_next,
+        &mut self.below_read,
+        &here,
+      );
+    }
     if let Some(told) = self.told_at_finish {
       assert_eq!(
         self.events.len(),
@@ -191,11 +209,105 @@ impl<F: Field> Sim<F> {
       .map(|batch| batch.letting.clones.len())
       .sum::<usize>();
     counted += self.clones_out;
+    // Between two steps no lane's inner is out.
+    counted += self
+      .ordered
+      .as_ref()
+      .and_then(std::sync::Weak::upgrade)
+      .map_or(0, |lanes| lanes.inners());
     assert_eq!(
       self.below.clones(),
       counted,
       "every clone is counted, {here}"
     );
+  }
+
+  /// Behind an order, the node below is told each lane's outputs and `settled` marks by their
+  /// ordinals, and each item's outputs before its `settled`.
+  fn an_ordered_lane_is_in_order(
+    log: &Log,
+    next: &mut BTreeMap<usize, u64>,
+    read: &mut usize,
+    here: &Here<'_>,
+  ) {
+    let entries = log.entries();
+    for entry in &entries[*read..] {
+      let (filing, ends) = match *entry {
+        Entry::Sent(filing) => (filing, false),
+        Entry::Mark(Mark::Settled(_), filing) => (filing, true),
+        _ => continue,
+      };
+      let next = next.entry(filing.lane).or_default();
+      assert!(
+        filing.ordinal >= *next,
+        "{filing:?} is told below in its turn, and not after {next}, {here}"
+      );
+      *next = filing.ordinal + u64::from(ends);
+    }
+    *read = entries.len();
+  }
+
+  /// Behind an order, at the end of a team that no abort ended: of each lane, every item before
+  /// the first one that the team told no `settled` was passed on whole: its outputs, and its fate.
+  /// Where one of its outputs is not below, its fate there says that it was given up. A stream has
+  /// its order already: each call that a keyed team made is one that the node below was made.
+  fn an_order_passed_everything_on(&self) {
+    if self.ordered.is_none() {
+      return;
+    }
+    if F::STREAMS {
+      assert_eq!(
+        self.calls_below(),
+        calls_of(&self.log),
+        "an order passes a stream's calls on, in {}",
+        self.label
+      );
+      return;
+    }
+    if self.aborted {
+      return;
+    }
+    let told = |log: &Log| {
+      let mut items: BTreeMap<(usize, u64), (usize, Option<Fate>)> = BTreeMap::new();
+      for entry in log.entries() {
+        match entry {
+          Entry::Sent(filing) => items.entry((filing.lane, filing.ordinal)).or_default().0 += 1,
+          Entry::Mark(Mark::Settled(fate), filing) => {
+            items.entry((filing.lane, filing.ordinal)).or_default().1 = Some(fate);
+          }
+          Entry::Mark(_, filing) => {
+            items.entry((filing.lane, filing.ordinal)).or_default();
+          }
+          _ => {}
+        }
+      }
+      items
+    };
+    let below = told(&self.below_log);
+    let mut held = std::collections::BTreeSet::new();
+    let mut next: BTreeMap<usize, u64> = BTreeMap::new();
+    for ((lane, ordinal), (sent, fate)) in told(&self.log) {
+      let expected = next.entry(lane).or_default();
+      if fate.is_none() || ordinal != *expected {
+        held.insert(lane);
+      }
+      *expected = ordinal + 1;
+      if held.contains(&lane) {
+        continue;
+      }
+      let (passed, read) = below.get(&(lane, ordinal)).copied().unwrap_or_default();
+      assert!(
+        (passed == sent && read == fate) || (passed <= sent && read == Some(LOST)),
+        "lane {lane}, ordinal {ordinal}: the team sent {sent} outputs and told {fate:?}; the node \
+         below has {passed}, and was told {read:?}, in {}",
+        self.label
+      );
+    }
+  }
+
+  /// The calls that the node below was made, in their order.
+  pub(super) fn calls_below(&self) -> Vec<Entry> {
+    calls_of(&self.below_log)
   }
 
   /// Field-specific gauges and quarantine capacity stay within their bounds.
@@ -359,6 +471,7 @@ impl<F: Field> Sim<F> {
     self.every_marked_stream_heard_ended();
     self.isolation();
     self.every_answered_output_was_sent();
+    self.an_order_passed_everything_on();
     self.nothing_is_left();
     self.the_counts_hold();
   }
@@ -540,7 +653,7 @@ impl<F: Field> Sim<F> {
             crate::CallbackKind::PollReady
               | crate::CallbackKind::Send
               | crate::CallbackKind::Clone
-          )
+          ) || (self.plan.ordered.is_some() && panic.call() == crate::CallbackKind::PollFlush)
       )
     });
     if F::STREAMS
@@ -586,11 +699,20 @@ impl<F: Field> Sim<F> {
       return;
     }
     let sent = self.below.sent();
+    // An order says so below where it lost an output of an item's.
+    let lost = |id: u64| {
+      self.plan.ordered.is_some()
+        && self
+          .below
+          .marks()
+          .iter()
+          .any(|&(mark, filing)| filing.origin == id && mark == Mark::Settled(LOST))
+    };
     for (&id, stub) in &self.stubs {
       let emits = self.plan.acts_of(id).contains(&Act::Emit);
       if emits && matches!(stub.outcome(), Some(Ok(_))) {
         assert!(
-          sent.iter().any(|&(_, (item, _))| item == id),
+          sent.iter().any(|&(_, (item, _))| item == id) || lost(id),
           "item {id}'s output reached the node below"
         );
       }

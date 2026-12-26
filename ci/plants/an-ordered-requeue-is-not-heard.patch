@@ -1,0 +1,16 @@
+diff --git a/src/reorder.rs b/src/reorder.rs
+index 110694c..71fae15 100644
+--- a/src/reorder.rs
++++ b/src/reorder.rs
+@@ -360,11 +360,6 @@ where
+       return self.inner.requeued(parent);
+     }
+     let mut thrown = Thrown::new();
+-    thrown.catch(|| {
+-      self
+-        .shared
+-        .requeued(parent.lane_index(), parent.ordinal(), parent.origin());
+-    });
+     thrown.catch(|| self.inner.requeued(parent));
+     thrown.finish();
+   }

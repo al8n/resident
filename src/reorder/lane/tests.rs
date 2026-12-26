@@ -108,8 +108,6 @@ impl Drop for TrackedPayload {
 #[derive(Clone, Copy)]
 enum ReadyPlan {
   Ok,
-  Pending,
-  Closed,
   Panic,
 }
 
@@ -416,12 +414,6 @@ impl Downstream<u64, TrackedOut> for ScriptedEdge {
             }
             Action::Ready
           }
-          ReadyPlan::Pending => {
-            node.line.retain(|(id, _)| *id != self.id);
-            node.line.push_back((self.id, cx.waker().clone()));
-            Action::Pending
-          }
-          ReadyPlan::Closed => Action::Closed,
           ReadyPlan::Panic => Action::Panic(node.next_payload()),
         }
       } else if node.closed {
@@ -1823,4 +1815,90 @@ fn no_caller_code_runs_under_a_lock() {
     .expect("no caller code may run under a lock");
   handle.join().expect("re-entry test thread must not panic");
   assert!(count > 0, "re-entrant caller hooks must have executed");
+}
+
+/// Two clones that are polled with one waker are two waits: the one that finishes the lane tells
+/// the other.
+#[test]
+fn two_flushes_with_one_waker_are_both_told() {
+  // The room comes, and the lane's own waker was not called for it yet.
+  let below = ScriptedBelow::new(0);
+  let shared = Shared::new(window(2));
+  shared.begun(0, 0, Some(M_A), &10);
+  assert!(
+    shared
+      .send(0, 0, false, Some(M_A), TrackedOut::new(1).0, &10)
+      .is_ok()
+  );
+  let (wakes, waker) = Counter::waker();
+  let mut waits = below.edge();
+  let mut finishes = below.edge();
+  assert_eq!(
+    shared.poll_flush(&mut Context::from_waker(&waker), &mut waits),
+    Poll::Pending
+  );
+  assert_eq!(wakes.wakes(), 0);
+  below.push_ready(ReadyPlan::Ok);
+  assert_eq!(
+    shared.poll_flush(&mut Context::from_waker(&waker), &mut finishes),
+    Poll::Ready(())
+  );
+  assert_eq!(below.sent(), vec![(0, 0, 1)]);
+  // Under Miri `will_wake` may say no of a waker and its clone, letting the second poll join a
+  // waiter of its own and then wake both.
+  assert!((1..=1 + usize::from(cfg!(miri))).contains(&wakes.wakes()));
+}
+
+/// The same, where the one that waits found the inner out, inside its own `send`.
+#[test]
+fn a_flush_that_found_the_inner_out_is_told_by_its_like() {
+  let log = Log::default();
+  let below = Below::new(4, &log);
+  let shared = Arc::new(Shared::new(window(2)));
+  shared.begun(0, 0, Some(M_A), &10);
+  assert!(shared.send(0, 0, false, Some(M_A), 7_u64, &10).is_ok());
+  let (wakes, waker) = Counter::waker();
+  {
+    let shared = Arc::clone(&shared);
+    let mut waits = below.edge();
+    let waker = waker.clone();
+    below.on_send(move || {
+      assert_eq!(
+        shared.poll_flush(&mut Context::from_waker(&waker), &mut waits),
+        Poll::Pending
+      );
+    });
+  }
+  let mut finishes = below.edge();
+  assert_eq!(
+    shared.poll_flush(&mut Context::from_waker(&waker), &mut finishes),
+    Poll::Ready(())
+  );
+  // Under Miri `will_wake` may say no of a waker and its clone, waking this poll's own waiter
+  // beside the other's.
+  assert!((1..=1 + usize::from(cfg!(miri))).contains(&wakes.wakes()));
+}
+
+/// A flush that finishes a lane nobody waits at wakes nobody, itself least of all.
+#[test]
+fn a_flush_that_finishes_alone_wakes_nobody() {
+  let below = ScriptedBelow::new(1);
+  let shared = Shared::new(window(2));
+  shared.begun(0, 0, Some(M_A), &10);
+  assert!(
+    shared
+      .send(0, 0, false, Some(M_A), TrackedOut::new(1).0, &10)
+      .is_ok()
+  );
+  shared.settled(0, 0, Fate::Whole, &10);
+  let (wakes, waker) = Counter::waker();
+  let mut own = below.edge();
+  assert_eq!(
+    shared.poll_flush(&mut Context::from_waker(&waker), &mut own),
+    Poll::Ready(())
+  );
+  assert_eq!(below.sent(), vec![(0, 0, 1)]);
+  assert_eq!(below.marks().len(), 1);
+  // Under Miri `will_wake` may say no of a waker and its clone, waking this poll's own waiter.
+  assert!(wakes.wakes() <= usize::from(cfg!(miri)));
 }

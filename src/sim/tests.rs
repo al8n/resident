@@ -1,5 +1,8 @@
 use core::time::Duration;
-use std::sync::Arc;
+use std::{
+  panic::{AssertUnwindSafe, catch_unwind},
+  sync::Arc,
+};
 
 use fairlane::{Lane, Moment};
 use proptest::{prelude::*, test_runner::RngSeed};
@@ -1232,7 +1235,11 @@ fn end_tick(sim: &Sim) -> u64 {
 /// The run reads the audit after every step, the freeze law's clauses at every rest, and its last
 /// readings at its end.
 fn reference_run(kind: MemberKind, freeze: Freeze) -> Sim {
-  let mut sim = Sim::new(reference(kind));
+  reference_run_of(reference(kind), kind, freeze)
+}
+
+fn reference_run_of(plan: Plan, kind: MemberKind, freeze: Freeze) -> Sim {
+  let mut sim = Sim::new(plan);
   sim.watch_clauses(format!("{kind:?}, {freeze:?}"));
   match freeze {
     Freeze::Nobody => sim.trace_places(),
@@ -1425,6 +1432,7 @@ struct Drawn {
   items: Vec<DrawnItem>,
   end: DrawnEnd,
   seed: u64,
+  window: Option<usize>,
 }
 
 /// An item: the period it is sent at, from 1 to 6; its lane; its acts, with `Stall` among them
@@ -1472,20 +1480,24 @@ fn drawn(stall: bool, abort: bool) -> impl Strategy<Value = Drawn> {
     proptest::collection::vec(drawn_item(stall), 0..=10),
     end,
     any::<u64>(),
+    proptest::option::of(1..=4_usize),
   )
-    .prop_map(|(task, width, batch, room, items, end, seed)| Drawn {
-      kind: if task {
-        MemberKind::Task
-      } else {
-        MemberKind::Thread
+    .prop_map(
+      |(task, width, batch, room, items, end, seed, window)| Drawn {
+        kind: if task {
+          MemberKind::Task
+        } else {
+          MemberKind::Thread
+        },
+        width,
+        batch,
+        room,
+        items,
+        end,
+        seed,
+        window,
       },
-      width,
-      batch,
-      room,
-      items,
-      end,
-      seed,
-    })
+    )
 }
 
 /// A seeded run of `drawn`'s plan: each lane's capacity 4; a stall timeout of 5 s, a sample period
@@ -1496,6 +1508,9 @@ fn drawn_run(drawn: &Drawn, freeze: Option<(MemberIndex, u64)>) -> Sim {
     .batch(drawn.batch)
     .capacity(4)
     .room(drawn.room);
+  if let Some(window) = drawn.window {
+    plan = plan.ordered(window);
+  }
   plan.stall_timeout = secs(STALL);
   plan.restart_limit = 3;
   let mut acts: Vec<(Moment, Timed)> = (1..=LAST_TICK)
@@ -3358,4 +3373,551 @@ fn a_wholly_closed_downstream_ends_no_team() {
     assert!(losses(&sim).is_empty(), "{kind:?}");
     end(&mut sim);
   });
+}
+
+/// The ids of the outputs the node below took in, in order.
+fn sent_ids(sim: &Sim) -> Vec<u64> {
+  sim.below().sent().iter().map(|&(_, (id, _))| id).collect()
+}
+
+/// The items whose `settled` mark the node below was told, in order, with their fates.
+fn told_below(sim: &Sim) -> Vec<(u64, Fate)> {
+  sim
+    .below()
+    .marks()
+    .into_iter()
+    .filter_map(|(mark, filing)| match mark {
+      Mark::Settled(fate) => Some((filing.origin, fate)),
+      _ => None,
+    })
+    .collect()
+}
+
+/// How many panics of a flush the observer heard of.
+fn flush_panics(sim: &Sim) -> usize {
+  sim
+    .events()
+    .iter()
+    .filter(|(_, event)| {
+      matches!(event, Event::CallbackPanicked(panic) if panic.call() == CallbackKind::PollFlush)
+    })
+    .count()
+}
+
+const LOST_BELOW: Fate = Fate::GivenUp(OutcomeKind::Displaced);
+
+#[test]
+fn an_ordered_team_that_loses_a_turn_releases_every_output_in_order() {
+  both(|kind| {
+    // Items 1 to 4 are one turn, which stands still in 3, and then panics there. Meanwhile the
+    // others answer what stands behind it.
+    let mut plan = Plan::standing(kind, 3).batch(4).ordered(4);
+    for id in 1..=8 {
+      plan = plan.acts(id, &[Act::Emit]);
+    }
+    plan = plan.acts(3, &[Act::Emit, Act::Stall(Gate(1)), Act::Panic]);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    let members: Vec<MemberIndex> = (0..3).map(MemberIndex::new).collect();
+    for &index in &members {
+      sim.hold(index);
+    }
+    for id in 1..=4 {
+      sim.send(Priority::Batch, id);
+    }
+    sim.release(members[0]);
+    sim.settle();
+    assert_eq!(sim.outcome(2), Some(Ok(2)), "{kind:?}");
+    assert_eq!(sim.outcome(3), None, "{kind:?}");
+    for &index in &members[1..] {
+      sim.release(index);
+    }
+    for id in 5..=8 {
+      sim.send(Priority::Batch, id);
+    }
+    sim.settle();
+    assert_eq!(sim.outcome(5), Some(Ok(5)), "{kind:?}");
+    assert_eq!(sent_ids(&sim), [1, 2, 3], "{kind:?}: 5 waits behind 3");
+    sim.open(Gate(1));
+    sim.settle();
+    sim.advance(secs(8));
+    let told: Vec<u64> = told_below(&sim).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(told, [1, 2, 3, 4, 5, 6, 7, 8], "{kind:?}");
+    end(&mut sim);
+  });
+}
+
+#[test]
+fn an_ordered_batch_above_the_window_completes() {
+  both(|kind| {
+    // 1 is left unanswered to the turn's end: so 3 and all behind it stand beyond the window, which
+    // starts at 1, in the hands of the member that asks.
+    let mut plan = Plan::standing(kind, 1).batch(6).ordered(2);
+    for id in 2..=6 {
+      plan = plan.acts(id, &[Act::Emit]);
+    }
+    plan = plan.acts(1, &[Act::Emit, Act::Forget]);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.hold(MemberIndex::new(0));
+    for id in 1..=6 {
+      sim.send(Priority::Batch, id);
+    }
+    sim.release(MemberIndex::new(0));
+    sim.settle();
+    assert_eq!(sent_ids(&sim), [1, 2, 3, 4, 5, 6], "{kind:?}");
+    end(&mut sim);
+  });
+}
+
+#[test]
+fn an_ordered_team_whose_member_retired_completes() {
+  both(|kind| {
+    // A's turn holds 1 and 2, and stands still in 1; B waits at the window with 3. 1 panics: A is
+    // lost, and retires. Both are asked again, in nobody's hands: so B's door opens, and B, the one
+    // member left, comes to take them.
+    let mut plan = Plan::standing(kind, 2)
+      .batch(2)
+      .ordered(1)
+      .acts(1, &[Act::Stall(Gate(1)), Act::Panic])
+      .acts(2, &[Act::Emit])
+      .acts(3, &[Act::Emit]);
+    plan.restart_limit = 1;
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    let (a, b) = (MemberIndex::new(0), MemberIndex::new(1));
+    sim.hold(a);
+    sim.hold(b);
+    sim.send(Priority::Batch, 1);
+    sim.send(Priority::Batch, 2);
+    sim.release(a);
+    sim.settle();
+    assert_eq!(sim.claims(a).in_hand(), 2, "{kind:?}");
+    sim.release(b);
+    sim.settle();
+    sim.send(Priority::Batch, 3);
+    sim.settle();
+    assert_eq!(sim.claims(b).in_hand(), 1, "{kind:?}");
+    assert_eq!(sim.outcome(3), None, "{kind:?}: 3 waits at the window");
+    sim.open(Gate(1));
+    sim.settle();
+    sim.advance(secs(8));
+    assert_eq!(sim.state(a), MemberState::Retired, "{kind:?}");
+    assert_eq!(sim.outcome(3), Some(Ok(3)), "{kind:?}");
+    assert!(
+      matches!(sim.outcome(1), Some(Err(Unanswered::Blamed(_)))),
+      "{kind:?}"
+    );
+    assert_eq!(sim.outcome(2), Some(Ok(2)), "{kind:?}");
+    assert_eq!(sent_ids(&sim), [2, 3], "{kind:?}");
+    let told: Vec<u64> = told_below(&sim).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(told, [1, 2, 3], "{kind:?}");
+    end(&mut sim);
+  });
+}
+
+#[test]
+fn an_output_behind_a_fenced_member_leaves() {
+  both(|kind| {
+    let gate = Gate(1);
+    let mut plan = Plan::standing(kind, 3)
+      .batch(1)
+      .ordered(4)
+      .acts(1, &[Act::Stall(gate)])
+      .acts(2, &[Act::Emit]);
+    plan.stall_timeout = secs(3);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, 1);
+    sim.settle();
+    sim.send(Priority::Batch, 2);
+    sim.settle();
+    assert_eq!(sim.outcome(2), Some(Ok(2)), "{kind:?}");
+    assert!(sent_ids(&sim).is_empty(), "{kind:?}: 2 waits behind 1");
+    sim.advance(secs(5));
+    assert!(sim.outcome(1).is_some(), "{kind:?}");
+    assert_eq!(sent_ids(&sim), [2], "{kind:?}");
+    sim.open(gate);
+    sim.settle();
+    end(&mut sim);
+  });
+}
+
+#[test]
+fn an_ordered_member_frozen_at_the_window_leaves_nothing_behind() {
+  both(|kind| {
+    let gate = Gate(1);
+    let hangs = Gate(2);
+    let mut plan = Plan::standing(kind, 3)
+      .batch(2)
+      .ordered(1)
+      .acts(1, &[Act::Stall(gate)])
+      .acts(2, &[Act::Stall(hangs)])
+      .acts(3, &[Act::Emit])
+      .acts(4, &[Act::Emit]);
+    plan.stall_timeout = secs(5);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    let members: Vec<MemberIndex> = (0..3).map(MemberIndex::new).collect();
+    // A takes 1 and 2, and stands in 1.
+    for &index in &members[1..] {
+      sim.hold(index);
+    }
+    sim.hold(members[0]);
+    sim.send(Priority::Batch, 1);
+    sim.send(Priority::Batch, 2);
+    sim.release(members[0]);
+    sim.settle();
+    assert_eq!(sim.claims(members[0]).in_hand(), 2, "{kind:?}");
+    // B takes 3, and waits at the window: 1 is A's.
+    sim.release(members[1]);
+    sim.release(members[2]);
+    sim.settle();
+    sim.send(Priority::Batch, 3);
+    sim.settle();
+    let b = members
+      .iter()
+      .copied()
+      .skip(1)
+      .find(|&index| sim.claims(index).in_hand() == 1)
+      .expect("another member took 3");
+    // A answers 1, which wakes B, and B never runs again; A hangs in 2.
+    sim.freeze(b);
+    sim.open(gate);
+    sim.settle();
+    sim.send(Priority::Batch, 4);
+    sim.settle();
+    sim.advance(secs(9));
+    for id in 1..=4 {
+      assert!(sim.outcome(id).is_some(), "{kind:?}: item {id}");
+    }
+    sim.open(hangs);
+    sim.settle();
+    sim.end_input();
+    sim.advance(secs(20));
+    sim.finished();
+    let told: Vec<u64> = told_below(&sim).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(told, [1, 2, 3, 4], "{kind:?}");
+  });
+}
+
+#[test]
+fn a_ready_output_at_the_end_of_a_graceful_stop_leaves() {
+  both(|kind| {
+    let mut plan = Plan::standing(kind, 2)
+      .batch(1)
+      .ordered(4)
+      .acts(5, &[Act::Stall(Gate(1)), Act::Panic])
+      .acts(6, &[Act::Emit]);
+    plan.stall_timeout = secs(30);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, 5);
+    sim.settle();
+    sim.send(Priority::Batch, 6);
+    sim.settle();
+    assert_eq!(sim.outcome(6), Some(Ok(6)), "{kind:?}");
+    assert!(sent_ids(&sim).is_empty(), "{kind:?}");
+    sim.end_input();
+    sim.advance(secs(2));
+    assert!(!sim.below().ended(), "{kind:?}");
+    sim.open(Gate(1));
+    sim.settle();
+    sim.advance(secs(6));
+    assert!(
+      matches!(sim.outcome(5), Some(Err(Unanswered::Blamed(_)))),
+      "{kind:?}"
+    );
+    sim.finished();
+    assert_eq!(sent_ids(&sim), [6], "{kind:?}");
+    assert!(sim.below().ended(), "{kind:?}");
+  });
+}
+
+#[test]
+fn an_idle_ordered_team_leaves_nothing_behind_an_unwind() {
+  both(|kind| {
+    // 1 is held back, so that both outputs of 2 leave in the flush behind 1's answer, the last poll
+    // that anybody makes.
+    let plan = Plan::standing(kind, 2)
+      .batch(1)
+      .ordered(4)
+      .acts(1, &[Act::Stall(Gate(1))])
+      .acts(2, &[Act::Emit, Act::Emit]);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, 1);
+    sim.settle();
+    sim.send(Priority::Batch, 2);
+    sim.settle();
+    sim.below().panic_next_ready();
+    sim.open(Gate(1));
+    sim.settle();
+    let sent: Vec<Out> = sim.below().sent().into_iter().map(|(_, out)| out).collect();
+    assert_eq!(sent, [(2, 1)], "{kind:?}");
+    assert_eq!(
+      told_below(&sim),
+      [(1, Fate::Whole), (2, LOST_BELOW)],
+      "{kind:?}"
+    );
+    assert_eq!(flush_panics(&sim), 1, "{kind:?}");
+    assert_eq!(sim.outcome(2), Some(Ok(2)), "{kind:?}");
+    end(&mut sim);
+  });
+}
+
+#[test]
+fn a_lane_at_its_panic_limit_stops_no_other() {
+  both(|kind| {
+    let mut plan = Plan::standing(kind, 1).batch(1).ordered(4);
+    plan.panic_limit = core::num::NonZeroU32::new(1);
+    for id in 1..=6 {
+      plan = plan.acts(id, &[Act::Emit]);
+    }
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.below().panic_next_ready();
+    let items = [
+      (Priority::Interactive, 1),
+      (Priority::Batch, 2),
+      (Priority::Interactive, 3),
+      (Priority::Batch, 4),
+      (Priority::Interactive, 5),
+      (Priority::Batch, 6),
+    ];
+    for (lane, id) in items {
+      sim.send(lane, id);
+      sim.settle();
+    }
+    assert_eq!(sent_ids(&sim), [2, 4, 6], "{kind:?}");
+    assert_eq!(sim.outcome(1), Some(Ok(1)), "{kind:?}");
+    for id in [3, 5] {
+      assert_eq!(
+        sim.outcome(id),
+        Some(Err(Unanswered::Displaced(Displacement::Undelivered))),
+        "{kind:?}: item {id}"
+      );
+    }
+    assert_eq!(told_below(&sim).len(), 6, "{kind:?}");
+    end(&mut sim);
+  });
+}
+
+#[test]
+fn an_answer_in_the_middle_of_a_turn_lets_a_later_output_go() {
+  both(|kind| {
+    // A's turn holds 1, and 2 of the other lane, in which it stands still; B's 3 waits behind 1.
+    let (first, second) = (Gate(1), Gate(2));
+    let plan = Plan::standing(kind, 2)
+      .batch(2)
+      .ordered(4)
+      .acts(1, &[Act::Stall(first)])
+      .acts(2, &[Act::Stall(second)])
+      .acts(3, &[Act::Emit]);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    let (a, b) = (MemberIndex::new(0), MemberIndex::new(1));
+    sim.hold(a);
+    sim.hold(b);
+    sim.send(Priority::Interactive, 1);
+    sim.send(Priority::Batch, 2);
+    sim.release(a);
+    sim.settle();
+    assert_eq!(sim.claims(a).in_hand(), 2, "{kind:?}");
+    sim.release(b);
+    sim.settle();
+    sim.send(Priority::Interactive, 3);
+    sim.settle();
+    assert_eq!(sim.outcome(3), Some(Ok(3)), "{kind:?}");
+    assert!(sent_ids(&sim).is_empty(), "{kind:?}: 3 waits behind 1");
+    sim.open(first);
+    sim.settle();
+    assert_eq!(sim.outcome(1), Some(Ok(1)), "{kind:?}");
+    assert_eq!(sim.outcome(2), None, "{kind:?}: the turn goes on");
+    assert_eq!(sent_ids(&sim), [3], "{kind:?}: behind 1's answer");
+    sim.open(second);
+    sim.settle();
+    end(&mut sim);
+  });
+}
+
+#[test]
+fn p32_c_a_unit_granted_to_a_lane_whose_flush_is_left_unpolled_is_used() {
+  both(|kind| {
+    let (x, gate) = (1, Gate(1));
+    let plan = Plan::standing(kind, 1)
+      .batch(1)
+      .room(0)
+      .ordered(2)
+      .acts(x, &[Act::PollEmit, Act::Await(gate)]);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, x);
+    sim.settle();
+    // The member is woken by the grant, polls its own future alone, and waits in it.
+    sim.advance(millis(500));
+    sim.below().widen(1);
+    sim.settle();
+    assert_eq!(sim.below().idle_grants().len(), 1, "{kind:?}");
+    assert!(sent_ids(&sim).is_empty(), "{kind:?}");
+    sim.advance(secs(3));
+    assert!(sim.below().idle_grants().is_empty(), "{kind:?}");
+    assert_eq!(sent_ids(&sim), [x], "{kind:?}");
+    assert_eq!(sim.outcome(x), None, "{kind:?}: the body waits on");
+    sim.open(gate);
+    sim.settle();
+    end(&mut sim);
+  });
+}
+
+/// The same where the body let go of its door: in the poll that polled it, before the grant; and in
+/// a later one, after it. The body waits on, and polls no flush again.
+#[test]
+fn p32_c_a_unit_granted_to_a_lane_whose_emit_was_let_go_is_used() {
+  let (x, first, gate) = (1, Gate(1), Gate(2));
+  let before = [Act::PollEmit, Act::LetGo, Act::Await(gate)];
+  let after = [
+    Act::PollEmit,
+    Act::Await(first),
+    Act::LetGo,
+    Act::Await(gate),
+  ];
+  for acts in [&before[..], &after[..]] {
+    let plan = Plan::standing(MemberKind::Task, 1)
+      .batch(1)
+      .room(0)
+      .ordered(2)
+      .acts(x, acts);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, x);
+    sim.settle();
+    sim.below().widen(1);
+    sim.settle();
+    let later = acts.contains(&Act::Await(first));
+    assert_eq!(
+      sim.below().idle_grants().len(),
+      usize::from(later),
+      "{acts:?}"
+    );
+    sim.open(first);
+    sim.settle();
+    assert!(sim.below().idle_grants().is_empty(), "{acts:?}");
+    assert_eq!(sent_ids(&sim), [x], "{acts:?}");
+    assert_eq!(sim.outcome(x), None, "{acts:?}: the body waits on");
+    sim.open(gate);
+    sim.settle();
+    end(&mut sim);
+  }
+}
+
+/// And where the body goes on to another door, which waits at the window of its own lane, behind an
+/// item in the other member's hands. That door takes the place of the first one's waiter in the
+/// member's cell, and its wait is the downstream's time: no pass and no timeout ends it.
+#[test]
+fn p32_c_a_unit_granted_to_a_lane_is_used_while_its_body_waits_at_another_window() {
+  let (slow, sent, waits, gate) = (1, 2, 3, Gate(1));
+  let plan = Plan::standing(MemberKind::Task, 2)
+    .batch(2)
+    .room(0)
+    .ordered(1)
+    .acts(slow, &[Act::Await(gate)])
+    .acts(sent, &[Act::PollEmit, Act::LetGo, Act::Forget])
+    .acts(waits, &[Act::Emit]);
+  let mut sim = Sim::new(plan);
+  sim.launch();
+  sim.hold(MemberIndex::new(1));
+  sim.send(Priority::Batch, slow);
+  sim.settle();
+  sim.hold(MemberIndex::new(0));
+  sim.send(Priority::Interactive, sent);
+  sim.send(Priority::Batch, waits);
+  sim.release(MemberIndex::new(1));
+  sim.settle();
+  sim.release(MemberIndex::new(0));
+  sim.settle();
+  assert!(sent_ids(&sim).is_empty());
+  sim.below().widen(1);
+  sim.settle();
+  assert!(sim.below().idle_grants().is_empty());
+  assert_eq!(sent_ids(&sim), [sent]);
+  assert_eq!(sim.outcome(slow), None, "it holds the window still");
+  sim.below().widen(1);
+  sim.open(gate);
+  sim.settle();
+  assert_eq!(sent_ids(&sim), [sent, waits]);
+  end(&mut sim);
+}
+
+#[test]
+fn ordered_p32_one_member_frozen_at_each_instant_of_a_short_run() {
+  let item = |acts| DrawnItem {
+    period: 2,
+    lane: Priority::Interactive,
+    acts,
+    let_go: false,
+    fingerprint: 0,
+  };
+  let mut red = Vec::new();
+  // Under Miri, a slice of the same enumeration: one kind, one instant.
+  let kinds: &[MemberKind] = if cfg!(miri) {
+    &[MemberKind::Task]
+  } else {
+    &[MemberKind::Thread, MemberKind::Task]
+  };
+  let counts = if cfg!(miri) { 10..=10 } else { 1..=120 };
+  for &kind in kinds {
+    for count in counts.clone() {
+      let drawn = Drawn {
+        kind,
+        width: 1,
+        batch: 1,
+        room: 1,
+        items: vec![item(2), item(1)],
+        end: DrawnEnd::Input,
+        seed: 11841786697410640200,
+        window: Some(1),
+      };
+      let run = catch_unwind(AssertUnwindSafe(|| {
+        drawn_run(&drawn, Some((MemberIndex::new(0), count)));
+      }));
+      if run.is_err() {
+        red.push((kind, count));
+      }
+    }
+  }
+  assert!(red.is_empty(), "{} runs are red: {red:?}", red.len());
+}
+
+#[test]
+fn ordered_p32_one_member_frozen_at_each_instant_of_a_run() {
+  let mut red = Vec::new();
+  // Under Miri, a slice of the same enumeration: one kind, one window, one member, one instant.
+  let kinds: &[MemberKind] = if cfg!(miri) {
+    &[MemberKind::Task]
+  } else {
+    &[MemberKind::Thread, MemberKind::Task]
+  };
+  let windows = if cfg!(miri) { 1..=1 } else { 1..=2 };
+  let members = if cfg!(miri) { 1 } else { 3 };
+  let counts = if cfg!(miri) { 60..=60 } else { 1..=120 };
+  for &kind in kinds {
+    for window in windows.clone() {
+      for member in (0..members).map(MemberIndex::new) {
+        for count in counts.clone() {
+          let run = catch_unwind(AssertUnwindSafe(|| {
+            reference_run_of(
+              reference(kind).ordered(window),
+              kind,
+              Freeze::After(member, count),
+            );
+          }));
+          if run.is_err() {
+            red.push((kind, window, member, count));
+          }
+        }
+      }
+    }
+  }
+  assert!(red.is_empty(), "{} runs are red: {red:?}", red.len());
 }

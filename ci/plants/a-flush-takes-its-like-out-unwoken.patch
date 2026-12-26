@@ -1,0 +1,14 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 9c0c869..50b0030 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -848,6 +848,9 @@ where
+             } else {
+               None
+             };
++            state
++              .waiters
++              .retain(|(kept, wait)| *wait == For::Window || !kept.will_wake(cx.waker()));
+             state.take(&[For::Room, For::Turn], &mut wakes);
+             After::Done(wakes, mine, old_inner)
+           }

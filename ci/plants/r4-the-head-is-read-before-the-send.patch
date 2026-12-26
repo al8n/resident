@@ -1,59 +1,59 @@
 diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
-index 7849bb6..02477b4 100644
+index 9c0c869..c1a2b38 100644
 --- a/src/reorder/lane.rs
 +++ b/src/reorder/lane.rs
-@@ -619,7 +619,7 @@ enum Start<S, Origin, O> {
-   /// Nothing may leave; this waker left the waiters.
-   Ready(Vec<Waker>, Option<Waker>),
-   /// This poll took the inner downstream and one step out.
--  Work(Option<S>, Leaving<Origin>, Step<O>, Option<Waker>),
-+  Work(Option<S>, Leaving<Origin>, Step<O>, Option<Waker>, bool),
+@@ -607,7 +607,7 @@ enum Start<S, Origin, O> {
+   Ready(Option<Waker>),
+   /// This poll took the inner downstream and one step out. The last word says whether the waiter
+   /// for room that wakes this poll is one that this very call made.
+-  Work(Option<S>, Leaving<Origin>, Step<O>, Option<Waker>, bool),
++  Work(Option<S>, Leaving<Origin>, Step<O>, Option<Waker>, bool, bool),
  }
  
  /// How one step against the inner downstream ended.
-@@ -652,7 +652,7 @@ where
+@@ -640,7 +640,7 @@ where
    O: Send + 'static,
  {
    let mut cached_waker: Option<Waker> = None;
--  let (mut hands, mut leaving, mut step) = loop {
-+  let (mut hands, mut leaving, mut step, mut more) = loop {
+-  let (mut hands, mut leaving, mut step, joined) = loop {
++  let (mut hands, mut leaving, mut step, joined, mut more) = loop {
      let start = {
        let mut state = lock(&lane.state);
        match &state.inner {
-@@ -682,7 +682,8 @@ where
+@@ -673,7 +673,8 @@ where
                Inner::Missing => None,
                Inner::Out => unreachable!("inner was checked not to be Out"),
              };
--            Start::Work(hands, leaving, step, duplicate)
+-            Start::Work(hands, leaving, step, duplicate, joined)
 +            let more = state.ordinals.may_leave();
-+            Start::Work(hands, leaving, step, duplicate, more)
++            Start::Work(hands, leaving, step, duplicate, joined, more)
            } else {
-             let mut dropped = Vec::new();
-             state.leave(cx.waker(), &mut dropped);
-@@ -708,11 +709,11 @@ where
+             debug_assert!(
+               !state.waiters.iter().any(|(_, wait)| *wait != For::Window),
+@@ -700,11 +701,11 @@ where
          }
          return Poll::Ready(());
        }
--      Start::Work(hands, leaving, step, duplicate) => {
-+      Start::Work(hands, leaving, step, duplicate, more) => {
+-      Start::Work(hands, leaving, step, duplicate, joined) => {
++      Start::Work(hands, leaving, step, duplicate, joined, more) => {
          if let Some(waker) = duplicate {
            thrown.drop_val(waker);
          }
--        break (hands, leaving, step);
-+        break (hands, leaving, step, more);
+-        break (hands, leaving, step, joined);
++        break (hands, leaving, step, joined, more);
        }
      }
    };
-@@ -769,7 +770,7 @@ where
+@@ -765,7 +766,7 @@ where
  
      enum After<S, Origin, O> {
        Pending(Vec<Waker>),
 -      Next(Leaving<Origin>, Step<O>, Vec<Waker>, Option<S>),
 +      Next(Leaving<Origin>, Step<O>, bool, Vec<Waker>, Option<S>),
-       Done(Vec<Waker>, Vec<Waker>, Option<S>),
+       Done(Vec<Waker>, Option<Waker>, Option<S>),
      }
  
-@@ -837,8 +838,9 @@ where
+@@ -833,8 +834,9 @@ where
                hands.take()
              }
            };
@@ -65,7 +65,7 @@ index 7849bb6..02477b4 100644
            } else {
              state.inner = match hands.take() {
                Some(inner) => Inner::In(inner),
-@@ -861,13 +863,14 @@ where
+@@ -863,13 +865,14 @@ where
          }
          return Poll::Pending;
        }
@@ -79,5 +79,5 @@ index 7849bb6..02477b4 100644
          step = next_step;
 +        more = next_more;
        }
-       After::Done(wakes, dropped, old_inner) => {
+       After::Done(wakes, mine, old_inner) => {
          thrown.wake_all(wakes);

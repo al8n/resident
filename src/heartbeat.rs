@@ -351,8 +351,8 @@ pub(crate) struct Sample {
   pub(crate) heartbeat: Reading,
   /// Its run word.
   pub(crate) run: Run,
-  /// Whether a door's wait is parked in one of its cells: the downstream cell's word, or a reserve
-  /// in its request cell, also one that a let-go door left there.
+  /// Whether a door's wait, or a wait for a flush, is parked in one of its cells: the downstream
+  /// cell's word, or a reserve in its request cell, also one that a let-go door left there.
   pub(crate) parked: bool,
   /// Its count of turns.
   pub(crate) turns: u64,

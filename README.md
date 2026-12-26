@@ -118,6 +118,8 @@ async fn run<R: RuntimeLite>(runtime: R) {
 }
 ```
 
+Wrap a pooled team's downstream in `Reorder` (`Arrival` order) to deliver each lane's outputs downstream in the order their items were committed.
+
 ### Tasks
 
 For async bodies that await I/O or downstream backpressure, build a pooled team of runtime tasks

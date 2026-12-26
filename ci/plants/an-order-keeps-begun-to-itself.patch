@@ -1,0 +1,12 @@
+diff --git a/src/reorder.rs b/src/reorder.rs
+index 38fac56..f5755b6 100644
+--- a/src/reorder.rs
++++ b/src/reorder.rs
+@@ -193,7 +193,6 @@ where
+         .shared
+         .begun(parent.lane_index(), parent.ordinal(), by, parent.origin());
+     });
+-    thrown.catch(|| self.inner.begun(parent));
+     thrown.finish();
+   }
+ 

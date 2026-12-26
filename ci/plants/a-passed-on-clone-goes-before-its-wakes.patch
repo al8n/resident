@@ -1,8 +1,8 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 56b6395..45caef8 100644
+index 082bd5f..be02ef6 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -1037,7 +1037,10 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+@@ -1060,7 +1060,10 @@ impl<C, G: Claim, D> Reach<C, G, D> {
        // The closure runs the caller's clone alone, and touches nothing of the crate's.
        match catch_unwind(AssertUnwindSafe(|| make_clone(driver))) {
          Ok(fresh) => match self.downstream.pass_on(fresh, acts.caught) {
@@ -14,8 +14,8 @@ index 56b6395..45caef8 100644
            Err(fresh) => acts.letting.clones.push(fresh),
          },
          Err(payload) => {
-@@ -1050,9 +1053,6 @@ impl<C, G: Claim, D> Reach<C, G, D> {
-     if woken || passed.is_some() {
+@@ -1073,9 +1076,6 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+     if woken || passed.is_some() || self.downstream.has_waiter() {
        wake_caught(acts.team.flusher, acts.caught);
      }
 -    if let Some(old) = passed {

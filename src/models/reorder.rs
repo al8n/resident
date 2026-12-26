@@ -1,5 +1,6 @@
-//! A reorder lane's shared state, between two pollers and a node below, between a window waiter
-//! and a settle, and between the last clone's drop and the lane's own waker.
+//! A reorder lane's shared state, between two pollers and a node below, between two pollers with
+//! one waker, between a window waiter and a settle, and between the last clone's drop and the
+//! lane's own waker.
 
 use core::{
   num::NonZeroUsize,
@@ -10,7 +11,7 @@ use std::{sync::Arc as StdArc, task::Wake};
 use loom::{
   sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
   },
   thread,
 };
@@ -207,6 +208,25 @@ impl Wake for Signal {
   }
 }
 
+/// A waker that counts its calls.
+struct Calls(AtomicUsize);
+
+impl Calls {
+  fn made(&self) -> usize {
+    self.0.load(Ordering::SeqCst)
+  }
+}
+
+impl Wake for Calls {
+  fn wake(self: StdArc<Self>) {
+    self.wake_by_ref();
+  }
+
+  fn wake_by_ref(self: &StdArc<Self>) {
+    let _ = self.0.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
 /// Whether the last poll answered `Pending` and its waker was not called since that poll began.
 fn asleep(answer: Poll<()>, signal: &Signal) -> bool {
   answer.is_pending() && !signal.woken()
@@ -259,6 +279,43 @@ fn r21_a_pending_output_is_taken_over() {
     }
     let _ = shared.poll_flush(&mut Context::from_waker(&waker_b.waker()), &mut own_b);
     assert_eq!(node.log(), vec![Event::Output(0, 42)]);
+  });
+}
+
+/// Two clones are polled with one waker, as the flush behind a member's mark and the team's flusher
+/// poll theirs. One of the polls takes the inner downstream and passes the output on; the other may
+/// find the inner out, and is then owed a call that comes after its poll began.
+#[test]
+fn two_polls_with_one_waker_are_both_told() {
+  model(|| {
+    let node = Node::new(1);
+    let shared = StdArc::new(Shared::<Edge, u64, u64>::new(NonZeroUsize::MIN));
+    shared.begun(0, 0, None, &10);
+    assert!(shared.send(0, 0, false, None, 42, &10).is_ok());
+
+    let calls = StdArc::new(Calls(AtomicUsize::new(0)));
+    let waker = Waker::from(StdArc::clone(&calls));
+    let poll = || {
+      let shared = StdArc::clone(&shared);
+      let calls = StdArc::clone(&calls);
+      let waker = waker.clone();
+      let mut own = node.edge();
+      thread::spawn(move || {
+        let before = calls.made();
+        let answer = shared.poll_flush(&mut Context::from_waker(&waker), &mut own);
+        (answer, before)
+      })
+    };
+    let polls = [poll(), poll()];
+
+    let answers = polls.map(|poll| poll.join().unwrap());
+    assert_eq!(node.log(), vec![Event::Output(0, 42)]);
+    for (answer, before) in answers {
+      assert!(
+        answer.is_ready() || calls.made() > before,
+        "a poll that found the inner out sleeps after it came back"
+      );
+    }
   });
 }
 

@@ -1,8 +1,8 @@
 diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
-index 7849bb6..9692b2d 100644
+index 9c0c869..779d7f7 100644
 --- a/src/reorder/lane.rs
 +++ b/src/reorder/lane.rs
-@@ -840,11 +840,12 @@ where
+@@ -836,10 +836,6 @@ where
            if let Some((next_leaving, next_step)) = state.ordinals.leave() {
              After::Next(next_leaving, next_step, wakes, old_inner)
            } else {
@@ -10,13 +10,20 @@ index 7849bb6..9692b2d 100644
 -              Some(inner) => Inner::In(inner),
 -              None => Inner::Missing,
 -            };
--            state.take(&[For::Room, For::Turn], Some(cx.waker()), &mut wakes);
+             // Its own waiter first, and that one alone: while this call has the inner out nobody
+             // else joins for room, so the one it joined is known. Whoever else waits with a waker
+             // like it waits for a poll of its own.
+@@ -848,7 +844,12 @@ where
+             } else {
+               None
+             };
+-            state.take(&[For::Room, For::Turn], &mut wakes);
 +            if let Some(inner) = hands.take() {
 +              state.inner = Inner::In(inner);
-+              state.take(&[For::Room, For::Turn], Some(cx.waker()), &mut wakes);
++              state.take(&[For::Room, For::Turn], &mut wakes);
 +            } else {
 +              state.inner = Inner::Missing;
 +            }
-             let mut dropped = Vec::new();
-             state.leave(cx.waker(), &mut dropped);
-             After::Done(wakes, dropped, old_inner)
+             After::Done(wakes, mine, old_inner)
+           }
+         }

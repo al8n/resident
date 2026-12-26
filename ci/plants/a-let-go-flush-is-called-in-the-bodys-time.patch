@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index bbd48c7..8704e3c 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1295,7 +1295,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+     let stage = self.ledger.stage();
+     let _ = self
+       .heartbeat
+-      .set(self.beat, Activity::Emitting, stage, true, false);
++      .set(self.beat, Activity::Working, stage, true, false);
+     // Empty, and so with nothing allocated, unless the waker panicked. The doors are not borrowed
+     // while it runs.
+     let mut caught = Vec::new();

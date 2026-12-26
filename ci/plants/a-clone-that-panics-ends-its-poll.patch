@@ -1,9 +1,9 @@
 diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
-index 7849bb6..e6177af 100644
+index 9c0c869..02eebc3 100644
 --- a/src/reorder/lane.rs
 +++ b/src/reorder/lane.rs
-@@ -788,6 +788,16 @@ where
-           state.take(&[For::Turn], None, &mut wakes);
+@@ -784,6 +784,19 @@ where
+           state.take(&[For::Turn], &mut wakes);
            After::Pending(wakes)
          }
 +        StepOutcome::Done(Finished::CloneFailed(output)) => {
@@ -11,16 +11,19 @@ index 7849bb6..e6177af 100644
 +            spent.push(Spent::Origin(origin));
 +          }
 +          state.inner = Inner::Missing;
-+          state.take(&[For::Room, For::Turn], Some(cx.waker()), &mut wakes);
-+          let mut dropped = Vec::new();
-+          state.leave(cx.waker(), &mut dropped);
-+          After::Done(wakes, dropped, None)
++          let mine = if joined {
++            state.leave(cx.waker())
++          } else {
++            None
++          };
++          state.take(&[For::Room, For::Turn], &mut wakes);
++          After::Done(wakes, mine, None)
 +        }
          StepOutcome::Done(finished) => {
            let old_inner = match finished {
              Finished::Sent => {
-@@ -812,14 +822,7 @@ where
-               state.take(&[For::Window], None, &mut wakes);
+@@ -808,14 +821,7 @@ where
+               state.take(&[For::Window], &mut wakes);
                None
              }
 -            Finished::CloneFailed(output) => {

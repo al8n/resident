@@ -13870,3 +13870,68 @@ async fn a_task_team_tells_its_subscriber_what_it_tells_its_observer() {
   assert!(told.contains(&"lost"));
   assert_eq!(told.last(), Some(&"stopped"));
 }
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn a_member_left_behind_in_a_flush_does_not_keep_the_last_flush_waiting() {
+  let stepper = Stepper::install(91);
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let gate = stepper.gate();
+  let mut guard = OpenOnDrop::new(gate.clone());
+
+  // The later item's output waits for the earlier one's answer: the flush behind that answer's
+  // mark sends it, and polls with the waker of the team's flusher.
+  let build = FnBuild::new(|_| {
+    Ok(FnWork::<(u64, u64)>::new(|turn| {
+      let ids = [turn.items()[0].id, turn.items()[1].id];
+      turn
+        .emit(1, (ids[1], 0))
+        .expect("a member does not wait for its own items");
+      let _ = turn.answer(1, ids[1]);
+      let _ = turn.answer(0, ids[0]);
+      Ok(())
+    }))
+  });
+  let team = team_opts(1, Limit::After(Duration::from_secs(3)), Limit::Unlimited);
+  let parts = Parts::new(
+    build,
+    crate::reorder::Reorder::new(nz(4), below.edge()),
+    observer.clone(),
+  )
+  .with_stepper(&stepper);
+  let Staffed { team, producer } =
+    pooled::threads(TokioRuntime, resolve_opts(team, 2, 2, 8), parts)
+      .await
+      .expect("launch succeeds");
+  settle().await;
+
+  let hangs = gate.clone();
+  below.on_send(move || hangs.wait());
+  stepper.hold(member(0, 0));
+  let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
+  let s2 = send_item(&producer, Priority::Batch, 2, &log).await;
+  stepper.let_run(member(0, 0));
+  settle().await;
+  assert_eq!((s1.outcome(), s2.outcome()), (Some(Ok(1)), Some(Ok(2))));
+  assert!(below.sent().is_empty(), "the member stands inside the send");
+
+  // The input ends: a graceful stop with no deadline. The member is left behind, and the team's
+  // last flush finds the inner out.
+  drop(producer);
+  advance_secs(6).await;
+  assert_eq!(observer.out_of_service().len(), 1);
+  assert!(
+    !observer.has_stopped(),
+    "the last flush waits for the inner"
+  );
+
+  // The member comes back with the inner, and finishes the lane.
+  guard.open();
+  advance_secs(3).await;
+  assert_eq!(below.sent().len(), 1);
+  assert_eq!(below.marks().len(), 4, "two begun, and two settled");
+  assert!(observer.has_stopped(), "nobody told the team's last flush");
+  drop(team);
+}
