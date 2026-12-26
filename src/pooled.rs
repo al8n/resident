@@ -825,7 +825,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
     }
     match reserved(self.tx().reserve(Band::Work(lane))).await {
       Ok(Ok(permit)) => Ok(InletPermit::new(permit)),
-      Ok(Err(fairlane::Closed)) => Err(self.refused()),
+      Ok(Err(_closed)) => Err(self.refused()),
       Err(panic) => resume_unwind(panic),
     }
   }
@@ -910,7 +910,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
           inlet,
           token,
         }),
-        Ok(Err(fairlane::Closed)) => Err(inlet.refused()),
+        Ok(Err(_closed)) => Err(inlet.refused()),
         Err(panic) => {
           drop(token);
           drop(inlet);
@@ -1150,7 +1150,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> ServiceReserve<I, G, L, Y> {
           token,
         }))
       }
-      Poll::Ready(Err(fairlane::Closed)) => {
+      Poll::Ready(Err(_closed)) => {
         let refused = self
           .inlet
           .as_ref()

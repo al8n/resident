@@ -1212,8 +1212,8 @@ struct Waited<T, L: Lane, Y: Policy<L>> {
   receiver: Receiver<T, L, Y>,
   batch: Vec<Received<T, L>>,
   end: End,
-  /// The receive's drop leaves the lines a caught panic left it in, and gives again the notice it
-  /// held there: it runs another party's waker.
+  /// The receive of a wait that was asked to end leaves the channel's lines in its drop, and gives
+  /// again the notice it held there: it runs another party's waker.
   left: Option<Box<dyn Any + Send>>,
 }
 
@@ -1700,11 +1700,11 @@ impl<T, L: Lane, Y: Policy<L>> Drop for ReceiverCell<T, L, Y> {
 /// what it caught, whatever a waker did: written as a receive awaited plainly, it would drop its
 /// batch in its own unwind.
 ///
-/// A panic that a poll raises once its receive is back in its lines, as a dropped waker's can,
-/// leaves the receive there; its drop then leaves them, and gives again the notice it held, which
-/// runs another party's waker too. So the receive is dropped under a catch of its own, while the
-/// wait still owns its receiver and its batch, and what that drop panicked with comes back beside
-/// them.
+/// A wait that is asked to end holds its receive in the channel's lines still, with the notice it
+/// may have been given: the receive's drop leaves them, and gives that notice again, which runs
+/// another party's waker. So the receive is dropped under a catch of its own, while the wait still
+/// owns its receiver and its batch, and what that drop panicked with comes back beside them. A
+/// receive whose poll panicked left its lines in that unwind, and has no notice left to give.
 ///
 /// The wait is parked with the next number of `asks`, which it answers beside itself. A wait that
 /// reads, at the top of a poll, that its number is at or below the floor was asked to end by

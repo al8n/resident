@@ -1,11 +1,11 @@
 diff --git a/src/pooled.rs b/src/pooled.rs
-index 04d3ef7..72aa565 100644
+index 4f2ca2a..8c4eae0 100644
 --- a/src/pooled.rs
 +++ b/src/pooled.rs
-@@ -883,11 +883,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
+@@ -911,11 +911,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
            token,
          }),
-         Ok(Err(fairlane::Closed)) => Err(inlet.refused()),
+         Ok(Err(_closed)) => Err(inlet.refused()),
 -        Err(panic) => {
 -          drop(token);
 -          drop(inlet);

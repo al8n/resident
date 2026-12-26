@@ -360,11 +360,13 @@ fn p30_a_parked_wait_that_is_passed_on_gives_its_notice_to_the_next_receive() {
   assert_eq!(items(&batch), [1]);
 }
 
-/// A waker that panics where it is woken.
-struct Panics;
+/// A waker that counts its wakes, and panics at each.
+#[derive(Default)]
+struct Panics(AtomicUsize);
 
 impl Wake for Panics {
   fn wake(self: Arc<Self>) {
+    self.0.fetch_add(1, Ordering::SeqCst);
     panic!("a waker that panics");
   }
 }
@@ -383,7 +385,7 @@ fn a_waker_that_panics_inside_a_take_leaves_the_batch_whole() {
   // Item 1 fills its lane, and a second producer waits for room with a waker that panics.
   assert!(tx.try_send(Priority::Batch, 1).is_ok());
   let mut reserve = tx.reserve(Priority::Batch);
-  let panics = Waker::from(Arc::new(Panics));
+  let panics = Waker::from(Arc::new(Panics::default()));
   assert!(
     Pin::new(&mut reserve)
       .poll(&mut Context::from_waker(&panics))
@@ -439,8 +441,69 @@ impl Drop for Commits {
   }
 }
 
+/// A take under a new quota asks the parked wait to end. Its receive is dropped in its lines, with
+/// the notice it was given: that goes to the next wait, whose waker panics. The take has the
+/// receiver back all the same, and begins again.
 #[test]
 fn a_parked_receive_whose_drop_panics_gives_its_receiver_back() {
+  let (tx, rx) = channel(4);
+  let first = filled(rx.clone());
+  let second = filled(rx);
+  let mut batch = Vec::new();
+  let mut caught = Vec::new();
+
+  // Two waits are parked, and one item gives its notice to the first.
+  let (wakes, waker) = Counter::waker();
+  assert_eq!(poll(&first, &waker, &mut batch, &mut caught), Poll::Pending);
+  let panics = Arc::new(Panics::default());
+  assert_eq!(
+    poll(
+      &second,
+      &Waker::from(Arc::clone(&panics)),
+      &mut batch,
+      &mut caught
+    ),
+    Poll::Pending
+  );
+  assert!(tx.try_send(Priority::Batch, 1).is_ok());
+  assert_eq!(wakes.wakes(), 1);
+
+  // The first cell's quota is of another version now.
+  let polled = catch_unwind(AssertUnwindSafe(|| {
+    first.poll_take(
+      &mut Context::from_waker(&waker),
+      &mut batch,
+      &Quota::up_to(4),
+      1,
+      &mut caught,
+    )
+  }));
+  assert_eq!(polled.ok(), Some(Poll::Ready(Took::Work)));
+  assert_eq!(items(&batch), [1]);
+  assert_eq!(panics.0.load(Ordering::SeqCst), 1);
+  assert_eq!(caught.len(), 1);
+  assert_eq!(caught[0].call, CallbackKind::Waker);
+  assert_eq!(message(caught[0].payload()).as_str(), "a waker that panics");
+
+  // The cell is whole: its receiver rests in it again, and takes the next item.
+  batch.clear();
+  caught.clear();
+  assert!(tx.try_send(Priority::Batch, 2).is_ok());
+  assert_eq!(
+    poll(&first, Waker::noop(), &mut batch, &mut caught),
+    Poll::Ready(Took::Work)
+  );
+  assert_eq!(items(&batch), [2]);
+  assert!(caught.is_empty());
+}
+
+/// A parked wait that is polled with another waker lets the clones of its old one go. The last of
+/// them sends an item, whose notice goes to that same receive, and then panics. The panic leaves
+/// the channel's poll, and there the receive leaves its lines, and gives its notice to the second
+/// wait. What that wait's waker panics with, inside the unwind, is the channel's to let go of: so
+/// one panic comes out, and no notice is lost.
+#[test]
+fn a_parked_receive_whose_poll_panics_gives_its_notice_on() {
   let (tx, rx) = channel(4);
   let first = filled(rx.clone());
   let second = filled(rx);
@@ -456,15 +519,17 @@ fn a_parked_receive_whose_drop_panics_gives_its_receiver_back() {
     Poll::Pending
   );
   drop(commits);
-  let panics = Waker::from(Arc::new(Panics));
+  let panics = Arc::new(Panics::default());
   assert_eq!(
-    poll(&second, &panics, &mut batch, &mut caught),
+    poll(
+      &second,
+      &Waker::from(Arc::clone(&panics)),
+      &mut batch,
+      &mut caught
+    ),
     Poll::Pending
   );
 
-  // Polled with another waker, the first wait lets the clones it held go. The last sends the
-  // item, whose notice goes to that same receive, and panics once the receive is back in its
-  // lines. So the receive's drop gives that notice again, to the second wait, whose waker panics.
   let (wakes, waker) = Counter::waker();
   let polled = catch_unwind(AssertUnwindSafe(|| {
     poll(&first, &waker, &mut batch, &mut caught)
@@ -472,17 +537,13 @@ fn a_parked_receive_whose_drop_panics_gives_its_receiver_back() {
   assert_eq!(polled.ok(), Some(Poll::Ready(Took::Work)));
   assert!(batch.is_empty());
   assert_eq!(wakes.wakes(), 1);
-  assert_eq!(caught.len(), 2);
-  assert!(
-    caught
-      .iter()
-      .all(|caught| caught.call == CallbackKind::Waker)
-  );
+  assert_eq!(panics.0.load(Ordering::SeqCst), 1);
+  assert_eq!(caught.len(), 1);
+  assert_eq!(caught[0].call, CallbackKind::Waker);
   assert_eq!(
     message(caught[0].payload()).as_str(),
     "a waker whose drop panics"
   );
-  assert_eq!(message(caught[1].payload()).as_str(), "a waker that panics");
 
   // The cell is whole: its receiver rests in it again, and takes the item.
   caught.clear();

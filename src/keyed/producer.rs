@@ -855,7 +855,7 @@ where
         token.clone(),
       ))))
     }
-    Ok(Err(fairlane::Closed)) => {
+    Ok(Err(_closed)) => {
       let stream = joining
         .stream
         .take()
