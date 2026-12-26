@@ -135,13 +135,6 @@ impl Thrown {
     }
   }
 
-  /// Drops every waker in `wakers`, each under a catch of its own, without waking it.
-  fn drop_wakers(&mut self, wakers: Vec<Waker>) {
-    for waker in wakers {
-      self.drop_val(waker);
-    }
-  }
-
   /// Takes the kept payload out, if any.
   fn take(&mut self) -> Option<Box<dyn Any + Send>> {
     self.0.take()
@@ -179,13 +172,11 @@ impl<S, Origin, O> State<S, Origin, O> {
     None
   }
 
-  /// Moves out every waker waiting for one of `waits` that does not wake `but`, preserving order.
-  fn take(&mut self, waits: &[For], but: Option<&Waker>, into: &mut Vec<Waker>) {
+  /// Moves out every waker that waits for one of `waits`, preserving order.
+  fn take(&mut self, waits: &[For], into: &mut Vec<Waker>) {
     let mut i = 0;
     while i < self.waiters.len() {
-      let matched =
-        waits.contains(&self.waiters[i].1) && but.is_none_or(|me| !self.waiters[i].0.will_wake(me));
-      if matched {
+      if waits.contains(&self.waiters[i].1) {
         into.push(self.waiters.remove(i).0);
       } else {
         i += 1;
@@ -193,19 +184,14 @@ impl<S, Origin, O> State<S, Origin, O> {
     }
   }
 
-  /// Moves out every `Room` and `Turn` entry that wakes `me`, to be dropped with no lock and not
-  /// woken.
-  fn leave(&mut self, me: &Waker, into: &mut Vec<Waker>) {
-    let mut i = 0;
-    while i < self.waiters.len() {
-      let matched =
-        matches!(self.waiters[i].1, For::Room | For::Turn) && self.waiters[i].0.will_wake(me);
-      if matched {
-        into.push(self.waiters.remove(i).0);
-      } else {
-        i += 1;
-      }
-    }
+  /// Moves out the waiter for room that wakes `me`, for the poll that joined it in this very call:
+  /// it is dropped with no lock, and not woken. None, where the lane's own waker took it already.
+  fn leave(&mut self, me: &Waker) -> Option<Waker> {
+    let mine = self
+      .waiters
+      .iter()
+      .position(|(kept, wait)| *wait == For::Room && kept.will_wake(me))?;
+    Some(self.waiters.remove(mine).0)
   }
 
   /// Records one output lost to a panic of the inner downstream, closing the lane when the limit
@@ -219,7 +205,7 @@ impl<S, Origin, O> State<S, Origin, O> {
     self.panics = self.panics.saturating_add(1);
     if panic_limit.is_some_and(|limit| self.panics >= limit.get()) {
       self.ordinals.close(spent);
-      self.take(&[For::Window], None, wakes);
+      self.take(&[For::Window], wakes);
     }
   }
 }
@@ -231,7 +217,7 @@ impl<S: Send + 'static, Origin: Send + 'static, O: Send + 'static> Wake for Lane
 
   fn wake_by_ref(self: &Arc<Self>) {
     let mut wakers = Vec::new();
-    lock(&self.state).take(&[For::Room, For::Turn], None, &mut wakers);
+    lock(&self.state).take(&[For::Room, For::Turn], &mut wakers);
     for waker in &wakers {
       if let Err(payload) = catch_unwind(AssertUnwindSafe(|| waker.wake_by_ref())) {
         dispose(payload);
@@ -373,14 +359,14 @@ impl<S, Origin: Clone, O> Shared<S, Origin, O> {
         true
       } else {
         let _ = state.ordinals.hold(ordinal, None, None);
-        state.take(&[For::Window], None, &mut wakes);
+        state.take(&[For::Window], &mut wakes);
         false
       }
     };
     let unused = if wants && let Some(cloned) = thrown.catch(|| origin.clone()) {
       let mut state = lock(&lane.state);
       let unused = state.ordinals.hold(ordinal, None, Some(cloned));
-      state.take(&[For::Window], None, &mut wakes);
+      state.take(&[For::Window], &mut wakes);
       unused
     } else {
       None
@@ -405,7 +391,7 @@ impl<S, Origin: Clone, O> Shared<S, Origin, O> {
         true
       } else {
         let _ = state.ordinals.settle(ordinal, fate, None);
-        state.take(&[For::Window], None, &mut wakes);
+        state.take(&[For::Window], &mut wakes);
         false
       }
     };
@@ -413,7 +399,7 @@ impl<S, Origin: Clone, O> Shared<S, Origin, O> {
       let cloned = thrown.catch(|| origin.clone());
       let mut state = lock(&lane.state);
       let unused = state.ordinals.settle(ordinal, fate, cloned);
-      state.take(&[For::Window], None, &mut wakes);
+      state.take(&[For::Window], &mut wakes);
       unused
     } else {
       None
@@ -617,10 +603,11 @@ enum Start<S, Origin, O> {
   NeedWaker,
   /// Another poll holds the inner downstream out; this waker joined for `Turn`.
   Pending(Option<Waker>),
-  /// Nothing may leave; this waker left the waiters.
-  Ready(Vec<Waker>, Option<Waker>),
-  /// This poll took the inner downstream and one step out.
-  Work(Option<S>, Leaving<Origin>, Step<O>, Option<Waker>),
+  /// Nothing may leave, so nobody waits for the inner or for room.
+  Ready(Option<Waker>),
+  /// This poll took the inner downstream and one step out. The last word says whether the waiter
+  /// for room that wakes this poll is one that this very call made.
+  Work(Option<S>, Leaving<Origin>, Step<O>, Option<Waker>, bool),
 }
 
 /// How one step against the inner downstream ended.
@@ -653,7 +640,7 @@ where
   O: Send + 'static,
 {
   let mut cached_waker: Option<Waker> = None;
-  let (mut hands, mut leaving, mut step) = loop {
+  let (mut hands, mut leaving, mut step, joined) = loop {
     let start = {
       let mut state = lock(&lane.state);
       match &state.inner {
@@ -669,25 +656,30 @@ where
         }
         Inner::Missing | Inner::In(_) => {
           if !state.ordinals.may_leave() {
-            let mut dropped = Vec::new();
-            state.leave(cx.waker(), &mut dropped);
-            Start::Ready(dropped, cached_waker.take())
+            debug_assert!(
+              !state.waiters.iter().any(|(_, wait)| *wait != For::Window),
+              "who waits for room or for the inner has something to wait for"
+            );
+            Start::Ready(cached_waker.take())
           } else if cached_waker.is_none() && !state.has_waiter(cx.waker(), For::Room) {
             Start::NeedWaker
           } else if let Some((leaving, step)) = state.ordinals.leave() {
-            let duplicate = cached_waker
-              .take()
-              .and_then(|waker| state.join(waker, For::Room));
+            let mine = cached_waker.take();
+            let came = mine.is_some();
+            let duplicate = mine.and_then(|waker| state.join(waker, For::Room));
+            let joined = came && duplicate.is_none();
             let hands = match mem::replace(&mut state.inner, Inner::Out) {
               Inner::In(inner) => Some(inner),
               Inner::Missing => None,
               Inner::Out => unreachable!("inner was checked not to be Out"),
             };
-            Start::Work(hands, leaving, step, duplicate)
+            Start::Work(hands, leaving, step, duplicate, joined)
           } else {
-            let mut dropped = Vec::new();
-            state.leave(cx.waker(), &mut dropped);
-            Start::Ready(dropped, cached_waker.take())
+            debug_assert!(
+              !state.waiters.iter().any(|(_, wait)| *wait != For::Window),
+              "who waits for room or for the inner has something to wait for"
+            );
+            Start::Ready(cached_waker.take())
           }
         }
       }
@@ -702,18 +694,17 @@ where
         }
         return Poll::Pending;
       }
-      Start::Ready(dropped, unused) => {
-        thrown.drop_wakers(dropped);
+      Start::Ready(unused) => {
         if let Some(waker) = unused {
           thrown.drop_val(waker);
         }
         return Poll::Ready(());
       }
-      Start::Work(hands, leaving, step, duplicate) => {
+      Start::Work(hands, leaving, step, duplicate, joined) => {
         if let Some(waker) = duplicate {
           thrown.drop_val(waker);
         }
-        break (hands, leaving, step);
+        break (hands, leaving, step, joined);
       }
     }
   };
@@ -775,7 +766,7 @@ where
     enum After<S, Origin, O> {
       Pending(Vec<Waker>),
       Next(Leaving<Origin>, Step<O>, Vec<Waker>, Option<S>),
-      Done(Vec<Waker>, Vec<Waker>, Option<S>),
+      Done(Vec<Waker>, Option<Waker>, Option<S>),
     }
 
     let after = {
@@ -790,7 +781,7 @@ where
             Some(inner) => Inner::In(inner),
             None => Inner::Missing,
           };
-          state.take(&[For::Turn], None, &mut wakes);
+          state.take(&[For::Turn], &mut wakes);
           After::Pending(wakes)
         }
         StepOutcome::Done(finished) => {
@@ -814,7 +805,7 @@ where
               }
               spent.push(Spent::Output(output));
               state.ordinals.close(&mut spent);
-              state.take(&[For::Window], None, &mut wakes);
+              state.take(&[For::Window], &mut wakes);
               None
             }
             Finished::CloneFailed(output) => {
@@ -849,10 +840,16 @@ where
               Some(inner) => Inner::In(inner),
               None => Inner::Missing,
             };
-            state.take(&[For::Room, For::Turn], Some(cx.waker()), &mut wakes);
-            let mut dropped = Vec::new();
-            state.leave(cx.waker(), &mut dropped);
-            After::Done(wakes, dropped, old_inner)
+            // Its own waiter first, and that one alone: while this call has the inner out nobody
+            // else joins for room, so the one it joined is known. Whoever else waits with a waker
+            // like it waits for a poll of its own.
+            let mine = if joined {
+              state.leave(cx.waker())
+            } else {
+              None
+            };
+            state.take(&[For::Room, For::Turn], &mut wakes);
+            After::Done(wakes, mine, old_inner)
           }
         }
       }
@@ -874,9 +871,11 @@ where
         leaving = next_leaving;
         step = next_step;
       }
-      After::Done(wakes, dropped, old_inner) => {
+      After::Done(wakes, mine, old_inner) => {
         thrown.wake_all(wakes);
-        thrown.drop_wakers(dropped);
+        if let Some(mine) = mine {
+          thrown.drop_val(mine);
+        }
         if let Some(old_inner) = old_inner {
           thrown.drop_val(old_inner);
         }

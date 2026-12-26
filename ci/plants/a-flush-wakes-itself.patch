@@ -1,0 +1,13 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 9c0c869..3fc65a9 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -843,7 +843,7 @@ where
+             // Its own waiter first, and that one alone: while this call has the inner out nobody
+             // else joins for room, so the one it joined is known. Whoever else waits with a waker
+             // like it waits for a poll of its own.
+-            let mine = if joined {
++            let mine = if joined && false {
+               state.leave(cx.waker())
+             } else {
+               None

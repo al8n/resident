@@ -792,6 +792,10 @@ a-snapshot-reads-one-count-twice.patch wiring::tests::task_pipelined_a_snapshot_
 r14-a-take-asks-for-no-next.patch wiring::tests::task_pipelined_a_window_of_answers_waits_on_one_stream
 a-close-leaves-its-window.patch wiring::tests::task_pipelined_a_prepare_that_never_answers_is_cancelled
 a-raise-wakes-its-member-alone.patch wiring::tests::task_pipelined_a_stop_reaches_an_advance_that_waits
+a-flush-takes-its-like-out-unwoken.patch reorder::lane::tests::two_flushes_with_one_waker_are_both_told
+a-flush-takes-its-like-out-unwoken.patch reorder::lane::tests::a_flush_that_found_the_inner_out_is_told_by_its_like
+a-flush-takes-an-older-waiter-for-its-own.patch reorder::lane::tests::two_flushes_with_one_waker_are_both_told
+a-flush-wakes-itself.patch reorder::lane::tests::a_flush_that_finishes_alone_wakes_nobody
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress
@@ -887,3 +891,4 @@ a-take-out-of-order-has-its-place.patch models::window::a_taken_out_of_order_has
 a-state-at-rest-keeps-nobody.patch models::entry::r39_a_check_in_against_a_graceful_close loom
 a-finish-is-owed-unlisted.patch models::entry::r39_a_check_in_against_a_graceful_close loom
 a-finish-opens-no-turn.patch models::entry::r40_a_finish_against_its_teams_sweep loom
+a-flush-takes-its-like-out-unwoken.patch models::reorder::two_polls_with_one_waker_are_both_told loom
