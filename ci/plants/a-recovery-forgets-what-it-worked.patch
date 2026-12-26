@@ -1,0 +1,12 @@
+diff --git a/src/member.rs b/src/member.rs
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -3464,7 +3464,7 @@ where
+       // where that settle found the claim.
+       *blamed = mem::take(&mut self.blamed);
+     } else {
+-      self.let_go_keeping_last();
++      self.let_go_of_places(None);
+     }
+     let batch = if mem::take(&mut self.explain) {
+       self.lost.clone()

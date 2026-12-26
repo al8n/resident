@@ -4497,6 +4497,164 @@ fn a_tail_is_filed_under_the_last_item_worked() {
   }
 }
 
+#[test]
+fn a_recovery_keeps_what_its_last_item_was_filed_under() {
+  /// A payload that notes its drop by its item's id.
+  struct Noted {
+    id: u64,
+    dropped: Arc<Mutex<Vec<u64>>>,
+  }
+
+  impl Drop for Noted {
+    fn drop(&mut self) {
+      lock(&self.dropped).push(self.id);
+    }
+  }
+
+  // First: no prior turn on this generation. Second: a recoverable fault already filed an older
+  // item before the generation's first `Ok`.
+  for had_older in [false, true] {
+    let gen1 = Member::new(MemberIndex::new(0), Generation::new(1));
+    let log = Log::default();
+    let below = Below::new(8, &log);
+    let resolved = fixtures::resolved(1, 4);
+    let (tx, rx) = fairlane::channel(resolved.bands().clone()).expect("a team's channel is made");
+    let cell = Arc::new(DownstreamCell::new());
+    assert!(cell.fill(below.edge(), &mut Vec::new()).is_ok());
+    let receiver = Arc::new(ReceiverCell::new());
+    assert!(receiver.fill(rx).is_ok());
+    let shares = Shares {
+      claims: Arc::new(Claims::new()),
+      downstream: cell,
+      request: Arc::new(crate::requests::GenRequestCell::new()),
+      services: Arc::new(ServiceCell::empty()),
+      quarantine: Arc::new(Quarantine::new(8)),
+      suspects: Box::new(Nowhere),
+      flusher: Waker::noop().clone(),
+      late: Arc::new(LateMarks::new()),
+      lends: Arc::new(LateLends::new()),
+      record: record(),
+      fingerprint: |_| None,
+    };
+    let hands: Hands<Noted, Ticket, Edge<u64>, u64> =
+      Hands::new(gen1, Utf8Bytes::from(LABEL), shares);
+    let mut machine = Loop::<PooledIntake<_, _, _, _>, _, _>::new(
+      gen1,
+      MemberKind::Task,
+      Arc::new(crate::driver::Words::new(Waker::noop().clone())),
+      Waker::noop().clone(),
+      PooledSeed {
+        receiver,
+        caps: Arc::new(Caps::new(&resolved)),
+      },
+      hands,
+    );
+    let mut out = Outbox::default();
+    assert_eq!(machine.step(&mut out), Ask::Build);
+    machine.built(BuildEnd::Built);
+    assert_eq!(machine.step(&mut out), Ask::Go);
+    assert_eq!(machine.step(&mut out), Ask::Yield);
+    assert_eq!(out.facts, [Fact::Built(gen1)]);
+    out.facts.clear();
+
+    let dropped = Arc::new(Mutex::new(Vec::new()));
+    let send = |id: u64| {
+      let (ticket, _stub) = Ticket::new(id, &log);
+      let room = tx
+        .try_reserve(Band::Work(Priority::Batch))
+        .expect("the batch lane has room");
+      let item = Noted {
+        id,
+        dropped: Arc::clone(&dropped),
+      };
+      assert!(pooled::send(room, Envelope::new(item, ticket)).is_ok());
+    };
+
+    if had_older {
+      send(1);
+      loop {
+        match machine.step(&mut out) {
+          Ask::Go | Ask::Yield => {}
+          Ask::Park => break,
+          Ask::Call => {
+            let lent = machine.lend().expect("a call has its turn");
+            assert_eq!(lent.items().len(), 1);
+            drop(lent);
+            machine.called(CallEnd::Ended(Ended::returned(Err(Fault::Recoverable(
+              "try again",
+            )))));
+          }
+          other => panic!("a recoverable turn asks for nothing else: {other:?}"),
+        }
+      }
+      assert!(out.facts.is_empty(), "a faulted turn recovers nothing");
+      let older = machine
+        .intake
+        .last()
+        .map(|filed| (*filed.parent().origin(), filed.parent().ordinal()));
+      assert_eq!(older, Some((1, 0)));
+      lock(&dropped).clear();
+    }
+
+    let (first, second, second_ordinal) = if had_older { (2, 3, 2) } else { (1, 2, 1) };
+    send(first);
+    send(second);
+
+    let mut recovered = 0;
+    let mut dropped_before_recovered = Vec::new();
+    loop {
+      match machine.step(&mut out) {
+        Ask::Go => assert!(out.facts.is_empty()),
+        Ask::Yield => {
+          for fact in out.facts.drain(..) {
+            assert_eq!(
+              fact,
+              Fact::Recovered {
+                member: gen1,
+                stage: crate::ledger::Stage::Work,
+              }
+            );
+            recovered += 1;
+            dropped_before_recovered = lock(&dropped).clone();
+          }
+        }
+        Ask::Park => {
+          assert!(out.facts.is_empty());
+          break;
+        }
+        Ask::Call => {
+          let mut lent = machine.lend().expect("a call has its turn");
+          assert_eq!(lent.items().len(), 2);
+          for (at, item) in lent.items().iter().enumerate() {
+            assert!(Doors::<u64, u64>::answer(lent.doors(), at, item.id).is_ok());
+          }
+          drop(lent);
+          machine.called(CallEnd::Ended(Ended::returned(Ok(()))));
+        }
+        other => panic!("a recovery turn asks for nothing else: {other:?}"),
+      }
+    }
+
+    assert_eq!(recovered, 1, "had_older={had_older}");
+    assert_eq!(
+      dropped_before_recovered,
+      [first, second],
+      "both payloads go before Recovered is told (had_older={had_older})"
+    );
+    let last = machine
+      .intake
+      .last()
+      .map(|filed| (*filed.parent().origin(), filed.parent().ordinal()));
+    assert_eq!(
+      last,
+      Some((second, second_ordinal)),
+      "had_older={had_older}"
+    );
+    assert!(out.caught.is_empty());
+    assert!(out.defects.is_empty());
+  }
+}
+
 /// What the parties of a law did, by name, each to one item, in order.
 type Did = Arc<Mutex<Vec<(&'static str, u64)>>>;
 

@@ -2500,8 +2500,8 @@ pub(crate) struct Hands<I, G: Claim, D, O> {
   /// The turn's payloads, each with what it is filed under: by their places in the batch until
   /// the lend, and by their places in the call once it has ended.
   places: Vec<Option<Place<I, G::Origin>>>,
-  /// What the last item that a turn worked was filed under, from the turn's end until the loop hands
-  /// it to its intake.
+  /// What the last item that a turn worked was filed under, kept as its payloads are let go (at a
+  /// non-loss report, or at the turn's end) until the loop hands it to its intake.
   worked: Held<Filed<G::Origin>>,
   /// What the call is lent: its items, and what each is filed under.
   items: Vec<I>,
@@ -3452,15 +3452,19 @@ where
     }
   }
 
-  /// The fact to report: every payload that is left is let go first, and a `Lost` fact is given
-  /// what was said, and whether this member blamed its item.
+  /// The fact to report: every payload that is left is let go first. A `Lost` fact keeps nothing
+  /// of what the turn worked, and is given what was said and whether this member blamed its item;
+  /// any other fact (such as `Recovered`) keeps what the last item that was worked is filed under
+  /// in `worked`, for the loop to hand to its intake at the turn's end.
   fn report(&mut self, mut fact: Fact) -> Unsealed {
-    self.let_go_of_places(None);
     if let Fact::Lost { reason, blamed, .. } = &mut fact {
+      self.let_go_of_places(None);
       *reason = self.reason.clone();
       // The ledger names a blame wherever it settles one item `Blamed`: it is this member's only
       // where that settle found the claim.
       *blamed = mem::take(&mut self.blamed);
+    } else {
+      self.let_go_keeping_last();
     }
     let batch = if mem::take(&mut self.explain) {
       self.lost.clone()
@@ -3472,9 +3476,9 @@ where
 
   /// Nothing is left of the turn: where every entry was refused, the flush their marks called for
   /// is polled now; every payload left is let go, and so is a fault that no claim took. What the
-  /// last item that was worked is filed under is kept, for the loop to hand to its intake: an item
-  /// that was refused has left its place, and each one that is left was lent to a call that
-  /// returned.
+  /// last item that was worked is filed under is kept in `worked`, for the loop to hand to its
+  /// intake; where a non-loss `report` already let the payloads go, no place is left and `worked`
+  /// stands as it put it.
   fn done(&mut self, heartbeat: &Heartbeat, beat: &Beat) -> Ran {
     let fenced = mem::take(&mut self.marked)
       && flush_once::<G::Origin, O, D>(
@@ -3484,11 +3488,7 @@ where
         &mut self.caught,
       )
       .is_err();
-    let last = self.places.iter().rposition(Option::is_some);
-    if let Some(filed) = self.let_go_of_places(last) {
-      let before = self.worked.replace(filed);
-      debug_assert!(before.is_none(), "the loop takes it at each turn's end");
-    }
+    self.let_go_keeping_last();
     if let Some(fault) = self.fault.take() {
       let_go(fault, CallbackKind::Drop, &mut self.caught);
     }
@@ -3509,6 +3509,18 @@ where
     let Place { item, filed } = place;
     let_go(item, CallbackKind::Drop, &mut self.caught);
     filed.let_go(&mut self.caught);
+  }
+
+  /// Lets every payload that is left go, and keeps what the last item among them was filed under
+  /// in `worked`, for the loop to hand to its intake at the turn's end: an item that was refused
+  /// has left its place, and each one that is left was lent to a call that returned. Where no
+  /// place holds an item, `worked` is left as it is.
+  fn let_go_keeping_last(&mut self) {
+    let last = self.places.iter().rposition(Option::is_some);
+    if let Some(filed) = self.let_go_of_places(last) {
+      let before = self.worked.replace(filed);
+      debug_assert!(before.is_none(), "the loop takes it at each turn's end");
+    }
   }
 
   /// Lets every payload that is left go, and the member's copy of its origin, each under a catch of

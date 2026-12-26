@@ -1,10 +1,10 @@
 diff --git a/src/member.rs b/src/member.rs
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -3412,7 +3412,7 @@ where
-         &mut self.caught,
-       )
-       .is_err();
+@@ -3513,7 +3513,7 @@ where
+   /// has left its place, and each one that is left was lent to a call that returned. Where no
+   /// place holds an item, `worked` is left as it is.
+   fn let_go_keeping_last(&mut self) {
 -    let last = self.places.iter().rposition(Option::is_some);
 +    let last = self.places.iter().position(Option::is_some);
      if let Some(filed) = self.let_go_of_places(last) {

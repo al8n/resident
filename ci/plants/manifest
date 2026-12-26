@@ -816,6 +816,7 @@ a-thread-skips-its-hook.patch wiring::tests::keyed_a_graceful_stop_finishes_each
 a-task-skips-its-hook.patch wiring::tests::task_keyed_a_graceful_stop_finishes_each_open_stream_once
 a-pipelined-hand-out-runs-no-hook.patch pipelined::intake::tests::a_pipelined_streams_finish_follows_its_last_advance
 a-finish-does-not-ask-its-window.patch pipelined::intake::tests::a_pipelined_streams_finish_follows_its_last_advance
+a-recovery-forgets-what-it-worked.patch member::tests::a_recovery_keeps_what_its_last_item_was_filed_under
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress
