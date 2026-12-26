@@ -26,8 +26,8 @@ use crate::{
   cell::{DownstreamCell, LateMarks},
   claim::{Claims, LateLends, let_go},
   driver::{Fact, Reach, Record},
-  fixtures::{Below, Counter, Edge, Item, LABEL, Ticket, fingerprint},
-  heartbeat::Reading,
+  fixtures::{Below, Counter, Item, LABEL, Outlet, Ticket, fingerprint},
+  heartbeat::{Fenced, Reading},
   intake::Intake,
   ledger::Stage,
   member::{Ask, BuildEnd, CallEnd, Caught, End, Ended, Hands, Loop, Outbox, Shares, Stepped},
@@ -274,11 +274,11 @@ impl Drop for Brittle {
 pub(super) struct Gen<F: Field = PoolField> {
   pub(super) member: Member,
   kind: MemberKind,
-  pub(super) reach: Reach<<F::Way as Ways>::Cells, Ticket, Edge<Out>>,
+  pub(super) reach: Reach<<F::Way as Ways>::Cells, Ticket, Outlet<Out>>,
   waker: Waker,
   wakes: Arc<Counter>,
   counting_waker: Waker,
-  machine: Loop<<F::Way as Ways>::Intake, Edge<Out>, Out>,
+  machine: Loop<<F::Way as Ways>::Intake, Outlet<Out>, Out>,
   /// Whether the driver closed its cells.
   pub(super) closed: bool,
   pub(super) enlisted: bool,
@@ -351,9 +351,9 @@ impl<F: Field> Gen<F> {
       record: Arc::clone(record),
       fingerprint,
     };
-    let hands: Hands<Item, Ticket, Edge<Out>, Out> =
+    let hands: Hands<Item, Ticket, Outlet<Out>, Out> =
       Hands::new(member, Utf8Bytes::from_static(LABEL), shares);
-    let machine: Loop<<F::Way as Ways>::Intake, Edge<Out>, Out> = Loop::new(
+    let machine: Loop<<F::Way as Ways>::Intake, Outlet<Out>, Out> = Loop::new(
       member,
       kind,
       Arc::clone(reach.words()),
@@ -394,7 +394,7 @@ impl<F: Field> Gen<F> {
     self.reach.claims()
   }
 
-  pub(super) fn downstream(&self) -> &DownstreamCell<Edge<Out>, u64> {
+  pub(super) fn downstream(&self) -> &DownstreamCell<Outlet<Out>, u64> {
     self.reach.downstream()
   }
 
@@ -596,6 +596,12 @@ impl<F: Field> Gen<F> {
     self.script = match script {
       Script::Machine => self.step_machine(field, ctx),
       Script::Leave => {
+        if self.clean_up(ctx).is_err() {
+          self.call = None;
+          self.machine.called(CallEnd::Fenced);
+          self.script = Script::Machine;
+          return;
+        }
         self.reach.waker().run().leave();
         if self.cancelled {
           // A cancelled task's future is dropped at the end of its poll.
@@ -818,6 +824,24 @@ impl<F: Field> Gen<F> {
     self.script = Script::Ended;
   }
 
+  /// What the wrapper of a task's call does after a poll of the body: the member's own cleanup of
+  /// the doors that the body let go of. Where it let go of none, that writes nothing.
+  fn clean_up(&mut self, ctx: &mut Ctx<'_>) -> Result<(), Fenced> {
+    if self.kind != MemberKind::Task || self.call.is_none() {
+      return Ok(());
+    }
+    let mut caught = Vec::new();
+    let cleaned = {
+      let lent = self
+        .machine
+        .lend()
+        .expect("a call that goes on lends its doors");
+      lent.cleanup().run(|item| caught.push(item))
+    };
+    tell_caught(ctx, caught);
+    cleaned
+  }
+
   /// Parks on `wait` at the end of this poll; woken, it goes on at `resume`.
   fn park(&mut self, wait: Wait, resume: Script) -> Script {
     self.wait = wait;
@@ -919,8 +943,13 @@ impl<F: Field> Gen<F> {
       if call.at < call.items.len() {
         return Script::Act;
       }
+      let ended = if self.clean_up(ctx).is_ok() {
+        CallEnd::Ended(Ended::returned(Ok(())))
+      } else {
+        CallEnd::Fenced
+      };
       self.call = None;
-      self.machine.called(CallEnd::Ended(Ended::returned(Ok(()))));
+      self.machine.called(ended);
       return Script::Machine;
     };
     call.act += 1;
@@ -931,6 +960,22 @@ impl<F: Field> Gen<F> {
         call.keeps = act == Act::PollEmit;
         call.spin_emit = false;
         Script::DoorStep
+      }
+      Act::LetGo => {
+        let emit = call
+          .door
+          .take()
+          .expect("a body lets go of a door that it left open");
+        {
+          let mut lent = self
+            .machine
+            .lend()
+            .expect("a body lets go of its turn's doors");
+          Doors::<Out, u64>::door_dropped(lent.doors());
+        }
+        drop(emit);
+        self.drain_machine(ctx);
+        Script::Act
       }
       Act::Await(gate) => {
         if ctx.gates.contains(&gate) {

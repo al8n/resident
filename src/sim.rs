@@ -27,7 +27,7 @@ use core::{mem, panic::AssertUnwindSafe, task::Waker, time::Duration};
 use std::{
   collections::{BTreeMap, BTreeSet, VecDeque},
   panic::catch_unwind,
-  sync::Arc,
+  sync::{Arc, Weak},
 };
 
 use fairlane::{Elapsed, FirstOf, Lane, Moment, PassLimit, Receiver, Sender};
@@ -52,7 +52,7 @@ use crate::{
   claim::{Claims, LateLends, Lend, let_go, wake_caught},
   driver::{self, Counted, Enlisted, Fact, OnDriver, Raised, Reclaimed, Record, TeamWords},
   event::tell,
-  fixtures::{Below, Edge, Filing, Item, Log, Stub, Ticket},
+  fixtures::{Below, Edge, Filing, Item, Log, Outlet, Stub, Ticket},
   flusher::{self, Flusher, Round, RoundLists},
   heartbeat::{Reading, Standing},
   intake::Intake,
@@ -60,6 +60,7 @@ use crate::{
   member::Caught,
   pooled::{Band, Banded, Resolved},
   quarantine::Quarantine,
+  reorder::{Reorder, lane::Shared},
   requests::{ServiceCell, ServiceCellBuilder},
   streams::StreamId,
   supervisor::{Action, Input, Supervisor, Timer},
@@ -85,7 +86,7 @@ type SimReceiverEnd = Receiver<Message, Band<Priority>, Policy>;
 /// A generation's receiver cell.
 type SimReceiver = crate::cell::ReceiverCell<Message, Band<Priority>, Policy>;
 
-type SimLetting = driver::Letting<Ticket, Edge<Out>>;
+type SimLetting = driver::Letting<Ticket, Outlet<Out>>;
 
 /// The ways of the `Sim`'s driver.
 type SimWay = Pool<Item, Ticket, Priority, Policy>;
@@ -121,6 +122,13 @@ struct Sim<F: Field = PoolField> {
   clock: SimClock,
   log: Log,
   below: Below<Out>,
+  /// Before an order: what its clones share, and what the node below was told.
+  ordered: Option<Weak<Shared<Edge<Out>, u64, Out>>>,
+  below_log: Log,
+  /// How far the audit has read `below_log`, and the lowest ordinal of each lane that may still
+  /// speak there.
+  below_read: usize,
+  below_next: BTreeMap<usize, u64>,
   resolved: Resolved<Priority>,
   supervisor: Option<Supervisor>,
   /// The team-kind field (channel or stream table + producer).
@@ -128,7 +136,7 @@ struct Sim<F: Field = PoolField> {
   /// The driver's ways, moved out of `field`.
   way: Option<F::Way>,
   /// The driver's own clone of the downstream.
-  driver: Option<Edge<Out>>,
+  driver: Option<Outlet<Out>>,
   quarantine: Arc<Quarantine>,
   late: Arc<LateMarks<u64>>,
   lends: Arc<LateLends<Ticket>>,
@@ -155,7 +163,7 @@ struct Sim<F: Field = PoolField> {
   done: bool,
   // The other actors.
   gens: Vec<Gen<F>>,
-  flusher: Flusher<Edge<Out>>,
+  flusher: Flusher<Outlet<Out>>,
   services: Arc<ServiceCell>,
   service: Option<SimService>,
   flusher_lists: RoundLists<Ticket>,
@@ -548,15 +556,28 @@ impl<F: Field> Sim<F> {
     quarantine: Arc<Quarantine>,
     record: Arc<Record>,
     input: Counted,
-    flusher: Flusher<Edge<Out>>,
+    flusher: Flusher<Outlet<Out>>,
     late: Arc<LateMarks<u64>>,
     lends: Arc<LateLends<Ticket>>,
     heard: Heard,
     mut field: F,
   ) -> Self {
     let log = Log::default();
-    let below = Below::new(plan.room, &log);
-    let driver = below.edge();
+    // Before an order, the node below keeps a log of its own: `log` is what the team told.
+    let below_log = if plan.ordered.is_some() {
+      Log::default()
+    } else {
+      log.clone()
+    };
+    let below = Below::new(plan.room, &below_log);
+    let (driver, lanes) = match plan.ordered {
+      None => (Outlet::Plain(below.edge()), None),
+      Some(window) => {
+        let ordered = Reorder::new(window, below.edge()).with_panic_limit(plan.panic_limit);
+        let lanes = ordered.lanes();
+        (Outlet::Ordered(ordered, log.clone()), Some(lanes))
+      }
+    };
     let way = field.way();
     let (service, services) = match plan.service_capacity {
       Some(capacity) => {
@@ -573,6 +594,10 @@ impl<F: Field> Sim<F> {
       clock,
       log,
       below,
+      ordered: lanes,
+      below_log,
+      below_read: 0,
+      below_next: BTreeMap::new(),
       resolved,
       supervisor: None,
       field,
@@ -865,7 +890,7 @@ impl<F: Field> Sim<F> {
   }
 
   /// Member `index`'s generation's downstream cell.
-  fn downstream(&self, index: MemberIndex) -> &crate::cell::DownstreamCell<Edge<Out>, u64> {
+  fn downstream(&self, index: MemberIndex) -> &crate::cell::DownstreamCell<Outlet<Out>, u64> {
     self.gens[self.current(index)].downstream()
   }
 
@@ -1210,7 +1235,7 @@ impl<F: Field> Sim<F> {
       let sample = self.gens[g].reach.sample(
         way,
         turns,
-        Edge::clone,
+        Outlet::clone,
         &self.late,
         &mut OnDriver::<_, _, Out>::new(
           self.driver.as_mut(),
@@ -1486,7 +1511,7 @@ impl<F: Field> Sim<F> {
     let reassigned = self.gens[g].reach.pass_on(
       way,
       standing,
-      Edge::clone,
+      Outlet::clone,
       &mut OnDriver::<_, _, Out>::new(Some(driver), team, &mut self.letting.letting, &mut caught),
     );
     self.tell_caught(caught);

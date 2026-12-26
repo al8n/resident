@@ -1,7 +1,10 @@
 //! What a law hands the `Sim`: its team, and the scripts of its parties, each keyed by coordinate,
 //! so that one plan is one run.
 
-use core::{num::NonZeroUsize, time::Duration};
+use core::{
+  num::{NonZeroU32, NonZeroUsize},
+  time::Duration,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
@@ -22,6 +25,8 @@ pub(super) enum Act {
   Emit,
   /// One poll of a door that stays open: a task's.
   PollEmit,
+  /// It lets go of the door that it left open: a task's.
+  LetGo,
   /// A future of the body's own, which resolves once its gate is opened: a task's.
   Await(Gate),
   /// It reads whether the item's caller let go.
@@ -130,6 +135,10 @@ pub(super) struct Plan {
   pub(super) max_streams: Option<usize>,
   /// The node below's room.
   pub(super) room: usize,
+  /// The window of the order that stands before the node below, where the team has one; and how
+  /// many panics in a row close a lane there.
+  pub(super) ordered: Option<NonZeroUsize>,
+  pub(super) panic_limit: Option<NonZeroU32>,
   /// Capacity per lane of the simulated service beside the team, if declared.
   pub(super) service_capacity: Option<usize>,
   pub(super) stall_timeout: Duration,
@@ -166,6 +175,8 @@ impl Plan {
       window: None,
       max_streams: None,
       room: 8,
+      ordered: None,
+      panic_limit: None,
       service_capacity: None,
       stall_timeout: Duration::from_secs(60),
       sample_period: Duration::from_secs(1),
@@ -185,6 +196,12 @@ impl Plan {
       unopened: BTreeSet::new(),
       stream_drops: BTreeMap::new(),
     }
+  }
+
+  /// The team sends into an order with `window`, before the node below.
+  pub(super) fn ordered(mut self, window: usize) -> Self {
+    self.ordered = NonZeroUsize::new(window);
+    self
   }
 
   /// Each lane's batch cap is `batch`.

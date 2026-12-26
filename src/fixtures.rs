@@ -29,6 +29,7 @@ use crate::{
   member::Mark,
   pooled::{self, Band, Banded, Caps, Envelope, Inlet, InletSender, Resolved, Suspects, Unsent},
   quarantine::Quarantine,
+  reorder::Reorder,
   ways::Pool,
 };
 
@@ -1090,6 +1091,93 @@ impl<O: Send + 'static> Downstream<u64, O> for Edge<O> {
       hook();
     }
     if held { Poll::Pending } else { Poll::Ready(()) }
+  }
+}
+
+/// Where a whole team of the tests' sends: into the node below, or into an order before it. Behind
+/// an order, the log is what the team told this outlet, and the node below has a log of its own.
+pub(crate) enum Outlet<O> {
+  Plain(Edge<O>),
+  Ordered(Reorder<Edge<O>, u64, O>, Log),
+}
+
+impl<O> Clone for Outlet<O> {
+  fn clone(&self) -> Self {
+    match self {
+      Self::Plain(edge) => Self::Plain(edge.clone()),
+      Self::Ordered(ordered, log) => Self::Ordered(ordered.clone(), log.clone()),
+    }
+  }
+}
+
+impl<O: Send + 'static> Downstream<u64, O> for Outlet<O> {
+  fn poll_ready(
+    &mut self,
+    cx: &mut Context<'_>,
+    parent: Parent<'_, u64>,
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
+    match self {
+      Self::Plain(edge) => edge.poll_ready(cx, parent),
+      Self::Ordered(ordered, _) => ordered.poll_ready(cx, parent),
+    }
+  }
+
+  fn send(&mut self, parent: Parent<'_, u64>, output: O) -> Result<(), DownstreamClosed<O>> {
+    match self {
+      Self::Plain(edge) => edge.send(parent, output),
+      Self::Ordered(ordered, log) => {
+        ordered.send(parent, output)?;
+        log.push(Entry::Sent(Filing::of(parent)));
+        Ok(())
+      }
+    }
+  }
+
+  fn begun(&mut self, parent: Parent<'_, u64>) {
+    match self {
+      Self::Plain(edge) => edge.begun(parent),
+      Self::Ordered(ordered, log) => {
+        log.push(Entry::Mark(Mark::Begun, Filing::of(parent)));
+        ordered.begun(parent);
+      }
+    }
+  }
+
+  fn requeued(&mut self, parent: Parent<'_, u64>) {
+    match self {
+      Self::Plain(edge) => edge.requeued(parent),
+      Self::Ordered(ordered, log) => {
+        log.push(Entry::Mark(Mark::Requeued, Filing::of(parent)));
+        ordered.requeued(parent);
+      }
+    }
+  }
+
+  fn settled(&mut self, parent: Parent<'_, u64>, fate: Fate) {
+    match self {
+      Self::Plain(edge) => edge.settled(parent, fate),
+      Self::Ordered(ordered, log) => {
+        log.push(Entry::Mark(Mark::Settled(fate), Filing::of(parent)));
+        ordered.settled(parent, fate);
+      }
+    }
+  }
+
+  fn ended(&mut self, parent: Parent<'_, u64>, fate: Fate) {
+    match self {
+      Self::Plain(edge) => edge.ended(parent, fate),
+      Self::Ordered(ordered, log) => {
+        log.push(Entry::Ended(fate, Filing::of(parent)));
+        ordered.ended(parent, fate);
+      }
+    }
+  }
+
+  fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    match self {
+      Self::Plain(edge) => edge.poll_flush(cx),
+      Self::Ordered(ordered, _) => ordered.poll_flush(cx),
+    }
   }
 }
 
