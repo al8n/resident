@@ -848,6 +848,7 @@ an-ordered-requeue-is-not-heard.patch sim::tests::an_ordered_team_whose_member_r
 an-unwound-reserve-puts-its-output-back.patch sim::tests::an_idle_ordered_team_leaves_nothing_behind_an_unwind
 a-closed-lane-closes-every-lane.patch sim::tests::a_lane_at_its_panic_limit_stops_no_other
 a-stream-is-put-in-a-lane.patch sim::keyed::tests::keyed_team_a_reorder_is_its_inner_downstream
+a-tail-does-not-say-so.patch reorder::tests::a_tail_leaves_after_every_earlier_item
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress

@@ -222,3 +222,225 @@ fn a_stream_goes_past_the_order() {
   let lanes = over.lanes();
   assert_eq!(lanes.upgrade().map(|lanes| lanes.inners()), Some(0));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(miri, ignore)]
+async fn a_tail_leaves_after_every_earlier_item() {
+  use std::sync::{
+    Arc, Condvar, Mutex, PoisonError,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+  };
+
+  use agnostic_lite::tokio::TokioRuntime;
+  use futures_channel::oneshot;
+
+  use crate::{
+    Deadline, Shutdown, Tail,
+    fixtures::{Entry, Filing, resolved},
+    member::Mark,
+  };
+
+  #[derive(Clone, Default)]
+  struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+  impl Gate {
+    fn wait(&self) {
+      let (lock, cv) = &*self.0;
+      let mut open = lock.lock().unwrap_or_else(PoisonError::into_inner);
+      while !*open {
+        open = cv.wait(open).unwrap_or_else(PoisonError::into_inner);
+      }
+    }
+
+    fn open(&self) {
+      let (lock, cv) = &*self.0;
+      *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+      cv.notify_all();
+    }
+  }
+
+  struct OpenOnDrop(Gate);
+
+  impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+      self.0.open();
+    }
+  }
+
+  struct Harness {
+    gate: Gate,
+    entered: Mutex<Option<oneshot::Sender<()>>>,
+    below: Below<u64>,
+    sent_before_gate: AtomicUsize,
+    tail_emitted: AtomicBool,
+  }
+
+  struct TeamBuild(Arc<Harness>);
+
+  struct TeamWork {
+    harness: Arc<Harness>,
+    last: Option<u64>,
+  }
+
+  impl Build for TeamBuild {
+    type State = TeamWork;
+    type Error = Infallible;
+
+    fn build(&self, _: Member) -> Result<TeamWork, Unbuilt<Infallible>> {
+      Ok(TeamWork {
+        harness: Arc::clone(&self.0),
+        last: None,
+      })
+    }
+  }
+
+  impl Work for TeamWork {
+    type Item = Item;
+    type Output = u64;
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(&mut self, _: &mut (), turn: &mut Turn<'_, Self>) -> Result<(), Fault<&'static str>> {
+      let id = turn.items()[0].id;
+      self.last = Some(id);
+      if id == 1 {
+        if let Some(tx) = self
+          .harness
+          .entered
+          .lock()
+          .unwrap_or_else(PoisonError::into_inner)
+          .take()
+        {
+          let _ = tx.send(());
+        }
+        self.harness.gate.wait();
+        let _ = turn.emit(0, 10);
+        let _ = turn.answer(0, 1);
+      } else {
+        let _ = turn.emit(0, 20);
+        let _ = turn.answer(0, id);
+      }
+      Ok(())
+    }
+
+    fn finish(&mut self, _: &mut (), tail: &mut Tail<'_, u64>) {
+      if self.last == Some(2) {
+        let _open = OpenOnDrop(self.harness.gate.clone());
+        let emitted = tail.emit(30).is_ok();
+        self.harness.tail_emitted.store(emitted, Ordering::SeqCst);
+        self
+          .harness
+          .sent_before_gate
+          .store(self.harness.below.sent().len(), Ordering::SeqCst);
+      }
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<u64>::new(8, &log);
+  let gate = Gate::default();
+  let _open = OpenOnDrop(gate.clone());
+  let (entered_tx, entered_rx) = oneshot::channel();
+  let harness = Arc::new(Harness {
+    gate,
+    entered: Mutex::new(Some(entered_tx)),
+    below: below.clone(),
+    sent_before_gate: AtomicUsize::new(usize::MAX),
+    tail_emitted: AtomicBool::new(false),
+  });
+
+  // A window of 2 lets item 2 and its tail enter while item 1 still holds ordinal 0.
+  let window = NonZeroUsize::new(2).unwrap();
+  let ordered = Reorder::new(window, below.edge());
+  let Staffed { team, producer } = pooled::threads(
+    TokioRuntime,
+    resolved(2, 1),
+    Parts::new(TeamBuild(Arc::clone(&harness)), ordered, Nobody),
+  )
+  .await
+  .expect("launch succeeds");
+
+  let (t1, s1) = Ticket::new(1, &log);
+  producer
+    .reserve(Priority::Batch)
+    .await
+    .expect("reserve item 1")
+    .send(Item::new(1), t1)
+    .expect("send item 1");
+  entered_rx.await.expect("item 1 entered its call");
+
+  let (t2, s2) = Ticket::new(2, &log);
+  let (settled2_tx, settled2_rx) = oneshot::channel();
+  let settled2_tx = Mutex::new(Some(settled2_tx));
+  s2.in_settle(move || {
+    if let Some(tx) = settled2_tx
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .take()
+    {
+      let _ = tx.send(());
+    }
+  });
+  producer
+    .reserve(Priority::Batch)
+    .await
+    .expect("reserve item 2")
+    .send(Item::new(2), t2)
+    .expect("send item 2");
+  settled2_rx.await.expect("item 2 settled");
+
+  // Input ends: the second member runs `finish`, emits its tail, and opens item 1's gate.
+  drop(producer);
+
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!((report.finished(), report.detached()), (2, 0));
+  assert_eq!((s1.outcome(), s2.outcome()), (Some(Ok(1)), Some(Ok(2))));
+  assert!(
+    harness.tail_emitted.load(Ordering::SeqCst),
+    "second member's tail must be accepted by the order"
+  );
+  assert_eq!(
+    harness.sent_before_gate.load(Ordering::SeqCst),
+    0,
+    "nothing leaves below while item 1 still waits at its gate"
+  );
+
+  let first = Filing {
+    origin: 1,
+    lane: 1,
+    ordinal: 0,
+  };
+  let second = Filing {
+    origin: 2,
+    lane: 1,
+    ordinal: 1,
+  };
+  let order: Vec<_> = log
+    .entries()
+    .into_iter()
+    .filter(|entry| {
+      matches!(
+        entry,
+        Entry::Sent(_) | Entry::Mark(Mark::Settled(_), _) | Entry::Tail(_)
+      )
+    })
+    .collect();
+  assert_eq!(
+    order,
+    [
+      Entry::Sent(first),
+      Entry::Mark(Mark::Settled(Fate::Whole), first),
+      Entry::Sent(second),
+      Entry::Mark(Mark::Settled(Fate::Whole), second),
+      Entry::Tail(second),
+    ]
+  );
+  assert_eq!(below.sent(), [(first, 10), (second, 20), (second, 30)]);
+  assert_eq!(
+    below.standings().last().map(|s| (s.origin, s.tail)),
+    Some((2, true))
+  );
+}
