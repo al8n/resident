@@ -10,6 +10,11 @@ name: Miri (Stacked Borrows)
 # Pause it (Actions > Miri (Stacked Borrows) > ... > Disable workflow) while you work, and turn it
 # back on before a release: `release.yml` requires both Miri workflows to be green on the commit
 # it releases. The matrix is the same as `miri-tb.yml`'s, target for target.
+#
+# A whole run approaches GitHub's 6-hour job limit, so the unit tests are split over six parallel
+# shard jobs (`SHARDS`), with shard 1 also running the integration tests and doctests. The final
+# job keeps the check name `miri-sb-x86_64-unknown-linux-gnu` and is the one verdict over every
+# shard.
 
 # Triggers, `paths-ignore` and the concurrency group are `ci.yml`'s; its comments say why.
 on:
@@ -37,15 +42,19 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Keep equal to the length of `jobs.shard.strategy.matrix.shard` below; the final job checks it.
+  SHARDS: 6
 
 jobs:
-  miri:
-    name: miri-sb-${{ matrix.target }}
+  shard:
+    name: miri-sb-${{ matrix.target }} (shard ${{ matrix.shard }})
     strategy:
       fail-fast: false
       matrix:
         target:
           - x86_64-unknown-linux-gnu
+        # Keep this list equal to `1..SHARDS` above; the final job checks it.
+        shard: [1, 2, 3, 4, 5, 6]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -60,4 +69,55 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-miri-${{ matrix.target }}-
       - name: Miri
-        run: bash ci/miri_sb.sh "${{ matrix.target }}"
+        env:
+          SHARD: ${{ matrix.shard }}/${{ env.SHARDS }}
+        run: |
+          echo "shard ${{ matrix.shard }} of ${{ env.SHARDS }}"
+          bash ci/miri_sb.sh "${{ matrix.target }}"
+
+  miri:
+    name: miri-sb-x86_64-unknown-linux-gnu
+    needs: shard
+    # `!cancelled()` asks about the whole run: a cancelled run gets no verdict. In any other run this
+    # job runs, and fails where a shard failed, was skipped or ran out of time (which reads as
+    # `cancelled`), since a job that is skipped reads as a pass to a required check.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Every shard succeeded
+        env:
+          RESULT: ${{ needs.shard.result }}
+          WORKFLOW: .github/workflows/miri-sb.yml
+        run: |
+          set -euo pipefail
+          listed=$(awk '
+            /^[[:space:]]*matrix:[[:space:]]*$/ { in_matrix = 1; next }
+            in_matrix && /^[[:space:]]*shard:[[:space:]]*\[/ {
+              s = $0
+              sub(/^[^[]*\[/, "", s)
+              sub(/\].*$/, "", s)
+              n = split(s, a, ",")
+              for (i = 1; i <= n; i++) {
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", a[i])
+                if (a[i] != "") print a[i]
+              }
+              exit
+            }
+            in_matrix && /^[[:space:]]*shard:[[:space:]]*$/ { in_shard = 1; next }
+            in_shard && /^[[:space:]]*-[[:space:]]+/ {
+              s = $0
+              sub(/^[[:space:]]*-[[:space:]]+/, "", s)
+              sub(/[[:space:]]*(#.*)?$/, "", s)
+              print s
+              next
+            }
+            in_shard { exit }
+          ' "$WORKFLOW")
+          expected=$(seq 1 "$SHARDS")
+          if [ "$listed" != "$expected" ]; then
+            echo "::error::$WORKFLOW: matrix.shard does not match 1..$SHARDS (found: $(printf '%s' "$listed" | tr '\n' ' '))"
+            exit 1
+          fi
+          echo "shards: $RESULT (1..$SHARDS verified against $WORKFLOW)"
+          [ "$RESULT" = success ]

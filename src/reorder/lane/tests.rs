@@ -1218,9 +1218,14 @@ fn a_panic_waits_for_an_output_that_waits_for_room() {
     assert_eq!(shared.poll_flush(&mut cx, &mut own), Poll::Pending);
     assert_eq!(x_drops.load(Ordering::SeqCst), 1);
     assert!(below.sent().is_empty());
+    // Lane 0 is done, and wakes whoever else waits there: this poll's own waker too, where
+    // `will_wake` does not know its clone. It compares the address of their vtable as well, which
+    // Miri does not keep the same from one clone to the next.
+    let before = wakes.wakes();
+    assert!(before <= usize::from(cfg!(miri)));
 
     below.clear_full_lanes();
-    assert_eq!(wakes.wakes(), 1);
+    assert_eq!(wakes.wakes(), before + 1);
 
     let payload = catch_unwind(AssertUnwindSafe(|| shared.poll_flush(&mut cx, &mut own)))
       .expect_err("stored payload must unwind once lane 1 finishes");
@@ -1593,10 +1598,13 @@ fn the_inners_own_flush_is_polled() {
   assert_eq!(shared.poll_flush(&mut cx, &mut own), Poll::Pending);
   let flushes = below.flushes();
   assert_eq!(flushes.len(), 1);
+  #[cfg(not(miri))]
   assert!(flushes[0].will_wake(&waker));
+  flushes[0].wake_by_ref();
+  assert_eq!(wakes.wakes(), 1);
 
   below.flushable();
-  assert_eq!(wakes.wakes(), 1);
+  assert_eq!(wakes.wakes(), 2);
   assert_eq!(shared.poll_flush(&mut cx, &mut own), Poll::Ready(()));
 }
 
