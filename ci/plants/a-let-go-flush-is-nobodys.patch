@@ -1,0 +1,12 @@
+diff --git a/src/member.rs b/src/member.rs
+index bbd48c7..65c1ca8 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1299,7 +1299,6 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+     // Empty, and so with nothing allocated, unless the waker panicked. The doors are not borrowed
+     // while it runs.
+     let mut caught = Vec::new();
+-    raise_flusher(self.way, &mut caught);
+     if !caught.is_empty() {
+       self.caught.borrow_mut().append(&mut caught);
+     }

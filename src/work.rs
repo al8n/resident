@@ -359,7 +359,8 @@ pub(crate) trait Doors<O, A> {
   /// Whether an aborting stop has begun, or this member's heartbeat holds the fence's mark.
   fn is_stopping(&self) -> bool;
   /// Notes that the body let go of a door that was polled before it answered, so its parked wait
-  /// is cleaned up between polls; and writes the heartbeat as the body's own.
+  /// is cleaned up between polls; hands the flush that the door still waited for to the team's
+  /// flusher; and writes the heartbeat as the body's own.
   fn door_dropped(&self);
   /// Notes that the body let go of a request door that was polled before it answered, so its
   /// parked reserve or reply is cleaned up between polls; and writes the heartbeat as the body's
@@ -990,17 +991,17 @@ impl<'t, W: AsyncWork + ?Sized> AsyncTurn<'t, W> {
   /// below and then for the flush.
   ///
   /// An awaited door is safe to drop before it answers: dropping one before its output was sent
-  /// sends nothing and drops the unsent output safely; dropping one that was never polled notes
-  /// nothing. Its wait counts as the downstream's time for as long as its body polls it at each
-  /// poll of its task: hold it alone, or in a combinator that polls every branch. Inside one poll
-  /// that is the time after the door was polled, while it stays pending; the time before that, and
-  /// the time after it was dropped, is the body's own. A door that its body leaves unpolled for a
-  /// whole sample period, with the task parked, loses its place in its line and any grant it held:
-  /// its next poll starts its wait again, at the back. Held in a combinator that polls only what
-  /// was woken, beside a sibling that stays busy, its wait reads as the body's own time: over a
-  /// downstream that stays stuck, such a member is fenced at each stall timeout, with nobody
-  /// blamed, and those losses, which are in no stage, retire it; a body that holds its door alone
-  /// waits instead.
+  /// sends nothing and drops the unsent output safely; dropping one whose output was sent leaves
+  /// the flush to the team; dropping one that was never polled notes nothing. Its wait counts as
+  /// the downstream's time for as long as its body polls it at each poll of its task: hold it
+  /// alone, or in a combinator that polls every branch. Inside one poll that is the time after the
+  /// door was polled, while it stays pending; the time before that, and the time after it was
+  /// dropped, is the body's own. A door that its body leaves unpolled for a whole sample period,
+  /// with the task parked, loses its place in its line and any grant it held: its next poll starts
+  /// its wait again, at the back. Held in a combinator that polls only what was woken, beside a
+  /// sibling that stays busy, its wait reads as the body's own time: over a downstream that stays
+  /// stuck, such a member is fenced at each stall timeout, with nobody blamed, and those losses,
+  /// which are in no stage, retire it; a body that holds its door alone waits instead.
   ///
   /// `Ok(())` says that the output went below. Where the team gave the item up while its flush was
   /// pending, `Ok(())` stands beside that, and [`is_given_up`](Self::is_given_up) says so.

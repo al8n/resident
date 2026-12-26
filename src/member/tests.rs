@@ -5146,6 +5146,150 @@ fn dropped_flush_and_refill_waits_clean_up_waiter_and_heartbeat() {
   }
 }
 
+/// A door that its body let go of, as the door's own drop says it.
+struct GoneDoor<'a, 't>(&'a MemberDoors<'t, Ticket, Edge<u64>>);
+
+impl Drop for GoneDoor<'_, '_> {
+  fn drop(&mut self) {
+    Doors::<u64, u64>::door_dropped(self.0);
+  }
+}
+
+/// A runtime's waker that notes what a member's heartbeat reads in each wake, and then panics
+/// where it is told to.
+struct Notes {
+  heartbeat: Arc<Heartbeat>,
+  read: Mutex<Vec<(Activity, bool)>>,
+  panics: bool,
+}
+
+impl Wake for Notes {
+  fn wake(self: Arc<Self>) {
+    let read = self.heartbeat.read();
+    self.read.lock().unwrap().push((read.activity, read.door));
+    assert!(!self.panics, "a runtime's waker that panics");
+  }
+}
+
+/// What the wrapper of a call runs over `doors` once a poll of the body has answered.
+fn end_of_poll(doors: &MemberDoors<'_, Ticket, Edge<u64>>) {
+  let cleanup = Cleanup {
+    heartbeat: doors.heartbeat,
+    beat: doors.beat,
+    way: doors.way,
+    dropped: doors.dropped,
+    vacated: doors.vacated,
+    request: doors.request,
+    request_dropped: doors.request_dropped,
+  };
+  let mut caught = Vec::new();
+  assert!(cleanup.run(|item| caught.push(item)).is_ok());
+  assert_eq!(calls(&caught), [], "nothing panics in this cleanup");
+}
+
+/// The output of an `emit` is below, or in what the team's clones share, and its flush moves on
+/// what waits there. Once its body lets go of that door nobody polls it again: so the team's
+/// flusher is called as the door goes, once, whatever the rest of that poll does, and however it
+/// ends. A waker of the runtime's that hangs there blames no item: the call is made under
+/// `Emitting`, with no door open.
+#[test]
+fn a_flush_that_its_body_let_go_of_is_the_flushers() {
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  enum Then {
+    Parks,
+    EmitsAgain,
+    /// The body panics, and so does the flusher's waker inside that unwind.
+    Unwinds,
+  }
+  let once = [(Activity::Emitting, false)];
+  for then in [Then::Parks, Then::EmitsAgain, Then::Unwinds] {
+    let log = Log::default();
+    let below = Below::new(1, &log);
+    below.hold_flushes();
+    let mut turn = by_hand(&[7, 8], &log);
+    let cell = filled(&below);
+    let notes = Arc::new(Notes {
+      heartbeat: Arc::new(Heartbeat::new()),
+      read: Mutex::new(Vec::new()),
+      panics: then == Then::Unwinds,
+    });
+    let flusher = Waker::from(Arc::clone(&notes));
+    let mut doors = MemberDoors::new(
+      &mut turn.ledger,
+      &turn.claims,
+      Downward {
+        cell: &cell,
+        late: &turn.late,
+        flusher: &flusher,
+        record: &turn.record,
+        by: None,
+      },
+      &turn.filed,
+      DoorState {
+        heartbeat: &notes.heartbeat,
+        ..turn.doors.state()
+      },
+    );
+    let cx = &mut Context::from_waker(Waker::noop());
+    let mut emit = Emit::new(0, 70);
+    assert!(doors.poll_emit(cx, &mut emit).is_pending());
+    assert!(cell.has_waiter() && !cell.is_parked());
+    assert_eq!(
+      *notes.read.lock().unwrap(),
+      [],
+      "the body polls that flush itself"
+    );
+    let gone = GoneDoor(&doors);
+    let caught = if then == Then::Unwinds {
+      let unwound = catch_unwind(AssertUnwindSafe(move || {
+        let _gone = gone;
+        panic!("a body that panics");
+      }));
+      assert!(unwound.is_err());
+      calls(&doors.caught())
+    } else {
+      drop(gone);
+      Vec::new()
+    };
+    assert_eq!(*notes.read.lock().unwrap(), once, "{then:?}");
+    let read = notes.heartbeat.read();
+    assert!(read.activity == Activity::Working && !read.door, "{then:?}");
+    match then {
+      Then::Parks => {
+        end_of_poll(&doors);
+        assert!(!cell.has_waiter());
+      }
+      Then::EmitsAgain => {
+        // There is no room: this door's wait takes the place of the other's in the cell.
+        let mut next = Emit::new(1, 80);
+        assert!(doors.poll_emit(cx, &mut next).is_pending());
+        end_of_poll(&doors);
+        assert!(cell.is_parked() && !cell.has_waiter());
+      }
+      Then::Unwinds => assert_eq!(caught, [CallbackKind::Waker]),
+    }
+    assert_eq!(*notes.read.lock().unwrap(), once, "{then:?}: and once only");
+    assert!(doors.caught().is_empty(), "{then:?}");
+  }
+}
+
+/// An `emit` that still waited for room sent nothing: there is no flush to go on with.
+#[test]
+fn a_wait_for_room_that_its_body_let_go_of_calls_nobody() {
+  let log = Log::default();
+  let below = Below::new(0, &log);
+  let mut turn = by_hand(&[7], &log);
+  let cell = filled(&below);
+  let (raised, flusher) = Counter::waker();
+  let mut doors = doors_of(&mut turn, &cell, &flusher);
+  let mut emit = Emit::new(0, 70);
+  let cx = &mut Context::from_waker(Waker::noop());
+  assert!(doors.poll_emit(cx, &mut emit).is_pending());
+  assert!(cell.is_parked() && !cell.has_waiter());
+  drop(GoneDoor(&doors));
+  assert_eq!(raised.wakes(), 0);
+}
+
 #[test]
 fn stopped_emit_cleans_up_abandoned_readiness_wait_on_pending_body() {
   // Arm 1: `poll_ready` retains a permit, stop causes `Stopping`, and the async body returns

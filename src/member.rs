@@ -382,8 +382,9 @@ fn tell_on_clone<Origin, O, D: Downstream<Origin, O>>(
   }
 }
 
-/// Calls the team's flusher's waker, under a catch, after a mark joined the late marks: what that
-/// call panicked with goes into `caught`, as a `Waker`.
+/// Calls the team's flusher's waker, under a catch, after a mark joined the late marks, or as a
+/// body lets go of a door whose flush is not done: what that call panicked with goes into `caught`,
+/// as a `Waker`.
 fn raise_flusher<D, Origin>(way: Downward<'_, D, Origin>, caught: &mut Vec<Caught>) {
   // The closure calls the flusher's waker alone, and touches nothing of the crate's.
   if let Err(payload) = catch_unwind(AssertUnwindSafe(|| way.flusher.wake_by_ref())) {
@@ -867,7 +868,9 @@ pub(crate) struct DoorState<'t> {
 /// with the door bit clear. Where the fresh clone panics, the old clone is let go and the cell is
 /// vacated, moving the team's count without giving up any item. Where the cell holds no parked
 /// readiness wait, it clears any parked flush or refill waiter, and writes `restore` where the word
-/// reads another. A heartbeat write that meets the fence returns [`Fenced`] at once.
+/// reads another. The flush that a cleared waiter stood for is the team's flusher's already: it was
+/// called as the door was let go. A heartbeat write that meets the fence returns [`Fenced`] at
+/// once.
 pub(crate) fn change_parked_clone<D: Clone, Origin>(
   way: Downward<'_, D, Origin>,
   heartbeat: &Heartbeat,
@@ -1277,6 +1280,29 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
       recorded.is_empty(),
       "an item given up is recorded, and calls for nothing"
     );
+  }
+
+  /// A door is let go while a waiter stands in the member's cell: the flush that the door still
+  /// waited for is nobody's now, so the team's flusher is called, and its next round goes on from
+  /// it. This comes as the door goes, and not with the poll's cleanup: the next door of the same
+  /// poll may take that waiter out before, a poll that unwinds is cleaned up by nobody, and a poll
+  /// may go on for long. Where the door waited for a clone, that is a round for nothing.
+  ///
+  /// The call is made under `Emitting`, with the door bit clear, so that a waker of the runtime's
+  /// that hangs blames no item. A write that meets the fence is ignored: whoever takes the
+  /// generation back calls the flusher too.
+  fn leave_the_flush(&self) {
+    let stage = self.ledger.stage();
+    let _ = self
+      .heartbeat
+      .set(self.beat, Activity::Emitting, stage, true, false);
+    // Empty, and so with nothing allocated, unless the waker panicked. The doors are not borrowed
+    // while it runs.
+    let mut caught = Vec::new();
+    raise_flusher(self.way, &mut caught);
+    if !caught.is_empty() {
+      self.caught.borrow_mut().append(&mut caught);
+    }
   }
 
   /// The write of a door that its body let go of: `Working`, with the call bit, and with the door
@@ -1887,6 +1913,9 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
 
   fn door_dropped(&self) {
     self.dropped.store(true, Ordering::Relaxed);
+    if self.way.cell.has_waiter() {
+      self.leave_the_flush();
+    }
     self.write_let_go();
   }
 
@@ -4953,6 +4982,7 @@ impl<G: Claim, D: Downstream<G::Origin, O>, O> Doors<O, G::Answer> for ObservedD
 
   fn door_dropped(&self) {
     <MemberDoors<'_, G, D> as Doors<O, G::Answer>>::door_dropped(self.doors);
+    self.flush_caught_shared();
   }
 
   fn request_dropped(&self) {
