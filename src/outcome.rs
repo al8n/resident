@@ -7,6 +7,7 @@ use crate::{Death, Loss, Stopping};
 
 /// What happened to one item: its claim is settled with exactly one.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Outcome<A, F> {
   /// The body answered it.
   Answered(A),

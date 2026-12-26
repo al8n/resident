@@ -28,8 +28,8 @@ use crate::{
   DownstreamClosed, EmitError, Event, Fate, Fault, Generation, Grace, LaunchFailure, Limit,
   LossKind, Member, MemberIndex, MemberState, Outcome, OutcomeKind, Parent, Parts, Phase,
   Pipelined, Priority, Refused, Reply, RequestError, Requests, RetirementCause, Service, Shutdown,
-  ShutdownReport, Staffed, Stopping, Tail, Team, TeamOptions, Tier, TryRefused, Turn, Unanswered,
-  Unbuilt, Width, Work,
+  ShutdownReport, Stopping, Tail, Team, TeamOptions, Tier, TryRefused, Turn, Unanswered, Unbuilt,
+  Width, Work,
   driver::{Guard, Letting},
   entry::{One, Spent},
   fixtures::{Below, Edge, Entry, Item, KINDS, LABEL, Log, Ticket},
@@ -286,9 +286,10 @@ async fn a_thread_is_started_named_and_enlisted() {
 
   let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   let recorded = lock(&names).clone();
@@ -336,9 +337,10 @@ async fn a_build_that_says_no_is_reported() {
     .with_restart_limit(5);
   let resolved = resolve_opts(team, 1, 1, 8);
   let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
   settle().await;
@@ -383,9 +385,10 @@ async fn a_loss_is_reported_after_its_claims() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   let (ticket, stub) = Ticket::new(1, &log);
   let outcome_at_lost = Arc::new(Mutex::new(None));
@@ -444,9 +447,10 @@ async fn a_timer_is_fired_at_its_moment_or_later() {
     .with_restart_limit(5);
   let resolved = resolve_opts(team, 1, 1, 8);
   let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   // Loss #1 rebuilds immediately; loss #2 arms backoff for 2s.
   let _ = send_item(&producer, Priority::Batch, 1, &log).await;
@@ -521,9 +525,10 @@ async fn a_sweep_settles_what_is_queued() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   stepper.hold(member(0, 0));
@@ -566,10 +571,10 @@ async fn a_stop_signal_ends_a_wait() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(answer_build(), below.edge(), observer.clone()).with_stepper(&stepper);
-  let Staffed { team, producer } =
-    pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
-      .await
-      .expect("launch succeeds");
+  let (team, producer) = pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   // Keep producer alive so the abort stop signal alone ends the idle receive wait.
@@ -605,9 +610,10 @@ async fn a_thread_is_left_behind_at_the_grace() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
   settle().await;
@@ -886,9 +892,10 @@ async fn p25_a_spin_on_a_closed_downstream_is_stalled() {
   let team = team_opts(1, Limit::After(Duration::from_secs(3)), Limit::Unlimited);
   let resolved = resolve_opts(team, 1, 1, 8);
   let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   below.close();
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
@@ -957,9 +964,10 @@ async fn a_woken_waiter_that_never_runs_is_passed_over() {
   let team = team_opts(3, Limit::After(Duration::from_secs(5)), Limit::Unlimited);
   let resolved = resolve_opts(team, 1, 1, 8);
   let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   // Occupy two members with gated setup items so the remaining member is guaranteed to be the sole
@@ -1026,9 +1034,10 @@ async fn a_waker_that_panics_inside_a_take_costs_no_item() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 4, 4, 4);
   let parts = Parts::new(answer_build(), below.edge(), observer.clone()).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   // Let member 0 park its receive wait in ReceiverCell first.
   settle().await;
 
@@ -1073,10 +1082,10 @@ async fn a_flusher_whose_last_flush_panics_still_ends_the_stop() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(answer_build(), below.edge(), observer.clone()).with_stepper(&stepper);
-  let Staffed { team, producer } =
-    pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
-      .await
-      .expect("launch succeeds");
+  let (team, producer) = pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
   drop(producer);
 
@@ -1150,9 +1159,10 @@ async fn a_stop_that_ends_a_wait_for_room_hands_the_output_back() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
   settle().await;
@@ -1220,9 +1230,10 @@ async fn a_downstream_that_panics_in_emit_gives_its_item_up() {
 
     let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
     let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
-    let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+    let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
       .await
-      .expect("launch succeeds");
+      .expect("launch succeeds")
+      .into_parts();
 
     if kind == CallbackKind::PollReady {
       below.panic_next_ready();
@@ -1302,9 +1313,10 @@ async fn a_downstream_that_panics_in_emit_gives_its_item_up() {
 
     let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 2, 2, 8);
     let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
-    let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+    let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
       .await
-      .expect("launch succeeds");
+      .expect("launch succeeds")
+      .into_parts();
     settle().await;
 
     stepper.hold(member(0, 0));
@@ -1368,9 +1380,10 @@ async fn a_downstream_that_cannot_be_cloned_costs_a_rebuild() {
   let downstream = ControlledDownstream::panic_on_clone(below.edge(), 3);
   let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(build, downstream, observer.clone()).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   // Wait for member 1's failed enlistment -> crash -> immediate rebuild to generation 1.
   advance_secs(2).await;
 
@@ -1418,9 +1431,10 @@ async fn two_stops_in_one_sample_period_abort() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(answer_build(), below.edge(), observer).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   stepper.hold(member(0, 0));
@@ -1454,9 +1468,10 @@ async fn the_end_of_input_stops_a_team_gracefully() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(answer_build(), below.edge(), observer.clone()).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
   let s2 = send_item(&producer, Priority::Batch, 2, &log).await;
@@ -1499,9 +1514,10 @@ async fn a_graceful_stop_becomes_an_abort_at_its_deadline() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
   settle().await;
@@ -1559,9 +1575,10 @@ async fn a_deadlines_grace_lets_a_turn_return() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
   settle().await;
@@ -1645,9 +1662,10 @@ async fn a_graceful_stop_finishes_the_member_that_worked() {
   let below = Below::<(u64, u64)>::new(8, &log);
   let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(HoldsBackBuild, below.edge(), EventLog::new()).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
   settle().await;
   assert_eq!(s1.outcome(), Some(Ok(1)));
@@ -1692,9 +1710,10 @@ async fn a_stops_report_counts_each_outcome() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   stepper.hold(member(0, 0));
@@ -1725,9 +1744,10 @@ async fn a_dropped_team_is_detached() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(answer_build(), below.edge(), observer.clone()).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   drop(team);
   advance_secs(2).await;
@@ -1777,9 +1797,10 @@ async fn a_live_batch_cap_is_read_at_the_next_take() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 4, 4, 16);
   let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   // Queue 8 items while member 0 is held, then let member 0 take its first batch of 4.
@@ -1819,10 +1840,10 @@ async fn a_cap_above_its_ceiling_is_refused() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 2, 4, 8);
   let parts = Parts::new(answer_build(), below.edge(), observer).with_stepper(&stepper);
-  let Staffed { team, producer } =
-    pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
-      .await
-      .expect("launch succeeds");
+  let (team, producer) = pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds")
+    .into_parts();
 
   let live = producer.live();
   assert!(live.set_batch(Priority::Batch, nz(4)).is_ok());
@@ -1862,9 +1883,10 @@ async fn a_snapshot_reads_the_members_as_last_sampled() {
 
   let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(answer_build(), below.edge(), observer.clone()).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   let snap = team.snapshot();
@@ -2086,9 +2108,10 @@ fn a_supervisor_dropped_by_its_runtime_aborts_the_team() {
   let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
 
   let (team, producer, stub2) = rt.block_on(async {
-    let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+    let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
       .await
-      .expect("launch succeeds");
+      .expect("launch succeeds")
+      .into_parts();
     settle().await;
     let _stub1 = send_item(&producer, Priority::Batch, 1, &log).await;
     wait_until_async(
@@ -2169,9 +2192,10 @@ async fn a_flush_after_a_mark_that_hangs_blames_nobody() {
   let team = team_opts(1, Limit::After(Duration::from_secs(3)), Limit::Unlimited);
   let resolved = resolve_opts(team, 2, 2, 8);
   let parts = Parts::new(build, below.edge(), observer.clone()).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   let gate_for_flush = flush_gate.clone();
@@ -2242,9 +2266,10 @@ async fn is_given_up_reads_what_the_team_settled() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 3, 3, 8);
   let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   stepper.hold(member(0, 0));
@@ -2287,9 +2312,10 @@ async fn a_dead_downstream_is_named() {
   let resolved = resolve_opts(team, 1, 1, 8);
   let downstream = ControlledDownstream::panic_every_send(below.edge());
   let parts = Parts::new(build, downstream, observer.clone()).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
   settle().await;
@@ -2354,9 +2380,10 @@ async fn the_node_below_sees_the_end_after_every_act() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   let entered_b = Arc::clone(&entered_send);
   let gate_b = send_gate.clone();
@@ -2436,9 +2463,10 @@ async fn a_member_whose_downstream_panicked_serves_on_through_a_fresh_clone() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(build, below.edge(), observer).with_stepper(&stepper);
-  let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   let made_before = below.clones_made();
@@ -2732,7 +2760,10 @@ async fn panicking_waker_on_launch_and_shutdown_oneshots_is_caught() {
   assert!(launch.as_mut().poll(&mut cx).is_pending());
 
   settle().await;
-  let Staffed { team, producer } = launch.await.expect("launch succeeds after waker panic");
+  let (team, producer) = launch
+    .await
+    .expect("launch succeeds after waker panic")
+    .into_parts();
 
   let mut stop = Box::pin(team.shutdown(Shutdown::Graceful(Deadline::unlimited())));
   assert!(stop.as_mut().poll(&mut cx).is_pending());
@@ -2922,7 +2953,10 @@ async fn a_launch_and_a_shutdown_let_their_wakers_go_under_a_catch() {
   advance_secs(2).await;
 
   let stepper = Stepper::install(39);
-  let Staffed { team, producer } = launch(&stepper).await.expect("launch succeeds");
+  let (team, producer) = launch(&stepper)
+    .await
+    .expect("launch succeeds")
+    .into_parts();
   let mut stop = Box::pin(team.shutdown(Shutdown::Graceful(Deadline::unlimited())));
   {
     let waker = waker("the shutdown's waker");
@@ -2959,7 +2993,7 @@ async fn a_busy_resident_gives_its_step_back_at_its_budget() {
     settle().await;
     run_all();
   };
-  let Staffed { team, producer } = staffed.expect("launch succeeds");
+  let (team, producer) = staffed.expect("launch succeeds").into_parts();
   settle().await;
   run_all();
 
@@ -3000,10 +3034,10 @@ async fn immediate_snapshot_after_launch_reports_running_and_in_service() {
 
   let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(answer_build(), below.edge(), observer).with_stepper(&stepper);
-  let Staffed { team, producer } =
-    pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
-      .await
-      .expect("launch succeeds");
+  let (team, producer) = pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds")
+    .into_parts();
 
   let snap = team.snapshot();
   assert_eq!(snap.phase(), Phase::Running);
@@ -3472,9 +3506,10 @@ async fn task_is_started_and_enlisted() {
   };
   let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(build, below.edge(), observer.clone());
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   let recorded = lock(&built).clone();
@@ -3546,9 +3581,10 @@ async fn task_a_build_that_says_no_is_reported() {
     .with_restart_limit(5);
   let resolved = resolve_opts(team, 1, 1, 8);
   let parts = Parts::new(RefusingBuild, below.edge(), observer.clone());
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
   settle().await;
@@ -3613,9 +3649,10 @@ async fn task_a_loss_is_reported_after_its_claims() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(PanicBuild, below.edge(), observer.clone());
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   let (ticket, stub) = Ticket::new(1, &log);
   let outcome_at_lost = Arc::new(Mutex::new(None));
@@ -3712,9 +3749,10 @@ async fn task_a_timer_is_fired_at_its_moment_or_later() {
     below.edge(),
     observer.clone(),
   );
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   let _ = send_item(&producer, Priority::Batch, 1, &log).await;
   settle().await;
@@ -3841,9 +3879,10 @@ async fn task_a_sweep_settles_what_is_queued() {
     below.edge(),
     observer,
   );
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   // Occupy member 0 on item 0 while items 1..=3 queue behind it.
@@ -3887,10 +3926,10 @@ async fn task_a_stop_signal_ends_a_wait() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(async_answer_build(), below.edge(), observer);
-  let Staffed { team, producer } =
-    pooled::tasks::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
-      .await
-      .expect("launch succeeds");
+  let (team, producer) = pooled::tasks::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   let mut stop = pin!(team.shutdown(Shutdown::Abort(Grace::after(Duration::from_secs(10)))));
@@ -4238,9 +4277,10 @@ async fn task_p25_a_spin_on_a_closed_downstream_is_stalled() {
     below.edge(),
     observer.clone(),
   );
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   below.close();
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
@@ -4332,9 +4372,10 @@ async fn task_a_door_its_body_leaves_unpolled_is_passed_on_and_blames_nobody() {
   let team = team_opts(2, Limit::After(Duration::from_secs(5)), Limit::Unlimited);
   let resolved = resolve_opts(team, 1, 1, 8);
   let parts = Parts::new(LeaveDoorBuild, below.edge(), observer.clone());
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
@@ -4377,9 +4418,10 @@ async fn task_a_waker_that_panics_inside_a_take_costs_no_item() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 4, 4, 4);
   let parts = Parts::new(async_answer_build(), below.edge(), observer.clone());
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   // Let member 0 park its receive wait in ReceiverCell first.
   settle().await;
 
@@ -4428,10 +4470,10 @@ async fn task_a_flusher_whose_last_flush_panics_still_ends_the_stop() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(async_answer_build(), below.edge(), observer.clone());
-  let Staffed { team, producer } =
-    pooled::tasks::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
-      .await
-      .expect("launch succeeds");
+  let (team, producer) = pooled::tasks::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
   drop(producer);
 
@@ -4542,9 +4584,10 @@ async fn task_a_stop_that_ends_a_wait_for_room_hands_the_output_back() {
     below.edge(),
     observer,
   );
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
   settle().await;
@@ -4648,9 +4691,10 @@ async fn task_a_downstream_that_panics_in_emit_gives_its_item_up() {
       below.edge(),
       observer.clone(),
     );
-    let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
       .await
-      .expect("launch succeeds");
+      .expect("launch succeeds")
+      .into_parts();
 
     if kind == CallbackKind::PollReady {
       below.panic_next_ready();
@@ -4778,9 +4822,10 @@ async fn task_a_downstream_that_panics_in_emit_gives_its_item_up() {
       below.edge(),
       observer.clone(),
     );
-    let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
       .await
-      .expect("launch succeeds");
+      .expect("launch succeeds")
+      .into_parts();
     settle().await;
 
     let _s0 = send_item(&producer, Priority::Interactive, 0, &log).await;
@@ -4896,9 +4941,10 @@ async fn task_a_downstream_that_cannot_be_cloned_costs_a_rebuild() {
   let downstream = ControlledDownstream::panic_on_clone(below.edge(), 3);
   let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(build, downstream, observer.clone());
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   advance_secs(2).await;
 
   assert!(observer.callback_panics().contains(&CallbackKind::Clone));
@@ -4986,9 +5032,10 @@ async fn task_two_stops_in_one_sample_period_abort() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(HoldFirstBuild(hold_gate), below.edge(), observer);
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   let _s0 = send_item(&producer, Priority::Interactive, 0, &log).await;
@@ -5020,9 +5067,10 @@ async fn task_the_end_of_input_stops_a_team_gracefully() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(async_answer_build(), below.edge(), observer.clone());
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
   let s2 = send_item(&producer, Priority::Batch, 2, &log).await;
@@ -5088,9 +5136,10 @@ async fn task_a_graceful_stop_becomes_an_abort_at_its_deadline() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(GatedItem1Build(gate), below.edge(), observer);
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
   settle().await;
@@ -5173,9 +5222,10 @@ async fn task_a_deadlines_grace_lets_a_turn_return() {
     below.edge(),
     observer,
   );
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
   settle().await;
@@ -5257,9 +5307,10 @@ impl AsyncBuild for HookedBuild {
 async fn hooked(below: &Below<(u64, u64)>, log: &Log, hook: AsyncHook) -> Team {
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(HookedBuild(hook), below.edge(), EventLog::new());
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   let answered = send_item(&producer, Priority::Batch, 1, log).await;
   settle().await;
   assert_eq!(answered.outcome(), Some(Ok(1)));
@@ -5446,9 +5497,10 @@ async fn task_a_stops_report_counts_each_outcome() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(FailsTheSecondBuild(gate), below.edge(), observer);
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   let answered = send_item(&producer, Priority::Batch, 1, &log).await;
@@ -5477,9 +5529,10 @@ async fn task_a_dropped_team_is_detached() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(async_answer_build(), below.edge(), observer.clone());
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   drop(team);
   advance_secs(2).await;
@@ -5579,9 +5632,10 @@ async fn task_a_live_batch_cap_is_read_at_the_next_take() {
     below.edge(),
     observer,
   );
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   let _s0 = send_item(&producer, Priority::Interactive, 0, &log).await;
@@ -5619,10 +5673,10 @@ async fn task_a_cap_above_its_ceiling_is_refused() {
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 2, 4, 8);
   let parts = Parts::new(async_answer_build(), below.edge(), observer);
-  let Staffed { team, producer } =
-    pooled::tasks::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
-      .await
-      .expect("launch succeeds");
+  let (team, producer) = pooled::tasks::<_, _, Ticket, _, _, _>(TokioRuntime, resolved, parts)
+    .await
+    .expect("launch succeeds")
+    .into_parts();
 
   let live = producer.live();
   assert!(live.set_batch(Priority::Batch, nz(4)).is_ok());
@@ -5719,9 +5773,10 @@ async fn task_a_snapshot_reads_the_members_as_last_sampled() {
 
   let resolved = resolve_opts(team_opts(2, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(SnapBuild { m0_gate, m1_gate }, below.edge(), observer);
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   let snap = team.snapshot();
@@ -5872,9 +5927,10 @@ fn task_a_supervisor_dropped_by_its_runtime_aborts_the_team() {
   );
 
   let (team, producer, stub) = rt.block_on(async {
-    let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
       .await
-      .expect("launch succeeds");
+      .expect("launch succeeds")
+      .into_parts();
     settle().await;
     let _s100 = send_item(&producer, Priority::Interactive, 100, &log).await;
     let _s101 = send_item(&producer, Priority::Interactive, 101, &log).await;
@@ -5995,9 +6051,10 @@ fn task_a_flush_after_a_mark_that_hangs_blames_nobody() {
   );
 
   rt.block_on(async {
-    let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
       .await
-      .expect("launch succeeds");
+      .expect("launch succeeds")
+      .into_parts();
 
     let _s0 = send_item(&producer, Priority::Interactive, 0, &log).await;
     wait_until(
@@ -6118,9 +6175,10 @@ async fn task_is_given_up_reads_what_the_team_settled() {
     below.edge(),
     observer,
   );
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   let _s0 = send_item(&producer, Priority::Interactive, 0, &log).await;
@@ -6197,9 +6255,10 @@ async fn task_a_dead_downstream_is_named() {
   let resolved = resolve_opts(team, 1, 1, 8);
   let downstream = ControlledDownstream::panic_every_send(below.edge());
   let parts = Parts::new(DeadDownstreamBuild(hold_gate), downstream, observer.clone());
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
 
   let s1 = send_item(&producer, Priority::Batch, 1, &log).await;
   settle().await;
@@ -6296,9 +6355,10 @@ fn task_the_node_below_sees_the_end_after_every_act() {
   let parts = Parts::new(EmitAndAnswerBuild, below.edge(), observer);
 
   rt.block_on(async {
-    let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
       .await
-      .expect("launch succeeds");
+      .expect("launch succeeds")
+      .into_parts();
 
     let entered_b = Arc::clone(&entered_send);
     let gate_b = send_gate.clone();
@@ -6399,9 +6459,10 @@ async fn task_a_member_whose_downstream_panicked_serves_on_through_a_fresh_clone
 
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(CountBuild(Arc::clone(&builds)), below.edge(), observer);
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   let made_before = below.clones_made();
@@ -6685,9 +6746,10 @@ async fn task_a_member_spawn_panic_does_not_unwind_the_supervisor() {
     below2.edge(),
     observer2.clone(),
   );
-  let Staffed { team, producer } = pooled::tasks(PanicOnSpawnRuntime, resolved2, parts2)
+  let (team, producer) = pooled::tasks(PanicOnSpawnRuntime, resolved2, parts2)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   // Fail the next spawn (gen 1 rebuild of the member that declared fatal loss).
@@ -6841,9 +6903,10 @@ async fn task_a_pending_async_call_bounds_panic_payload_retention() {
     observer.clone(),
   );
 
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
   panic_flushes.store(true, Ordering::SeqCst);
 
@@ -6922,9 +6985,10 @@ async fn task_a_stop_waits_for_no_member_that_lost_its_downstream() {
   let observer = EventLog::new();
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(EmitBuild, below.edge(), observer.clone());
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   // Its send below panics, so the member lets its clone go, and parks for a fresh one.
@@ -7001,9 +7065,10 @@ fn task_a_cancel_waits_for_no_blocking_thread() {
       .with_backoff(Duration::ZERO);
     let resolved = resolve_opts(team, 1, 1, 8);
     let parts = Parts::new(ParkFirstBuild, below.edge(), observer.clone());
-    let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+    let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
       .await
-      .expect("launch succeeds");
+      .expect("launch succeeds")
+      .into_parts();
     settle().await;
 
     // The one blocking thread is held: whatever is handed to the pool from here on waits.
@@ -7421,24 +7486,23 @@ async fn a_request_is_the_services_time() {
   let mut svc_guard = OpenSyncOnDrop::new(svc_gate.clone());
   let svc_obs = EventLog::new();
   let svc_resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 4);
-  let Staffed {
-    team: svc_team,
-    producer: svc_prod,
-  } = pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
-    TokioRuntime,
-    svc_resolved,
-    Parts::new(
-      GatedSvcBuild {
-        entered: Arc::clone(&svc_entered),
-        gate: svc_gate,
-        add: 100,
-      },
-      (),
-      svc_obs.clone(),
-    ),
-  )
-  .await
-  .expect("service launches");
+  let (svc_team, svc_prod) =
+    pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
+      TokioRuntime,
+      svc_resolved,
+      Parts::new(
+        GatedSvcBuild {
+          entered: Arc::clone(&svc_entered),
+          gate: svc_gate,
+          add: 100,
+        },
+        (),
+        svc_obs.clone(),
+      ),
+    )
+    .await
+    .expect("service launches")
+    .into_parts();
 
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
@@ -7449,17 +7513,15 @@ async fn a_request_is_the_services_time() {
     1,
     4,
   );
-  let Staffed {
-    team: caller_team,
-    producer: caller_prod,
-  } = pooled::threads::<_, _, Ticket, _, _, _>(
+  let (caller_team, caller_prod) = pooled::threads::<_, _, Ticket, _, _, _>(
     TokioRuntime,
     caller_resolved,
     Parts::new(SlowCallerBuild, below.edge(), caller_obs.clone())
       .with_service(SlowSvc, Requests::over(svc_prod)),
   )
   .await
-  .expect("caller launches");
+  .expect("caller launches")
+  .into_parts();
 
   let stub = send_item(&caller_prod, Priority::Batch, 1, &log).await;
   wait_until_async(
@@ -7533,24 +7595,23 @@ async fn task_a_request_is_the_services_time() {
   let mut svc_guard = OpenSyncOnDrop::new(svc_gate.clone());
   let svc_obs = EventLog::new();
   let svc_resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 4);
-  let Staffed {
-    team: svc_team,
-    producer: svc_prod,
-  } = pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
-    TokioRuntime,
-    svc_resolved,
-    Parts::new(
-      GatedSvcBuild {
-        entered: Arc::clone(&svc_entered),
-        gate: svc_gate,
-        add: 100,
-      },
-      (),
-      svc_obs.clone(),
-    ),
-  )
-  .await
-  .expect("service launches");
+  let (svc_team, svc_prod) =
+    pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
+      TokioRuntime,
+      svc_resolved,
+      Parts::new(
+        GatedSvcBuild {
+          entered: Arc::clone(&svc_entered),
+          gate: svc_gate,
+          add: 100,
+        },
+        (),
+        svc_obs.clone(),
+      ),
+    )
+    .await
+    .expect("service launches")
+    .into_parts();
 
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
@@ -7561,17 +7622,15 @@ async fn task_a_request_is_the_services_time() {
     1,
     4,
   );
-  let Staffed {
-    team: caller_team,
-    producer: caller_prod,
-  } = pooled::tasks::<_, _, Ticket, _, _, _>(
+  let (caller_team, caller_prod) = pooled::tasks::<_, _, Ticket, _, _, _>(
     TokioRuntime,
     caller_resolved,
     Parts::new(AsyncSlowCallerBuild, below.edge(), caller_obs.clone())
       .with_service(SlowSvc, Requests::over(svc_prod)),
   )
   .await
-  .expect("caller launches");
+  .expect("caller launches")
+  .into_parts();
 
   let stub = send_item(&caller_prod, Priority::Batch, 1, &log).await;
   wait_until_async(
@@ -7704,34 +7763,30 @@ async fn a_stop_withdraws_a_request() {
   let svc_done = Arc::new(AtomicBool::new(false));
   let svc_obs = EventLog::new();
   let svc_resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 4);
-  let Staffed {
-    team: svc_team,
-    producer: svc_prod,
-  } = pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
-    TokioRuntime,
-    svc_resolved,
-    Parts::new(
-      WithdrawSvcBuild {
-        entered: Arc::clone(&entered),
-        gate,
-        saw_withdrawn: Arc::clone(&saw_withdrawn),
-        done: Arc::clone(&svc_done),
-      },
-      (),
-      svc_obs.clone(),
-    ),
-  )
-  .await
-  .expect("service launches");
+  let (svc_team, svc_prod) =
+    pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
+      TokioRuntime,
+      svc_resolved,
+      Parts::new(
+        WithdrawSvcBuild {
+          entered: Arc::clone(&entered),
+          gate,
+          saw_withdrawn: Arc::clone(&saw_withdrawn),
+          done: Arc::clone(&svc_done),
+        },
+        (),
+        svc_obs.clone(),
+      ),
+    )
+    .await
+    .expect("service launches")
+    .into_parts();
 
   let recorded = Arc::new(Mutex::new(None));
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let caller_resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 4);
-  let Staffed {
-    team: caller_team,
-    producer: caller_prod,
-  } = pooled::threads::<_, _, Ticket, _, _, _>(
+  let (caller_team, caller_prod) = pooled::threads::<_, _, Ticket, _, _, _>(
     TokioRuntime,
     caller_resolved,
     Parts::new(
@@ -7742,7 +7797,8 @@ async fn a_stop_withdraws_a_request() {
     .with_service(SlowSvc, Requests::over(svc_prod)),
   )
   .await
-  .expect("caller launches");
+  .expect("caller launches")
+  .into_parts();
 
   let _stub = send_item(&caller_prod, Priority::Batch, 1, &log).await;
   wait_until_async(|| entered.load(Ordering::SeqCst), "service entered work").await;
@@ -7829,34 +7885,30 @@ async fn task_a_stop_withdraws_a_request() {
   let svc_done = Arc::new(AtomicBool::new(false));
   let svc_obs = EventLog::new();
   let svc_resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 4);
-  let Staffed {
-    team: svc_team,
-    producer: svc_prod,
-  } = pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
-    TokioRuntime,
-    svc_resolved,
-    Parts::new(
-      WithdrawSvcBuild {
-        entered: Arc::clone(&entered),
-        gate,
-        saw_withdrawn: Arc::clone(&saw_withdrawn),
-        done: Arc::clone(&svc_done),
-      },
-      (),
-      svc_obs.clone(),
-    ),
-  )
-  .await
-  .expect("service launches");
+  let (svc_team, svc_prod) =
+    pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
+      TokioRuntime,
+      svc_resolved,
+      Parts::new(
+        WithdrawSvcBuild {
+          entered: Arc::clone(&entered),
+          gate,
+          saw_withdrawn: Arc::clone(&saw_withdrawn),
+          done: Arc::clone(&svc_done),
+        },
+        (),
+        svc_obs.clone(),
+      ),
+    )
+    .await
+    .expect("service launches")
+    .into_parts();
 
   let recorded = Arc::new(Mutex::new(None));
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let caller_resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 4);
-  let Staffed {
-    team: caller_team,
-    producer: caller_prod,
-  } = pooled::tasks::<_, _, Ticket, _, _, _>(
+  let (caller_team, caller_prod) = pooled::tasks::<_, _, Ticket, _, _, _>(
     TokioRuntime,
     caller_resolved,
     Parts::new(
@@ -7867,7 +7919,8 @@ async fn task_a_stop_withdraws_a_request() {
     .with_service(SlowSvc, Requests::over(svc_prod)),
   )
   .await
-  .expect("caller launches");
+  .expect("caller launches")
+  .into_parts();
 
   let _stub = send_item(&caller_prod, Priority::Batch, 1, &log).await;
   wait_until_async(|| entered.load(Ordering::SeqCst), "service entered work").await;
@@ -8012,16 +8065,15 @@ async fn a_request_whose_drop_hangs_holds_nothing_of_the_services() {
   }
 
   let svc_resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 1);
-  let Staffed {
-    team: svc_team,
-    producer: svc_prod,
-  } = pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
-    TokioRuntime,
-    svc_resolved,
-    Parts::new(CapOneSvcBuild, (), EventLog::new()),
-  )
-  .await
-  .expect("service launches");
+  let (svc_team, svc_prod) =
+    pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
+      TokioRuntime,
+      svc_resolved,
+      Parts::new(CapOneSvcBuild, (), EventLog::new()),
+    )
+    .await
+    .expect("service launches")
+    .into_parts();
 
   // Hold the single slot on Priority::Batch so the caller's reserve must park.
   let probe_prod = svc_prod.clone();
@@ -8039,10 +8091,7 @@ async fn a_request_whose_drop_hangs_holds_nothing_of_the_services() {
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let caller_resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 4);
-  let Staffed {
-    team: caller_team,
-    producer: caller_prod,
-  } = pooled::threads::<_, _, Ticket, _, _, _>(
+  let (caller_team, caller_prod) = pooled::threads::<_, _, Ticket, _, _, _>(
     TokioRuntime,
     caller_resolved,
     Parts::new(
@@ -8056,7 +8105,8 @@ async fn a_request_whose_drop_hangs_holds_nothing_of_the_services() {
     .with_service(CapOneSvc, Requests::over(svc_prod)),
   )
   .await
-  .expect("caller launches");
+  .expect("caller launches")
+  .into_parts();
 
   let _stub = send_item(&caller_prod, Priority::Batch, 1, &log).await;
   wait_until_async(
@@ -8129,47 +8179,45 @@ async fn a_duplicate_service_releases_the_earlier_handle_where_it_is_declared() 
   let gate_a = SyncGate::new();
   gate_a.open();
   let svc_a_resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 4);
-  let Staffed {
-    team: svc_a_team,
-    producer: svc_a_prod,
-  } = pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
-    TokioRuntime,
-    svc_a_resolved,
-    Parts::new(
-      GatedSvcBuild {
-        entered: Arc::new(AtomicBool::new(false)),
-        gate: gate_a,
-        add: 10,
-      },
-      (),
-      obs_a.clone(),
-    ),
-  )
-  .await
-  .expect("service A launches");
+  let (svc_a_team, svc_a_prod) =
+    pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
+      TokioRuntime,
+      svc_a_resolved,
+      Parts::new(
+        GatedSvcBuild {
+          entered: Arc::new(AtomicBool::new(false)),
+          gate: gate_a,
+          add: 10,
+        },
+        (),
+        obs_a.clone(),
+      ),
+    )
+    .await
+    .expect("service A launches")
+    .into_parts();
 
   let obs_b = EventLog::new();
   let gate_b = SyncGate::new();
   gate_b.open();
   let svc_b_resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 4);
-  let Staffed {
-    team: svc_b_team,
-    producer: svc_b_prod,
-  } = pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
-    TokioRuntime,
-    svc_b_resolved,
-    Parts::new(
-      GatedSvcBuild {
-        entered: Arc::new(AtomicBool::new(false)),
-        gate: gate_b,
-        add: 20,
-      },
-      (),
-      obs_b.clone(),
-    ),
-  )
-  .await
-  .expect("service B launches");
+  let (svc_b_team, svc_b_prod) =
+    pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
+      TokioRuntime,
+      svc_b_resolved,
+      Parts::new(
+        GatedSvcBuild {
+          entered: Arc::new(AtomicBool::new(false)),
+          gate: gate_b,
+          add: 20,
+        },
+        (),
+        obs_b.clone(),
+      ),
+    )
+    .await
+    .expect("service B launches")
+    .into_parts();
 
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
@@ -8193,12 +8241,11 @@ async fn a_duplicate_service_releases_the_earlier_handle_where_it_is_declared() 
   );
   assert!(!obs_b.has_stopped());
 
-  let Staffed {
-    team: caller_team,
-    producer: caller_prod,
-  } = pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, caller_resolved, parts)
-    .await
-    .expect("caller launches");
+  let (caller_team, caller_prod) =
+    pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, caller_resolved, parts)
+      .await
+      .expect("caller launches")
+      .into_parts();
 
   let stub = send_item(&caller_prod, Priority::Batch, 5, &log).await;
   wait_until_async(
@@ -8273,24 +8320,23 @@ async fn task_a_dropped_request_door_cleans_up_its_parked_reserve() {
   let gate = SyncGate::new();
   gate.open();
   let svc_resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 1);
-  let Staffed {
-    team: svc_team,
-    producer: svc_prod,
-  } = pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
-    TokioRuntime,
-    svc_resolved,
-    Parts::new(
-      GatedSvcBuild {
-        entered: Arc::new(AtomicBool::new(false)),
-        gate,
-        add: 1,
-      },
-      (),
-      EventLog::new(),
-    ),
-  )
-  .await
-  .expect("service launches");
+  let (svc_team, svc_prod) =
+    pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
+      TokioRuntime,
+      svc_resolved,
+      Parts::new(
+        GatedSvcBuild {
+          entered: Arc::new(AtomicBool::new(false)),
+          gate,
+          add: 1,
+        },
+        (),
+        EventLog::new(),
+      ),
+    )
+    .await
+    .expect("service launches")
+    .into_parts();
 
   let probe_prod = svc_prod.clone();
   let mut held_permit = Some(
@@ -8303,17 +8349,15 @@ async fn task_a_dropped_request_door_cleans_up_its_parked_reserve() {
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let caller_resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 4);
-  let Staffed {
-    team: caller_team,
-    producer: caller_prod,
-  } = pooled::tasks::<_, _, Ticket, _, _, _>(
+  let (caller_team, caller_prod) = pooled::tasks::<_, _, Ticket, _, _, _>(
     TokioRuntime,
     caller_resolved,
     Parts::new(DropPendingCallerBuild, below.edge(), EventLog::new())
       .with_service(SlowSvc, Requests::over(svc_prod)),
   )
   .await
-  .expect("caller launches");
+  .expect("caller launches")
+  .into_parts();
 
   let stub = send_item(&caller_prod, Priority::Batch, 7, &log).await;
   wait_until_async(
@@ -8360,7 +8404,7 @@ async fn cancelled_and_refused_launches_release_service_producers_immediately() 
     let gate = SyncGate::new();
     gate.open();
     let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 4);
-    let Staffed { team, producer } =
+    let (team, producer) =
       pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
         TokioRuntime,
         resolved,
@@ -8375,7 +8419,8 @@ async fn cancelled_and_refused_launches_release_service_producers_immediately() 
         ),
       )
       .await
-      .expect("service starts");
+      .expect("service starts")
+      .into_parts();
     (team, producer, obs)
   }
 
@@ -8546,7 +8591,7 @@ async fn task_a_body_that_waits_for_the_stop_ends_at_an_abort() {
   let below = Below::<(u64, u64)>::new(8, &log);
   let waiting = Arc::new(AtomicBool::new(false));
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 4);
-  let Staffed { team, producer } = pooled::tasks::<_, _, Ticket, _, _, _>(
+  let (team, producer) = pooled::tasks::<_, _, Ticket, _, _, _>(
     TokioRuntime,
     resolved,
     Parts::new(
@@ -8556,7 +8601,8 @@ async fn task_a_body_that_waits_for_the_stop_ends_at_an_abort() {
     ),
   )
   .await
-  .expect("launch succeeds");
+  .expect("launch succeeds")
+  .into_parts();
 
   let stub = send_item(&producer, Priority::Batch, 42, &log).await;
   settle().await;
@@ -8655,22 +8701,22 @@ async fn keyed_a_streams_items_are_answered_in_order_on_one_state() {
     8,
     None,
   );
-  let Staffed { team, producer } =
-    keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
-      TokioRuntime,
-      opts,
-      Partitioner::new(),
-      Parts::new(
-        OrderBuild {
-          seen: Arc::clone(&seen),
-          done_tx,
-        },
-        below.edge(),
-        EventLog::new(),
-      ),
-    )
-    .await
-    .expect("keyed launch succeeds");
+  let (team, producer) = keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(
+      OrderBuild {
+        seen: Arc::clone(&seen),
+        done_tx,
+      },
+      below.edge(),
+      EventLog::new(),
+    ),
+  )
+  .await
+  .expect("keyed launch succeeds")
+  .into_parts();
 
   let mut stubs = Vec::new();
   for id in 1..=6_u64 {
@@ -8795,15 +8841,15 @@ async fn keyed_a_keys_drop_runs_outside_the_tables_lock() {
     4,
     None,
   );
-  let Staffed { team, producer } =
-    keyed::threads::<_, _, Ticket, _, _, _, GatedKey, u64, Movable, Pull>(
-      TokioRuntime,
-      opts,
-      Partitioner::new(),
-      Parts::new(build, below.edge(), EventLog::new()),
-    )
-    .await
-    .expect("keyed launch succeeds");
+  let (team, producer) = keyed::threads::<_, _, Ticket, _, _, _, GatedKey, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(build, below.edge(), EventLog::new()),
+  )
+  .await
+  .expect("keyed launch succeeds")
+  .into_parts();
 
   let hook = Arc::new(DropHook {
     entered: Mutex::new(Some(entered_tx)),
@@ -8917,7 +8963,8 @@ async fn keyed_an_unbuildable_queue_refuses_launch() {
       );
       assert_eq!(built.load(Ordering::SeqCst), 0);
     }
-    Ok(Staffed { team, producer }) => {
+    Ok(staffed) => {
+      let (team, producer) = staffed.into_parts();
       drop(producer);
       let _ = team
         .shutdown(Shutdown::Abort(Grace::after(Duration::ZERO)))
@@ -8963,15 +9010,15 @@ async fn keyed_a_full_stream_holds_its_own_producer_alone() {
     1,
     None,
   );
-  let Staffed { team, producer } =
-    keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
-      TokioRuntime,
-      opts,
-      Partitioner::new(),
-      Parts::new(build, below.edge(), EventLog::new()),
-    )
-    .await
-    .expect("keyed launch succeeds");
+  let (team, producer) = keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(build, below.edge(), EventLog::new()),
+  )
+  .await
+  .expect("keyed launch succeeds")
+  .into_parts();
 
   // Stall item 1 on key 1, then fill key 1's depth-1 queue with item 2.
   let (t1, s1) = Ticket::new(1, &log);
@@ -9111,23 +9158,23 @@ async fn keyed_try_reserve_on_a_full_stream_leaves_nothing_behind() {
     1,
     None,
   );
-  let Staffed { team, producer } =
-    keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
-      TokioRuntime,
-      opts,
-      Partitioner::new(),
-      Parts::new(
-        FullBuild {
-          gate,
-          entered: Arc::new(Mutex::new(Some(entered_tx))),
-          seen: Arc::clone(&seen),
-        },
-        below.edge(),
-        EventLog::new(),
-      ),
-    )
-    .await
-    .expect("keyed launch succeeds");
+  let (team, producer) = keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(
+      FullBuild {
+        gate,
+        entered: Arc::new(Mutex::new(Some(entered_tx))),
+        seen: Arc::clone(&seen),
+      },
+      below.edge(),
+      EventLog::new(),
+    ),
+  )
+  .await
+  .expect("keyed launch succeeds")
+  .into_parts();
 
   let (t1, s1) = Ticket::new(1, &log);
   producer
@@ -9283,7 +9330,7 @@ async fn keyed_panics_in_key_scope_and_placer_leave_the_table_working() {
     4,
     None,
   );
-  let Staffed { team, producer } =
+  let (team, producer) =
     keyed::threads::<_, _, Ticket, _, _, _, PanickyKey, PanickyScope, Movable, PanickyPlacer>(
       TokioRuntime,
       opts,
@@ -9291,7 +9338,8 @@ async fn keyed_panics_in_key_scope_and_placer_leave_the_table_working() {
       Parts::new(answer_build(), below.edge(), EventLog::new()),
     )
     .await
-    .expect("keyed launch succeeds");
+    .expect("keyed launch succeeds")
+    .into_parts();
 
   // Seed key 1 under scope 1 so subsequent lookups on key 1 exercise `Eq` and `Ord`.
   let (t0, s0) = Ticket::new(100, &log);
@@ -9409,15 +9457,15 @@ async fn keyed_snapshot_reads_stream_counts_and_lanes() {
     4,
     Some(2),
   );
-  let Staffed { team, producer } =
-    keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
-      TokioRuntime,
-      opts,
-      Partitioner::new(),
-      Parts::new(build, below.edge(), EventLog::new()),
-    )
-    .await
-    .expect("keyed launch succeeds");
+  let (team, producer) = keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(build, below.edge(), EventLog::new()),
+  )
+  .await
+  .expect("keyed launch succeeds")
+  .into_parts();
 
   // Occupy both members on key 1 (Batch) and key 2 (Interactive).
   let (t1, s1) = Ticket::new(1, &log);
@@ -9504,15 +9552,15 @@ async fn keyed_live_options_take_effect() {
     4,
     Some(1),
   );
-  let Staffed { team, producer } =
-    keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
-      TokioRuntime,
-      opts,
-      Partitioner::new(),
-      Parts::new(answer_build(), below.edge(), EventLog::new()),
-    )
-    .await
-    .expect("keyed launch succeeds");
+  let (team, producer) = keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(answer_build(), below.edge(), EventLog::new()),
+  )
+  .await
+  .expect("keyed launch succeeds")
+  .into_parts();
 
   let live = producer.live();
   // Open key 1 (non-ending) so it occupies the cap of 1.
@@ -9827,10 +9875,7 @@ async fn keyed_a_doom_crosses_two_teams_in_order() {
     8,
     None,
   );
-  let Staffed {
-    team: team2,
-    producer: prod2,
-  } = keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+  let (team2, prod2) = keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
     TokioRuntime,
     opts2,
     Partitioner::new(),
@@ -9850,7 +9895,8 @@ async fn keyed_a_doom_crosses_two_teams_in_order() {
     ),
   )
   .await
-  .expect("team 2 launch");
+  .expect("team 2 launch")
+  .into_parts();
 
   let (gave_up_tx, gave_up_rx) = std::sync::mpsc::channel();
   let t1_build = FnBuild::new(|_| {
@@ -9866,10 +9912,7 @@ async fn keyed_a_doom_crosses_two_teams_in_order() {
     8,
     None,
   );
-  let Staffed {
-    team: team1,
-    producer: prod1,
-  } = keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+  let (team1, prod1) = keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
     TokioRuntime,
     opts1,
     Partitioner::new(),
@@ -9883,7 +9926,8 @@ async fn keyed_a_doom_crosses_two_teams_in_order() {
     ),
   )
   .await
-  .expect("team 1 launch");
+  .expect("team 1 launch")
+  .into_parts();
 
   // Start team 2's stream (key 10, scope 1) and stall item 1 so items 2 and 3 sit queued behind it.
   let addr = Address::new(10_u64).under(1_u64);
@@ -10054,22 +10098,22 @@ async fn keyed_a_graceful_stop_finishes_each_open_stream_once() {
     8,
     None,
   );
-  let Staffed { team, producer } =
-    keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
-      TokioRuntime,
-      opts,
-      Partitioner::new(),
-      Parts::new(
-        FinishBuild {
-          done_tx,
-          finished: Arc::clone(&finished),
-        },
-        below.edge(),
-        EventLog::new(),
-      ),
-    )
-    .await
-    .expect("keyed launch succeeds");
+  let (team, producer) = keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(
+      FinishBuild {
+        done_tx,
+        finished: Arc::clone(&finished),
+      },
+      below.edge(),
+      EventLog::new(),
+    ),
+  )
+  .await
+  .expect("keyed launch succeeds")
+  .into_parts();
 
   // Two open streams that worked an item, one whose last item came, and one given up.
   let mut stubs = Vec::new();
@@ -10127,9 +10171,9 @@ async fn keyed_a_graceful_stop_finishes_each_open_stream_once() {
     let tail = entries
       .iter()
       .position(|entry| matches!(entry, Entry::Tail(f) if f.origin == origin));
-    let ended = entries
-      .iter()
-      .position(|entry| matches!(entry, Entry::Ended(fate, f) if *fate == stopped && f.origin == origin));
+    let ended = entries.iter().position(
+      |entry| matches!(entry, Entry::Ended(fate, f) if *fate == stopped && f.origin == origin),
+    );
     assert!(
       matches!((tail, ended), (Some(tail), Some(ended)) if tail < ended),
       "tail stands before its stream's ended for item {origin}: {entries:?}"
@@ -10207,7 +10251,7 @@ async fn task_keyed_a_streams_items_are_answered_in_order_on_one_state() {
     8,
     None,
   );
-  let Staffed { team, producer } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+  let (team, producer) = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
     TokioRuntime,
     opts,
     Partitioner::new(),
@@ -10221,7 +10265,8 @@ async fn task_keyed_a_streams_items_are_answered_in_order_on_one_state() {
     ),
   )
   .await
-  .expect("keyed task launch succeeds");
+  .expect("keyed task launch succeeds")
+  .into_parts();
 
   let mut stubs = Vec::new();
   for id in 1..=6_u64 {
@@ -10366,15 +10411,15 @@ async fn task_keyed_a_keys_drop_runs_outside_the_tables_lock() {
     4,
     None,
   );
-  let Staffed { team, producer } =
-    keyed::tasks::<_, _, Ticket, _, _, _, GatedKey, u64, Movable, Pull>(
-      TokioRuntime,
-      opts,
-      Partitioner::new(),
-      Parts::new(GateBuild(work_gate), below.edge(), EventLog::new()),
-    )
-    .await
-    .expect("keyed task launch succeeds");
+  let (team, producer) = keyed::tasks::<_, _, Ticket, _, _, _, GatedKey, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(GateBuild(work_gate), below.edge(), EventLog::new()),
+  )
+  .await
+  .expect("keyed task launch succeeds")
+  .into_parts();
 
   let hook = Arc::new(DropHook {
     entered: Mutex::new(Some(entered_tx)),
@@ -10486,7 +10531,8 @@ async fn task_keyed_an_unbuildable_queue_refuses_launch() {
       );
       assert_eq!(built.load(Ordering::SeqCst), 0);
     }
-    Ok(Staffed { team, producer }) => {
+    Ok(staffed) => {
+      let (team, producer) = staffed.into_parts();
       drop(producer);
       let _ = team
         .shutdown(Shutdown::Abort(Grace::after(Duration::ZERO)))
@@ -10563,7 +10609,7 @@ async fn task_keyed_a_full_stream_holds_its_own_producer_alone() {
     1,
     None,
   );
-  let Staffed { team, producer } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+  let (team, producer) = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
     TokioRuntime,
     opts,
     Partitioner::new(),
@@ -10578,7 +10624,8 @@ async fn task_keyed_a_full_stream_holds_its_own_producer_alone() {
     ),
   )
   .await
-  .expect("keyed task launch succeeds");
+  .expect("keyed task launch succeeds")
+  .into_parts();
 
   let (t1, s1) = Ticket::new(1, &log);
   producer
@@ -10715,7 +10762,7 @@ async fn task_keyed_try_reserve_on_a_full_stream_leaves_nothing_behind() {
     1,
     None,
   );
-  let Staffed { team, producer } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+  let (team, producer) = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
     TokioRuntime,
     opts,
     Partitioner::new(),
@@ -10730,7 +10777,8 @@ async fn task_keyed_try_reserve_on_a_full_stream_leaves_nothing_behind() {
     ),
   )
   .await
-  .expect("keyed task launch succeeds");
+  .expect("keyed task launch succeeds")
+  .into_parts();
 
   let (t1, s1) = Ticket::new(1, &log);
   producer
@@ -10882,7 +10930,7 @@ async fn task_keyed_panics_in_key_scope_and_placer_leave_the_table_working() {
     4,
     None,
   );
-  let Staffed { team, producer } =
+  let (team, producer) =
     keyed::tasks::<_, _, Ticket, _, _, _, PanickyKey, PanickyScope, Movable, PanickyPlacer>(
       TokioRuntime,
       opts,
@@ -10890,7 +10938,8 @@ async fn task_keyed_panics_in_key_scope_and_placer_leave_the_table_working() {
       Parts::new(async_answer_build(), below.edge(), EventLog::new()),
     )
     .await
-    .expect("keyed task launch succeeds");
+    .expect("keyed task launch succeeds")
+    .into_parts();
 
   let (t0, s0) = Ticket::new(100, &log);
   let seed_addr = Address::new(PanickyKey::good(1)).under(PanickyScope {
@@ -11036,7 +11085,7 @@ async fn task_keyed_snapshot_reads_stream_counts_and_lanes() {
     4,
     Some(2),
   );
-  let Staffed { team, producer } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+  let (team, producer) = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
     TokioRuntime,
     opts,
     Partitioner::new(),
@@ -11047,7 +11096,8 @@ async fn task_keyed_snapshot_reads_stream_counts_and_lanes() {
     ),
   )
   .await
-  .expect("keyed task launch succeeds");
+  .expect("keyed task launch succeeds")
+  .into_parts();
 
   let (t1, s1) = Ticket::new(1, &log);
   producer
@@ -11130,14 +11180,15 @@ async fn task_keyed_live_options_take_effect() {
     4,
     Some(1),
   );
-  let Staffed { team, producer } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+  let (team, producer) = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
     TokioRuntime,
     opts,
     Partitioner::new(),
     Parts::new(async_answer_build(), below.edge(), EventLog::new()),
   )
   .await
-  .expect("keyed task launch succeeds");
+  .expect("keyed task launch succeeds")
+  .into_parts();
 
   let live = producer.live();
   let (t1, s1) = Ticket::new(1, &log);
@@ -11476,10 +11527,7 @@ async fn task_keyed_a_doom_crosses_two_teams_in_order() {
     8,
     None,
   );
-  let Staffed {
-    team: team2,
-    producer: prod2,
-  } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+  let (team2, prod2) = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
     TokioRuntime,
     opts2,
     Partitioner::new(),
@@ -11499,7 +11547,8 @@ async fn task_keyed_a_doom_crosses_two_teams_in_order() {
     ),
   )
   .await
-  .expect("team 2 launch");
+  .expect("team 2 launch")
+  .into_parts();
 
   let (gave_up_tx, gave_up_rx) = std::sync::mpsc::channel();
   let opts1 = resolve_keyed_opts(
@@ -11507,10 +11556,7 @@ async fn task_keyed_a_doom_crosses_two_teams_in_order() {
     8,
     None,
   );
-  let Staffed {
-    team: team1,
-    producer: prod1,
-  } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+  let (team1, prod1) = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
     TokioRuntime,
     opts1,
     Partitioner::new(),
@@ -11524,7 +11570,8 @@ async fn task_keyed_a_doom_crosses_two_teams_in_order() {
     ),
   )
   .await
-  .expect("team 1 launch");
+  .expect("team 1 launch")
+  .into_parts();
 
   let addr = Address::new(10_u64).under(1_u64);
   let (t2_1, s2_1) = Ticket::new(1, &log);
@@ -11717,7 +11764,7 @@ async fn task_a_pinned_streams_state_stays_with_its_task() {
     8,
     None,
   );
-  let Staffed { team, producer } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Pinned, Pull>(
+  let (team, producer) = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Pinned, Pull>(
     TokioRuntime,
     opts,
     Partitioner::new().pinned(),
@@ -11733,7 +11780,8 @@ async fn task_a_pinned_streams_state_stays_with_its_task() {
     ),
   )
   .await
-  .expect("pinned keyed task launch succeeds");
+  .expect("pinned keyed task launch succeeds")
+  .into_parts();
 
   // Hold one task on key 10 item 1 so the other task takes key 20 item 2.
   let (t1, s1) = Ticket::new(1, &log);
@@ -11901,7 +11949,7 @@ async fn task_keyed_a_graceful_stop_finishes_each_open_stream_once() {
     8,
     None,
   );
-  let Staffed { team, producer } = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+  let (team, producer) = keyed::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
     TokioRuntime,
     opts,
     Partitioner::new(),
@@ -11915,7 +11963,8 @@ async fn task_keyed_a_graceful_stop_finishes_each_open_stream_once() {
     ),
   )
   .await
-  .expect("keyed task launch succeeds");
+  .expect("keyed task launch succeeds")
+  .into_parts();
 
   // Two open streams that worked an item, one whose last item came, and one given up.
   let mut stubs = Vec::new();
@@ -11973,9 +12022,9 @@ async fn task_keyed_a_graceful_stop_finishes_each_open_stream_once() {
     let tail = entries
       .iter()
       .position(|entry| matches!(entry, Entry::Tail(f) if f.origin == origin));
-    let ended = entries
-      .iter()
-      .position(|entry| matches!(entry, Entry::Ended(fate, f) if *fate == stopped && f.origin == origin));
+    let ended = entries.iter().position(
+      |entry| matches!(entry, Entry::Ended(fate, f) if *fate == stopped && f.origin == origin),
+    );
     assert!(
       matches!((tail, ended), (Some(tail), Some(ended)) if tail < ended),
       "tail stands before its stream's ended for item {origin}: {entries:?}"
@@ -12067,25 +12116,25 @@ async fn pipelined_one_stream_is_prepared_by_two_threads() {
     Some(4),
     None,
   );
-  let Staffed { team, producer } =
-    pipelined::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
-      TokioRuntime,
-      opts,
-      Partitioner::new(),
-      Parts::new(
-        TwoBuild {
-          gate0,
-          gate1,
-          gated: Arc::clone(&gated),
-          advanced: Arc::clone(&advanced),
-        },
-        below.edge(),
-        observer.clone(),
-      )
-      .with_stepper(&stepper),
+  let (team, producer) = pipelined::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(
+      TwoBuild {
+        gate0,
+        gate1,
+        gated: Arc::clone(&gated),
+        advanced: Arc::clone(&advanced),
+      },
+      below.edge(),
+      observer.clone(),
     )
-    .await
-    .expect("pipelined launch succeeds");
+    .with_stepper(&stepper),
+  )
+  .await
+  .expect("pipelined launch succeeds")
+  .into_parts();
 
   let mut stubs = Vec::with_capacity(40);
   for id in 0..40_u64 {
@@ -12314,23 +12363,23 @@ async fn pipelined_what_crosses_need_be_send_alone() {
     Some(2),
     None,
   );
-  let Staffed { team, producer } =
-    pipelined::threads::<_, _, LocalClaim, _, _, _, u64, u64, Pinned, Pull>(
-      TokioRuntime,
-      opts,
-      Partitioner::new().pinned(),
-      Parts::new(
-        LocalBuild {
-          gate0,
-          records: Arc::clone(&records),
-        },
-        (),
-        EventLog::new(),
-      )
-      .with_stepper(&stepper),
+  let (team, producer) = pipelined::threads::<_, _, LocalClaim, _, _, _, u64, u64, Pinned, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new().pinned(),
+    Parts::new(
+      LocalBuild {
+        gate0,
+        records: Arc::clone(&records),
+      },
+      (),
+      EventLog::new(),
     )
-    .await
-    .expect("pinned pipelined launch succeeds");
+    .with_stepper(&stepper),
+  )
+  .await
+  .expect("pinned pipelined launch succeeds")
+  .into_parts();
 
   let out0 = Arc::new(Mutex::new(None));
   let out1 = Arc::new(Mutex::new(None));
@@ -12465,24 +12514,24 @@ async fn pipelined_a_snapshot_reads_its_windows() {
     Some(4),
     None,
   );
-  let Staffed { team, producer } =
-    pipelined::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
-      TokioRuntime,
-      opts,
-      Partitioner::new(),
-      Parts::new(
-        SnapBuild {
-          adv_gate,
-          prep_gate_a,
-          prep_gate_b,
-        },
-        below.edge(),
-        EventLog::new(),
-      )
-      .with_stepper(&stepper),
+  let (team, producer) = pipelined::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(
+      SnapBuild {
+        adv_gate,
+        prep_gate_a,
+        prep_gate_b,
+      },
+      below.edge(),
+      EventLog::new(),
     )
-    .await
-    .expect("pipelined launch succeeds");
+    .with_stepper(&stepper),
+  )
+  .await
+  .expect("pipelined launch succeeds")
+  .into_parts();
 
   let mut stubs = Vec::new();
   let send = |addr: Address<u64, u64>, id: u64| {
@@ -12624,7 +12673,8 @@ async fn pipelined_a_launch_that_cannot_have_its_queues_is_refused() {
       );
       assert_eq!(built.load(Ordering::SeqCst), 0);
     }
-    Ok(Staffed { team, producer }) => {
+    Ok(staffed) => {
+      let (team, producer) = staffed.into_parts();
       drop(producer);
       let _ = shutdown_after(team, Shutdown::Abort(Grace::after(Duration::ZERO)), 2).await;
       panic!("expected LaunchFailure::Queue for unbuildable queue depth, but launch succeeded");
@@ -12715,16 +12765,15 @@ async fn pipelined_an_advance_asks_and_emits() {
 
   let svc_obs = EventLog::new();
   let svc_opts = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 4);
-  let Staffed {
-    team: svc_team,
-    producer: svc_prod,
-  } = pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
-    TokioRuntime,
-    svc_opts,
-    Parts::new(SvcBuild, (), svc_obs.clone()),
-  )
-  .await
-  .expect("service launch succeeds");
+  let (svc_team, svc_prod) =
+    pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
+      TokioRuntime,
+      svc_opts,
+      Parts::new(SvcBuild, (), svc_obs.clone()),
+    )
+    .await
+    .expect("service launch succeeds")
+    .into_parts();
 
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
@@ -12734,18 +12783,17 @@ async fn pipelined_an_advance_asks_and_emits() {
     Some(2),
     None,
   );
-  let Staffed {
-    team: caller_team,
-    producer: caller_prod,
-  } = pipelined::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
-    TokioRuntime,
-    caller_opts,
-    Partitioner::new(),
-    Parts::new(CallerBuild, below.edge(), EventLog::new())
-      .with_service(AddSvc, Requests::over(svc_prod)),
-  )
-  .await
-  .expect("pipelined caller launch succeeds");
+  let (caller_team, caller_prod) =
+    pipelined::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+      TokioRuntime,
+      caller_opts,
+      Partitioner::new(),
+      Parts::new(CallerBuild, below.edge(), EventLog::new())
+        .with_service(AddSvc, Requests::over(svc_prod)),
+    )
+    .await
+    .expect("pipelined caller launch succeeds")
+    .into_parts();
 
   let (ticket, stub) = Ticket::new(7, &log);
   caller_prod
@@ -12858,24 +12906,24 @@ async fn task_pipelined_one_stream_is_prepared_by_two_tasks() {
     Some(4),
     None,
   );
-  let Staffed { team, producer } =
-    pipelined::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
-      TokioRuntime,
-      opts,
-      Partitioner::new(),
-      Parts::new(
-        TwoTaskBuild {
-          gate0,
-          gate1,
-          gated: Arc::clone(&gated),
-          advanced: Arc::clone(&advanced),
-        },
-        below.edge(),
-        observer,
-      ),
-    )
-    .await
-    .expect("pipelined tasks launch succeeds");
+  let (team, producer) = pipelined::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(
+      TwoTaskBuild {
+        gate0,
+        gate1,
+        gated: Arc::clone(&gated),
+        advanced: Arc::clone(&advanced),
+      },
+      below.edge(),
+      observer,
+    ),
+  )
+  .await
+  .expect("pipelined tasks launch succeeds")
+  .into_parts();
 
   let mut stubs = Vec::with_capacity(40);
   for id in 0..40_u64 {
@@ -13023,23 +13071,23 @@ async fn task_pipelined_a_snapshot_reads_its_windows() {
     Some(4),
     None,
   );
-  let Staffed { team, producer } =
-    pipelined::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
-      TokioRuntime,
-      opts,
-      Partitioner::new(),
-      Parts::new(
-        SnapTaskBuild {
-          adv_gate,
-          prep_gate_a,
-          prep_gate_b,
-        },
-        below.edge(),
-        EventLog::new(),
-      ),
-    )
-    .await
-    .expect("pipelined tasks launch succeeds");
+  let (team, producer) = pipelined::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(
+      SnapTaskBuild {
+        adv_gate,
+        prep_gate_a,
+        prep_gate_b,
+      },
+      below.edge(),
+      EventLog::new(),
+    ),
+  )
+  .await
+  .expect("pipelined tasks launch succeeds")
+  .into_parts();
 
   let mut stubs = Vec::new();
   let send = |addr: Address<u64, u64>, id: u64| {
@@ -13196,16 +13244,15 @@ async fn task_pipelined_an_advance_asks_and_emits() {
 
   let svc_obs = EventLog::new();
   let svc_opts = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 4);
-  let Staffed {
-    team: svc_team,
-    producer: svc_prod,
-  } = pooled::tasks::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
-    TokioRuntime,
-    svc_opts,
-    Parts::new(SvcBuild, (), svc_obs.clone()),
-  )
-  .await
-  .expect("service launch succeeds");
+  let (svc_team, svc_prod) =
+    pooled::tasks::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
+      TokioRuntime,
+      svc_opts,
+      Parts::new(SvcBuild, (), svc_obs.clone()),
+    )
+    .await
+    .expect("service launch succeeds")
+    .into_parts();
 
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
@@ -13215,18 +13262,17 @@ async fn task_pipelined_an_advance_asks_and_emits() {
     Some(2),
     None,
   );
-  let Staffed {
-    team: caller_team,
-    producer: caller_prod,
-  } = pipelined::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
-    TokioRuntime,
-    caller_opts,
-    Partitioner::new(),
-    Parts::new(CallerBuild, below.edge(), EventLog::new())
-      .with_service(AddSvc, Requests::over(svc_prod)),
-  )
-  .await
-  .expect("pipelined caller launch succeeds");
+  let (caller_team, caller_prod) =
+    pipelined::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+      TokioRuntime,
+      caller_opts,
+      Partitioner::new(),
+      Parts::new(CallerBuild, below.edge(), EventLog::new())
+        .with_service(AddSvc, Requests::over(svc_prod)),
+    )
+    .await
+    .expect("pipelined caller launch succeeds")
+    .into_parts();
 
   let (ticket, stub) = Ticket::new(7, &log);
   caller_prod
@@ -13329,24 +13375,24 @@ async fn task_pipelined_a_window_of_answers_waits_on_one_stream() {
     Some(4),
     None,
   );
-  let Staffed { team, producer } =
-    pipelined::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
-      TokioRuntime,
-      opts,
-      Partitioner::new(),
-      Parts::new(
-        RemoteBuild {
-          gates: Arc::clone(&gates),
-          replies: Arc::clone(&replies),
-          waiting: Arc::clone(&waiting),
-          advanced: Arc::clone(&advanced),
-        },
-        below.edge(),
-        EventLog::new(),
-      ),
-    )
-    .await
-    .expect("pipelined tasks launch succeeds");
+  let (team, producer) = pipelined::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(
+      RemoteBuild {
+        gates: Arc::clone(&gates),
+        replies: Arc::clone(&replies),
+        waiting: Arc::clone(&waiting),
+        advanced: Arc::clone(&advanced),
+      },
+      below.edge(),
+      EventLog::new(),
+    ),
+  )
+  .await
+  .expect("pipelined tasks launch succeeds")
+  .into_parts();
 
   let mut stubs = Vec::new();
   for id in 0..4_u64 {
@@ -13547,23 +13593,23 @@ async fn task_pipelined_a_prepare_that_never_answers_is_cancelled() {
     .with_backoff(Duration::ZERO)
     .with_restart_limit(5);
   let opts = resolve_pipelined_opts(team_options, 8, Some(4), None);
-  let Staffed { team, producer } =
-    pipelined::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, FixedPlacer>(
-      TokioRuntime,
-      opts,
-      Partitioner::new().with_placer(FixedPlacer),
-      Parts::new(
-        CancelPrepBuild {
-          gate_m1,
-          future_drops: Arc::clone(&future_drops),
-          stream2_seen: Arc::clone(&stream2_seen),
-        },
-        below.edge(),
-        observer,
-      ),
-    )
-    .await
-    .expect("pipelined tasks launch succeeds");
+  let (team, producer) = pipelined::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, FixedPlacer>(
+    TokioRuntime,
+    opts,
+    Partitioner::new().with_placer(FixedPlacer),
+    Parts::new(
+      CancelPrepBuild {
+        gate_m1,
+        future_drops: Arc::clone(&future_drops),
+        stream2_seen: Arc::clone(&stream2_seen),
+      },
+      below.edge(),
+      observer,
+    ),
+  )
+  .await
+  .expect("pipelined tasks launch succeeds")
+  .into_parts();
 
   let send = |addr: Address<u64, u64>, id: u64| {
     let prod = producer.clone();
@@ -13749,19 +13795,19 @@ async fn task_pipelined_a_stop_reaches_an_advance_that_waits() {
     Some(2),
     None,
   );
-  let Staffed { team, producer } =
-    pipelined::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
-      TokioRuntime,
-      opts,
-      Partitioner::new(),
-      Parts::new(
-        WaitingBuild(Arc::clone(&waiting)),
-        below.edge(),
-        EventLog::new(),
-      ),
-    )
-    .await
-    .expect("pipelined tasks launch succeeds");
+  let (team, producer) = pipelined::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(
+      WaitingBuild(Arc::clone(&waiting)),
+      below.edge(),
+      EventLog::new(),
+    ),
+  )
+  .await
+  .expect("pipelined tasks launch succeeds")
+  .into_parts();
 
   let (ticket, stub) = Ticket::new(42, &log);
   producer
@@ -13840,9 +13886,10 @@ async fn a_task_team_tells_its_subscriber_what_it_tells_its_observer() {
   let observer = EventLog::new();
   let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
   let parts = Parts::new(PanicBuild, below.edge(), observer.clone());
-  let Staffed { team, producer } = pooled::tasks(TokioRuntime, resolved, parts)
+  let (team, producer) = pooled::tasks(TokioRuntime, resolved, parts)
     .await
-    .expect("launch succeeds");
+    .expect("launch succeeds")
+    .into_parts();
   let _stub = send_item(&producer, Priority::Batch, 1, &log).await;
   settle().await;
   let _ = shutdown_after(team, Shutdown::Abort(Grace::after(Duration::ZERO)), 2).await;
@@ -13901,10 +13948,10 @@ async fn a_member_left_behind_in_a_flush_does_not_keep_the_last_flush_waiting() 
     observer.clone(),
   )
   .with_stepper(&stepper);
-  let Staffed { team, producer } =
-    pooled::threads(TokioRuntime, resolve_opts(team, 2, 2, 8), parts)
-      .await
-      .expect("launch succeeds");
+  let (team, producer) = pooled::threads(TokioRuntime, resolve_opts(team, 2, 2, 8), parts)
+    .await
+    .expect("launch succeeds")
+    .into_parts();
   settle().await;
 
   let hangs = gate.clone();

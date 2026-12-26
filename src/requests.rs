@@ -54,6 +54,7 @@ pub trait Calls<K: Service> {}
 
 /// A request that got no answer.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RequestError<E, F> {
   /// The service's body answered with its own error.
   Failed(E),
@@ -494,9 +495,9 @@ where
         return Err(RequestError::Unanswered(Unanswered::Withdrawn));
       };
       if let Err(returned) = permit.send(request, reply) {
-        let refused = returned.refused;
-        discard(returned.item);
-        discard(returned.claim);
+        let (item, claim, refused) = returned.into_parts();
+        discard(item);
+        discard(claim);
         return Err(RequestError::Unanswered(refused_to_unanswered(refused)));
       }
       outcome_to_request(rx.await)
@@ -655,10 +656,11 @@ where
       Err(returned) => {
         // Put the unsent request back so the request machine writes `Working` before dropping it
         // under a `CallbackKind::Drop` catch.
-        *request = Some(returned.item);
+        let (item, claim, refused) = returned.into_parts();
+        *request = Some(item);
         discard(half);
-        discard(returned.claim);
-        ReservePoll::Refused(Box::new(returned.refused))
+        discard(claim);
+        ReservePoll::Refused(Box::new(refused))
       }
     }
   }

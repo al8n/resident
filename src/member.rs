@@ -25,8 +25,8 @@ use packvec::Utf8Bytes;
 
 use crate::{
   Activity, AlreadySettled, AsyncBuild, Build, BuildFailure, CallbackKind, CallbackPanic, Claim,
-  Defect, Displacement, Downstream, DownstreamClosed, EmitError, Event, Fate, Fault, Fingerprint,
-  Loss, LossKind, Observer, Outcome, OutcomeKind, Parent, Stopping, Unanswered, Unbuilt,
+  Defect, Displacement, Downstream, EmitError, Event, Fate, Fault, Fingerprint, Loss, LossKind,
+  Observer, Outcome, OutcomeKind, Parent, Stopping, Unanswered, Unbuilt,
   acts::{self, Acts, work_off},
   body::{Around, Call, Given, OnTask, OnThread},
   cell::{Back, DownstreamCell, LateMarks, Looked, Moved, Owed, Taken, Took, clone_waker, keep},
@@ -1628,11 +1628,11 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
     let sent = catch_unwind(AssertUnwindSafe(|| out.downstream().send(parent, output)));
     match sent {
       Ok(Ok(())) => self.way.record.sent(),
-      Ok(Err(DownstreamClosed(output))) => {
+      Ok(Err(closed)) => {
         self.way.record.sent();
         close_lane(self.closed, parent.lane_index());
         out.refused(caught);
-        emit.output = Some(output);
+        emit.output = Some(closed.into_inner());
         emit.step = EmitStep::ClosedWrite;
         return Stepped::Go;
       }

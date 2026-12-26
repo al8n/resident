@@ -16,8 +16,8 @@ use fairlane::{DefaultPolicy, Lane, Moment, Sender};
 
 use super::*;
 use crate::{
-  AsyncTurn, AsyncWork, Event, Limit, LossKind, LossReport, Phase, Priority, Stopping, TeamOptions,
-  Width,
+  AsyncTurn, AsyncWork, DownstreamClosed, Event, Limit, LossKind, LossReport, Phase, Priority,
+  Stopping, TeamOptions, Width,
   body::Works,
   cell::ReceiverCell,
   claim::Lend,

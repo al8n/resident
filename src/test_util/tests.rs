@@ -26,8 +26,8 @@ use super::{
 use crate::{
   AsyncBuild, AsyncTurn, AsyncWork, Build, CallbackKind, Claim, Deadline, Displacement, Downstream,
   DownstreamClosed, Event, Fate, Fault, Grace, Limit, LossKind, Machine, Member, Observer, Outcome,
-  OutcomeKind, Parent, Parts, Priority, Shutdown, Staffed, TeamOptions, Turn, Unanswered, Unbuilt,
-  Width, Work,
+  OutcomeKind, Parent, Parts, Priority, Shutdown, TeamOptions, Turn, Unanswered, Unbuilt, Width,
+  Work,
   fixtures::{Counter, LABEL},
   pooled,
 };
@@ -335,13 +335,14 @@ fn a_gate_opens_for_a_thread_and_a_task() {
       entered: Mutex::new(Some(member_tx)),
       hold: gate.clone(),
     };
-    let Staffed { team, producer } = pooled::threads(
+    let (team, producer) = pooled::threads(
       TokioRuntime,
       resolved,
       Parts::new(build, (), ()).with_stepper(&stepper),
     )
     .await
-    .expect("team launches");
+    .expect("team launches")
+    .into_parts();
     let member_answered = Arc::new(AtomicBool::new(false));
     producer
       .reserve(Priority::Batch)
@@ -421,9 +422,10 @@ fn one_seed_is_one_schedule() {
         log.clone(),
       )
       .with_stepper(&stepper);
-      let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+      let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
         .await
-        .expect("team launches");
+        .expect("team launches")
+        .into_parts();
 
       // Let all three members park at their initial wait before queueing items.
       yield_runtime().await;
@@ -499,13 +501,14 @@ fn two_steppers_do_not_see_each_other() {
         hold: hold.clone(),
       };
       let resolved = resolve_pooled(1, Limit::Unlimited, Limit::Unlimited, 1, 8);
-      let Staffed { team, producer } = pooled::threads(
+      let (team, producer) = pooled::threads(
         TokioRuntime,
         resolved,
         Parts::new(build, (), ()).with_stepper(&stepper),
       )
       .await
-      .expect("first team launches");
+      .expect("first team launches")
+      .into_parts();
 
       let answered = Arc::new(AtomicBool::new(false));
       producer
@@ -542,13 +545,14 @@ fn two_steppers_do_not_see_each_other() {
     rt.block_on(async {
       let stepper = Stepper::install(29);
       let resolved = resolve_pooled(2, Limit::Unlimited, Limit::Unlimited, 1, 16);
-      let Staffed { team, producer } = pooled::threads(
+      let (team, producer) = pooled::threads(
         TokioRuntime,
         resolved,
         Parts::new(PassBuild, (), ()).with_stepper(&stepper),
       )
       .await
-      .expect("second team launches");
+      .expect("second team launches")
+      .into_parts();
 
       let mut flags = Vec::new();
       for id in 0..8 {
@@ -803,13 +807,14 @@ fn a_scripted_panic_blames_its_item_alone() {
       let stepper = Stepper::install(10);
       let script = Script::new().at(Key(2), Act::Panic);
       let resolved = resolve_pooled(1, Limit::Unlimited, Limit::Unlimited, 3, 8);
-      let Staffed { team, producer } = pooled::threads(
+      let (team, producer) = pooled::threads(
         TokioRuntime,
         resolved,
         Parts::new(ScriptedPassBuild { script }, (), ()).with_stepper(&stepper),
       )
       .await
-      .expect("team launches");
+      .expect("team launches")
+      .into_parts();
       yield_runtime().await;
 
       let (c1, s1) = CaptureClaim::new(1);
@@ -853,13 +858,14 @@ fn a_scripted_panic_blames_its_item_alone() {
     rt.block_on(async {
       let script = Script::new().at(Key(2), Act::Panic);
       let resolved = resolve_pooled(1, Limit::Unlimited, Limit::Unlimited, 3, 8);
-      let Staffed { team, producer } = pooled::tasks(
+      let (team, producer) = pooled::tasks(
         TokioRuntime,
         resolved,
         Parts::new(ScriptedAsyncPassBuild { script }, (), ()),
       )
       .await
-      .expect("task team launches");
+      .expect("task team launches")
+      .into_parts();
       yield_runtime().await;
 
       let (c1, s1) = CaptureClaim::new(1);
@@ -909,13 +915,14 @@ fn an_act_done_once_lets_the_item_pass_again() {
       let events = EventBag::default();
       let script = Script::new().once(Key(2), Act::Panic);
       let resolved = resolve_pooled(1, Limit::Unlimited, Limit::Unlimited, 3, 8);
-      let Staffed { team, producer } = pooled::threads(
+      let (team, producer) = pooled::threads(
         TokioRuntime,
         resolved,
         Parts::new(ScriptedPassBuild { script }, (), events.clone()).with_stepper(&stepper),
       )
       .await
-      .expect("team launches");
+      .expect("team launches")
+      .into_parts();
       yield_runtime().await;
 
       let (c1, s1) = CaptureClaim::new(1);
@@ -960,13 +967,14 @@ fn an_act_done_once_lets_the_item_pass_again() {
       let events = EventBag::default();
       let script = Script::new().once(Key(2), Act::Panic);
       let resolved = resolve_pooled(1, Limit::Unlimited, Limit::Unlimited, 3, 8);
-      let Staffed { team, producer } = pooled::tasks(
+      let (team, producer) = pooled::tasks(
         TokioRuntime,
         resolved,
         Parts::new(ScriptedAsyncPassBuild { script }, (), events.clone()),
       )
       .await
-      .expect("task team launches");
+      .expect("task team launches")
+      .into_parts();
       yield_runtime().await;
 
       let (c1, s1) = CaptureClaim::new(1);
@@ -1017,13 +1025,14 @@ fn lose_and_fail_say_what_the_body_said() {
       let events = EventBag::default();
       let script = Script::new().at(Key(1), Act::Lose);
       let resolved = resolve_pooled(1, Limit::Unlimited, Limit::Unlimited, 1, 8);
-      let Staffed { team, producer } = pooled::threads(
+      let (team, producer) = pooled::threads(
         TokioRuntime,
         resolved,
         Parts::new(ScriptedPassBuild { script }, (), events.clone()).with_stepper(&stepper),
       )
       .await
-      .expect("team launches");
+      .expect("team launches")
+      .into_parts();
 
       let (claim, slot) = CaptureClaim::new(1);
       producer
@@ -1067,13 +1076,14 @@ fn lose_and_fail_say_what_the_body_said() {
       let events = EventBag::default();
       let script = Script::new().at(Key(1), Act::Fail);
       let resolved = resolve_pooled(1, Limit::Unlimited, Limit::Unlimited, 1, 8);
-      let Staffed { team, producer } = pooled::tasks(
+      let (team, producer) = pooled::tasks(
         TokioRuntime,
         resolved,
         Parts::new(ScriptedAsyncPassBuild { script }, (), events.clone()),
       )
       .await
-      .expect("task team launches");
+      .expect("task team launches")
+      .into_parts();
 
       let (claim, slot) = CaptureClaim::new(1);
       producer
@@ -1118,13 +1128,14 @@ fn a_forgotten_item_reads_forgotten() {
         first_answer_ok: Arc::clone(&first_ok),
       };
       let resolved = resolve_pooled(1, Limit::Unlimited, Limit::Unlimited, 2, 8);
-      let Staffed { team, producer } = pooled::threads(
+      let (team, producer) = pooled::threads(
         TokioRuntime,
         resolved,
         Parts::new(build, (), ()).with_stepper(&stepper),
       )
       .await
-      .expect("team launches");
+      .expect("team launches")
+      .into_parts();
       yield_runtime().await;
 
       let (c1, s1) = CaptureClaim::new(1);
@@ -1164,10 +1175,10 @@ fn a_forgotten_item_reads_forgotten() {
         first_answer_ok: Arc::clone(&first_ok),
       };
       let resolved = resolve_pooled(1, Limit::Unlimited, Limit::Unlimited, 2, 8);
-      let Staffed { team, producer } =
-        pooled::tasks(TokioRuntime, resolved, Parts::new(build, (), ()))
-          .await
-          .expect("task team launches");
+      let (team, producer) = pooled::tasks(TokioRuntime, resolved, Parts::new(build, (), ()))
+        .await
+        .expect("task team launches")
+        .into_parts();
       yield_runtime().await;
 
       let (c1, s1) = CaptureClaim::new(1);
@@ -1208,13 +1219,14 @@ fn a_signal_comes_before_the_stall_behind_it() {
       .at(Key(1), Act::Signal(a.clone()))
       .at(Key(1), Act::Stall(b.clone()));
     let resolved = resolve_pooled(1, Limit::Unlimited, Limit::Unlimited, 1, 8);
-    let Staffed { team, producer } = pooled::tasks(
+    let (team, producer) = pooled::tasks(
       TokioRuntime,
       resolved,
       Parts::new(ScriptedAsyncPassBuild { script }, (), ()),
     )
     .await
-    .expect("task team launches");
+    .expect("task team launches")
+    .into_parts();
 
     let (claim, slot) = CaptureClaim::new(1);
     producer
@@ -1253,13 +1265,14 @@ fn a_scripted_build_follows_its_member() {
       let build = ScriptedBuild::new(ScriptedPassBuild { script })
         .at(member(0, 1), Unbuilt::Later("not ready"));
       let resolved = resolve_pooled(1, Limit::Unlimited, Limit::Unlimited, 1, 8);
-      let Staffed { team, producer } = pooled::threads(
+      let (team, producer) = pooled::threads(
         TokioRuntime,
         resolved,
         Parts::new(build, (), events.clone()).with_stepper(&stepper),
       )
       .await
-      .expect("team launches");
+      .expect("team launches")
+      .into_parts();
 
       let (c1, s1) = CaptureClaim::new(1);
       producer
@@ -1319,13 +1332,14 @@ fn a_scripted_build_follows_its_member() {
         .at(member(0, 1), BuildAct::Stall(release.clone()))
         .at(member(0, 1), Unbuilt::Later("async not ready"));
       let resolved = resolve_pooled(1, Limit::Unlimited, Limit::Unlimited, 1, 8);
-      let Staffed { team, producer } = pooled::tasks(
+      let (team, producer) = pooled::tasks(
         TokioRuntime,
         resolved,
         Parts::new(build, (), events.clone()),
       )
       .await
-      .expect("task team launches");
+      .expect("task team launches")
+      .into_parts();
 
       let (c1, s1) = CaptureClaim::new(1);
       producer
@@ -1525,13 +1539,14 @@ fn an_event_is_written_before_it_is_heard() {
       missing: Arc::clone(&missing),
     });
     let resolved = resolve_pooled(1, Limit::Unlimited, Limit::Unlimited, 1, 8);
-    let Staffed { team, producer } = pooled::threads(
+    let (team, producer) = pooled::threads(
       TokioRuntime,
       resolved,
       Parts::new(PassBuild, (), observer).with_stepper(&stepper),
     )
     .await
-    .expect("team launches");
+    .expect("team launches")
+    .into_parts();
 
     let (claim, slot) = CaptureClaim::new(1);
     producer
@@ -1562,7 +1577,7 @@ fn a_recorder_writes_one_order() {
     let recorder = Recorder::<u64>::new();
     let sink = SinkDownstream::default();
     let resolved = resolve_pooled(1, Limit::Unlimited, Limit::Unlimited, 1, 8);
-    let Staffed { team, producer } = pooled::threads(
+    let (team, producer) = pooled::threads(
       TokioRuntime,
       resolved,
       Parts::new(
@@ -1573,7 +1588,8 @@ fn a_recorder_writes_one_order() {
       .with_stepper(&stepper),
     )
     .await
-    .expect("team launches");
+    .expect("team launches")
+    .into_parts();
 
     let settled = Arc::new(AtomicBool::new(false));
     producer
@@ -1630,13 +1646,14 @@ fn a_recorder_asks_an_origin_once() {
     let origin_calls = Arc::new(AtomicUsize::new(0));
     let settled = Arc::new(AtomicBool::new(false));
     let resolved = resolve_pooled(1, Limit::Unlimited, Limit::Unlimited, 1, 8);
-    let Staffed { team, producer } = pooled::threads(
+    let (team, producer) = pooled::threads(
       TokioRuntime,
       resolved,
       Parts::new(PassBuild, (), recorder.clone()).with_stepper(&stepper),
     )
     .await
-    .expect("team launches");
+    .expect("team launches")
+    .into_parts();
 
     producer
       .reserve(Priority::Batch)
@@ -1718,7 +1735,7 @@ async fn a_scripted_body_that_waits_for_the_stop_is_woken_at_an_abort() {
 
   let waiting = Arc::new(AtomicBool::new(false));
   let resolved = resolve_pooled(1, Limit::Unlimited, Limit::Unlimited, 1, 8);
-  let Staffed { team, producer } = pooled::tasks(
+  let (team, producer) = pooled::tasks(
     TokioRuntime,
     resolved,
     Parts::new(
@@ -1731,7 +1748,8 @@ async fn a_scripted_body_that_waits_for_the_stop_is_woken_at_an_abort() {
     ),
   )
   .await
-  .expect("task team launches");
+  .expect("task team launches")
+  .into_parts();
 
   let (claim, slot) = CaptureClaim::new(42);
   producer

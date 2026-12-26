@@ -585,7 +585,7 @@ mod harness {
   use super::{member, nz};
   use crate::{
     Build, Deadline, Event, Fault, Limit, Machine, Member, MemberIndex, Observer, Parts, Priority,
-    Shutdown, Staffed, TeamOptions, Turn, Unbuilt, Width, Work,
+    Shutdown, TeamOptions, Turn, Unbuilt, Width, Work,
     fixtures::{Item, Log, Ticket},
     pooled,
     test_util::{Gate, Stepper},
@@ -727,9 +727,10 @@ mod harness {
     let parts = Parts::new(build, (), observer.clone())
       .with_stepper(&stepper)
       .with_tape(tape.clone());
-    let Staffed { team, producer } = pooled::threads(TokioRuntime, resolved, parts)
+    let (team, producer) = pooled::threads(TokioRuntime, resolved, parts)
       .await
-      .expect("launch succeeds");
+      .expect("launch succeeds")
+      .into_parts();
     settle().await;
 
     // With batch cap 1 and two items queued together, member 0 gen 0 takes one item and panics

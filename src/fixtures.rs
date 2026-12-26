@@ -916,7 +916,7 @@ impl<O> Edge<O> {
     let mut guard = lock(&self.node);
     let node = &mut *guard;
     if node.closed || node.closed_lanes.contains(&lane) {
-      return Poll::Ready(Err(DownstreamClosed(())));
+      return Poll::Ready(Err(DownstreamClosed::new(())));
     }
     let hold = node.holds.entry(self.id).or_default();
     hold.permit = true;
@@ -1026,7 +1026,7 @@ impl<O: Send + 'static> Downstream<u64, O> for Edge<O> {
         || node.closed_lanes.contains(&filing.lane)
         || mem::take(&mut node.refuse_next_send)
       {
-        return Err(DownstreamClosed(output));
+        return Err(DownstreamClosed::new(output));
       }
       let hold = node.holds.remove(&self.id);
       assert!(

@@ -990,11 +990,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
     if let Some(loss) = self.quarantined(&item) {
       // A permit's drop gives its room back, and wakes the reserve that room is granted to.
       discard(permit);
-      return Ok(Err(Returned {
-        item,
-        claim,
-        refused: Refused::Quarantined(loss),
-      }));
+      return Ok(Err(Returned::new(item, claim, Refused::Quarantined(loss))));
     }
     // The closure makes the envelope alone, which lets go of what it was given before its panic
     // comes back here.
@@ -1048,11 +1044,7 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
       let panicked = CallbackPanic::caught(call, caught.into_payload());
       tell(self.observer(), &Event::CallbackPanicked(panicked));
     }
-    Returned {
-      item,
-      claim,
-      refused,
-    }
+    Returned::new(item, claim, refused)
   }
 
   /// The recorded refusal, as a producer reads it. Where none is recorded, which no road of a team

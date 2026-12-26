@@ -1,22 +1,22 @@
 diff --git a/src/member.rs b/src/member.rs
-index 853e4e7..012785b 100644
+index 90ca8fd..d44f9bd 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1579,10 +1579,9 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+@@ -1625,10 +1625,9 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
        return Stepped::Go;
      }
      // The closure holds the clone, which is vacated on panic, and the output, which the send takes.
 -    let sent = catch_unwind(AssertUnwindSafe(|| out.downstream().send(parent, output)));
 -    match sent {
 -      Ok(Ok(())) => self.way.record.sent(),
--      Ok(Err(DownstreamClosed(output))) => {
+-      Ok(Err(closed)) => {
 +    match out.downstream().send(parent, output) {
 +      Ok(()) => self.way.record.sent(),
-+      Err(DownstreamClosed(output)) => {
++      Err(closed) => {
          self.way.record.sent();
          close_lane(self.closed, parent.lane_index());
          out.refused(caught);
-@@ -1590,17 +1589,6 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+@@ -1636,17 +1635,6 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
          emit.step = EmitStep::ClosedWrite;
          return Stepped::Go;
        }

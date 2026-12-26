@@ -255,8 +255,8 @@ mod live {
 
   use super::*;
   use crate::{
-    Build, Deadline, Fault, Limit, Machine, Member, Parts, Shutdown, Staffed, TeamOptions, Turn,
-    Unbuilt, Width, Work, pooled,
+    Build, Deadline, Fault, Limit, Machine, Member, Parts, Shutdown, TeamOptions, Turn, Unbuilt,
+    Width, Work, pooled,
   };
 
   enum EchoReq {
@@ -349,10 +349,10 @@ mod live {
     let resolved = pooled::Options::new(team, lanes)
       .resolve(&Machine::with_cores(NonZeroUsize::MIN))
       .expect("options resolve");
-    let Staffed { team, producer } =
-      pooled::threads(TokioRuntime, resolved, Parts::new(EchoBuild, (), ()))
-        .await
-        .expect("echo service launches");
+    let (team, producer) = pooled::threads(TokioRuntime, resolved, Parts::new(EchoBuild, (), ()))
+      .await
+      .expect("echo service launches")
+      .into_parts();
     (team, Requests::over(producer))
   }
 
@@ -517,16 +517,14 @@ mod live {
     let svc_resolved = pooled::Options::new(svc_team_opts, svc_lanes)
       .resolve(&Machine::with_cores(NonZeroUsize::MIN))
       .expect("service options resolve");
-    let Staffed {
-      team: service,
-      producer: svc_prod,
-    } = pooled::threads(
+    let (service, svc_prod) = pooled::threads(
       TokioRuntime,
       svc_resolved,
       Parts::new(PanicSvcBuild, (), ()),
     )
     .await
-    .expect("service launches");
+    .expect("service launches")
+    .into_parts();
     let requests = Requests::over(svc_prod);
     let lanes = fairlane::Options::<Priority>::from_fn(|_| {
       LaneOptions::new(NonZeroUsize::new(4).expect("non-zero"))
@@ -541,16 +539,14 @@ mod live {
     let resolved = pooled::Options::new(team, lanes)
       .resolve(&Machine::with_cores(NonZeroUsize::MIN))
       .expect("options resolve");
-    let Staffed {
-      team: caller_team,
-      producer: caller_producer,
-    } = pooled::threads(
+    let (caller_team, caller_producer) = pooled::threads(
       TokioRuntime,
       resolved,
       Parts::new(CallerBuild(requests), (), ()),
     )
     .await
-    .expect("caller launches");
+    .expect("caller launches")
+    .into_parts();
 
     let caller_req = Requests::over(caller_producer);
     let panic_msg = caller_req
@@ -656,12 +652,11 @@ mod live {
     let resolved = pooled::Options::new(team_opts, lanes)
       .resolve(&Machine::with_cores(NonZeroUsize::MIN))
       .expect("options resolve");
-    let Staffed {
-      team: service,
-      producer,
-    } = pooled::threads(TokioRuntime, resolved, Parts::new(TrackSvcBuild, (), ()))
-      .await
-      .expect("service launches");
+    let (service, producer) =
+      pooled::threads(TokioRuntime, resolved, Parts::new(TrackSvcBuild, (), ()))
+        .await
+        .expect("service launches")
+        .into_parts();
 
     // Fill the single lane slot so `Requests::call` parks inside `HeldReserve`.
     let held_permit = producer

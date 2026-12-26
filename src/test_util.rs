@@ -23,7 +23,7 @@
 //!
 //! use resident::{
 //!   Build, Claim, Deadline, Fault, Limit, Machine, Member, Outcome, OutcomeKind, Parts, Priority,
-//!   Shutdown, Staffed, TeamOptions, Turn, Unbuilt, Width, Work,
+//!   Shutdown, TeamOptions, Turn, Unbuilt, Width, Work,
 //!   fairlane::{self, LaneOptions},
 //!   pooled,
 //!   runtime::TokioRuntime,
@@ -112,13 +112,14 @@
 //!     .resolve(&Machine::with_cores(NonZeroUsize::MIN))
 //!     .unwrap();
 //!
-//!   let Staffed { team, producer } = pooled::threads(
+//!   let (team, producer) = pooled::threads(
 //!     TokioRuntime,
 //!     resolved,
 //!     Parts::new(EchoBuild(script), (), recorder.clone()).with_stepper(&stepper),
 //!   )
 //!   .await
-//!   .unwrap();
+//!   .unwrap()
+//!   .into_parts();
 //!
 //!   for _ in 0..8 {
 //!     tokio::task::yield_now().await;

@@ -173,7 +173,7 @@ fn the_limit_is_one_for_every_clone() {
   assert_eq!(
     one
       .send(told(&11, 0, 1, false), 8)
-      .map_err(|closed| closed.0),
+      .map_err(DownstreamClosed::into_inner),
     Err(8)
   );
   assert!(emit(&mut one, told(&12, 1, 0, false), 9));
@@ -353,13 +353,14 @@ async fn a_tail_leaves_after_every_earlier_item() {
   // A window of 2 lets item 2 and its tail enter while item 1 still holds ordinal 0.
   let window = NonZeroUsize::new(2).unwrap();
   let ordered = Reorder::new(window, below.edge());
-  let Staffed { team, producer } = pooled::threads(
+  let (team, producer) = pooled::threads(
     TokioRuntime,
     resolved(2, 1),
     Parts::new(TeamBuild(Arc::clone(&harness)), ordered, Nobody),
   )
   .await
-  .expect("launch succeeds");
+  .expect("launch succeeds")
+  .into_parts();
 
   let (t1, s1) = Ticket::new(1, &log);
   producer

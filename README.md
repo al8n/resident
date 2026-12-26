@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 
 use resident::{
   Build, Claim, Deadline, Fault, Limit, Machine, Member, Outcome, Parts, Priority, Shutdown,
-  Staffed, TeamOptions, Turn, Unbuilt, Width, Work,
+  TeamOptions, Turn, Unbuilt, Width, Work,
   fairlane::{self, LaneOptions},
   pooled,
   runtime::RuntimeLite,
@@ -100,10 +100,11 @@ async fn run<R: RuntimeLite>(runtime: R) {
     .resolve(&Machine::probe())
     .unwrap();
 
-  let Staffed { team, producer } =
+  let (team, producer) =
     pooled::threads(runtime, resolved, Parts::new(DoubleBuild, (), ()))
       .await
-      .unwrap();
+      .unwrap()
+      .into_parts();
 
   let answer = Arc::new(Mutex::new(None));
   let permit = producer.reserve(Priority::Interactive).await.unwrap();
@@ -133,7 +134,7 @@ use std::sync::{Arc, Mutex};
 
 use resident::{
   AsyncBuild, AsyncTurn, AsyncWork, Claim, Deadline, Fault, Limit, Machine, Member, Outcome,
-  Parts, Priority, Shutdown, Staffed, TeamOptions, Unbuilt, Width,
+  Parts, Priority, Shutdown, TeamOptions, Unbuilt, Width,
   fairlane::{self, LaneOptions},
   pooled,
   runtime::RuntimeLite,
@@ -206,10 +207,11 @@ async fn run_tasks<R: RuntimeLite>(runtime: R) {
     .resolve(&Machine::probe())
     .unwrap();
 
-  let Staffed { team, producer } =
+  let (team, producer) =
     pooled::tasks(runtime, resolved, Parts::new(AsyncDoubleBuild, (), ()))
       .await
-      .unwrap();
+      .unwrap()
+      .into_parts();
 
   let answer = Arc::new(Mutex::new(None));
   let permit = producer.reserve(Priority::Interactive).await.unwrap();
@@ -240,7 +242,7 @@ use std::sync::{Arc, Mutex};
 
 use resident::{
   Build, Claim, Deadline, Fault, Limit, Machine, Member, Outcome, Parts, Priority, Shutdown,
-  Staffed, TeamOptions, Turn, Unbuilt, Width, Work,
+  TeamOptions, Turn, Unbuilt, Width, Work,
   fairlane::PerLane,
   keyed::{self, Address, Partitioner},
   runtime::RuntimeLite,
@@ -307,14 +309,15 @@ async fn run_keyed<R: RuntimeLite>(runtime: R) {
     .resolve(&Machine::probe())
     .unwrap();
 
-  let Staffed { team, producer } = keyed::threads(
+  let (team, producer) = keyed::threads(
     runtime,
     resolved,
     Partitioner::<u64, u64>::new(),
     Parts::new(SumBuild, (), ()),
   )
   .await
-  .unwrap();
+  .unwrap()
+  .into_parts();
 
   let first = Arc::new(Mutex::new(None));
   let second = Arc::new(Mutex::new(None));
@@ -365,7 +368,7 @@ use core::{convert::Infallible, num::NonZeroUsize, time::Duration};
 
 use resident::{
   Build, Calls, Deadline, Fault, Limit, Machine, Member, Parts, Priority, Reply, Requests,
-  Service, Shutdown, Staffed, TeamOptions, Turn, Unbuilt, Width, Work,
+  Service, Shutdown, TeamOptions, Turn, Unbuilt, Width, Work,
   fairlane::{self, LaneOptions},
   pooled,
   runtime::RuntimeLite,
@@ -469,16 +472,15 @@ async fn run_requests<R: RuntimeLite + Clone>(runtime: R) {
   )
   .resolve(&machine)
   .unwrap();
-  let Staffed {
-    team: svc_team,
-    producer: svc_producer,
-  } = pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
-    runtime.clone(),
-    svc_opts,
-    Parts::new(AddOneBuild, (), ()),
-  )
-  .await
-  .unwrap();
+  let (svc_team, svc_producer) =
+    pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
+      runtime.clone(),
+      svc_opts,
+      Parts::new(AddOneBuild, (), ()),
+    )
+    .await
+    .unwrap()
+    .into_parts();
 
   let caller_opts = pooled::Options::new(
     TeamOptions::new(
@@ -491,16 +493,15 @@ async fn run_requests<R: RuntimeLite + Clone>(runtime: R) {
   )
   .resolve(&machine)
   .unwrap();
-  let Staffed {
-    team: caller_team,
-    producer: caller_producer,
-  } = pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
-    runtime,
-    caller_opts,
-    Parts::new(CallerBuild, (), ()).with_service(AddOne, Requests::over(svc_producer)),
-  )
-  .await
-  .unwrap();
+  let (caller_team, caller_producer) =
+    pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
+      runtime,
+      caller_opts,
+      Parts::new(CallerBuild, (), ()).with_service(AddOne, Requests::over(svc_producer)),
+    )
+    .await
+    .unwrap()
+    .into_parts();
 
   let requests = Requests::over(caller_producer);
   let answer = requests.call(Priority::Interactive, 41).await.unwrap();
