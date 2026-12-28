@@ -35,12 +35,13 @@ impl Heard {
 /// What another party's code does where it is called.
 pub(crate) type Act = Box<dyn Fn() + Send + Sync>;
 
-/// A subscriber by hand: it writes a line for each span, each event and each close, and then does
-/// its act for it.
+/// A subscriber by hand: it writes a line for each span, each event and each close, and does its act
+/// for each of its calls.
 pub(crate) struct Listener {
   pub(crate) heard: Arc<Heard>,
   pub(crate) on_span: Act,
   pub(crate) on_event: Act,
+  pub(crate) on_enter: Act,
   pub(crate) on_exit: Act,
   pub(crate) on_close: Act,
 }
@@ -56,6 +57,7 @@ impl Listener {
       heard: Arc::clone(heard),
       on_span: Box::new(|| {}),
       on_event: Box::new(|| {}),
+      on_enter: Box::new(|| {}),
       on_exit: Box::new(|| {}),
       on_close: Box::new(|| {}),
     }
@@ -111,6 +113,7 @@ impl Subscriber for Listener {
   }
 
   fn enter(&self, span: &Id) {
+    (self.on_enter)();
     self.heard.entered.store(span.into_u64(), Ordering::SeqCst);
   }
 

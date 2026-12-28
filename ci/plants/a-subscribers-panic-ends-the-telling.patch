@@ -1,20 +1,20 @@
 diff --git a/src/traced.rs b/src/traced.rs
-index e1c6cb5..f6978d6 100644
+index 658c506..15c9ae6 100644
 --- a/src/traced.rs
 +++ b/src/traced.rs
-@@ -45,13 +45,8 @@ impl<Obs: Observer> Observer for Traced<Obs> {
-   /// second panic would abort the process.
+@@ -57,13 +57,8 @@ impl<Obs: Observer> Observer for Traced<Obs> {
+   /// and may be another.
    fn observe(&self, event: &Event) {
      // Each closure calls another party's code alone, and writes nothing of the crate's but `told`.
+-    let tell = || catch_unwind(AssertUnwindSafe(|| emit(event))).err();
 -    let mut told = None;
 -    let left = catch_unwind(AssertUnwindSafe(|| {
--      self
--        .span
--        .in_scope(|| told = catch_unwind(AssertUnwindSafe(|| emit(event))).err());
+-      self.span.in_scope(|| told = Some(tell()));
 -    }))
 -    .err();
+-    let told = told.unwrap_or_else(tell);
 +    let (told, left) = (None, None);
 +    self.span.in_scope(|| emit(event));
      let heard = catch_unwind(AssertUnwindSafe(|| self.observer.observe(event))).err();
-     match [told, left, heard] {
-       [None, None, None] => {}
+     // Where no span was made, none was entered or left: it is one of the two at most.
+     let left = lock(&self.unmade).take().or(left);

@@ -9,6 +9,8 @@ use tracing::{Level, Span};
 use crate::{
   claim::{discard, dispose},
   event::{Event, Observer},
+  held::Held,
+  sync::{Mutex, lock},
 };
 
 /// The caller's observer, with the process's `tracing` subscriber told first.
@@ -17,21 +19,29 @@ use crate::{
 pub(crate) struct Traced<Obs> {
   observer: Obs,
   span: Span,
+  /// What the subscriber panicked with as it heard of the span, where it did. The launch has nobody
+  /// to tell: it goes on with the first event.
+  unmade: Mutex<Held<Box<dyn Any + Send>>>,
 }
 
 impl<Obs: Observer> Traced<Obs> {
   /// `observer`, behind a span of the team `label`. The span is a root: a team outlives whatever
-  /// span its launch runs in. Where the subscriber panics as it hears of the span, there is none.
+  /// span its launch runs in. Where the subscriber panics as it hears of the span, there is none,
+  /// and the first event's teller hears of that panic.
   pub(crate) fn new(observer: Obs, label: &str) -> Self {
     // The closure runs the subscriber alone, and writes nothing of the crate's.
-    let span = catch_unwind(AssertUnwindSafe(
+    let made = catch_unwind(AssertUnwindSafe(
       || tracing::error_span!(target: "resident", parent: None, "team", label),
-    ))
-    .unwrap_or_else(|payload| {
-      dispose(payload);
-      Span::none()
-    });
-    Self { observer, span }
+    ));
+    let (span, unmade) = match made {
+      Ok(span) => (span, Held::empty()),
+      Err(payload) => (Span::none(), Held::new(payload)),
+    };
+    Self {
+      observer,
+      span,
+      unmade: Mutex::new(unmade),
+    }
   }
 }
 
@@ -42,17 +52,21 @@ impl<Obs: Observer> Observer for Traced<Obs> {
   ///
   /// The event has a catch of its own inside the span. So the span is never left in an unwind: a
   /// subscriber whose lock its first panic poisoned panics again as it hears of that, and there a
-  /// second panic would abort the process.
+  /// second panic would abort the process. Where the subscriber panics as the span is entered, the
+  /// event is told outside it: the subscriber that hears the event is the one that is current here,
+  /// and may be another.
   fn observe(&self, event: &Event) {
     // Each closure calls another party's code alone, and writes nothing of the crate's but `told`.
+    let tell = || catch_unwind(AssertUnwindSafe(|| emit(event))).err();
     let mut told = None;
     let left = catch_unwind(AssertUnwindSafe(|| {
-      self
-        .span
-        .in_scope(|| told = catch_unwind(AssertUnwindSafe(|| emit(event))).err());
+      self.span.in_scope(|| told = Some(tell()));
     }))
     .err();
+    let told = told.unwrap_or_else(tell);
     let heard = catch_unwind(AssertUnwindSafe(|| self.observer.observe(event))).err();
+    // Where no span was made, none was entered or left: it is one of the two at most.
+    let left = lock(&self.unmade).take().or(left);
     match [told, left, heard] {
       [None, None, None] => {}
       [Some(payload), None, None] | [None, Some(payload), None] | [None, None, Some(payload)] => {
@@ -66,13 +80,25 @@ impl<Obs: Observer> Observer for Traced<Obs> {
 impl<Obs> Drop for Traced<Obs> {
   /// The span goes first, under a catch: its close runs the subscriber. So a panic of the
   /// observer's own drop, which comes after, unwinds past nothing that can panic again.
+  ///
+  /// The span may hold the last reference to its subscriber. One more is kept while the span closes,
+  /// and goes under a catch of its own: so the subscriber is never dropped inside the unwind of its
+  /// own panic.
   fn drop(&mut self) {
+    let subscriber = self
+      .span
+      .with_subscriber(|(_, subscriber)| subscriber.clone());
     discard(mem::replace(&mut self.span, Span::none()));
+    discard(subscriber);
+    let unmade = lock(&self.unmade).take();
+    if let Some(payload) = unmade {
+      dispose(payload);
+    }
   }
 }
 
 /// What the panics of one event left, as one payload: the subscriber's, as it heard the event and
-/// as the span was left, and then the observer's.
+/// as the span was made, entered or left, and then the observer's.
 ///
 /// Its drop lets each go by itself, under a catch. So whoever lets the payload go need not know
 /// that it is several: the drop of one never runs inside the unwind of another's, where a second
