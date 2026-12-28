@@ -4125,6 +4125,48 @@ fn a_fenced_member_takes_no_claim_and_sends_nothing() {
 }
 
 #[test]
+fn a_fenced_members_doors_agree_on_what_became_of_an_item() {
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let cx = &mut Context::from_waker(Waker::noop());
+  // What the body was told, by each door that refuses at the fence.
+  let refusals: [fn(&mut MemberDoors<'_, Ticket, Edge<u64>>, &mut Context<'_>); 2] = [
+    |doors, cx| {
+      assert!(matches!(
+        doors.emit_step(cx, &mut Emit::new(1, 80)),
+        Stepped::Done(Err(EmitError::GivenUp(80)))
+      ));
+    },
+    |doors, _| {
+      let answered = Doors::<u64, u64>::answer(doors, 1, 8);
+      assert_eq!(answered.map_err(AlreadySettled::into_inner), Err(8));
+    },
+  ];
+  for refused in refusals {
+    let mut turn = by_hand(&[7, 8], &log);
+    let cell = filled(&below);
+    {
+      let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+      assert!(Doors::<u64, u64>::answer(&mut doors, 0, 7).is_ok());
+      assert!(!Doors::<u64, u64>::is_answered(&doors, 1));
+      assert!(!Doors::<u64, u64>::is_given_up(&doors, 1));
+    }
+    let heartbeat = &turn.doors.heartbeat;
+    assert!(heartbeat.fence(heartbeat.read()));
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    refused(&mut doors, cx);
+    // The team's own reclaim has not come yet: the claim still rests here.
+    assert!(Doors::<u64, u64>::is_answered(&doors, 1));
+    assert!(Doors::<u64, u64>::is_given_up(&doors, 1));
+    // One that was answered before the fence stays answered.
+    assert!(Doors::<u64, u64>::is_answered(&doors, 0));
+    assert!(!Doors::<u64, u64>::is_given_up(&doors, 0));
+    drop(doors);
+    assert!(turn.claims.holds(1));
+  }
+}
+
+#[test]
 fn change_parked_clone_replaces_a_dropped_doors_clone_under_emitting() {
   let log = Log::default();
   let below = Below::new(0, &log);
@@ -6458,6 +6500,7 @@ struct ScriptedControl {
   started: AtomicUsize,
   released: AtomicUsize,
   reply_dropped: AtomicUsize,
+  withdrawn: AtomicUsize,
   sent: Mutex<Vec<u32>>,
   answer: Mutex<Option<crate::requests::RequestOutcome<TestSvc>>>,
   on_start: Mutex<Option<TestHook>>,
@@ -6475,6 +6518,7 @@ impl ScriptedControl {
       started: AtomicUsize::new(0),
       released: AtomicUsize::new(0),
       reply_dropped: AtomicUsize::new(0),
+      withdrawn: AtomicUsize::new(0),
       sent: Mutex::new(Vec::new()),
       answer: Mutex::new(None),
       on_start: Mutex::new(None),
@@ -6521,6 +6565,10 @@ impl crate::requests::ReplyImpl<TestSvc> for ScriptedReply {
       Some(answer) => Poll::Ready(answer),
       None => Poll::Pending,
     }
+  }
+
+  fn withdraw(&mut self, _caught: &mut Vec<Caught>) {
+    self.ctrl.withdrawn.fetch_add(1, Ordering::SeqCst);
   }
 }
 
@@ -7203,6 +7251,34 @@ fn a_let_go_request_cleans_up_under_requesting_without_door_bit() {
     assert_eq!(reading.activity, Activity::Working);
     assert!(!reading.door);
   }
+}
+
+#[test]
+fn a_request_is_withdrawn_where_its_door_goes() {
+  use crate::requests::Request;
+
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let mut turn = by_hand(&[7], &log);
+  let ctrl = ScriptedControl::new();
+  ctrl.ready.store(true, Ordering::SeqCst);
+  turn.doors.services = services_with(&ctrl);
+  let cell = filled(&below);
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    let cx = &mut Context::from_waker(Waker::noop());
+    let mut req = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(1));
+    assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req).is_pending());
+    assert_eq!(*ctrl.sent.lock().unwrap(), [1]);
+    Doors::<u64, u64>::request_dropped(&doors);
+    drop(req);
+    // The body's poll goes on, and may run for long: its service reads the request withdrawn now.
+    assert_eq!(ctrl.withdrawn.load(Ordering::SeqCst), 1);
+    assert_eq!(ctrl.reply_dropped.load(Ordering::SeqCst), 0);
+    assert!(doors.caught().is_empty());
+  }
+  // What the reply holds of a caller's waits for the member's own cleanup, behind the poll.
+  assert!(turn.doors.request.has_parked());
 }
 
 /// Shared harness for hand-polling the shipped [`task_loop`] future directly with a counting waker.

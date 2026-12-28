@@ -911,6 +911,19 @@ impl<Res, Rep> RequestCell<Res, Rep> {
     }
   }
 
+  /// Takes out a parked reply, beside the waker that it was parked with. A parked reserve stays,
+  /// and so does a closed cell.
+  pub(crate) fn take_reply(&self) -> Option<(Rep, Waker)> {
+    let mut state = lock(&self.state);
+    match mem::replace(&mut *state, RequestState::Empty) {
+      RequestState::Reply(reply, waker) => Some((reply, waker)),
+      other => {
+        *state = other;
+        None
+      }
+    }
+  }
+
   /// Takes a parked reserve out of the cell, lets it go outside the lock under a catch, and wakes
   /// the waker it was parked with. A parked reply stays untouched. Answers whether a reserve was
   /// passed on.

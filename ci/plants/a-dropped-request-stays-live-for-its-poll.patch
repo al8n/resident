@@ -1,0 +1,14 @@
+diff --git a/src/member.rs b/src/member.rs
+index bd74476..e5360aa 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -2009,9 +2009,6 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+ 
+   fn request_dropped(&self) {
+     self.request_dropped.store(true, Ordering::Relaxed);
+-    if self.request.has_parked() {
+-      self.withdraw_the_request();
+-    }
+     self.write_let_go();
+   }
+ 

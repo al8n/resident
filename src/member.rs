@@ -1341,6 +1341,42 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
     }
   }
 
+  /// A request's door is let go while its reply rests in the member's cell: the request was sent,
+  /// and nobody waits for its answer now. Its service reads it withdrawn from here on. This comes as
+  /// the door goes, and not with the poll's cleanup, since a poll may go on for long. What the reply
+  /// holds of a caller's still waits for that cleanup.
+  ///
+  /// A withdrawal may run a waker of the service's: it is made under `Requesting`, with the door bit
+  /// clear, so that one that hangs blames no item. A write that meets the fence is ignored: whoever
+  /// takes the generation back withdraws the reply that it finds here, and one that is out goes
+  /// here.
+  fn withdraw_the_request(&self) {
+    let stage = self.ledger.stage();
+    let _ = self
+      .heartbeat
+      .set(self.beat, Activity::Requesting, stage, true, false);
+    let Some((mut reply, waker)) = self.request.take_reply() else {
+      return;
+    };
+    // Empty, and so with nothing allocated, unless a waker panicked. The doors are not borrowed
+    // while it runs.
+    let mut caught = Vec::new();
+    reply.withdraw(&mut caught);
+    match self.request.park(ParkedRequest::Reply(reply), waker) {
+      Ok(()) => {}
+      Err(ParkError::Closed(thing, waker) | ParkError::Occupied(thing, waker)) => {
+        let_go(waker, CallbackKind::Waker, &mut caught);
+        match thing {
+          ParkedRequest::Reply(reply) => reply.drop_catching(&mut caught),
+          ParkedRequest::Reserve(reserve) => reserve.release(&mut caught),
+        }
+      }
+    }
+    if !caught.is_empty() {
+      self.caught.borrow_mut().append(&mut caught);
+    }
+  }
+
   /// The write of a door that its body let go of: `Working`, with the call bit, and with the door
   /// bit clear. What the body does in the rest of that poll is the body's own time, and no longer
   /// a wait of that door's. A write that meets the fence is ignored: the poll's end meets it again.
@@ -1929,12 +1965,14 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
 }
 
 impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoors<'_, G, D> {
+  /// Past the fence each item that the body did not answer is the team's: it reads as settled from
+  /// then on, as every other door says of it, whether the team has taken its claim by now or not.
   fn is_answered(&self, at: usize) -> bool {
-    !self.claims.holds(at)
+    self.heartbeat.is_fenced() || !self.claims.holds(at)
   }
 
   fn is_given_up(&self, at: usize) -> bool {
-    !self.claims.holds(at) && !self.ledger.is_answered(at)
+    <Self as Doors<O, G::Answer>>::is_answered(self, at) && !self.ledger.is_answered(at)
   }
 
   /// A caller's `is_withdrawn` that panics reads `false`, and its payload is kept under that
@@ -1971,6 +2009,9 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
 
   fn request_dropped(&self) {
     self.request_dropped.store(true, Ordering::Relaxed);
+    if self.request.has_parked() {
+      self.withdraw_the_request();
+    }
     self.write_let_go();
   }
 
@@ -5240,6 +5281,7 @@ impl<G: Claim, D: Downstream<G::Origin, O>, O> Doors<O, G::Answer> for ObservedD
 
   fn request_dropped(&self) {
     <MemberDoors<'_, G, D> as Doors<O, G::Answer>>::request_dropped(self.doors);
+    self.flush_caught_shared();
   }
 
   fn give_up_stream(&mut self) {

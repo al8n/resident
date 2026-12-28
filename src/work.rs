@@ -399,9 +399,9 @@ pub(crate) trait Doors<O, A> {
   /// is cleaned up between polls; hands the flush that the door still waited for to the team's
   /// flusher; and writes the heartbeat as the body's own.
   fn door_dropped(&self);
-  /// Notes that the body let go of a request door that was polled before it answered, so its
-  /// parked reserve or reply is cleaned up between polls; and writes the heartbeat as the body's
-  /// own.
+  /// Notes that the body let go of a request door that was polled before it answered: a request that
+  /// was sent is withdrawn at once; its parked reserve or reply is cleaned up between polls; and the
+  /// heartbeat is written as the body's own.
   fn request_dropped(&self);
   /// Settles the item at `at` with `answer`, or hands `answer` back where it was settled before.
   fn answer(&mut self, at: usize, answer: A) -> Result<(), AlreadySettled<A>>;

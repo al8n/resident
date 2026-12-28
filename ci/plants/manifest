@@ -892,6 +892,9 @@ an-urgent-stream-passes-an-owed-lane.patch lists::tests::unassigned_urgent_work_
 an-urgent-stream-passes-an-owed-lane.patch lists::tests::unassigned_urgent_work_respects_owned_lane_max_wait
 a-keyed-take-has-no-end.patch keyed::intake::tests::a_member_whose_picks_are_gone_reads_its_stop
 a-pipelined-take-has-no-end.patch keyed::intake::tests::a_member_whose_picks_are_gone_reads_its_stop
+a-fenced-door-reads-the-claims-alone.patch member::tests::a_fenced_members_doors_agree_on_what_became_of_an_item
+a-fenced-items-loss-reads-the-claims-alone.patch member::tests::a_fenced_members_doors_agree_on_what_became_of_an_item
+a-dropped-request-stays-live-for-its-poll.patch member::tests::a_request_is_withdrawn_where_its_door_goes
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress
