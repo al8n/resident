@@ -1,0 +1,13 @@
+diff --git a/src/cell.rs b/src/cell.rs
+index 804f10f..5a28b5c 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -308,7 +308,7 @@ impl<D, Origin> Down<D, Origin> {
+   const fn wakers(&mut self) -> [Option<&mut Waker>; 2] {
+     match self {
+       Self::Empty { waiting, .. } => [waiting.as_mut(), None],
+-      Self::Resting(_, parked, waiter) => [parked.as_mut(), waiter.as_mut()],
++      Self::Resting(_, parked, _) => [parked.as_mut(), None],
+       Self::Out(_, waiter) => [None, waiter.as_mut()],
+       Self::Closed(_) => [None, None],
+     }

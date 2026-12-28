@@ -895,6 +895,14 @@ a-pipelined-take-has-no-end.patch keyed::intake::tests::a_member_whose_picks_are
 a-fenced-door-reads-the-claims-alone.patch member::tests::a_fenced_members_doors_agree_on_what_became_of_an_item
 a-fenced-items-loss-reads-the-claims-alone.patch member::tests::a_fenced_members_doors_agree_on_what_became_of_an_item
 a-dropped-request-stays-live-for-its-poll.patch member::tests::a_request_is_withdrawn_where_its_door_goes
+a-signal-wakes-no-requests-door.patch driver::tests::a_signal_wakes_each_door_that_waits_under_its_own_waker
+a-signal-wakes-no-emits-door.patch driver::tests::a_signal_wakes_each_door_that_waits_under_its_own_waker
+a-signal-passes-over-a-flush-that-rests.patch driver::tests::a_signal_wakes_each_door_that_waits_under_its_own_waker
+a-signal-passes-over-a-flush-whose-clone-is-out.patch driver::tests::a_signal_wakes_each_door_that_waits_under_its_own_waker
+a-signal-passes-over-a-flush-whose-clone-is-gone.patch driver::tests::a_signal_wakes_each_door_that_waits_under_its_own_waker
+a-timers-reset-has-no-catch.patch wiring::tests::a_timer_that_panics_is_told_and_made_again
+a-timer-is-made-with-no-catch.patch wiring::tests::a_timer_that_panics_is_told_and_made_again
+a-team-waits-for-a-timer-that-nobody-makes.patch wiring::tests::a_timer_that_panics_is_told_and_made_again
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress

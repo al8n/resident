@@ -1,0 +1,13 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index adea359..4020915 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -2258,7 +2258,7 @@ where
+       }
+     }
+     // The closure makes a timer, and touches nothing of the crate's.
+-    match catch_unwind(AssertUnwindSafe(|| R::sleep_until(instant))) {
++    match Ok::<_, Box<dyn Any + Send>>(R::sleep_until(instant)) {
+       Ok(fresh) => {
+         timer.fill(fresh);
+         true

@@ -951,6 +951,35 @@ impl<Res, Rep> RequestCell<Res, Rep> {
     true
   }
 
+  /// The member's stop is raised: where a wait is parked here with another waker than `member`, the
+  /// member's own, that waker is woken, and `member` takes its place. What a body holds beside its
+  /// door may poll only what was woken, and the door's own poll is what reads the stop. The wait
+  /// stays, and reads parked as before.
+  ///
+  /// It is called behind the stop's own word: a wait that parks later reads the stop once it is
+  /// parked. What the wake, or the waker's drop, panicked with goes into `caught`, as a `Waker`.
+  pub(crate) fn rouse(&self, member: &Waker, caught: &mut Vec<Caught>) {
+    // The member's waker is the crate's own: its clone and its drop are a count.
+    let own = member.clone();
+    let parked = {
+      let mut state = lock(&self.state);
+      match &mut *state {
+        RequestState::Reserve(_, waker) | RequestState::Reply(_, waker)
+          if !waker.will_wake(member) =>
+        {
+          Some(mem::replace(waker, own))
+        }
+        RequestState::Empty
+        | RequestState::Reserve(..)
+        | RequestState::Reply(..)
+        | RequestState::Closed => None,
+      }
+    };
+    if let Some(waker) = parked {
+      wake_parked(waker, caught);
+    }
+  }
+
   /// Closes the cell. A parked reserve is let go at once outside the lock under a catch and its
   /// waker is woken; it never goes to the guard. A parked reply's waker is woken outside the lock
   /// and the reply itself is returned so the caller hands it to the guard.

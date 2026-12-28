@@ -1,8 +1,17 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 9fdf498..8fe0e41 100644
+index adea359..1acca4d 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -2193,10 +2193,8 @@ where
+@@ -2253,7 +2253,7 @@ where
+       self.tell_runtime(payload);
+       let mut left = Vec::new();
+       timer.let_go_into(&mut left);
+-      for payload in left.into_iter().filter_map(Held::into_inner) {
++      for payload in left {
+         self.tell_runtime(payload);
+       }
+     }
+@@ -2386,10 +2386,8 @@ where
          self.flusher_replaces_in_poll = 0;
        }
  
@@ -15,10 +24,10 @@ index 9fdf498..8fe0e41 100644
        }
  
        let now = self.now();
-@@ -2220,9 +2218,7 @@ where
+@@ -2413,9 +2411,7 @@ where
          }
          Err(payload) => {
-           sleep_at = None;
+           timer_at = None;
 -          if let Some(payload) = payload.into_inner() {
 -            self.tell_runtime(payload);
 -          }
@@ -27,10 +36,10 @@ index 9fdf498..8fe0e41 100644
            self.fire_due(now, frame);
          }
 diff --git a/src/member.rs b/src/member.rs
-index f4b0ad9..d3ee613 100644
+index bd74476..03fa455 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -4810,9 +4810,7 @@ fn release_build_future<F>(
+@@ -5700,9 +5700,7 @@ fn release_build_future<F>(
    let mut payloads = Vec::new();
    future.let_go_into(&mut payloads);
    for dropped in payloads {
@@ -42,10 +51,10 @@ index f4b0ad9..d3ee613 100644
  }
  
 diff --git a/src/park.rs b/src/park.rs
-index bd97c39..fc43b5d 100644
+index 1484034..a62e88c 100644
 --- a/src/park.rs
 +++ b/src/park.rs
-@@ -282,11 +282,11 @@ impl<'a, F> Pinned<'a, F> {
+@@ -288,11 +288,11 @@ impl<'a, F> Pinned<'a, F> {
    /// Lets the future go in its place, under a catch, as [`let_go`](Self::let_go) does; what its
    /// drop panicked with goes into `payloads`, held, for its caller's guard, and is not dropped
    /// here.
@@ -59,7 +68,7 @@ index bd97c39..fc43b5d 100644
      }
    }
  }
-@@ -477,9 +477,9 @@ pub(crate) async fn rest() {
+@@ -483,9 +483,9 @@ pub(crate) async fn rest() {
  /// catch, and no drop of the answer unwinds.
  pub(crate) struct Race<A, B> {
    /// The answer, or what a poll panicked with.
@@ -71,7 +80,7 @@ index bd97c39..fc43b5d 100644
  }
  
  /// Which of two futures answered first.
-@@ -530,7 +530,7 @@ pub(crate) fn race<A: Future, B: Future>(
+@@ -536,7 +536,7 @@ pub(crate) fn race<A: Future, B: Future>(
        let raced = match polled {
          Ok(Poll::Pending) => return Poll::Pending,
          Ok(Poll::Ready(raced)) => Ok(raced),

@@ -1335,3 +1335,5 @@ pub(crate) mod listener;
 pub(crate) mod table;
 #[cfg(not(loom))]
 mod tests;
+#[cfg(not(loom))]
+pub(crate) mod timers;

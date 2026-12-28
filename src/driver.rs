@@ -41,7 +41,7 @@ use crate::{
     Caught, ExitGuard, LaunchSlot, Shares, TaskArgs, ThreadArgs, member_loop, task_loop,
     thread_name,
   },
-  park::{self, MemberWaker, Raced},
+  park::{self, MemberWaker, Pinned, Raced},
   quarantine::Quarantine,
   requests::{ErasedReply, GenRequestCell, RequestCell, ServiceCell},
   stop::StopSignal,
@@ -1218,10 +1218,15 @@ impl<C, G: Claim, D> Reach<C, G, D> {
     self.words.heartbeat().fence(from)
   }
 
-  /// The driver's signal: the stop is raised, and then the member is woken. What a task's runtime
-  /// waker panicked with goes into `caught`, as a `Waker`.
+  /// The driver's signal: the stop is raised, and THEN the member is woken, and so is each wait of
+  /// its doors that was parked with another waker than the member's own. A door puts its wait in, and
+  /// THEN reads the stop: so either the signal finds the wait, or the door finds the stop raised.
+  /// What a waker panicked with goes into `caught`, as a `Waker`.
   pub(crate) fn signal(&self, caught: &mut Vec<Caught>) {
     self.words.stop().raise(caught);
+    let member = Waker::from(std::sync::Arc::clone(&self.waker));
+    self.request.rouse(&member, caught);
+    self.downstream.rouse(&member, caught);
   }
 }
 
@@ -2219,6 +2224,51 @@ where
     self.tell_caught(vec![Caught::new(CallbackKind::Waker, payload)]);
   }
 
+  /// Sets the runtime's timer to `instant`: the one that stands is reset; and where none does, or
+  /// its reset panicked, one is made. Answers whether a timer is set.
+  ///
+  /// A timer is another party's code: each call of it is made under a catch, and what one panicked
+  /// with is told. One that cannot be made is not asked for again and again: its caller decides.
+  fn set_timer(&mut self, timer: &mut Pinned<'_, R::Sleep>, instant: R::Instant) -> bool {
+    if let Some(standing) = timer.future() {
+      // The closure resets the pinned timer alone: one that unwinds is let go below, whole or not.
+      let Err(payload) = catch_unwind(AssertUnwindSafe(|| standing.reset(instant))) else {
+        return true;
+      };
+      self.tell_runtime(payload);
+      let mut left = Vec::new();
+      timer.let_go_into(&mut left);
+      for payload in left.into_iter().filter_map(Held::into_inner) {
+        self.tell_runtime(payload);
+      }
+    }
+    // The closure makes a timer, and touches nothing of the crate's.
+    match catch_unwind(AssertUnwindSafe(|| R::sleep_until(instant))) {
+      Ok(fresh) => {
+        timer.fill(fresh);
+        true
+      }
+      Err(payload) => {
+        self.tell_runtime(payload);
+        false
+      }
+    }
+  }
+
+  /// The runtime sets no timer: nobody is left to time a stall, a rebuild, a deadline or a grace.
+  /// The team stops as at an aborting stop that gives no grace, and one that aborts already ends its
+  /// grace.
+  fn stop_untimed(&mut self, frame: &mut DriverFrame<M, W, R>) {
+    let now = self.now();
+    let stop = Input::Stop {
+      stopping: Stopping::Aborting,
+      limit: None,
+      grace: None,
+    };
+    self.feed(now, stop, frame);
+    self.feed(now, Input::Fired(Timer::Grace), frame);
+  }
+
   /// Writes the current supervisor state into the record's published snapshot rows, in place: the
   /// rows were allocated once, at the launch.
   fn publish(&self, now: Moment) {
@@ -2280,8 +2330,11 @@ where
       self.hand_over();
     }
 
-    let mut sleep = pin!(R::sleep_until(self.launch));
-    let mut sleep_at: Option<R::Instant> = None;
+    let timer = pin!(None::<R::Sleep>);
+    let mut timer = Pinned::new(timer);
+    let mut timer_at: Option<R::Instant> = None;
+    // Whether the runtime sets a timer when it is asked: once it does not, facts alone end the team.
+    let mut is_timed = true;
 
     while !self.finished {
       if self.flusher_spawn_deferred && self.timers.deadline(self.launch).is_none() {
@@ -2293,16 +2346,24 @@ where
           self.hand_over();
         }
       }
-      let deadline = self.timers.deadline(self.launch);
+      let deadline = self.timers.deadline(self.launch).filter(|_| is_timed);
+      if let Some(instant) = deadline
+        && timer_at != Some(instant)
+      {
+        is_timed = self.set_timer(&mut timer, instant);
+        if !is_timed {
+          self.stop_untimed(frame);
+          continue;
+        }
+        timer_at = Some(instant);
+      }
       let Some(facts_rx) = self.facts_rx.get_mut() else {
         break;
       };
-      let (raced, yielded) = if let Some(instant) = deadline {
-        if sleep_at != Some(instant) {
-          sleep.as_mut().reset(instant);
-          sleep_at = Some(instant);
-        }
-        track_yield(park::race(facts_rx.recv(), sleep.as_mut())).await
+      let (raced, yielded) = if deadline.is_some()
+        && let Some(sleep) = timer.future()
+      {
+        track_yield(park::race(facts_rx.recv(), sleep)).await
       } else {
         track_yield(park::race(facts_rx.recv(), pending::<R::Instant>())).await
       };
@@ -2326,17 +2387,17 @@ where
         }
         Ok(Raced::First(Err(_))) => {
           self.fire_due(now, frame);
-          if self.timers.deadline(self.launch).is_none() {
+          if !is_timed || self.timers.deadline(self.launch).is_none() {
             break;
           }
         }
         Ok(Raced::Second(_)) => {
-          sleep_at = None;
+          timer_at = None;
           self.drain_facts(now, frame);
           self.fire_due(now, frame);
         }
         Err(payload) => {
-          sleep_at = None;
+          timer_at = None;
           if let Some(payload) = payload.into_inner() {
             self.tell_runtime(payload);
           }

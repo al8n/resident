@@ -1,0 +1,12 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index adea359..8d408e8 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -1240,7 +1240,6 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+   pub(crate) fn signal(&self, caught: &mut Vec<Caught>) {
+     self.words.stop().raise(caught);
+     let member = Waker::from(std::sync::Arc::clone(&self.waker));
+-    self.request.rouse(&member, caught);
+     self.downstream.rouse(&member, caught);
+   }
+ }

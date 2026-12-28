@@ -674,8 +674,8 @@ pub enum CallbackKind {
   /// [`Downstream::poll_flush`](crate::Downstream::poll_flush).
   PollFlush,
   /// Another party's waker, where the team runs it; or one of the doors of the
-  /// [`runtime`](crate::runtime) that the team runs on: `spawn`, `spawn_blocking`, `abort` or
-  /// `detach`.
+  /// [`runtime`](crate::runtime) that the team runs on: `spawn`, `spawn_blocking`, `abort`,
+  /// `detach`, or one of its timers.
   Waker,
   /// A destructor of a value the team lets go.
   Drop,
