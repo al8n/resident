@@ -1,0 +1,63 @@
+name: loc 
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+      - 'COPYRIGHT'
+      - 'LICENSE*'
+      - '**.md'
+      - '**.txt'
+      - 'art'
+  pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'COPYRIGHT'
+      - 'LICENSE*'
+      - '**.md'
+      - '**.txt'
+      - 'art'
+  workflow_dispatch:
+
+jobs:
+  loc:
+    runs-on: ubuntu-latest
+    env:
+      GIST_PAT: ${{ secrets.GIST_PAT }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Install tokeit
+        run: cargo install tokeit --force
+
+      - name: Count total lines of code
+        run: tokeit --lang rust
+
+      - name: Upload total loc to GitHub Gist
+        if: env.GIST_PAT != '' && github.ref == 'refs/heads/main'
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.GIST_PAT }}
+          script: |
+            const fs = require('fs');
+            const output = fs.readFileSync('tokeit.json', 'utf8');
+            const gistId = '327b2a8aef9003246e45c6e47fe63937';
+            await github.rest.gists.update({
+              gist_id: gistId,
+              files: {
+                "resident": {
+                  content: output
+                }
+              }
+            });
+
+      - name: Say so when the upload could not happen
+        if: env.GIST_PAT == '' && github.ref == 'refs/heads/main'
+        run: |
+          echo "::warning::GIST_PAT is not set, so tokeit.json was counted but not uploaded to GitHub Gist."
+          echo "::warning::Add it under Settings > Secrets and variables > Actions to publish the LoC badge."
