@@ -69,8 +69,8 @@ jobs:
   # Every feature alone, plus none and all. `--tests` lints test code as well; the second step lints
   # every target once, with everything on.
   #
-  # The single-entry `os` matrix keeps the check named `clippy (ubuntu-latest)`, as it was while
-  # the macOS and Windows legs were rows of it. The same goes for `build` and `test`.
+  # The single-entry `os` matrix keeps the check named `clippy (ubuntu-latest)`, matching
+  # `macos.yml` and `windows.yml`. The same goes for `build` and `test`.
   clippy:
     name: clippy
     strategy:
