@@ -1,0 +1,13 @@
+diff --git a/src/keyed/intake.rs b/src/keyed/intake.rs
+index 677d0b1..d15e4d2 100644
+--- a/src/keyed/intake.rs
++++ b/src/keyed/intake.rs
+@@ -298,7 +298,7 @@ where
+   /// up: so the turns have an end, and the member reads its stop. Nothing is parked here: the
+   /// member's seat has its generation's waker, and this poll's own hold put its place in the line.
+   fn poll_take(&mut self, _cx: &mut Context<'_>, caught: &mut Vec<Caught>) -> Poll<Took> {
+-    for _ in 0..TAKES_PER_POLL {
++    loop {
+       let Looked {
+         look,
+         let_go: before,

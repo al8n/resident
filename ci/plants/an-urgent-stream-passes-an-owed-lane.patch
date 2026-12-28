@@ -1,0 +1,19 @@
+diff --git a/src/lists.rs b/src/lists.rs
+index a73770b..06ee9bd 100644
+--- a/src/lists.rs
++++ b/src/lists.rs
+@@ -362,7 +362,13 @@ impl<E, N: ArraySize> Board<E, N> {
+     let below = own.first().unwrap_or(N::USIZE);
+     let unassigned = &self.unassigned;
+     let rows = |lane| if lane < below { unassigned } else { own };
+-    let choice = Choice::of(rows, policy, express)?;
++    let choice = match (0..below).find(|&lane| !unassigned.rows[lane].is_empty()) {
++      Some(lane) => Choice {
++        lane,
++        passed_over: None,
++      },
++      None => Choice::of(rows, policy, express)?,
++    };
+     let urgent = self.unassigned.serve(0..below, &choice);
+     let own = self.change(at, |seat| seat.own.serve(below..N::USIZE, &choice));
+     match (urgent, own.flatten()) {

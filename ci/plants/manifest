@@ -888,6 +888,10 @@ a-finish-ends-no-spent-stream.patch sim::keyed::tests::graceful_shutdown_serves_
 a-later-item-is-worked-in-its-place.patch keyed::intake::tests::an_item_behind_the_one_checked_out_is_worked_by_nobody
 an-item-of-a-stream-is-filed-in-the-first-lane.patch sim::keyed::tests::a_later_item_is_filed_under_the_lane_its_stream_was_opened_in
 a-streams-depth-is-that-of-the-last-lane.patch table::tests::a_streams_depth_is_that_of_the_lane_it_was_opened_in
+an-urgent-stream-passes-an-owed-lane.patch lists::tests::unassigned_urgent_work_respects_owned_lane_pass_limit
+an-urgent-stream-passes-an-owed-lane.patch lists::tests::unassigned_urgent_work_respects_owned_lane_max_wait
+a-keyed-take-has-no-end.patch keyed::intake::tests::a_member_whose_picks_are_gone_reads_its_stop
+a-pipelined-take-has-no-end.patch keyed::intake::tests::a_member_whose_picks_are_gone_reads_its_stop
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress

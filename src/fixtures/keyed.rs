@@ -68,6 +68,8 @@ std::thread_local! {
   static THE_NEXT_DEFAULT_PANICS: Cell<bool> = const { Cell::new(false) };
   /// What each state that goes on this thread runs.
   static AS_A_STATE_GOES: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+  /// What each look of a member's at the lists, on this thread, runs behind it.
+  static BEHIND_A_LOOK: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
 /// What a caller sends: a payload that notes on which thread it goes.
@@ -157,6 +159,21 @@ pub(crate) fn forget() {
   states_gone();
   THE_NEXT_DEFAULT_PANICS.with(|panics| panics.set(false));
   AS_A_STATE_GOES.with(|hook| *hook.borrow_mut() = None);
+  BEHIND_A_LOOK.with(|hook| *hook.borrow_mut() = None);
+}
+
+/// From now on `hook` runs, on this thread, behind each look of a member's at the lists: what it
+/// picked there, it has not checked out yet.
+pub(crate) fn behind_a_look(hook: impl Fn() + 'static) {
+  BEHIND_A_LOOK.with(|place| *place.borrow_mut() = Some(Rc::new(hook)));
+}
+
+/// A member of this thread has looked at the lists.
+pub(crate) fn looked() {
+  let hook = BEHIND_A_LOOK.with(|hook| hook.borrow().clone());
+  if let Some(hook) = hook {
+    hook();
+  }
 }
 
 /// The table of the tests' keyed teams: keys and scopes of `u8`, two lanes, and a state that rests

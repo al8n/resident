@@ -938,3 +938,56 @@ proptest! {
     play(&draws);
   }
 }
+
+#[test]
+fn unassigned_urgent_work_respects_owned_lane_pass_limit() {
+  let stand = Stand::<typenum::U2>::new(1, Array([false, false]));
+  // Member A owns a ready lane-1 (Batch) stream; pass_limit is 1 and neither lane is express.
+  stand.push(1, 100, Some(A));
+
+  // First fresh unassigned lane-0 (Interactive) stream may pass lane 1 once.
+  stand.push(0, 1, None);
+  assert_eq!(stand.unassigned(A), 1);
+
+  // Second fresh unassigned lane-0 stream arrives: lane 1 has already been passed over once
+  // (pass_limit = 1), so lane 1 is now owed service.
+  stand.push(0, 2, None);
+  let second = stand.look(A);
+  assert!(
+    matches!(second, Look::Own(100, _)),
+    "owned lane-1 stream must be served once passed over pass_limit times"
+  );
+}
+
+#[cfg(feature = "test-util")]
+#[test]
+fn unassigned_urgent_work_respects_owned_lane_max_wait() {
+  use core::time::Duration;
+
+  let clock = fairlane::ManualClock::new();
+  let policy = TeamPolicy::new(
+    TeamClock::manual(clock.clone()),
+    |_| None,
+    |row: Row<typenum::U2>| (row.index() == 1).then_some(Duration::from_millis(10)),
+  );
+  let lists = Lists::<u32, typenum::U2>::new(1, policy, Array([false, false]));
+  let (_a, waker_a) = Counter::waker();
+  wake(lists.open(A, waker_a));
+
+  let mut wakes = Wakes::none();
+  assert!(lists.push(1, &100, Some(A), &mut wakes).is_some());
+  wake(wakes);
+
+  // Advance well past lane 1's 10ms max_wait, then enqueue an unassigned lane-0 stream.
+  clock.advance(Duration::from_secs(1));
+  let mut wakes = Wakes::none();
+  assert!(lists.push(0, &1, None, &mut wakes).is_some());
+  wake(wakes);
+
+  let looked = lists.look(A);
+  wake(looked.wakes);
+  assert!(
+    matches!(looked.look, Look::Own(100, _)),
+    "owned lane-1 stream waiting past max_wait must be served ahead of non-express unassigned lane 0"
+  );
+}

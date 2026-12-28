@@ -1,15 +1,25 @@
-use core::{cell::RefCell, task::Waker};
+use core::{
+  cell::{Cell, RefCell},
+  task::Waker,
+};
 use std::{hash::BuildHasher as _, rc::Rc};
 
 use super::*;
 use crate::{
-  OutcomeKind,
+  OutcomeKind, Stopping,
+  between::Straight,
+  driver::Fact,
   entry::{After, Wakes},
   fixtures::{
-    keyed::{KeyedStream, Rig, TakesOf, answers, of},
+    DropsWith,
+    keyed::{
+      KeyedStream, PipelinedRig, Rig, Runner, Takes, TakesOf, Window, answers, behind_a_look,
+      lookup, of, send,
+    },
     table::{A, B, at},
   },
   keyed::Movable,
+  member::{End, TAKES_PER_POLL},
   streams::Deferred,
   ways::Ways as _,
 };
@@ -144,4 +154,63 @@ fn an_item_behind_the_one_checked_out_is_worked_by_nobody() {
   }
   assert!(caught.is_empty() && rig.caught.is_empty());
   rig.table.audit();
+}
+
+/// How often a member looks at the lists whose every pick is gone by the time it checks it out,
+/// where its stop is raised behind its 40th look: `run` runs its loop until it parks, or ends.
+macro_rules! looks_of_a_churned_member {
+  ($rig:expr, $between:ty, $run:expr) => {{
+    let mut rig = $rig;
+    let (place, mut member) = rig.member(A);
+    // Each stream ends with its one item, so that its key's next stream opens once it is given up.
+    let asks = of(K).ending();
+    rig.item(asks, 0);
+    let looks = Rc::new(Cell::new(0_u64));
+    behind_a_look({
+      let (table, log, looks) = (Arc::clone(&rig.table), rig.log.clone(), Rc::clone(&looks));
+      move || {
+        looks.set(looks.get() + 1);
+        if looks.get() == 40 {
+          place.words().stop().raise(&mut Vec::new());
+        }
+        // It ends by itself, so that a member that never looks at its stop fails, and hangs nothing.
+        if looks.get() < 1000 {
+          assert!(table.give_up(&Arc::new(K), None, &mut Vec::new()));
+          let stream =
+            lookup::<Movable, $between>(&table, asks).expect("the key's next stream opens");
+          send::<Movable, $between>(&stream, asks, looks.get(), &log);
+        }
+      }
+    });
+    let end = $run(&mut member);
+    assert!(
+      matches!(
+        end,
+        Some(End::Stated(Fact::Exited {
+          stopping: Stopping::Aborting,
+          ..
+        }))
+      ),
+      "{end:?}"
+    );
+    looks.get()
+  }};
+}
+
+/// A member may pick one stream after another that is gone before it checks it out: it reads its
+/// stop, and lets its thread go, as often as one whose takes bring it work.
+#[test]
+fn a_member_whose_picks_are_gone_reads_its_stop() {
+  let most = 40 + u64::try_from(TAKES_PER_POLL).expect("a small count");
+  let keyed = looks_of_a_churned_member!(Rig::<Movable>::new(), Straight, |member: &mut Runner<
+    TakesOf<Movable>,
+  >| member.run(answers));
+  assert!((40..=most).contains(&keyed), "{keyed}");
+  let pipelined = looks_of_a_churned_member!(
+    PipelinedRig::<Movable>::ahead(1),
+    Window,
+    |member: &mut Runner<Takes<Movable>>| member
+      .run(|_| Ok(DropsWith::new(|| {})), |call, _| answers(call))
+  );
+  assert!((40..=most).contains(&pipelined), "{pipelined}");
 }

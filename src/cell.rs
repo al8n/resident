@@ -1282,6 +1282,10 @@ pub(crate) enum Took {
   /// A `finish` is owed: an open stream's, or, in a pooled team, this member's. A channel's take
   /// brings none.
   Finish,
+  /// As many listings as one poll may spend were worth nothing: the member reads its stop, and
+  /// takes again. A channel's take brings none.
+  #[allow(dead_code, reason = "brought by a keyed team's take")]
+  Yield,
   /// The channel is closed, and empty: the end of the member's work.
   Ended,
   /// The cell is closed: the generation was reclaimed.
@@ -1592,6 +1596,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
         Took::Work
         | Took::State
         | Took::Finish
+        | Took::Yield
         | Took::Ended
         | Took::Closed
         | Took::Unfilled

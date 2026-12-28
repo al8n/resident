@@ -47,7 +47,10 @@ pub trait Placer<K: ?Sized> {
 /// The placer that names nobody: a member that is free takes the next stream that waits.
 ///
 /// Pulling has a cost. A member works the streams it has before it takes a new one, but for one in
-/// a more urgent lane. So while every member always has an item waiting in a stream of its own, of
+/// a more urgent lane, and that one waits too once the lane of a stream of its own is owed service,
+/// as [`Options::pass_limit`](super::Options::pass_limit) and
+/// [`Options::max_wait`](super::Options::max_wait) say. So while every member always has an item
+/// waiting in a stream of its own, of
 /// that lane or a more urgent one, a new key's stream does not start, and neither does a key's next
 /// stream behind one whose state nobody is free to drop, for as long as that load lasts. A stream
 /// that a placer gives to a member does not wait so.

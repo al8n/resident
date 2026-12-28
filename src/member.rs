@@ -3699,7 +3699,8 @@ impl<G: Claim, D: Downstream<G::Origin, O>, O> Acts<G> for OnMember<'_, G, D, O>
   }
 }
 
-/// How many takes a task member makes in one poll before yielding its worker back.
+/// How many takes a task member makes in one poll before yielding its worker back; and how many
+/// listings one take of a keyed member's may find worth nothing before it does.
 #[allow(
   dead_code,
   reason = "driven from the member's thread and the supervisor's driver"
@@ -4349,6 +4350,11 @@ where
               Phase::FinishBegin
             };
             Ask::Go
+          }
+          Poll::Ready(Took::Yield) => {
+            self.takes_this_poll = 0;
+            self.phase = Phase::TakeWrite;
+            Ask::Yield
           }
           Poll::Ready(Took::Ended) => {
             self.aborting = false;

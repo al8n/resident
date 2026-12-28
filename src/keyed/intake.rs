@@ -26,7 +26,7 @@ use crate::{
   keyed::Mobility,
   ledger::TurnKind,
   lists::{Look, Looked},
-  member::{Caught, Filed, Opened},
+  member::{Caught, Filed, Opened, TAKES_PER_POLL},
   pooled::Envelope,
   sync::lock,
   table::{Fates, Stream, StreamTable, open_from},
@@ -293,16 +293,20 @@ where
     Self::over(seed)
   }
 
-  /// Each turn of the loop spends one listing, or ends the poll. Nothing is parked here: the
+  /// Each turn of the loop spends one listing, or ends the poll. A listing may be worth nothing by
+  /// the time it is checked out, one after another for as long as others open streams and give them
+  /// up: so the turns have an end, and the member reads its stop. Nothing is parked here: the
   /// member's seat has its generation's waker, and this poll's own hold put its place in the line.
   fn poll_take(&mut self, _cx: &mut Context<'_>, caught: &mut Vec<Caught>) -> Poll<Took> {
-    loop {
+    for _ in 0..TAKES_PER_POLL {
       let Looked {
         look,
         let_go: before,
         wakes,
       } = self.table.lists.look(self.me);
       wakes.wake(caught);
+      #[cfg(all(test, not(loom)))]
+      crate::fixtures::keyed::looked();
       if let Some((stream, _)) = before {
         // It may be the last handle on a stream whose state rests in it.
         let_go(stream, CallbackKind::Drop, caught);
@@ -364,6 +368,7 @@ where
         }
       }
     }
+    Poll::Ready(Took::Yield)
   }
 
   fn holds(&self) -> bool {

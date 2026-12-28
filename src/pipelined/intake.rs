@@ -21,7 +21,7 @@ use crate::{
   },
   ledger::TurnKind,
   lists::{Look, Looked, Ticket},
-  member::{Caught, Filed, Opened},
+  member::{Caught, Filed, Opened, TAKES_PER_POLL},
   sync::lock,
   table::{Fates, Stream, open_from},
 };
@@ -181,16 +181,18 @@ where
     }
   }
 
-  /// Each turn of the loop spends one listing, or one ask, or ends the poll. Nothing is parked
-  /// here, as nothing is in a keyed member's.
+  /// Each turn of the loop spends one listing, or one ask, or ends the poll. As a keyed member's,
+  /// the turns have an end, and nothing is parked here.
   fn poll_take(&mut self, _cx: &mut Context<'_>, caught: &mut Vec<Caught>) -> Poll<Took> {
-    loop {
+    for _ in 0..TAKES_PER_POLL {
       let Looked {
         look,
         let_go: before,
         wakes,
       } = self.own.table.lists.look(self.own.me);
       wakes.wake(caught);
+      #[cfg(all(test, not(loom)))]
+      crate::fixtures::keyed::looked();
       if let Some((stream, _)) = before {
         // It may be the last handle on a stream whose state rests in it.
         let_go(stream, CallbackKind::Drop, caught);
@@ -247,6 +249,7 @@ where
       wakes.wake(caught);
       return Poll::Ready(took);
     }
+    Poll::Ready(Took::Yield)
   }
 
   fn holds(&self) -> bool {
