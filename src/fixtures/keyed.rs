@@ -215,6 +215,7 @@ fn planned_table<G: Claim, M: Mobility<Kept>, B: Lifts<Parcel, G> + 'static>(
     },
     width: at_least_one(width),
     max_streams: max_streams.map(at_least_one),
+    released_scopes: crate::DEFAULT_RELEASED_SCOPES,
     depth: Array([at_least_one(DEPTH); 2]),
     policy: TeamPolicy::new(TeamClock::monotonic(), |_| None, |_| None),
     express: Array([false; 2]),

@@ -501,11 +501,13 @@ fn road_f_double_prime_out_of_order_release() {
     Some(Refused::Displaced(Displacement::Superseded))
   ));
 
-  // Once scope 1 is released too, the line leaves and scope 1 may open fresh.
+  // Once scope 1 is released too, the line leaves, and the team still remembers both releases.
   assert_eq!(sim.release_scopes(|&s| s == 1), 0);
   sim.send(Priority::Batch, 4);
-  sim.settle();
-  assert_eq!(sim.outcome(4), Some(Ok(4)));
+  assert!(matches!(
+    sim.refusal(4),
+    Some(Refused::Displaced(Displacement::Released))
+  ));
   end(&mut sim);
 }
 
@@ -2814,4 +2816,107 @@ fn task_keyed_same_seed_gives_the_same_run() {
 fn task_keyed_one_member_frozen_at_each_instant_of_a_run() {
   keyed_freeze_sweep::<Movable>(MemberKind::Task, "Movable");
   keyed_freeze_sweep::<Pinned>(MemberKind::Task, "Pinned");
+}
+
+#[test]
+fn release_ends_stream_opened_under_implicit_latest_scope() {
+  let g1 = Gate(1);
+  let plan = Plan::standing(MemberKind::Thread, 1)
+    .address(99, 99, None, true)
+    .acts(99, &[Act::Stall(g1)])
+    .address(1, 10, Some(1), false)
+    .address(2, 10, None, false)
+    .address(3, 10, Some(1), true);
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+
+  // Keep the lone member busy so key 10's items remain queued.
+  sim.send(Priority::Batch, 99);
+  sim.settle();
+
+  // Teach key 10's line scope 1, then open a stream without specifying a scope, then send an
+  // explicitly scoped item under scope 1 into that same stream.
+  sim.reserve(Priority::Batch, 1).expect("reserve k/1");
+  sim.drop_reserve(1);
+  sim.send(Priority::Batch, 2);
+  sim.send(Priority::Batch, 3);
+  assert_eq!(
+    sim.stream_of(2),
+    sim.stream_of(3),
+    "explicit k/1 item joined the stream opened under implicit latest scope 1"
+  );
+
+  let ended = sim.release_scopes(|&scope| scope == 1);
+  sim.open(g1);
+  sim.settle();
+  assert_eq!(
+    ended, 1,
+    "releasing scope 1 must end the stream opened under implicit latest scope 1"
+  );
+  assert_eq!(
+    sim.outcome(3),
+    Some(Err(Unanswered::Displaced(Displacement::Released))),
+    "explicitly scoped item queued under released scope 1 must read Released"
+  );
+  end(&mut sim);
+}
+
+#[test]
+fn give_up_finds_stream_opened_under_implicit_latest_scope() {
+  let g1 = Gate(1);
+  let plan = Plan::standing(MemberKind::Thread, 1)
+    .address(99, 99, None, true)
+    .acts(99, &[Act::Stall(g1)])
+    .address(1, 10, Some(1), false)
+    .address(2, 10, None, false)
+    .address(3, 10, Some(1), true);
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+
+  sim.send(Priority::Batch, 99);
+  sim.settle();
+
+  sim.reserve(Priority::Batch, 1).expect("reserve k/1");
+  sim.drop_reserve(1);
+  sim.send(Priority::Batch, 2);
+  sim.send(Priority::Batch, 3);
+  assert_eq!(sim.stream_of(2), sim.stream_of(3));
+
+  let found = sim.give_up(10, Some(1));
+  sim.open(g1);
+  sim.settle();
+  assert!(
+    found,
+    "scoped give_up(10, Some(1)) must find the stream opened under implicit latest scope 1"
+  );
+  assert_eq!(
+    sim.outcome(3),
+    Some(Err(Unanswered::Displaced(Displacement::GivenUp)))
+  );
+  end(&mut sim);
+}
+
+#[test]
+fn released_scope_stays_refused_after_empty_line_is_reclaimed() {
+  let plan = Plan::standing(MemberKind::Thread, 1)
+    .address(1, 10, Some(1), false)
+    .address(2, 10, Some(1), false);
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+
+  sim.reserve(Priority::Batch, 1).expect("reserve k/1");
+  assert_eq!(sim.release_scopes(|&scope| scope == 1), 1);
+  sim.drop_reserve(1);
+
+  let refused = sim
+    .reserve(Priority::Batch, 2)
+    .expect_err("a later reserve under a released scope must be refused as Released");
+  assert!(
+    matches!(
+      refused,
+      crate::TryRefused::Refused(Refused::Displaced(Displacement::Released))
+    ),
+    "expected Released refusal, got {refused:?}"
+  );
+  end(&mut sim);
 }

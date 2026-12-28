@@ -21,7 +21,10 @@ use crate::claim::discard;
 ///   [`Superseded`](crate::Displacement::Superseded), and the later stream starts once the earlier
 ///   one's state is dropped. Where the earlier stream's ending item is reserved or sent already,
 ///   that stream completes first, and the later one starts after it;
-/// - an item of an earlier scope is refused, as `Superseded` too.
+/// - an item of an earlier scope is refused, as `Superseded` too;
+/// - an item of a scope that was released is refused as
+///   [`Released`](crate::Displacement::Released), for as long as the team remembers the release: see
+///   [`Producer`](super::Producer).
 ///
 /// So a caller that feeds one key from two places, or that sends an ending item again, gives each
 /// stream a scope of its own.

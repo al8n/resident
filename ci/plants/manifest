@@ -257,13 +257,10 @@ a-wrong-lane-is-told-to-nobody.patch pooled::tests::a_message_of_another_lane_is
 covered-filters-the-clones-it-owns.patch streams::tests::covered_lets_every_clone_go_outside_its_predicates_unwind
 covered-drops-its-predicate-with-no-catch.patch streams::tests::covered_lets_every_clone_go_outside_its_predicates_unwind
 covered-drops-a-clone-it-does-not-cover-with-no-catch.patch streams::tests::covered_lets_each_clone_it_does_not_cover_go_under_a_catch
-k9-a-dropped-ending-reserve-reopens-a-released-line.patch streams::tests::k9_a_dropped_ending_reserve_on_a_released_line_ends_its_stream
 the-floor-is-one-past-the-last-number-let-go.patch cell::tests::a_wait_parked_with_one_of_the_last_numbers_is_asked_to_end_when_let_go
 an-emit-let-go-drops-its-output-with-no-catch.patch member::tests::an_emit_let_go_while_it_waits_lets_its_output_go_under_a_catch
 a-work-send-is-called-with-no-catch.patch pooled::tests::a_work_send_whose_receivers_waker_panics_answers_ok_with_its_item_queued_once
 an-explain-spends-its-batch-whatever-its-take-found.patch member::tests::a_suspect_settled_first_by_its_supervisor_leaves_the_explanation_to_one_that_is_blamed
-k7-a-refused-ending-item-is-not-its-streams-own-end.patch streams::tests::k7_an_ending_item_refused_on_a_released_line_ends_its_stream
-k7-a-refused-ending-item-is-not-its-streams-own-end.patch streams::tests::k7_an_ending_item_refused_on_a_released_line_ends_its_tombstone
 scopes-lets-its-scopes-go-whole.patch streams::tests::scopes_lets_each_scope_go_under_a_catch_of_its_own
 covered-lets-its-scopes-go-whole.patch streams::tests::covered_lets_each_scope_go_under_a_catch_of_its_own
 removed-lets-its-keys-and-scopes-go-whole.patch streams::tests::removed_lets_each_key_and_scope_go_under_a_catch_of_its_own
@@ -860,6 +857,19 @@ a-producers-placer-goes-with-no-catch.patch table::tests::dropping_reserve_owned
 a-partitioners-placer-goes-with-no-catch.patch wiring::tests::dropping_unpolled_keyed_launch_catches_panicking_placer_drop
 a-partitioners-placer-goes-with-no-catch.patch wiring::tests::dropping_unpolled_pipelined_threads_launch_catches_panicking_placer_drop
 a-partitioners-placer-goes-with-no-catch.patch wiring::tests::dropping_unpolled_pipelined_tasks_launch_catches_panicking_placer_drop
+an-entry-bears-its-addresss-own-scope.patch streams::tests::k7_a_release_ends_a_stream_whose_address_named_no_scope
+an-entry-bears-its-addresss-own-scope.patch streams::tests::k7_a_release_takes_out_a_tombstone_whose_address_named_no_scope
+an-entry-bears-its-addresss-own-scope.patch sim::keyed::tests::release_ends_stream_opened_under_implicit_latest_scope
+an-entry-bears-its-addresss-own-scope.patch sim::keyed::tests::give_up_finds_stream_opened_under_implicit_latest_scope
+a-new-key-takes-a-released-scope.patch streams::tests::a_released_scope_is_refused_where_its_key_has_no_line
+a-new-key-takes-a-released-scope.patch sim::keyed::tests::released_scope_stays_refused_after_empty_line_is_reclaimed
+an-earlier-key-takes-a-released-scope.patch streams::tests::a_released_scope_is_refused_where_its_keys_latest_is_earlier
+a-full-memory-takes-no-scope-in.patch streams::tests::the_scope_that_was_released_first_is_forgotten_first
+a-scope-released-again-is-the-newest.patch streams::tests::a_scope_released_again_keeps_its_place
+a-released-scope-is-seen-again.patch streams::tests::a_late_item_of_a_released_scope_keeps_no_line
+a-sweep-keeps-the-released-scopes.patch streams::tests::a_sweep_hands_back_the_released_scopes_it_remembers
+a-table-lets-its-released-scopes-go-whole.patch streams::tests::a_table_lets_each_key_and_scope_go_under_a_catch_of_its_own
+a-team-remembers-as-many-scopes-as-by-default.patch wiring::tests::a_team_remembers_the_released_scopes_that_its_options_say
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress

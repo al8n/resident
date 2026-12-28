@@ -39,6 +39,9 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   `give_up`, `open_streams`, `live`), `keyed::LiveOptions`, `Turn::give_up_stream`, and keyed
   stream readings in `Snapshot`: build a keyed team of resident OS threads whose items of one key's
   stream run one at a time in order on one stream state.
+- `with_released_scopes` and `released_scopes` on `keyed::Options` and `pipelined::Options`, and
+  `DEFAULT_RELEASED_SCOPES`: a team remembers that many released scopes, 1024 by default, and refuses
+  an item that comes under one of them, whatever its key.
 - `keyed::tasks` and `AsyncTurn::give_up_stream`: build a keyed team of async runtime tasks over
   `AsyncBuild`, `AsyncWork`, and `AsyncTurn`, with `Send` stream states even when pinned, and let a
   task body give up its current stream at the end of a turn.

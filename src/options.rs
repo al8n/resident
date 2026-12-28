@@ -33,6 +33,9 @@ pub const DEFAULT_SAMPLE_PERIOD: Duration = Duration::from_secs(1);
 /// How many blamed fingerprints a team remembers.
 pub const DEFAULT_QUARANTINE: usize = 1024;
 
+/// How many released scopes a keyed or a pipelined team remembers.
+pub const DEFAULT_RELEASED_SCOPES: usize = 1024;
+
 /// How many members a team has: a number, or a formula over the machine's cores.
 ///
 /// It has no default: each team kind states its own. A formula is a decision, and the number it

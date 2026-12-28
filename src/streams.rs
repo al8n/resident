@@ -5,16 +5,18 @@
 //!
 //! # What the table keeps, and what each door costs
 //!
-//! **Work** (n: the table's entries; s: the scopes a line remembers; w: the roster's places). A
-//! door that names one stream or one key does O(log n) through the map of entries, O(log s) for a
-//! scope, O(log w) in the roster, and O(1) through the table of lines: expected, for a `Hash` that
-//! tells its keys apart, and amortized over the table's growth and compaction. No door hashes a
+//! **Work** (n: the table's entries; s: the scopes a line remembers; r: the released scopes the
+//! table remembers; w: the roster's places). A door that names one stream or one key does O(log n)
+//! through the map of entries, O(log s) for a scope, O(log w) in the roster, and O(1) through the
+//! table of lines: expected, for a `Hash` that tells its keys apart, and amortized over the table's
+//! growth and compaction. A `lookup` whose scope is new to its key does O(log r) more. No door hashes a
 //! key: the caller of one that names a key makes its hash with the table's `hasher`, before it
 //! takes the table's lock. A walk (`left`, `passed_over`, `release`, `swept`) visits every entry
 //! once, and does O(log n), and O(log w) in the roster, for each entry it changes or removes.
 //! `release` also visits every line and every scope a line remembers, twice, and reads each scope
 //! it meets against the covered list by halves: once before its first write, so that a comparison
-//! that panics leaves the table as it was, and once to forget what is covered; `swept` also visits
+//! that panics leaves the table as it was, and once to forget what is covered; and it finds each
+//! covered scope's place among the released ones in O(log r), and moves those once; `swept` also visits
 //! every line and every scope a line remembers, once, to hand each back, and the sweep is the
 //! table's last door; `scopes()` visits every remembered scope once, and clones each distinct one.
 //! `queues()`, and `closing` with it, visits every entry once, and `standing()` every place. No
@@ -23,9 +25,11 @@
 //! **Memory.** The table's state is the table of lines, bounded as `compact_lines` says and freed
 //! by a sweep, and B-trees: the entries, the roster, and each line's scopes. A B-tree frees its
 //! nodes as it shrinks, and may keep one empty node until it is dropped. A line that remembers a
-//! scope holds one node of 11 slots at least, until the line leaves. The roster keeps one record
-//! for each place that ever had a generation, at most the width, for the table's life. A swept
-//! table holds its roster and the outcomes it was given, and nothing else.
+//! scope holds one node of 11 slots at least, until the line leaves. The released scopes are one
+//! vector, of as many as the table was told to remember at most: each keeps its caller's scope
+//! alive until it is forgotten. The roster keeps one record for each place that ever had a
+//! generation, at most the width, for the table's life. A swept table holds its roster and the
+//! outcomes it was given, and nothing else.
 //!
 //! **Allocation.** A line allocates nothing for its entries, and nothing for its scopes before it
 //! remembers one. A B-tree allocates and frees its own nodes as what it holds comes and goes: O(log
@@ -33,7 +37,8 @@
 //! lines allocates only where it grows or is compacted. A door's answer is its caller's to free,
 //! and a walk's list of ids is freed in its door: each is sized by what the door acts on.
 //! `scopes()` gathers the scopes it answers in a set of borrows, sized by them, and frees it in its
-//! door.
+//! door. A `release` of a scope that is not remembered yet makes the vector of the released scopes
+//! anew.
 
 #[cfg(test)]
 use core::hash::{BuildHasher, Hash};
@@ -403,6 +408,9 @@ pub(crate) struct Streams<K, C, E> {
   /// Every entry, by its id: walked in the order the entries were made. Each record names its
   /// neighbours in its key's line, so each line is a list linked through this map.
   entries: BTreeMap<StreamId, Record<C, E>>,
+  /// The scopes that the last releases covered: what refuses a later item of one where its key's
+  /// line cannot.
+  released: ReleasedScopes<C>,
   /// The next entry's id; `None` once the count is spent.
   next: Option<u64>,
   /// How many entries are streams that hold a queue.
@@ -421,6 +429,84 @@ pub(crate) struct Streams<K, C, E> {
   /// A graceful stop's outcome, once the table is closing: from then on every lookup is refused,
   /// and every other door works on.
   closing: Option<Unanswered<Infallible>>,
+}
+
+/// The scopes that the table's releases covered, the newest of them. An item that comes later under
+/// one is refused, whatever its key. A scope that is released again while it is here keeps its
+/// place; past the most, the oldest goes first.
+///
+/// It is one vector in the scopes' own order, so that a scope is found by halves, and each has its
+/// age: of `n` scopes, the oldest has 0, and the newest `n - 1`. A release finds the place of each
+/// scope before the door's first write, and its scopes go in by those places afterwards, with no
+/// further comparison: one that panics has changed nothing.
+#[derive(Debug)]
+struct ReleasedScopes<C> {
+  /// How many it remembers at most. At 0 it remembers none, and compares nothing.
+  most: usize,
+  /// Each scope, in order, with its age.
+  held: Vec<(C, usize)>,
+}
+
+/// Where a scope that a release covers goes among the released ones.
+struct Place {
+  /// The first of those held that stands behind it.
+  before: usize,
+  /// Its own place in the covered list.
+  of: usize,
+}
+
+impl<C: Ord + Clone> ReleasedScopes<C> {
+  /// Its place among the scopes held, or where it would stand. O(log r).
+  fn find(&self, scope: &C) -> Result<usize, usize> {
+    self.held.binary_search_by(|(held, _)| held.cmp(scope))
+  }
+
+  /// Whether `scope` is here. No scope never is.
+  fn has(&self, scope: Option<&C>) -> bool {
+    scope.is_some_and(|scope| self.find(scope).is_ok())
+  }
+
+  /// The place of each scope of `covered` that is not here yet, in order. It writes nothing.
+  fn places(&self, covered: &Covered<C>) -> Vec<Place> {
+    if self.most == 0 {
+      return Vec::new();
+    }
+    let places = covered.0.iter().enumerate().filter_map(|(of, scope)| {
+      let before = self.find(scope).err()?;
+      Some(Place { before, of })
+    });
+    places.collect()
+  }
+
+  /// Takes in the scopes of `covered` that `places` names, each newer than the one before it. What
+  /// is then past the most goes into `forgotten`, the oldest first to go; and of more scopes than
+  /// the most, the first are never taken in. It compares nothing. O(r).
+  fn take_in(&mut self, covered: &Covered<C>, places: Vec<Place>, forgotten: &mut Vec<C>) {
+    if places.is_empty() {
+      return;
+    }
+    let had = self.held.len();
+    let gone = (had + places.len()).saturating_sub(self.most);
+    let mut held = Vec::with_capacity(had + places.len() - gone);
+    let mut keep =
+      |(scope, age): (C, usize), held: &mut Vec<(C, usize)>| match age.checked_sub(gone) {
+        Some(age) => held.push((scope, age)),
+        None => forgotten.push(scope),
+      };
+    let mut older = mem::take(&mut self.held).into_iter().enumerate().peekable();
+    for (nth, Place { before, of }) in places.into_iter().enumerate() {
+      while let Some((_, scope)) = older.next_if(|&(place, _)| place < before) {
+        keep(scope, &mut held);
+      }
+      if let Some(age) = (had + nth).checked_sub(gone) {
+        held.push((covered.0[of].clone(), age));
+      }
+    }
+    for (_, scope) in older {
+      keep(scope, &mut held);
+    }
+    self.held = held;
+  }
 }
 
 /// How much of the table of lines may stand empty once its lines have left. It is compacted by its
@@ -479,7 +565,8 @@ struct Record<C, E> {
   /// Its key's hash: its line is found by it, and by the entry's id where the entry stands at an
   /// end of that line.
   hash: u64,
-  /// The scope that its first address carried.
+  /// The scope that it belongs to: its line's latest as it entered the line, whether its first
+  /// address named that scope or none. `enter` gives it. `None` where its line had seen no scope.
   scope: Option<C>,
   /// A stream's member. An entry of another kind keeps one only where it waits for that member.
   member: Option<Member>,
@@ -617,7 +704,8 @@ impl<K, C: Ord + Clone> Line<K, C> {
 
 impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// A table of `width` members' places, where nobody stands yet, whose streams keep their state
-  /// as `mobility` says, and of which `max_streams` at most hold a queue at once.
+  /// as `mobility` says, and of which `max_streams` at most hold a queue at once. It remembers no
+  /// released scope: see [`remembering`](Self::remembering).
   pub(crate) fn new(
     mobility: MobilityKind,
     width: NonZeroUsize,
@@ -628,6 +716,10 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       hasher: RandomState::new(),
       lines: HashTable::new(),
       entries: BTreeMap::new(),
+      released: ReleasedScopes {
+        most: 0,
+        held: Vec::new(),
+      },
       next: Some(0),
       open: 0,
       tombstones: 0,
@@ -637,6 +729,14 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       swept: None,
       closing: None,
     }
+  }
+
+  /// The same table, which remembers the newest `released_scopes` scopes that its releases cover;
+  /// at 0, none.
+  #[must_use]
+  pub(crate) fn remembering(mut self, released_scopes: usize) -> Self {
+    self.released.most = released_scopes;
+    self
   }
 
   /// What a key's hash is made with. Its driver clones it once, and makes each hash that a door is
@@ -674,19 +774,20 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// later than no scope. A later scope interrupts the key's newest stream as superseded, unless
   /// that stream's last item is on its way; a tombstone there has come to its own end; and the next
   /// stream opens behind whatever stays. An earlier one is refused as superseded, and the line
-  /// remembers it. The same scope is refused where a release has covered it; otherwise it joins the
-  /// newest stream where that stream has no seal, it is refused for a tombstone's cause, and it
-  /// opens the next stream behind any other entry.
+  /// remembers it, unless the table remembers a release of it: no second release would take it out
+  /// again. The same scope is refused where a release has covered it; otherwise it joins the newest
+  /// stream where that stream has no seal, it is refused for a tombstone's cause, and it opens the
+  /// next stream behind any other entry.
   ///
-  /// An item refused as released that does not end its stream changes nothing. One that ends it
-  /// is still its stream's own end, whatever it is answered: it ends the key's newest entry, where
-  /// that entry's own scope is the address's, or the address has none. A stream with no seal is
-  /// sealed `Closing`, and checked; a tombstone leaves, or stays as an ended entry until its state
-  /// is dropped.
+  /// A later scope, and any scope of a key that has no line, is refused as released where the table
+  /// remembers a release of it, whichever key it was used with: the line cannot tell. An item
+  /// refused as released changes nothing, also where it ends its stream: the release that covered
+  /// its scope ended every stream and every tombstone under it, and none opens there again.
   ///
   /// Its work: the key's line, found under the key's hash in O(1) expected, names its newest
   /// entry, which is read through the map of entries in O(log n). Seeing a scope costs O(log s),
-  /// each entry it ends or enters O(log n), and a placer's answer O(log w).
+  /// each entry it ends or enters O(log n), and a placer's answer O(log w). Only an item whose scope
+  /// is new to its key, or earlier than its latest, reads the released scopes, in O(log r).
   pub(crate) fn lookup<F: FnMut(Opening) -> Option<E>>(
     &mut self,
     key: &K,
@@ -703,12 +804,18 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     // A placer's answer for a member that was passed over, and has taken no stream since, is no
     // answer: the stream waits for whoever is free.
     let placed = placed.filter(|&index| !self.is_passed_over(index));
+    let released = || Lookup::Refused(Unanswered::Displaced(Displacement::Released));
     let Some(line) = self.lines.find_mut(hash, |line| line.key == *key) else {
+      if self.released.has(scope) {
+        return (released(), deferred);
+      }
       let lookup = self.opening(key, hash, scope, ends, placed, open);
       return (lookup, deferred);
     };
     let newest = line.last;
     let lookup = match scope_order(scope, line.latest.as_ref()) {
+      // It is asked first: it compares, and nothing is written yet.
+      Ordering::Greater if self.released.has(scope) => released(),
       Ordering::Greater => {
         // `see` comes first: it compares, and nothing is written yet. The line has seen this scope
         // from now on, so it stays whatever leaves it.
@@ -726,15 +833,13 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         self.opening(key, hash, scope, ends, placed, open)
       }
       Ordering::Less => {
-        line.see(scope);
+        // One that was released is not seen again: no second release would take it out.
+        if !self.released.has(scope) {
+          line.see(scope);
+        }
         Lookup::Refused(Unanswered::Displaced(Displacement::Superseded))
       }
-      Ordering::Equal if line.released => {
-        if ends {
-          self.end_newest(newest, scope, &mut deferred);
-        }
-        Lookup::Refused(Unanswered::Displaced(Displacement::Released))
-      }
+      Ordering::Equal if line.released => released(),
       Ordering::Equal => match newest {
         None => self.opening(key, hash, scope, ends, placed, open),
         Some(id) => match self.entries.get_mut(&id).map(|record| &mut record.kind) {
@@ -770,9 +875,8 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   ///
   /// Where it would have ended a stream that is sealed `Last`, that last item will not come. Where
   /// the item sent again would join this very stream, its seal is withdrawn: the stream is its
-  /// key's newest, no later scope has come to its key since it opened, and no release has covered
-  /// the latest scope its key has seen. Otherwise it is sealed `Closing`, and ends once nothing of
-  /// it is pending. Then the stream is checked.
+  /// key's newest, and no later scope has come to its key since it opened. Otherwise it is sealed
+  /// `Closing`, and ends once nothing of it is pending. Then the stream is checked.
   ///
   /// Its work: the entry, through the map of entries in O(log n); and its line, found under the
   /// entry's hash in O(1) expected, only where the entry stands at an end of that line.
@@ -795,13 +899,12 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       // by its newest entry, under the entry's hash, and no key is compared: an id stands in one
       // line. Overtaken: a later scope came to the line since the stream opened, and its epoch is
       // no longer the line's. A spent epoch matches none, so every stream of its line is
-      // overtaken. Released: a release covered the line's latest scope, and the line refuses the
-      // item sent again. Only a later scope lifts that, and it overtakes the stream.
+      // overtaken. A line that is released holds no stream of its own epoch: the release ended it.
       let reopens = next.is_none()
         && self
           .lines
           .find(*hash, |line| line.last == Some(id))
-          .is_some_and(|line| line.epoch.is_some_and(|now| *epoch == Some(now)) && !line.released);
+          .is_some_and(|line| line.epoch.is_some_and(|now| *epoch == Some(now)));
       let then = if reopens { None } else { Some(Seal::Closing) };
       publish_seal(seal, queue, then);
     }
@@ -926,10 +1029,12 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// Over the entries, in the order of their ids: a covered stream ends as any stream ends, its
   /// items read as released, and it is counted, and one that waited in its line when the door
   /// began holds no state; a covered tombstone leaves as at its stream's own end, and is not
-  /// counted; an ended entry is left as it is. A stream opened under no scope is covered by no
-  /// release. Then every line forgets each covered scope it had seen, and a line whose latest is
+  /// counted; an ended entry is left as it is. A stream whose address named no scope belongs to the
+  /// latest that its key had seen, and is covered with it; where its key had seen none, no release
+  /// covers it. Then every line forgets each covered scope it had seen, and a line whose latest is
   /// covered refuses that scope from then on. A line that then holds no entry, and has seen no
-  /// scope, leaves. What is forgotten, and what leaves, is handed back.
+  /// scope, leaves. Last, the table remembers each covered scope as released, up to its most, for
+  /// the keys whose lines cannot tell. What is forgotten, and what leaves, is handed back.
   ///
   /// Each entry leaves its line as the walk reaches it, and a step reads of its line only the first
   /// entry, and whether the line holds any. So the actions come in the order of the ids, and an
@@ -955,6 +1060,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         let _ = covers(scope);
       }
     }
+    let places = self.released.places(covered);
     // Each covered stream and tombstone, and whether it was first in its line when the door began:
     // the walk's own removals bring the entries behind them to the front. An ended entry is left
     // out: no step changes it, and it is not looked up again.
@@ -1019,6 +1125,9 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     if self.lines.len() < tracked {
       self.compact_lines();
     }
+    self
+      .released
+      .take_in(covered, places, &mut deferred.removed.scopes);
     (ended, deferred)
   }
 
@@ -1306,6 +1415,11 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       deferred.removed.line(line);
     }
     self.lines.shrink_to(0, |line| line.hash);
+    let released = mem::take(&mut self.released.held).into_iter();
+    deferred
+      .removed
+      .scopes
+      .extend(released.map(|(scope, _)| scope));
     for place in self.roster.values_mut() {
       place.open = 0;
     }
@@ -1416,7 +1530,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
           };
           let record = Record {
             hash,
-            scope: scope.cloned(),
+            scope: None,
             member,
             had_member: member.is_some(),
             epoch: None,
@@ -1424,7 +1538,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
             next: None,
             kind: Kind::Stream { queue, seal },
           };
-          self.enter(key, id, record);
+          self.enter(key, scope, id, record);
           self.open += 1;
           if let Some(place) = placed_at(&mut self.roster, member) {
             place.open += 1;
@@ -1446,7 +1560,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       }
       let record = Record {
         hash,
-        scope: scope.cloned(),
+        scope: None,
         member: None,
         had_member: false,
         epoch: None,
@@ -1457,21 +1571,24 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
           awaits: None,
         },
       };
-      self.enter(key, id, record);
+      self.enter(key, scope, id, record);
       self.tombstones += 1;
     }
     Lookup::Refused(Unanswered::Displaced(cause))
   }
 
-  /// Puts the entry `id` last in `key`'s line, which is made where the key has none, and gives it
-  /// the line's scope epoch. Its predecessor is the line's newest, whose next it becomes; where the
-  /// line holds no entry, it is the line's first too. The line is found or made under the key's
-  /// hash, in O(1) expected, and the predecessor is linked through the map of entries in O(log n).
+  /// Puts the entry `id` last in `key`'s line, which is made where the key has none, with `scope` as
+  /// its latest, and gives it the line's latest scope and its scope epoch: an address with no scope
+  /// is of the latest that its key has seen, so whoever names that scope finds this entry. Its
+  /// predecessor is the line's newest, whose next it becomes; where the line holds no entry, it is
+  /// the line's first too. The line is found or made under the key's hash, in O(1) expected, and
+  /// the predecessor is linked through the map of entries in O(log n).
   ///
   /// The links are written together, once the line is found or made: no clone, and no other code
   /// of a caller's, runs between two of them.
-  fn enter(&mut self, key: &K, id: StreamId, mut record: Record<C, E>) {
-    let line = self.line_of(key, record.hash, record.scope.as_ref());
+  fn enter(&mut self, key: &K, scope: Option<&C>, id: StreamId, mut record: Record<C, E>) {
+    let line = self.line_of(key, record.hash, scope);
+    record.scope = line.latest.clone();
     record.epoch = line.epoch;
     record.prev = line.last.replace(id);
     if record.prev.is_none() {
@@ -1537,19 +1654,6 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     })
   }
 
-  /// What an ending item that is refused as released does: the key's newest entry, `newest`, ends
-  /// where its own scope is `scope`, or `scope` is none.
-  fn end_newest(
-    &mut self,
-    newest: Option<StreamId>,
-    scope: Option<&C>,
-    deferred: &mut Deferred<K, C, E>,
-  ) {
-    if let Some(id) = self.newest_under(newest, scope) {
-      self.end_entry(id, deferred);
-    }
-  }
-
   /// A later scope has come to the line whose newest entry is `id`. A stream there is interrupted:
   /// what it holds reads superseded at once, the item in a member's hands runs to its turn's end,
   /// and the entry stays until its state is dropped. It leaves no tombstone: the line refuses an
@@ -1577,20 +1681,6 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         | Kind::Ended { .. },
       )
       | None => {}
-    }
-  }
-
-  /// The key's newest entry, `id`, ends: where it is a stream with no seal, it is sealed `Closing`,
-  /// and checked; where it is a tombstone, the tombstone leaves. Any other entry stays as it is.
-  fn end_entry(&mut self, id: StreamId, deferred: &mut Deferred<K, C, E>) {
-    match self.entries.get_mut(&id).map(|record| &mut record.kind) {
-      Some(Kind::Stream { queue, seal }) if seal.is_none() => {
-        // The seal is published before the count is read.
-        publish_seal(seal, queue, Some(Seal::Closing));
-        self.check(id, None, deferred);
-      }
-      Some(Kind::Tombstone { .. }) => self.end_tombstone(id, deferred),
-      Some(Kind::Stream { .. } | Kind::Ended { .. }) | None => {}
     }
   }
 
@@ -1951,6 +2041,9 @@ impl<K, C, E> Drop for Streams<K, C, E> {
       }
       line.seen.into_iter().for_each(discard);
     }
+    for (scope, _) in mem::take(&mut self.released.held) {
+      discard(scope);
+    }
   }
 }
 
@@ -2013,7 +2106,12 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// - a stream's member, and a member that an entry waits for, stands; and an entry that is no
   ///   stream keeps a member only where it waits for that member;
   /// - a line with no entry has seen a scope that no release has covered;
-  /// - an entry's scope, where it has one, is not later than its line's latest;
+  /// - an entry's scope, where it has one, is not later than its line's latest, and an entry of the
+  ///   line's own epoch is of that latest scope;
+  /// - a line that is released holds no stream, and no tombstone, of its own epoch;
+  /// - the released scopes that the table remembers are at most its most, stand in their order, each
+  ///   once, and have the ages from 0 up, each once; a line whose latest is one of them is
+  ///   released; and no line has seen one of them;
   /// - a line's ids rise along its walk, in the order they were counted;
   /// - the table of lines allocates at most what a table sized for the larger of `LINES_FLOOR` and
   ///   `SLACK` times its lines does: lines leave only where `compact_lines` follows, and the table
@@ -2027,12 +2125,34 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       self.lines_allocation(),
       self.lines_allowance()
     );
+    let released = &self.released.held;
+    assert!(
+      released.len() <= self.released.most,
+      "the table remembers more released scopes than its most"
+    );
+    assert!(
+      released.is_sorted_by(|(scope, _), (next, _)| scope < next),
+      "the released scopes stand in their order, each once"
+    );
+    let ages: BTreeSet<usize> = released.iter().map(|&(_, age)| age).collect();
+    assert!(
+      ages.into_iter().eq(0..released.len()),
+      "each released scope has an age of its own, from 0 up"
+    );
     let mut held = BTreeMap::<StreamId, usize>::new();
     for line in &self.lines {
       assert_eq!(
         line.hash,
         self.hasher.hash_one(&line.key),
         "a line rests under its key's hash"
+      );
+      assert!(
+        line.released || !self.released.has(line.latest.as_ref()),
+        "a line takes items of a scope that the table remembers as released"
+      );
+      assert!(
+        !line.seen.iter().any(|scope| self.released.has(Some(scope))),
+        "a line has seen a scope that the table remembers as released"
       );
       assert_eq!(
         line.first.is_none(),
@@ -2085,6 +2205,16 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
           assert!(
             line.latest.as_ref().is_some_and(|latest| scope <= latest),
             "{id:?}'s scope is later than its line's latest"
+          );
+        }
+        if record.epoch.is_some() && record.epoch == line.epoch {
+          assert!(
+            record.scope == line.latest,
+            "{id:?} came under its line's latest scope, and bears another"
+          );
+          assert!(
+            !line.released || matches!(record.kind, Kind::Ended { .. }),
+            "{id:?} outlived the release of its scope"
           );
         }
         before = Some(id);

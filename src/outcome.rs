@@ -58,7 +58,7 @@ pub enum Displacement {
   /// Another item of its stream was quarantined: an earlier one; or, in a pipelined team, one
   /// behind it that was to be prepared.
   Quarantined(Loss),
-  /// Its stream's scope was released while it was queued.
+  /// Its scope was released: while it was queued, or before it came.
   Released,
   /// It was sent after its stream's end.
   Ended,

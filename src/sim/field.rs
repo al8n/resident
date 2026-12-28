@@ -1099,6 +1099,7 @@ where
         mobility,
         width,
         max_streams,
+        released_scopes: crate::DEFAULT_RELEASED_SCOPES,
         depth: Array([depth_nz, depth_nz]),
         policy: policy.clone(),
         express,

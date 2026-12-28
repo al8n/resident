@@ -12,8 +12,9 @@ use fairlane::{Lane, LaneOptions, Malformed, PerLane};
 use hybrid_array::Array;
 
 use crate::{
-  AsyncBuild, AsyncWork, Build, Claim, Downstream, Effective, LaunchFailure, Limit, Machine,
-  Observer, Parts, ResolveError, Staffed, TeamLane, TeamOptions, Unstaffed, Work,
+  AsyncBuild, AsyncWork, Build, Claim, DEFAULT_RELEASED_SCOPES, Downstream, Effective,
+  LaunchFailure, Limit, Machine, Observer, Parts, ResolveError, Staffed, TeamLane, TeamOptions,
+  Unstaffed, Work,
   between::{Lifts, Straight},
   body::Works,
   driver::{DriverMode, TaskMode, ThreadMode},
@@ -41,7 +42,8 @@ pub(crate) mod producer;
 pub(crate) mod ways;
 
 /// A keyed team's options: what every team has, how many items one stream may hold in each lane,
-/// how many streams may hold a queue at once, and each lane's pass limit and longest wait.
+/// how many streams may hold a queue at once, how many released scopes are remembered, and each
+/// lane's pass limit and longest wait.
 ///
 /// A door that takes a lane reads its table at the lane's index, as `fairlane`'s `PerLane` does:
 /// with a hand-written vocabulary that breaks `Lane`'s contract, it can panic. A vocabulary whose
@@ -57,12 +59,13 @@ pub(crate) mod ways;
 /// Behind the `serde` feature the options are a map. `team`, the team's own options, is required,
 /// and so is `depth`: `fairlane`'s map of each lane's depth under the lane's name, which names
 /// every lane. `max_streams` is a number above zero, or the word `unlimited`, its default.
-/// `pass_limit` and `max_wait` are lane tables, as a pooled team's are. A `null` is refused by
-/// name, and so is an unknown field: `window` among them, which is a pipelined team's; but inside
-/// `depth` each value is `fairlane`'s to read. Every field is written, with every lane.
+/// `released_scopes` is a number, zero among them. `pass_limit` and `max_wait` are lane tables, as a
+/// pooled team's are. A `null` is refused by name, and so is an unknown field: `window` among them,
+/// which is a pipelined team's; but inside `depth` each value is `fairlane`'s to read. Every field
+/// is written, with every lane.
 ///
-/// In TOML, `max_streams` stands above the first table header. Written below `[depth]`, it is that
-/// table's, and is refused there as an unknown lane.
+/// In TOML, `max_streams` and `released_scopes` stand above the first table header. Written below
+/// `[depth]`, either is that table's, and is refused there as an unknown lane.
 ///
 /// Reading builds the options through [`new`](Self::new), and puts each value of a lane table at
 /// the position whose lane bears its name, as `fairlane` reads `depth`: it reads no lane's own
@@ -72,6 +75,7 @@ pub(crate) mod ways;
 ///
 /// ```toml
 /// max_streams = 256
+/// released_scopes = 4096
 ///
 /// [team]
 /// width = { cores = { per = 2, at_most = 4 } }
@@ -87,6 +91,7 @@ pub struct Options<L: TeamLane> {
   team: TeamOptions,
   depth: PerLane<NonZeroUsize, L>,
   max_streams: Option<NonZeroUsize>,
+  released_scopes: usize,
   pass_limit: PerLane<Option<NonZeroU32>, L>,
   max_wait: PerLane<Option<Duration>, L>,
 }
@@ -94,8 +99,8 @@ pub struct Options<L: TeamLane> {
 impl<L: TeamLane> Options<L> {
   /// A keyed team's options: `team`, and each lane's `depth`, which is required.
   ///
-  /// No most streams is written. Each lane's pass limit and longest wait are `fairlane`'s own
-  /// defaults.
+  /// No most streams is written, and [`DEFAULT_RELEASED_SCOPES`] released scopes are remembered.
+  /// Each lane's pass limit and longest wait are `fairlane`'s own defaults.
   ///
   /// # Panics
   ///
@@ -106,6 +111,7 @@ impl<L: TeamLane> Options<L> {
       team,
       depth,
       max_streams: None,
+      released_scopes: DEFAULT_RELEASED_SCOPES,
       pass_limit: PerLane::from_fn(|_| Some(fairlane::DEFAULT_PASS_LIMIT)),
       max_wait: PerLane::from_fn(|_| Some(fairlane::DEFAULT_MAX_WAIT)),
     }
@@ -162,6 +168,30 @@ impl<L: TeamLane> Options<L> {
   #[must_use]
   pub fn with_max_streams(mut self, max_streams: Option<NonZeroUsize>) -> Self {
     self.max_streams = max_streams;
+    self
+  }
+
+  /// How many released scopes the team remembers. [`DEFAULT_RELEASED_SCOPES`] by default.
+  pub const fn released_scopes(&self) -> usize {
+    self.released_scopes
+  }
+
+  /// The same options, with the newest `released_scopes` released scopes remembered.
+  ///
+  /// An item that comes under a remembered scope is refused, whatever its key: as
+  /// [`Superseded`](crate::Displacement::Superseded) where its key's latest scope is a later one,
+  /// and else as [`Released`](crate::Displacement::Released). Past the number, the scope that was
+  /// released first is forgotten, and is then a scope like any other: an item under it may open a
+  /// stream again, and the team keeps that item's key until the scope is released once more. So the
+  /// number is as many scopes as may be released while an item of the first of them can still be on
+  /// its way. Each scope that is remembered stays allocated.
+  ///
+  /// `0` remembers none. An item of a released scope is then refused as released only where the
+  /// scope is the latest of its key, and only until the key's last stream has ended and each scope
+  /// that the key has seen is released.
+  #[must_use]
+  pub fn with_released_scopes(mut self, released_scopes: usize) -> Self {
+    self.released_scopes = released_scopes;
     self
   }
 
@@ -239,6 +269,11 @@ impl<L: TeamLane> Resolved<L> {
   /// How many streams may hold a queue at once, where a most is set.
   pub(crate) const fn max_streams(&self) -> Option<NonZeroUsize> {
     self.options.max_streams
+  }
+
+  /// How many released scopes the team remembers.
+  pub(crate) const fn released_scopes(&self) -> usize {
+    self.options.released_scopes
   }
 
   /// `lane`'s pass limit.
@@ -469,6 +504,7 @@ where
           mobility,
           width: options.width(),
           max_streams: options.max_streams(),
+          released_scopes: options.released_scopes(),
           depth: depths,
           policy: policy.clone(),
           express,

@@ -259,6 +259,7 @@ where
       mobility: MobilityKind::Movable,
       width: NonZeroUsize::new(1).expect("non-zero width"),
       max_streams: None,
+      released_scopes: crate::DEFAULT_RELEASED_SCOPES,
       depth: Array([
         NonZeroUsize::new(depth[0]).expect("non-zero depth"),
         NonZeroUsize::new(depth[1]).expect("non-zero depth"),

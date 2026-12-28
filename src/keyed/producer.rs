@@ -393,7 +393,13 @@ impl<I, G: Claim> Drop for Joined<I, G> {
 /// which stream takes the item and when an earlier stream is superseded. A caller releases every
 /// scope it has used — including scopes that were superseded by later ones — so the table can
 /// forget them. Once a scope is released, it is over: any item still queued under it reads
-/// [`Displacement::Released`], and any later item under it is refused as released.
+/// [`Displacement::Released`], and any later item under it is refused as released, whatever its
+/// key. An item of a scope earlier than its key's latest is refused as superseded, released or not.
+///
+/// The team remembers for this as many released scopes as
+/// [`with_released_scopes`](crate::keyed::Options::with_released_scopes) says, the newest of them.
+/// A scope that was released before those is forgotten, and an item that comes under it opens a
+/// stream again.
 ///
 /// `max_streams` bounds how many streams hold an open queue at once. Items, keys, scopes, and
 /// stream states taken out by a give-up, a release, or a later scope wait for the team's flusher
@@ -553,8 +559,11 @@ where
     }
   }
 
-  /// Ends every open stream under a scope for which `covered` returns `true`, forgets those
-  /// scopes, and returns how many streams it ended.
+  /// Ends every open stream under a scope for which `covered` returns `true`, and returns how many
+  /// it ended. A stream whose address named no scope is under the latest scope that its key had seen
+  /// as it opened, where it had seen one. Each of those scopes is over: [`Producer`] says for how
+  /// long an item that comes under one is refused. A scope that no item has named yet is not among
+  /// them, whatever `covered` would say of it: an item that comes under it later opens a stream.
   ///
   /// The table's scopes are snapshotted first, and `covered` is called for each scope with no lock
   /// held. A panic in `covered` unwinds out of this call, leaving the table as it was.

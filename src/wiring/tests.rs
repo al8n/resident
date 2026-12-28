@@ -14156,3 +14156,60 @@ fn dropping_unpolled_pipelined_tasks_launch_catches_panicking_placer_drop() {
     "dropping an unpolled pipelined::tasks launch future must catch a panicking placer destructor"
   );
 }
+
+/// An item of a scope that was released is refused, on every key, for as long as the team remembers
+/// that release: as many of them as its options say, the oldest forgotten first.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn a_team_remembers_the_released_scopes_that_its_options_say() {
+  // Scope 1 is released before scope 2.
+  for (most, refused) in [
+    (crate::DEFAULT_RELEASED_SCOPES, [true, true]),
+    (1, [false, true]),
+    (0, [false, false]),
+  ] {
+    let log = Log::default();
+    let below = Below::<(u64, u64)>::new(8, &log);
+    let team = team_opts(1, Limit::Unlimited, Limit::Unlimited);
+    let depths = fairlane::PerLane::from_fn(|_| nz(8));
+    let options = keyed::Options::new(team, depths).with_released_scopes(most);
+    let resolved = options
+      .resolve(&crate::Machine::with_cores(nz(1)))
+      .expect("the options resolve");
+    let (team, producer) = keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+      TokioRuntime,
+      resolved,
+      Partitioner::new(),
+      Parts::new(answer_build(), below.edge(), EventLog::new()),
+    )
+    .await
+    .expect("the team is launched")
+    .into_parts();
+    for scope in [1, 2] {
+      let opens = Address::new(10 * scope).under(scope);
+      let permit = producer.reserve(&opens, Priority::Batch).await;
+      let (ticket, _stub) = Ticket::new(scope, &log);
+      assert!(
+        permit
+          .expect("nothing is released yet")
+          .send(Item::new(scope), ticket)
+          .is_ok()
+      );
+      assert_eq!(producer.release(|&released| released == scope), 1);
+    }
+    for (scope, refused) in [1, 2].into_iter().zip(refused) {
+      // A key that no stream was opened for.
+      let late = Address::new(10 * scope + 1).under(scope);
+      let answer = producer.reserve(&late, Priority::Batch).await.map(drop);
+      match answer {
+        Err(Refused::Displaced(Displacement::Released)) if refused => {}
+        Ok(()) if !refused => {}
+        answer => panic!("scope {scope}, of {most} remembered: {answer:?}"),
+      }
+    }
+    drop(producer);
+    let how = Shutdown::Graceful(Deadline::unlimited());
+    let report = shutdown_after(team, how, 4).await;
+    assert_eq!(report.detached(), 0);
+  }
+}

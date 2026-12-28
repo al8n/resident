@@ -172,6 +172,7 @@ impl<B: Lifts<(), Tally> + 'static> Play<B> {
       mobility: MobilityKind::Movable,
       width: NonZeroUsize::MIN,
       max_streams: None,
+      released_scopes: 0,
       depth: Array([NonZeroUsize::new(items).expect("a model of at least one item")]),
       policy: TeamPolicy::new(TeamClock::monotonic(), |_| None, |_| None),
       express: Array([false]),

@@ -1,0 +1,13 @@
+diff --git a/src/keyed.rs b/src/keyed.rs
+index 9bd5210..897cfe9 100644
+--- a/src/keyed.rs
++++ b/src/keyed.rs
+@@ -510,7 +510,7 @@ where
+           mobility,
+           width: options.width(),
+           max_streams: options.max_streams(),
+-          released_scopes: options.released_scopes(),
++          released_scopes: crate::DEFAULT_RELEASED_SCOPES,
+           depth: depths,
+           policy: policy.clone(),
+           express,

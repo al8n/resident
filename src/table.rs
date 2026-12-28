@@ -84,6 +84,8 @@ pub(crate) struct Shape<N: ArraySize, P = ()> {
   pub(crate) width: NonZeroUsize,
   /// How many streams may hold a queue at once; `None` sets no most.
   pub(crate) max_streams: Option<NonZeroUsize>,
+  /// How many released scopes it remembers.
+  pub(crate) released_scopes: usize,
   /// How many items a stream of each lane holds.
   pub(crate) depth: Array<NonZeroUsize, N>,
   /// Which lane is owed service.
@@ -149,12 +151,13 @@ where
       mobility,
       width,
       max_streams,
+      released_scopes,
       depth,
       policy,
       express,
       plan,
     } = shape;
-    let streams = Streams::new(mobility, width, max_streams);
+    let streams = Streams::new(mobility, width, max_streams).remembering(released_scopes);
     StdArc::new_cyclic(|me| Self {
       hasher: streams.hasher().clone(),
       streams: Mutex::new(streams),
