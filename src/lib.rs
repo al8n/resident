@@ -51,7 +51,9 @@
 //! under a keyed team's stream table's lock. Both are pure, and call nothing.
 //!
 //! **It catches a panic,** and tells the observer, as [`Event::CallbackPanicked`] or as the loss
-//! that it caused. Where nobody is left to be told, the panic is disposed of. These are not caught:
+//! that it caused. Where nobody is left to be told, the panic is disposed of. So is the panic of a
+//! waker that the team's channel wakes while another panic unwinds: the observer hears of the
+//! wakers that the team itself calls. These are not caught:
 //!
 //! - [`Claim::origin`], and the clone of what it answers: they are part of the caller's own `send`,
 //!   and their panic goes on through it once what the send was given is let go;
@@ -107,42 +109,60 @@ compile_error!("`--cfg loom` builds fairlane on loom, which needs resident's `lo
 /// its derive is pointed here with `#[fairlane(crate = "resident::fairlane")]`.
 pub use ::fairlane;
 
-pub use build::{AsyncBuild, Build, Unbuilt};
-pub use claim::Claim;
-pub use downstream::{Downstream, DownstreamClosed, Fate, Parent};
-pub use event::{
-  Built, CallbackKind, CallbackPanic, Death, DeathCause, Defect, Event, Loss, LossKind, LossReport,
-  Observer, Reassignment, Retirement, RetirementCause, ShutdownReport, Stall, Stopping, Watch,
-};
-pub use member::{Generation, Member, MemberIndex};
+pub mod pooled;
+
+pub mod keyed;
+
+pub mod pipelined;
+
+pub mod runtime;
+
+#[cfg(feature = "replay")]
+#[cfg_attr(docsrs, doc(cfg(feature = "replay")))]
+pub mod replay;
+
+#[cfg(all(feature = "test-util", not(loom)))]
+#[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
+pub mod test_util;
+
 pub use options::{
   AboveCeiling, DEFAULT_BACKOFF, DEFAULT_BATCH, DEFAULT_MAX_BACKOFF, DEFAULT_QUARANTINE,
   DEFAULT_RELEASED_SCOPES, DEFAULT_RESTART_LIMIT, DEFAULT_SAMPLE_PERIOD, DEFAULT_STALL_NOTICE,
   Effective, Limit, Machine, Override, ParseLimitError, Priority, ResolveError, Share, TeamLane,
   TeamOptions, Tier, Tiered, Width,
 };
-pub use outcome::{Displacement, Outcome, OutcomeKind, Unanswered};
-pub use permit::{OwnedPermit, Permit, Refused, Returned, TryRefused};
-pub use pipelined::body::{AsyncPipelined, Pipelined};
-pub use reorder::{Arrival, Reorder};
-pub use requests::{Calls, Reply, RequestError, Requests, Service, ServiceReply, ServiceRequests};
-pub use tail::{AsyncTail, Tail};
+
 pub use team::{
   Activity, BuildFailure, Deadline, Grace, LaneSnapshot, LaunchFailure, LiveOptions, MemberFailure,
   MemberSnapshot, MemberState, Parts, Phase, Shutdown, Snapshot, Staffed, Team, Unstaffed,
 };
+
+pub use member::{Generation, Member, MemberIndex};
+
+pub use build::{AsyncBuild, Build, Unbuilt};
+
 pub use work::{AlreadySettled, AsyncTurn, AsyncWork, EmitError, Fault, Fingerprint, Turn, Work};
 
-pub mod keyed;
-pub mod pipelined;
-pub mod pooled;
-#[cfg(feature = "replay")]
-#[cfg_attr(docsrs, doc(cfg(feature = "replay")))]
-pub mod replay;
-pub mod runtime;
-#[cfg(all(feature = "test-util", not(loom)))]
-#[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
-pub mod test_util;
+pub use pipelined::body::{AsyncPipelined, Pipelined};
+
+pub use tail::{AsyncTail, Tail};
+
+pub use permit::{OwnedPermit, Permit, Refused, Returned, TryRefused};
+
+pub use claim::Claim;
+
+pub use outcome::{Displacement, Outcome, OutcomeKind, Unanswered};
+
+pub use downstream::{Downstream, DownstreamClosed, Fate, Parent};
+
+pub use reorder::{Arrival, Reorder};
+
+pub use requests::{Calls, Reply, RequestError, Requests, Service, ServiceReply, ServiceRequests};
+
+pub use event::{
+  Built, CallbackKind, CallbackPanic, Death, DeathCause, Defect, Event, Loss, LossKind, LossReport,
+  Observer, Reassignment, Retirement, RetirementCause, ShutdownReport, Stall, Stopping, Watch,
+};
 
 mod acts;
 mod between;
