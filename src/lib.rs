@@ -109,6 +109,24 @@ compile_error!("`--cfg loom` builds fairlane on loom, which needs resident's `lo
 /// its derive is pointed here with `#[fairlane(crate = "resident::fairlane")]`.
 pub use ::fairlane;
 
+/// The text type of the public API: exported so that a caller names it without a dependency of
+/// their own.
+///
+/// ```rust
+/// use core::num::NonZeroUsize;
+/// use resident::{Limit, TeamOptions, Utf8Bytes, Width};
+///
+/// let options = TeamOptions::new(
+///   "workers",
+///   Width::Fixed(NonZeroUsize::MIN),
+///   Limit::Unlimited,
+///   Limit::Unlimited,
+/// );
+/// let label: &Utf8Bytes = options.label();
+/// assert_eq!(label.as_str(), "workers");
+/// ```
+pub use packvec::Utf8Bytes;
+
 pub mod pooled;
 
 pub mod keyed;

@@ -84,7 +84,7 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - `TeamOptions` and each team kind's `Options`, with `serde` support for JSON, YAML, and TOML
   (refusing lane documents with `express = null` by name).
 - Every public text carrier (`TeamOptions::label`, `Loss::reason`, `CallbackPanic::reason`,
-  `BuildFailure`, `RetirementCause`, `ParseLimitError`) uses `packvec`'s `Utf8Bytes`, with
+  `BuildFailure`, `RetirementCause`, `ParseLimitError`) uses `resident::Utf8Bytes`, with
   `TeamOptions::new` accepting any `AsRef<str>` and a minimum Rust version of 1.100 (`packvec`'s
   floor).
 - Every public enum is `#[non_exhaustive]` and provides `is_<variant>`, `unwrap_<variant>`, and
