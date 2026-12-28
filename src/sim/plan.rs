@@ -72,12 +72,6 @@ pub(super) enum BuildAct {
   Builds,
   /// It answers `Later`.
   Later,
-  /// It answers `Never`.
-  Never,
-  /// It panics inside its catch.
-  Panic,
-  /// It dies outside its catch.
-  Die,
   /// It does not go on until its gate is opened, and then builds.
   Stall(Gate),
   /// The system gives it no thread.
@@ -94,8 +88,6 @@ pub(super) enum HookAct {
   Stall(Gate),
   /// It sends this through its tail, polled to its end, and then returns.
   Emits(Out),
-  /// It panics, with [`PANIC`].
-  Panics,
 }
 
 /// What a state's drop does.
@@ -161,7 +153,6 @@ pub(super) struct Plan {
   hooks: BTreeMap<u32, HookAct>,
   drops: BTreeMap<(u32, u64), DropAct>,
   addresses: BTreeMap<u64, (u64, Option<u64>, bool)>,
-  default_panics: BTreeSet<u64>,
   unopened: BTreeSet<u64>,
   stream_drops: BTreeMap<u64, DropAct>,
 }
@@ -199,7 +190,6 @@ impl Plan {
       hooks: BTreeMap::new(),
       drops: BTreeMap::new(),
       addresses: BTreeMap::new(),
-      default_panics: BTreeSet::new(),
       unopened: BTreeSet::new(),
       stream_drops: BTreeMap::new(),
     }
@@ -257,12 +247,6 @@ impl Plan {
     self.addresses.insert(id, (key, scope, ends));
   }
 
-  /// A stream state's `Default` panics for `key`.
-  pub(super) fn default_panics(mut self, key: u64) -> Self {
-    self.default_panics.insert(key);
-    self
-  }
-
   /// The table's opener returns `None` when opening a stream for `key`.
   pub(super) fn unopened(mut self, key: u64) -> Self {
     self.unopened.insert(key);
@@ -275,11 +259,6 @@ impl Plan {
     self
   }
 
-  /// Mutably sets what the drop of `key`'s stream state does.
-  pub(super) fn set_stream_drop(&mut self, key: u64, act: DropAct) {
-    self.stream_drops.insert(key, act);
-  }
-
   /// The keyed address `(key, scope, ends)` of item `id` (defaults to `(id, None, false)`).
   pub(super) fn address_of(&self, id: u64) -> (u64, Option<u64>, bool) {
     self
@@ -287,11 +266,6 @@ impl Plan {
       .get(&id)
       .copied()
       .unwrap_or((id, None, false))
-  }
-
-  /// Whether `key`'s stream state `Default` panics.
-  pub(super) fn default_panics_for(&self, key: u64) -> bool {
-    self.default_panics.contains(&key)
   }
 
   /// Keys whose stream opener returns `None`.

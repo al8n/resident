@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "driven from team drivers, flusher, and members")]
 //! Who finishes what an act of a keyed or pipelined team's table leaves; and the one teller of the
 //! marks that are owed to the node below.
 //!

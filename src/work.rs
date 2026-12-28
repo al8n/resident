@@ -264,7 +264,6 @@ impl<A> AlreadySettled<A> {
   }
 
   /// `answer`, handed back.
-  #[allow(dead_code, reason = "called from `MemberDoors`")]
   pub(crate) const fn new(answer: A) -> Self {
     Self(answer)
   }
@@ -302,10 +301,6 @@ impl Fingerprint {
 
 /// Which step of an [`Emit`] runs next. Each call of [`Doors::emit_step`] makes one refusal, one
 /// write of the heartbeat, or one act, and moves this state to the step that follows.
-#[allow(
-  dead_code,
-  reason = "driven from member threads, tasks, and the supervisor's driver"
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EmitStep {
   /// Check for an immediate refusal, a kept `Closed` refusal of its lane, or write `Emitting`
@@ -342,7 +337,6 @@ pub(crate) enum EmitStep {
 /// no output is kept back for a later drop: a destructor that runs during an unwind and catches a
 /// panic inside itself does not abort the process. Only a panic that leaves a destructor during an
 /// unwind does.
-#[allow(dead_code, reason = "used by member loops and turn doors")]
 pub(crate) struct Emit<O> {
   /// The item's place in the turn.
   pub(crate) at: usize,
@@ -354,7 +348,6 @@ pub(crate) struct Emit<O> {
   pub(crate) step: EmitStep,
 }
 
-#[allow(dead_code, reason = "used by member loops and turn doors")]
 impl<O> Emit<O> {
   /// The `emit` of `output`, filed under the item at `at`, and not polled yet.
   pub(crate) const fn new(at: usize, output: O) -> Self {
@@ -372,8 +365,8 @@ impl<O> Emit<O> {
     matches!(self.step, EmitStep::Poll)
   }
 
-  /// An emit whose output has already gone below and whose flush is pending, for tests and models.
-  #[cfg(test)]
+  /// An emit whose output has already gone below and whose flush is pending, for loom models.
+  #[cfg(all(test, loom))]
   pub(crate) const fn flushing(at: usize) -> Self {
     Self {
       at,
@@ -394,7 +387,6 @@ impl<O> Drop for Emit<O> {
 }
 
 /// A turn's doors, with the claim's and the downstream's types erased: what a [`Turn`] calls into.
-#[allow(dead_code, reason = "used by member loops and turn doors")]
 pub(crate) trait Doors<O, A> {
   /// Whether the item at `at` is settled.
   fn is_answered(&self, at: usize) -> bool;

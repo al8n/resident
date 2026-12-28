@@ -317,7 +317,7 @@ impl<L: TeamLane> Resolved<L> {
 
   /// What one take of a member's may bring, as [`quota_over`] makes it over the caps as they were
   /// resolved.
-  #[allow(dead_code, reason = "used by unit tests to build a resolved quota")]
+  #[cfg(test)]
   pub(crate) fn quota(&self) -> Quota<Band<L>> {
     quota_over(&self.options.batch)
   }
@@ -515,7 +515,6 @@ impl<I, G: Claim> Envelope<I, G> {
   }
 
   /// The same envelope, whose item ends its stream.
-  #[allow(dead_code, reason = "sent by a keyed team's producer")]
   pub(crate) const fn ending(mut self) -> Self {
     self.last = true;
     self
@@ -587,7 +586,7 @@ pub(crate) enum Banded<I, G: Claim, L> {
   /// One item, in the caller's lane it was reserved in.
   Work(L, Envelope<I, G>),
   /// A wake token: it carries nothing, and a member that takes one lets it go.
-  #[allow(dead_code, reason = "constructed by keyed/pipelined teams and tests")]
+  #[cfg(test)]
   Wake,
 }
 
@@ -596,6 +595,7 @@ impl<I, G: Claim, L> Banded<I, G, L> {
   fn into_envelope(self) -> Option<Envelope<I, G>> {
     match self {
       Self::Suspect(envelope) | Self::Work(_, envelope) => Some(envelope),
+      #[cfg(test)]
       Self::Wake => None,
     }
   }
@@ -609,6 +609,7 @@ impl<I, G: Claim, L: TeamLane> Routed for Banded<I, G, L> {
     match self {
       Self::Suspect(_) => Band::Suspect,
       Self::Work(lane, _) => Band::Work(*lane),
+      #[cfg(test)]
       Self::Wake => Band::Wake,
     }
   }

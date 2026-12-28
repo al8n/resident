@@ -1,10 +1,10 @@
 diff --git a/src/downstream.rs b/src/downstream.rs
-index dbff910..be1868f 100644
+index c2b247f..98d9ee3 100644
 --- a/src/downstream.rs
 +++ b/src/downstream.rs
-@@ -180,18 +180,8 @@ impl Fate {
+@@ -179,18 +179,8 @@ impl Fate {
+   /// The fate of an item whose claim reads `kind`: `Answered` is whole, and every other name is
    /// given up.
-   #[allow(dead_code, reason = "used by claim settlement and marks")]
    pub(crate) const fn of(kind: OutcomeKind) -> Self {
 -    match kind {
 -      OutcomeKind::Answered => Self::Whole,

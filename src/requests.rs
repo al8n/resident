@@ -1050,7 +1050,6 @@ impl<Res, Rep> RequestCell<Res, Rep> {
   }
 
   /// Whether either a reserve or a reply is currently parked here.
-  #[allow(dead_code, reason = "read by unit tests")]
   pub(crate) fn has_parked(&self) -> bool {
     matches!(
       &*lock(&self.state),
@@ -1058,7 +1057,6 @@ impl<Res, Rep> RequestCell<Res, Rep> {
     )
   }
 
-  #[allow(dead_code, reason = "read by unit tests")]
   pub(crate) fn is_closed(&self) -> bool {
     matches!(&*lock(&self.state), RequestState::Closed)
   }
@@ -1341,7 +1339,6 @@ pub(crate) struct ServiceCell {
 }
 
 impl ServiceCell {
-  #[allow(dead_code, reason = "used by Default and unit tests")]
   pub(crate) fn empty() -> Self {
     Self {
       state: Mutex::new(Some(Box::new([]))),
@@ -1401,7 +1398,7 @@ impl ServiceCell {
     }
   }
 
-  #[allow(dead_code, reason = "read by unit tests")]
+  #[cfg(test)]
   pub(crate) fn is_closed(&self) -> bool {
     lock(&self.state).is_none()
   }

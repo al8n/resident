@@ -257,6 +257,7 @@ pub(crate) fn open_batch<I, G: Claim, L: TeamLane>(
         into.suspect(envelope.batch().cloned());
         (envelope, None)
       }
+      #[cfg(test)]
       Banded::Wake => continue,
     };
     let (item, mut guard, origin) = envelope.open();

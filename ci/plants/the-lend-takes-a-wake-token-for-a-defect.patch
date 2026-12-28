@@ -1,11 +1,11 @@
 diff --git a/src/intake.rs b/src/intake.rs
-index 6db9b55..c72b0e7 100644
+index 9653b5e..a6cedf5 100644
 --- a/src/intake.rs
 +++ b/src/intake.rs
-@@ -155,7 +155,7 @@ pub(crate) fn open_batch<I, G: Claim, L: TeamLane>(
-         into.suspect(envelope.batch().cloned());
+@@ -258,7 +258,7 @@ pub(crate) fn open_batch<I, G: Claim, L: TeamLane>(
          (envelope, None)
        }
+       #[cfg(test)]
 -      Banded::Wake => continue,
 +      Banded::Wake => unreachable!("nothing makes a wake token"),
      };

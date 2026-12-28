@@ -273,7 +273,7 @@ where
   ) -> (Checked<S>, Option<Ready<I, G, P>>, Wakes) {
     let mut front = None;
     let (checked, wakes) = self.take_out(me, ticket, |words| {
-      front = words.between.tell(Input::Advancing(me)).front;
+      front = words.between.tell(Input::Advancing).front;
     });
     (checked, front, wakes)
   }

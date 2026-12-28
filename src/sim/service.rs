@@ -69,8 +69,6 @@ pub(super) struct SimService {
   rx: Receiver<SimReq, Priority, SimServicePolicy>,
   producers: Arc<AtomicUsize>,
   held_permits: Vec<OwnedPermit<SimReq, Priority, SimServicePolicy>>,
-  hold_serving: bool,
-  served: Vec<u64>,
 }
 
 impl SimService {
@@ -94,8 +92,6 @@ impl SimService {
       rx,
       producers,
       held_permits: Vec::new(),
-      hold_serving: false,
-      served: Vec::new(),
     };
     (service, handle)
   }
@@ -103,11 +99,6 @@ impl SimService {
   /// Number of live producer handles + parked reserves held by the caller team.
   pub(super) fn producers(&self) -> usize {
     self.producers.load(Ordering::Acquire)
-  }
-
-  /// Request ids answered by this service, in order.
-  pub(super) fn served(&self) -> &[u64] {
-    &self.served
   }
 
   /// Number of senders currently waiting on `lane`.
@@ -136,32 +127,20 @@ impl SimService {
     drop(permit);
   }
 
-  /// Pauses or resumes serving queued requests.
-  pub(super) fn set_hold_serving(&mut self, hold: bool) {
-    self.hold_serving = hold;
-  }
-
   /// Whether the service can serve a queued request on its next step.
   pub(super) fn can_serve(&self) -> bool {
-    if self.hold_serving {
-      return false;
-    }
     let snap = self.rx.snapshot();
     snap.queued(Priority::Interactive) > 0 || snap.queued(Priority::Batch) > 0
   }
 
   /// Serves one queued request if available, answering with its request id.
   pub(super) fn serve_one(&mut self) -> bool {
-    if self.hold_serving {
-      return false;
-    }
     let mut batch = Vec::with_capacity(1);
     match self.rx.try_recv_many(&mut batch, Quota::up_to(1)) {
       Ok(0) | Err(_) => false,
       Ok(_) => {
         for received in batch {
           let (req, reply) = received.into_item();
-          self.served.push(req);
           let _ = reply.send(Outcome::Answered(Ok(req)));
         }
         true

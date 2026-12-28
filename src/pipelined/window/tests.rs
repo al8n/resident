@@ -294,7 +294,7 @@ fn w7_the_front_is_lent_to_its_owner() {
   );
   assert_eq!(window.prepared(), 1);
   assert_eq!(
-    handle(&mut window, Input::Advancing(M1)),
+    handle(&mut window, Input::Advancing),
     [Action::Lend(Lent::Front {
       ordinal: 0,
       rest: Rest(0),
@@ -355,7 +355,7 @@ fn w8_an_advanced_front_leaves_and_the_next_one_is_ready() {
     []
   );
   assert_eq!(
-    handle(&mut window, Input::Advancing(M0)),
+    handle(&mut window, Input::Advancing),
     [Action::Lend(Lent::Front {
       ordinal: 0,
       rest: Rest(0),
@@ -396,7 +396,7 @@ fn w9_an_interruption_discards_every_cell_but_the_one_being_advanced() {
     [Action::Ready]
   );
   assert_eq!(
-    handle(&mut window, Input::Advancing(M0)),
+    handle(&mut window, Input::Advancing),
     [Action::Lend(Lent::Front {
       ordinal: 0,
       rest: Rest(0),
@@ -535,7 +535,7 @@ fn w10_an_interrupted_window_answers_late_inputs_by_name() {
     ),
     [Action::Discard(Discarded::Waiting(Rest(1)))]
   );
-  assert_eq!(handle(&mut window, Input::Advancing(M2)), []);
+  assert_eq!(handle(&mut window, Input::Advancing), []);
   assert_eq!(handle(&mut window, Input::Advanced), []);
   assert_eq!(
     handle(
@@ -1049,7 +1049,7 @@ impl Drive {
       }
       Step::Advance => {
         let idx = self.free_member().expect("an advance needs a free member");
-        self.feed(Some(idx), Input::Advancing(MEMBERS[idx]));
+        self.feed(Some(idx), Input::Advancing);
       }
       Step::EndAdvance(idx) => {
         let Hand::Advancing { ordinal, has_claim } = self.members[idx] else {

@@ -77,7 +77,7 @@ pub(crate) enum Input<T, R> {
     rest: T,
   },
   /// The stream's owner is about to advance the front.
-  Advancing(Member),
+  Advancing,
   /// The front's `advance` has ended, and its claim is settled.
   Advanced,
   /// The stream was given up, released or swept, and this is what its items read.
@@ -222,7 +222,7 @@ impl<T, R> Window<T, R> {
         | Input::Dry(_)
         | Input::Advanced
         | Input::Interrupted(_)
-        | Input::Advancing(_) => {}
+        | Input::Advancing => {}
       }
     } else {
       match input {
@@ -322,7 +322,7 @@ impl<T, R> Window<T, R> {
             actions.push(Action::Discard(Discarded::Waiting(rest)));
           }
         }
-        Input::Advancing(_) => {
+        Input::Advancing => {
           let front_prepared = matches!(self.cells.front(), Some(Cell::Prepared(_)));
           debug_assert!(
             front_prepared,

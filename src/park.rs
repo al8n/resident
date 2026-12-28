@@ -1,7 +1,3 @@
-#![allow(
-  dead_code,
-  reason = "driven from member threads, tasks, and the supervisor's driver"
-)]
 //! What runs a member: its generation's waker, which marks each wake in the run word and then
 //! wakes what stands behind it; a thread's park, the one door that enters and leaves a thread's
 //! polls; a task's two wrappers and its park; and two small drivers of futures, `race` and
@@ -366,6 +362,7 @@ pub(crate) enum Called<T> {
   Fenced,
 }
 
+#[cfg(test)]
 impl<T> Called<T> {
   /// What the call returned, taken out for its caller: `None` where it panicked, or met the fence,
   /// and what it panicked with is let go under a catch.

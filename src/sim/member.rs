@@ -2,7 +2,6 @@
 //! steps, driven by the `Sim`'s scripted body, gates, freezes, holds and wake counter.
 
 use core::{
-  any::Any,
   mem,
   task::{Context, Waker},
 };
@@ -29,7 +28,6 @@ use crate::{
   driver::{Fact, Reach, Record},
   fixtures::{Below, Counter, Item, LABEL, Outlet, Ticket, fingerprint},
   heartbeat::{Fenced, Reading},
-  held::Held,
   intake::Intake,
   ledger::Stage,
   member::{
@@ -640,35 +638,6 @@ impl<F: Field> Gen<F> {
             ))));
           Script::Machine
         }
-        BuildAct::Never => {
-          self
-            .machine
-            .built(BuildEnd::Unbuilt(Unbuilt::Never(Utf8Bytes::from_static(
-              UNBUILT,
-            ))));
-          Script::Machine
-        }
-        BuildAct::Panic => {
-          self
-            .machine
-            .built(BuildEnd::Panicked(Utf8Bytes::from_static(UNBUILT)));
-          Script::Machine
-        }
-        BuildAct::Die => {
-          let mut out = Outbox::default();
-          let _trace_guard = F::enter_step_ctx(
-            self.member,
-            self.machine.intake(),
-            self.machine.first_item(),
-            ctx,
-          );
-          self.machine.let_go(&mut out);
-          drop(_trace_guard);
-          forward_outbox(out, ctx);
-          ctx.facts.push_back(Fact::Crashed(self.member));
-          self.ended = true;
-          Script::Ended
-        }
         BuildAct::Stall(gate) => Script::BuildStall(gate),
         BuildAct::NoThread => unreachable!("a build that has no thread is never spawned"),
       },
@@ -697,11 +666,6 @@ impl<F: Field> Gen<F> {
         HookAct::Emits(output) => {
           self.tail = Some(Emit::new(0, output));
           Script::HookStep
-        }
-        HookAct::Panics => {
-          let payload = Held::new(Box::new(PANIC) as Box<dyn Any + Send>);
-          self.machine.finish_ended(FinishEnd::Panicked(payload));
-          Script::Machine
         }
       },
       Script::HookStall(_) => self.hook_returns(),

@@ -1,7 +1,3 @@
-#![allow(
-  dead_code,
-  reason = "the tests' own parties: not every test configuration calls every helper"
-)]
 //! The tests' own parties: an item and its claim, the node below with its edges, a suspects lane,
 //! and a waker that counts. They write what they do into one log of their law's. They use std's
 //! locks alone, so that they compile under `--cfg loom` as they are.
@@ -335,7 +331,6 @@ pub(crate) struct Stub {
   in_reading: InCall,
   withdrawn: AtomicBool,
   settle_panics: AtomicBool,
-  reading_panics: AtomicBool,
   origins: AtomicUsize,
   readings: AtomicUsize,
   outcomes: Mutex<Vec<Result<u64, Unanswered<&'static str>>>>,
@@ -360,11 +355,6 @@ impl Stub {
   /// Its `settle` panics, once it has written its outcome.
   pub(crate) fn panic_in_settle(&self) {
     self.settle_panics.store(true, Ordering::SeqCst);
-  }
-
-  /// Its `is_withdrawn` panics.
-  pub(crate) fn panic_in_reading(&self) {
-    self.reading_panics.store(true, Ordering::SeqCst);
   }
 
   /// How often its `origin` was called.
@@ -430,9 +420,6 @@ impl Claim for Ticket {
   fn is_withdrawn(&self) -> bool {
     self.stub.readings.fetch_add(1, Ordering::SeqCst);
     self.stub.in_reading.run();
-    if self.stub.reading_panics.load(Ordering::SeqCst) {
-      panic!("an `is_withdrawn` that panics");
-    }
     self.stub.withdrawn.load(Ordering::SeqCst)
   }
 
@@ -1348,5 +1335,5 @@ pub(crate) mod listener;
 pub(crate) mod table;
 #[cfg(not(loom))]
 mod tests;
-#[cfg(not(loom))]
+#[cfg(all(feature = "test-util", not(loom)))]
 pub(crate) mod timers;

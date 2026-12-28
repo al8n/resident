@@ -150,7 +150,6 @@ fn public_futures_are_send() {
     }
   }
 
-  #[allow(dead_code, reason = "compile-time Send proof for public futures")]
   #[expect(
     clippy::too_many_arguments,
     reason = "compile-time Send proof takes one fixture per public launch shape"
@@ -221,7 +220,6 @@ fn public_futures_are_send() {
     assert_send(&member);
   }
 
-  #[allow(dead_code, reason = "compile-time Send proof for public futures")]
   fn check_doors(
     producer: pooled::Producer<Item, Ticket, Priority>,
     keyed_producer: keyed::Producer<u64, u64, Item, Ticket, Priority, Pull>,
@@ -261,6 +259,11 @@ fn public_futures_are_send() {
     let emit = tail.emit((0, 0));
     assert_send(&emit);
   }
+
+  const _: () = {
+    let _ = check_launch;
+    let _ = check_doors;
+  };
 }
 
 #[tokio::test(start_paused = true)]
@@ -2922,7 +2925,9 @@ async fn a_refusal_that_no_launch_took_is_let_go_under_a_catch() {
 }
 
 /// A waker whose last drop panics.
-struct ShatterWaker(#[allow(dead_code, reason = "held for its drop")] Shatter);
+struct ShatterWaker {
+  _shatter: Shatter,
+}
 
 impl std::task::Wake for ShatterWaker {
   fn wake(self: Arc<Self>) {
@@ -2936,7 +2941,11 @@ async fn a_launch_and_a_shutdown_let_their_wakers_go_under_a_catch() {
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let order = Arc::new(Mutex::new(Vec::new()));
-  let waker = |tag| Waker::from(Arc::new(ShatterWaker(Shatter::new(tag, &order))));
+  let waker = |tag| {
+    Waker::from(Arc::new(ShatterWaker {
+      _shatter: Shatter::new(tag, &order),
+    }))
+  };
   let launch = |stepper: &Stepper| {
     let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
     Box::pin(pooled::threads::<_, _, Ticket, _, _, _>(

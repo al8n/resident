@@ -136,7 +136,6 @@ struct TraceContext {
   member: Member,
   key: u64,
   stream_id: Option<u64>,
-  default_panics: bool,
   drop_act: DropAct,
   log: Arc<Mutex<TraceLog>>,
 }
@@ -182,17 +181,13 @@ impl Default for Trace {
             ctx.member,
             ctx.key,
             ctx.stream_id,
-            ctx.default_panics,
             ctx.drop_act,
             Arc::clone(&ctx.log),
           )
         })
         .expect("Trace::default runs inside a keyed simulator step")
     });
-    let (member, key, stream_id, default_panics, drop_act, log) = ctx;
-    if default_panics {
-      panic!("a stream's Default that panics");
-    }
+    let (member, key, stream_id, drop_act, log) = ctx;
     let trace_id = log.lock().unwrap_or_else(PoisonError::into_inner).next_id();
     Self {
       trace_id,
@@ -1289,7 +1284,6 @@ where
       member,
       key,
       stream_id,
-      default_panics: ctx.plan.default_panics_for(key),
       drop_act: ctx.plan.stream_drop_of(key),
       log: Arc::clone(trace_log),
     };

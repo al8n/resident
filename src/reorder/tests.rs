@@ -20,7 +20,7 @@ use crate::{
 const WINDOW: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 
 #[derive(Clone, Copy, Debug)]
-struct FrameId(#[expect(dead_code, reason = "an origin that nobody reads")] u64);
+struct FrameId;
 struct Frame;
 
 #[derive(Clone)]
@@ -79,7 +79,6 @@ impl Observer for Nobody {
 }
 
 /// The second example of `new`'s doc: the launch fixes the origin, which is the claim's.
-#[expect(dead_code, reason = "it is compiled, and never run")]
 async fn a_launch_fixes_the_origin<R: RuntimeLite>(
   runtime: R,
   resolved: pooled::Resolved<Priority>,
@@ -92,6 +91,7 @@ async fn a_launch_fixes_the_origin<R: RuntimeLite>(
 
 #[test]
 fn the_three_examples_infer_what_they_leave_out() {
+  let _ = a_launch_fixes_the_origin::<agnostic_lite::tokio::TokioRuntime>;
   let ordered = Reorder::new(WINDOW, One);
   assert_eq!(
     format!("{ordered:?}"),

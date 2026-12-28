@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "turn claim ledger driven by member loops")]
 //! A member's ledger: what each claim of a turn reads, and what the suspects of one lost turn
 //! share.
 

@@ -141,7 +141,6 @@ impl OutcomeKind {
 
 impl<A, F> Outcome<A, F> {
   /// This outcome's name.
-  #[allow(dead_code, reason = "used by claim settlement and driver")]
   pub(crate) fn kind(&self) -> OutcomeKind {
     match self {
       Self::Answered(_) => OutcomeKind::Answered,
@@ -152,7 +151,6 @@ impl<A, F> Outcome<A, F> {
 
 impl<F> Unanswered<F> {
   /// This way's name.
-  #[allow(dead_code, reason = "used by claim settlement and driver")]
   pub(crate) fn kind(&self) -> OutcomeKind {
     match self {
       Self::Blamed(_) => OutcomeKind::Blamed,
@@ -187,7 +185,6 @@ impl<F> Clone for Unanswered<F> {
 
 impl Unanswered<Infallible> {
   /// The same outcome, for a claim of any fault: an outcome that no fault was shared in.
-  #[allow(dead_code, reason = "used by claim settlement and driver")]
   pub(crate) fn cast<F>(&self) -> Unanswered<F> {
     match self {
       Self::Blamed(loss) => Unanswered::Blamed(loss.clone()),
