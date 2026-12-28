@@ -289,8 +289,19 @@ impl Item {
   }
 }
 
+std::thread_local! {
+  /// How many fingerprints of items this thread read.
+  static FINGERPRINTS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// How many fingerprints of items this thread read so far, those whose reading panicked among them.
+pub(crate) fn fingerprints_read() -> usize {
+  FINGERPRINTS.get()
+}
+
 /// What a test's hands read an item's fingerprint with.
 pub(crate) fn fingerprint(item: &Item) -> Option<Fingerprint> {
+  FINGERPRINTS.set(FINGERPRINTS.get() + 1);
   if item.fingerprint_panics {
     panic!("a fingerprint that panics");
   }

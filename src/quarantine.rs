@@ -62,6 +62,11 @@ impl Quarantine {
     self.count.store(held.order.len(), Ordering::Release);
   }
 
+  /// Whether it remembers anything at all.
+  pub(crate) const fn remembers(&self) -> bool {
+    self.capacity != 0
+  }
+
   /// Whether it holds nothing: one read of a count, with no lock.
   pub(crate) fn is_empty(&self) -> bool {
     self.len() == 0

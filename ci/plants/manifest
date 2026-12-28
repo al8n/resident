@@ -870,6 +870,15 @@ a-released-scope-is-seen-again.patch streams::tests::a_late_item_of_a_released_s
 a-sweep-keeps-the-released-scopes.patch streams::tests::a_sweep_hands_back_the_released_scopes_it_remembers
 a-table-lets-its-released-scopes-go-whole.patch streams::tests::a_table_lets_each_key_and_scope_go_under_a_catch_of_its_own
 a-team-remembers-as-many-scopes-as-by-default.patch wiring::tests::a_team_remembers_the_released_scopes_that_its_options_say
+a-claim-that-no-close-found-is-blamed.patch claim::tests::a_blame_that_closes_the_claims_blames_what_was_left_alone
+a-claim-that-comes-back-is-not-the-blamed-one.patch claim::tests::a_claim_out_for_a_reading_is_the_one_that_its_loss_blames
+a-stall-quarantines-nothing.patch member::tests::a_blame_from_the_team_quarantines_its_item_before_it_is_told
+a-stall-quarantines-nothing.patch sim::tests::an_item_that_a_stall_blames_is_quarantined
+a-stall-leaves-out-a-claim-that-is-read.patch member::tests::a_blame_from_the_team_quarantines_its_item_before_it_is_told
+a-blame-reads-its-items-fingerprint-again.patch member::tests::an_items_fingerprint_is_read_once
+a-hook-begins-once-its-team-has-refused.patch member::tests::an_input_that_an_abort_ended_gives_no_hook
+a-late-builds-answer-is-dropped.patch member::tests::a_build_that_fails_past_its_limit_says_how
+a-late-state-is-enlisted.patch member::tests::a_state_built_past_its_limit_is_dropped_and_never_enlisted
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress

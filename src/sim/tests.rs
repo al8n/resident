@@ -16,9 +16,9 @@ use super::{
   run::{Script, Timed},
 };
 use crate::{
-  Activity, CallbackKind, DeathCause, Displacement, EmitError, Event, Fate, Generation, Loss,
-  LossKind, LossReport, Member, MemberIndex, MemberState, OutcomeKind, Priority, RequestError,
-  RetirementCause, ShutdownReport, Stall, Stopping, Unanswered,
+  Activity, CallbackKind, DeathCause, Displacement, EmitError, Event, Fate, Fingerprint,
+  Generation, Loss, LossKind, LossReport, Member, MemberIndex, MemberState, OutcomeKind, Priority,
+  RequestError, RetirementCause, ShutdownReport, Stall, Stopping, Unanswered,
   cell::Taken,
   fixtures::{Entry, LABEL},
   member::Mark,
@@ -936,6 +936,46 @@ fn d107_a_stop_report_counts_every_hook_that_returned() {
     Some((2, 0))
   );
   sim.finished();
+}
+
+#[test]
+fn an_item_that_a_stall_blames_is_quarantined() {
+  both(|kind| {
+    let (x, same) = (1, 2);
+    let content = Fingerprint::new([9; 32]);
+    let plan = Plan::standing(kind, 2)
+      .acts(x, &[Act::Stall(Gate(1))])
+      .fingerprint(x, 9)
+      .fingerprint(same, 9);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, x);
+    sim.advance(secs(59));
+    assert!(sim.outcome(x).is_none() && sim.quarantine.is_empty());
+    let known = Arc::new(std::sync::Mutex::new(None));
+    sim.stubs[&x].in_settle({
+      let (quarantine, known) = (Arc::clone(&sim.quarantine), Arc::clone(&known));
+      move || *known.lock().unwrap() = quarantine.blamed(&content)
+    });
+    sim.advance(secs(62));
+    let Some(Err(Unanswered::Blamed(blamed))) = sim.outcome(x) else {
+      panic!("{kind:?}: {:?}", sim.outcome(x));
+    };
+    assert_eq!(*known.lock().unwrap(), Some(blamed), "{kind:?}");
+
+    // The same content is never worked again.
+    sim.send(Priority::Batch, same);
+    sim.settle();
+    let refused = sim.outcome(same);
+    assert!(
+      matches!(refused, Some(Err(Unanswered::Quarantined(_)))),
+      "{kind:?}: {refused:?}"
+    );
+    sim.end_input();
+    sim.open(Gate(1));
+    sim.advance(secs(70));
+    sim.finished();
+  });
 }
 
 /// A team of one member of `kind`, over a node below with no room: it worked the item 1, and its

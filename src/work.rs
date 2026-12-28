@@ -57,6 +57,12 @@ pub trait Work {
   /// quarantine. The team remembers `quarantine` fingerprints, the oldest out first, and one that
   /// has left can be blamed once more.
   ///
+  /// Each item is asked for once, by the member that takes it first, before its call: the team blames
+  /// an item whose call never returns, and has to know its content by then. A batch is read whole
+  /// there, and that time counts towards the member's stall timeout. A sender asks too, for as long as
+  /// the quarantine holds anything. A team that remembers no fingerprint never asks: that is
+  /// [`with_quarantine`](crate::TeamOptions::with_quarantine) of 0.
+  ///
   /// A panic here is caught, and told to the observer: the item reads as one with no fingerprint,
   /// and is neither refused nor quarantined.
   fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
@@ -134,6 +140,12 @@ pub trait AsyncWork {
   /// [`Quarantined`](crate::Unanswered::Quarantined), for as long as that fingerprint stays in the
   /// quarantine. The team remembers `quarantine` fingerprints, the oldest out first, and one that
   /// has left can be blamed once more.
+  ///
+  /// Each item is asked for once, by the member that takes it first, before its call: the team blames
+  /// an item whose call never returns, and has to know its content by then. A batch is read whole
+  /// there, and that time counts towards the member's stall timeout. A sender asks too, for as long as
+  /// the quarantine holds anything. A team that remembers no fingerprint never asks: that is
+  /// [`with_quarantine`](crate::TeamOptions::with_quarantine) of 0.
   ///
   /// A panic here is caught, and told to the observer: the item reads as one with no fingerprint,
   /// and is neither refused nor quarantined.

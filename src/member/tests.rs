@@ -23,7 +23,7 @@ use crate::{
   claim::Lend,
   fixtures::{
     self, Below, Counter, CountsSettled, DropsWith, Edge, Entry, Filing, Item, LABEL, Log, Resent,
-    Rx, Settling, Stub, Ticket, Tx, Watched, fingerprint,
+    Rx, Settling, Stub, Ticket, Tx, Watched, fingerprint, fingerprints_read,
   },
   heartbeat::{Reading, Standing},
   intake::{PooledIntake, PooledSeed, open_batch},
@@ -1736,6 +1736,121 @@ fn a_blame_whose_claim_was_settled_first_quarantines_nothing() {
 }
 
 #[test]
+fn a_blame_from_the_team_quarantines_its_item_before_it_is_told() {
+  let blamed = loss(LossKind::Stalled, 1, "");
+  let outcome: Unanswered<Infallible> = Unanswered::Blamed(blamed.clone());
+  for out in [false, true] {
+    let bench = Bench::new(None);
+    let (_hands, stubs) = bench.turn(&[Item::new(1).with_fingerprint(9)]);
+    let found = Arc::new(Mutex::new(Vec::new()));
+    stubs[0].in_settle({
+      let (quarantine, found) = (Arc::clone(&bench.quarantine), Arc::clone(&found));
+      move || {
+        let known = quarantine.blamed(&Fingerprint::new([9; 32]));
+        found.lock().unwrap().push(known);
+      }
+    });
+    // The driver's reclaim of a member whose call has stood for too long.
+    let reclaim = || {
+      for claim in bench.claims.close(outcome.clone(), &mut Vec::new()) {
+        claim.settle(
+          Outcome::Unanswered(outcome.cast()),
+          &Tally::new(),
+          &mut Vec::new(),
+        );
+      }
+    };
+    if out {
+      // Its claim is out with its member, for its own `is_withdrawn`, and comes back behind it.
+      let owe = |owed: Owed<u64>, after: After<u64>, caught: &mut Vec<Caught>| {
+        owed.let_go(caught);
+        after.let_go(caught);
+      };
+      let read = bench
+        .claims
+        .read(0, &Tally::new(), &mut Vec::new(), owe, |_| reclaim());
+      assert!(read.is_some());
+    } else {
+      reclaim();
+    }
+    assert_eq!(
+      stubs[0].outcome(),
+      Some(Err(Unanswered::Blamed(blamed.clone()))),
+      "out: {out}"
+    );
+    assert_eq!(*found.lock().unwrap(), [Some(blamed.clone())], "out: {out}");
+  }
+}
+
+/// An item's fingerprint is read once, before the call of its first turn, and goes with its claim:
+/// whoever blames the item reads it there, and so does its second turn, alone. A team whose
+/// quarantine remembers nothing reads none.
+#[test]
+fn an_items_fingerprint_is_read_once() {
+  let bench = Bench::new(None);
+  let before = fingerprints_read();
+  let read = || fingerprints_read() - before;
+  let (first, second) = (
+    Item::new(1).with_fingerprint(7),
+    Item::new(2).with_fingerprint(9),
+  );
+  let (mut hands, stubs) = bench.turn(&[first, second]);
+  assert_eq!(
+    read(),
+    2,
+    "each is read, before the call, with nothing in quarantine"
+  );
+  // The call panics: each of the two is turned alone, and the second one panics again.
+  hands.conclude(silent());
+  let _ = finish(&mut hands);
+  assert_eq!(read(), 2);
+  let suspects = bench.suspects.take();
+  assert_eq!(suspects.len(), 2);
+  for (suspect, stub) in suspects.into_iter().zip(&stubs) {
+    assert!(pooled::resend(&bench.tx, suspect).is_ok());
+    let mut batch = bench.take();
+    let mut hands = bench.hands();
+    assert_eq!(hands.lend(|into| open_batch(&mut batch, into)), Lent::Turn);
+    hands.begin();
+    while matches!(
+      hands.run(&bench.doors.heartbeat, &bench.doors.beat),
+      Ran::More
+    ) {}
+    let blamed = Arc::ptr_eq(stub, &stubs[1]);
+    hands.conclude(if blamed {
+      silent()
+    } else {
+      Ended::returned(Ok(()))
+    });
+    let _ = finish(&mut hands);
+    assert!(hands.caught().is_empty());
+  }
+  assert_eq!(read(), 2);
+  assert!(matches!(
+    stubs[1].outcome(),
+    Some(Err(Unanswered::Blamed(_)))
+  ));
+  let print = |item: &Item| item.fingerprint.expect("it has one");
+  assert!(bench.quarantine.blamed(&print(&second)).is_some());
+  assert!(bench.quarantine.blamed(&print(&first)).is_none());
+
+  // A team that remembers no blamed content asks for none.
+  let bench = Bench {
+    quarantine: Arc::new(Quarantine::new(0)),
+    ..Bench::new(None)
+  };
+  let before = fingerprints_read();
+  let (mut hands, stubs) = bench.turn(&[first]);
+  hands.conclude(silent());
+  let _ = finish(&mut hands);
+  assert!(matches!(
+    stubs[0].outcome(),
+    Some(Err(Unanswered::Blamed(_)))
+  ));
+  assert_eq!(fingerprints_read(), before);
+}
+
+#[test]
 fn a_fingerprint_that_panics_reads_as_none() {
   let bench = Bench::new(None);
   bench
@@ -1746,8 +1861,8 @@ fn a_fingerprint_that_panics_reads_as_none() {
   assert_eq!(calls(&hands.caught()), [CallbackKind::Fingerprint]);
   hands.conclude(silent());
   let _ = finish(&mut hands);
-  // So did the reading of its blame: nothing more was quarantined.
-  assert_eq!(calls(&hands.caught()), [CallbackKind::Fingerprint]);
+  // It is read once: its blame read nothing more, and quarantined nothing.
+  assert!(hands.caught().is_empty());
   assert_eq!(bench.quarantine.len(), 1);
   assert!(matches!(
     stubs[0].outcome(),
@@ -5107,6 +5222,109 @@ fn a_stop_raised_at_the_end_of_the_work_gives_no_hook() {
     })
   );
   assert_eq!(bench.record.finished.read(), 0);
+}
+
+#[test]
+fn an_input_that_an_abort_ended_gives_no_hook() {
+  let cause = crate::DeathCause::Downstream;
+  for (refusal, hooks) in [
+    (None, 1),
+    (Some(Unanswered::Stopped(Stopping::Graceful)), 1),
+    (Some(Unanswered::Stopped(Stopping::Aborting)), 0),
+    (
+      Some(Unanswered::Stranded(crate::Death::new(member(), cause))),
+      0,
+    ),
+  ] {
+    let bench = Bench::new(None);
+    let (mut machine, _stubs) = worked(&bench, &[1]);
+    // A stop refuses, and ends the input, before it raises its members' signals: one that waits
+    // for its next item finds its input ended, and its signal clear.
+    if let Some(refusal) = refusal.clone() {
+      bench.record.refuse(refusal);
+    }
+    let mut begun = 0;
+    to_its_end(
+      &mut machine,
+      &mut Outbox::default(),
+      |_| FinishEnd::Returned,
+      |what| begun += usize::from(what == "Finish"),
+    );
+    assert_eq!(begun, hooks, "{refusal:?}");
+    assert_eq!(bench.record.finished.read(), hooks, "{refusal:?}");
+  }
+}
+
+/// A loop of `kind` that has asked for its build.
+fn building(bench: &Bench, kind: MemberKind) -> Stepping<Ticket, Edge<u64>> {
+  let (tx, rx) = fixtures::channel(&bench.resolved);
+  drop(tx);
+  let receiver = Arc::new(ReceiverCell::new());
+  assert!(receiver.fill(rx).is_ok());
+  let mut machine = Loop::new(
+    member(),
+    kind,
+    Arc::new(crate::driver::Words::new(Waker::noop().clone())),
+    Waker::noop().clone(),
+    PooledSeed {
+      receiver,
+      caps: Arc::new(Caps::new(&bench.resolved)),
+    },
+    bench.hands(),
+  );
+  assert_eq!(machine.step(&mut Outbox::default()), Ask::Build);
+  machine
+}
+
+#[test]
+fn a_build_that_fails_past_its_limit_says_how() {
+  type Failed = Result<Unbuilt<Utf8Bytes>, Utf8Bytes>;
+  let reason = || Utf8Bytes::from_static("no licence");
+  let failed: [fn(Utf8Bytes) -> Failed; 3] = [
+    |reason| Ok(Unbuilt::Later(reason)),
+    |reason| Ok(Unbuilt::Never(reason)),
+    Err,
+  ];
+  for kind in [MemberKind::Thread, MemberKind::Task] {
+    for failed in failed {
+      for fenced in [false, true] {
+        let bench = Bench::new(None);
+        let mut machine = building(&bench, kind);
+        let heartbeat = machine.words.heartbeat();
+        assert!(!fenced || heartbeat.fence(heartbeat.read()));
+        machine.built(match failed(reason()) {
+          Ok(unbuilt) => BuildEnd::Unbuilt(unbuilt),
+          Err(message) => BuildEnd::Panicked(message),
+        });
+        let end = to_its_hook(&mut machine, &mut Outbox::default());
+        assert_eq!(
+          end,
+          Ask::End(End::Stated(Fact::Unbuilt(member(), failed(reason())))),
+          "{kind:?}, fenced {fenced}"
+        );
+      }
+    }
+  }
+}
+
+#[test]
+fn a_state_built_past_its_limit_is_dropped_and_never_enlisted() {
+  for (kind, fact) in [
+    (MemberKind::Thread, Fact::Late(member())),
+    (MemberKind::Task, Fact::Crashed(member())),
+  ] {
+    let bench = Bench::new(None);
+    let mut machine = building(&bench, kind);
+    let heartbeat = machine.words.heartbeat();
+    assert!(heartbeat.fence(heartbeat.read()));
+    machine.built(BuildEnd::Built);
+    let mut out = Outbox::default();
+    assert_eq!(to_its_hook(&mut machine, &mut out), Ask::DropState);
+    machine.state_dropped();
+    let end = to_its_hook(&mut machine, &mut out);
+    assert_eq!(end, Ask::End(End::Stated(fact)), "{kind:?}");
+    assert!(out.facts.is_empty(), "{:?}", out.facts);
+  }
 }
 
 #[test]

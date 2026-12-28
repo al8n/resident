@@ -631,7 +631,8 @@ impl TeamOptions {
     self
   }
 
-  /// The same options, with `quarantine` blamed fingerprints remembered.
+  /// The same options, with `quarantine` blamed fingerprints remembered. With 0 the team remembers
+  /// none, refuses no item for its content, and asks no body for a `fingerprint`.
   #[must_use]
   pub fn with_quarantine(mut self, quarantine: usize) -> Self {
     self.quarantine = quarantine;

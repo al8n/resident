@@ -2539,7 +2539,10 @@ pub(crate) struct Hands<I, G: Claim, D, O> {
   /// in the order of those places. The ledger refuses the entries in that order, so each refusal
   /// takes the front once, and settling a batch costs one step for each entry refused.
   quarantined: VecDeque<(usize, Loss)>,
-  /// The blamed item's place, and its fingerprint, read with its claim at rest: the settle that
+  /// The fingerprints that this turn read, each with its item's place in the batch, on their way to
+  /// the items' claims.
+  prints: Vec<(usize, Box<Fingerprint>)>,
+  /// The blamed item's place, and its fingerprint, read from its claim at rest: the settle that
   /// blames it quarantines the fingerprint, once it has taken the claim and before it answers.
   blame: Option<(usize, Fingerprint)>,
   /// Whether the settle that blames the turn's item took its claim: whether this member blamed it.
@@ -2735,8 +2738,10 @@ impl<I, G: Claim, D: Downstream<G::Origin, O>, O> Hands<I, G, D, O>
 where
   G::Fault: fmt::Display,
 {
-  /// The hands of `member`'s state, of the team `label`, over `shares`.
+  /// The hands of `member`'s state, of the team `label`, over `shares`: from here on a blame that
+  /// closes the member's claims has the team's quarantine.
   pub(crate) fn new(member: Member, label: Utf8Bytes, shares: Shares<I, G, D>) -> Self {
+    shares.claims.blame_into(Arc::clone(&shares.quarantine));
     Self {
       member,
       label,
@@ -2752,6 +2757,7 @@ where
       items: Vec::new(),
       filed: Vec::new(),
       quarantined: VecDeque::new(),
+      prints: Vec::new(),
       blame: None,
       blamed: false,
       marked: false,
@@ -2810,14 +2816,19 @@ where
     Lent::Closed
   }
 
-  /// Reads what stands against each entry: whether its caller let go; then, only where the
-  /// quarantine is not empty, its fingerprint, and the loss that blamed it, kept in the order of
-  /// the entries' places. Then the ledger is told that the turn began.
+  /// Reads what stands against each entry: whether its caller let go; and then the loss that the
+  /// quarantine holds against its fingerprint, kept in the order of the entries' places. Then the
+  /// ledger is told that the turn began.
+  ///
+  /// The item's first turn reads its fingerprint, whether the quarantine holds anything or not, and
+  /// puts it with the item's claim. From then on it is the claim's: in a suspect's turn, and where
+  /// the item is blamed, be it by a team whose member never comes back from this turn's call.
   ///
   /// Nothing is read against an item that a `prepare` began on already: from then on the team works
   /// it to its end, and its body asks by itself whether its caller let go.
   pub(crate) fn begin(&mut self) {
     let reads = self.kind != TurnKind::Advance && !self.second;
+    let first = self.kind != TurnKind::Suspect && self.shares.quarantine.remembers();
     let watched = !self.shares.quarantine.is_empty();
     let mut entries = Vec::with_capacity(self.places.len());
     for at in 0..self.places.len() {
@@ -2831,13 +2842,16 @@ where
         &mut self.caught,
       ) {
         Some(OutcomeKind::Withdrawn)
-      } else if watched && let Some(loss) = self.blamed(at) {
+      } else if let Some(loss) = self.blamed(at, first, watched) {
         self.quarantined.push_back((at, loss));
         Some(OutcomeKind::Quarantined)
       } else {
         None
       };
       entries.push(against);
+    }
+    if !self.prints.is_empty() {
+      self.shares.claims.keep_prints(&mut self.prints);
     }
     self.handle(Input::Began {
       kind: self.kind,
@@ -3185,12 +3199,25 @@ where
     self.actions.reverse();
   }
 
-  /// The loss that the quarantine holds against the fingerprint of the payload at `at`, where it
-  /// has one.
-  fn blamed(&mut self, at: usize) -> Option<Loss> {
-    let place = self.places.get(at)?.as_ref()?;
-    let fingerprint = read_fingerprint(self.shares.fingerprint, &place.item, &mut self.caught)?;
-    self.shares.quarantine.blamed(&fingerprint)
+  /// The loss that the quarantine holds against the fingerprint of the item at `at`, where it has
+  /// one. `first`: it is the item's first turn, which reads that fingerprint, and keeps it. Else the
+  /// item's claim has it, where one was read. `watched`: the quarantine holds something.
+  fn blamed(&mut self, at: usize, first: bool, watched: bool) -> Option<Loss> {
+    let fingerprint = if first {
+      let place = self.places.get(at)?.as_ref()?;
+      let read = read_fingerprint(self.shares.fingerprint, &place.item, &mut self.caught)?;
+      self.prints.push((at, Box::new(read)));
+      read
+    } else if watched {
+      self.shares.claims.fingerprint(at)?
+    } else {
+      return None;
+    };
+    if watched {
+      self.shares.quarantine.blamed(&fingerprint)
+    } else {
+      None
+    }
   }
 
   /// A refusal: the claim at `at`, where it is still there, is settled so, and then its `settled`
@@ -3376,14 +3403,10 @@ where
     }
   }
 
-  /// The blamed item's fingerprint, read under a catch with its claim at rest, and kept for the
-  /// settle that blames it.
+  /// The blamed item's fingerprint, as its claim at rest has it, kept for the settle that blames it.
   fn quarantine(&mut self, at: usize) {
-    let Some(Some(place)) = self.places.get(at) else {
-      return;
-    };
-    self.blame = read_fingerprint(self.shares.fingerprint, &place.item, &mut self.caught)
-      .map(|fingerprint| (at, fingerprint));
+    let fingerprint = self.shares.claims.fingerprint(at);
+    self.blame = fingerprint.map(|fingerprint| (at, fingerprint));
   }
 
   /// The item at `at` is asked again, alone, and only where its `requeued` mark was told. The mark
@@ -4209,7 +4232,19 @@ where
         Ask::Build
       }
       Phase::BuildWrite(built) => {
-        self.write(Activity::Idle, None, false, false, Phase::BuildFact(built))
+        let fenced = self
+          .words
+          .heartbeat()
+          .set(&self.beat, Activity::Idle, None, false, false)
+          .is_err();
+        // A build that failed has no state to let go of, and its answer decides whether its member
+        // is built again: it is stated, however late it comes.
+        self.phase = if fenced && matches!(built, BuildEnd::Built) {
+          Phase::LetGo
+        } else {
+          Phase::BuildFact(built)
+        };
+        Ask::Go
       }
       Phase::BuildFact(built) => match built {
         BuildEnd::Built => {
@@ -4300,8 +4335,15 @@ where
           Poll::Ready(Took::Finish) => {
             self.takes_this_poll = self.takes_this_poll.saturating_add(1);
             // An aborting stop gives no hook: the state goes as a closed stream's does, and the next
-            // take reads the stop.
-            self.phase = if self.words.stop().is_raised() {
+            // take reads the stop. Such a stop ends the input before it signals the members, so the
+            // take may have found the end while this member's own word is still to come: the team's
+            // record says so by then.
+            let ends_early = self.words.stop().is_raised()
+              || self
+                .hands
+                .as_ref()
+                .is_some_and(|hands| hands.shares.record.is_ended_early());
+            self.phase = if ends_early {
               Phase::StateWrite
             } else {
               Phase::FinishBegin

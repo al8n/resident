@@ -1,20 +1,14 @@
 diff --git a/src/member.rs b/src/member.rs
-index 7647c8a..263a078 100644
+index 139581c..7b5a73a 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -1488,11 +1488,14 @@
-   /// The blamed item's fingerprint, read under a catch with its claim at rest, and kept for the
-   /// settle that blames it.
+@@ -3405,8 +3405,9 @@ where
+ 
+   /// The blamed item's fingerprint, as its claim at rest has it, kept for the settle that blames it.
    fn quarantine(&mut self, at: usize) {
--    let Some(Some(place)) = self.places.get(at) else {
-+    let (Some(Some(place)), Some(loss)) = (self.places.get(at), &self.loss) else {
-       return;
-     };
--    self.blame = read_fingerprint(self.shares.fingerprint, &place.item, &mut self.caught)
--      .map(|fingerprint| (at, fingerprint));
-+    if let Some(fingerprint) =
-+      read_fingerprint(self.shares.fingerprint, &place.item, &mut self.caught)
-+    {
+-    let fingerprint = self.shares.claims.fingerprint(at);
+-    self.blame = fingerprint.map(|fingerprint| (at, fingerprint));
++    if let (Some(fingerprint), Some(loss)) = (self.shares.claims.fingerprint(at), &self.loss) {
 +      self.shares.quarantine.add(fingerprint, loss.clone());
 +    }
    }

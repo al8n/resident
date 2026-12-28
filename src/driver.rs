@@ -225,6 +225,16 @@ impl Record {
     lock(&self.refusal).clone()
   }
 
+  /// Whether the team is ending with no `finish` that has not begun: by an aborting stop, or by its
+  /// death. The refusal that says so is written before the team's input is closed, and before any
+  /// member is signalled.
+  pub(crate) fn is_ended_early(&self) -> bool {
+    !matches!(
+      &*lock(&self.refusal),
+      None | Some(Unanswered::Stopped(Stopping::Graceful))
+    )
+  }
+
   /// Writes the published snapshot rows in place, under the record's lock: `write` reads the
   /// supervisor's own state, and calls no code of a caller's.
   pub(crate) fn publish(&self, write: impl FnOnce(&mut Published)) {

@@ -1,0 +1,17 @@
+diff --git a/src/member.rs b/src/member.rs
+index 139581c..1bdb64b 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -4338,11 +4338,7 @@ where
+             // take reads the stop. Such a stop ends the input before it signals the members, so the
+             // take may have found the end while this member's own word is still to come: the team's
+             // record says so by then.
+-            let ends_early = self.words.stop().is_raised()
+-              || self
+-                .hands
+-                .as_ref()
+-                .is_some_and(|hands| hands.shares.record.is_ended_early());
++            let ends_early = self.words.stop().is_raised();
+             self.phase = if ends_early {
+               Phase::StateWrite
+             } else {

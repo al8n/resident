@@ -1,17 +1,20 @@
 diff --git a/src/member.rs b/src/member.rs
-index 3ae843c..e6696be 100644
+index 139581c..32a42f9 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -4260,11 +4260,7 @@ where
-             self.takes_this_poll = self.takes_this_poll.saturating_add(1);
-             // An aborting stop gives no hook: the state goes as a closed stream's does, and the next
-             // take reads the stop.
--            self.phase = if self.words.stop().is_raised() {
--              Phase::StateWrite
--            } else {
--              Phase::FinishBegin
--            };
-+            self.phase = Phase::FinishBegin;
-             Ask::Go
-           }
-           Poll::Ready(Took::Ended) => {
+@@ -4338,11 +4338,10 @@ where
+             // take reads the stop. Such a stop ends the input before it signals the members, so the
+             // take may have found the end while this member's own word is still to come: the team's
+             // record says so by then.
+-            let ends_early = self.words.stop().is_raised()
+-              || self
+-                .hands
+-                .as_ref()
+-                .is_some_and(|hands| hands.shares.record.is_ended_early());
++            let ends_early = self
++              .hands
++              .as_ref()
++              .is_some_and(|hands| hands.shares.record.is_ended_early());
+             self.phase = if ends_early {
+               Phase::StateWrite
+             } else {

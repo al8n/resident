@@ -1,10 +1,10 @@
 diff --git a/src/claim.rs b/src/claim.rs
-index 7f4dbc9..327779d 100644
+index 8c1d70d..a05a6b4 100644
 --- a/src/claim.rs
 +++ b/src/claim.rs
-@@ -515,7 +515,7 @@ impl<G: Claim> Claims<G> {
+@@ -648,7 +648,7 @@ impl<G: Claim> Claims<G> {
          Book::Open { spots, .. } => {
-           let out = walk(spots).any(|spot| matches!(spot, Spot::Out));
+           let out = walk(spots).any(|spot| matches!(spot, Spot::Out(_)));
            let mut gone = Vec::new();
 -          if !out {
 +          {

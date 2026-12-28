@@ -1,0 +1,13 @@
+diff --git a/src/claim.rs b/src/claim.rs
+index 8c1d70d..588dd53 100644
+--- a/src/claim.rs
++++ b/src/claim.rs
+@@ -615,7 +615,7 @@ impl<G: Claim> Claims<G> {
+         Book::Closed(outcome) => {
+           // Cloned while the claim is still this door's local: a clone that unwound would drop
+           // the claim after the lock is let go.
+-          let outcome = outcome.clone();
++          let outcome = past_the_close(outcome);
+           (None, Some((claim, outcome)))
+         }
+       }
