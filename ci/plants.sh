@@ -14,10 +14,12 @@
 # Each line of the manifest names a patch of `ci/plants`, and the full path of one unit test. For
 # each line the patch is applied to a clean tree, that one test is run with every feature on, and
 # the patch is taken back out. The line passes only where libtest printed `test <path> ... FAILED`
-# (or, for a `loom` model whose planted defect is a deadlock, where loom panicked with a deadlock
-# inside that named test before libtest could summarize). A law that never ran was not seen red. A
-# patch that no longer applies, or that does not compile, fails its line, and any failed line fails
-# the run. Blank lines and lines that start with `#` are skipped.
+# (or, for a `loom` model, where cargo exited non-zero and either loom panicked with a deadlock
+# inside that named test, or that named test panicked under `src/models/` and a destructor during
+# unwinding then aborted the process with `thread caused non-unwinding panic. aborting.`). A law
+# that never ran was not seen red. A patch that no longer applies, or that does not compile, fails
+# its line, and any failed line fails the run. Blank lines and lines that start with `#` are
+# skipped.
 #
 # A third word names a runner: `stress` runs the named test in the `stress` integration test binary
 # (`--release --all-features --test stress -- --include-ignored --test-threads=1`); `strict` runs
@@ -178,6 +180,14 @@ while read -r patch test runner rest || [ -n "${patch:-}" ]; do
     && grep -qF "thread '$test' " <<<"$output" \
     && grep -qF "deadlock; threads = " <<<"$output"; then
     echo "$patch: \`$test\` was seen red (loom deadlock)"
+  elif [ "${runner:-}" = loom ] \
+    && [ "$status" -ne 0 ] \
+    && awk -v prefix="thread '$test' " '
+      index($0, prefix) == 1 && substr($0, length(prefix) + 1) ~ /^(\([0-9]+\) )?panicked at src\/models\// { found = 1 }
+      END { exit !found }
+    ' <<<"$output" \
+    && grep -qF "thread caused non-unwinding panic. aborting." <<<"$output"; then
+    echo "$patch: \`$test\` was seen red (loom abort after model panic)"
   else
     echo "::error::$patch: libtest did not print \`test $test ... FAILED\` (cargo exited $status)"
     failed=1

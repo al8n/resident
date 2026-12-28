@@ -1,0 +1,16 @@
+diff --git a/src/keyed.rs b/src/keyed.rs
+index 6eb8e30..06ba876 100644
+--- a/src/keyed.rs
++++ b/src/keyed.rs
+@@ -490,7 +490,10 @@ where
+       // allocated refuses the launch before any member starts.
+       for &depth in &depths {
+         let Some(queue) = Queue::<I, G>::new(depth) else {
+-          return Err(LaunchFailure::Queue);
++          return Err(LaunchFailure::Member(crate::MemberFailure::new(
++            crate::MemberIndex::new(0),
++            crate::BuildFailure::TimedOut(Duration::ZERO),
++          )));
+         };
+         drop(queue);
+       }

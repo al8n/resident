@@ -1,8 +1,8 @@
 diff --git a/src/body.rs b/src/body.rs
-index e140441..4007904 100644
+index 02dc701..d32c15f 100644
 --- a/src/body.rs
 +++ b/src/body.rs
-@@ -304,7 +304,7 @@ where
+@@ -377,7 +377,7 @@ where
              // `in_call` answers no empty place.
              None => uncalled(),
            },
@@ -11,7 +11,7 @@ index e140441..4007904 100644
            Called::Fenced => CallEnd::Fenced,
          }
        }
-@@ -351,7 +351,7 @@ async fn drive<F: Future, D: Clone, O>(
+@@ -444,7 +444,7 @@ async fn drive<F: Future, D: Clone, O>(
        )
        .await
      }
@@ -20,7 +20,16 @@ index e140441..4007904 100644
    }
  }
  
-@@ -359,7 +359,7 @@ async fn drive<F: Future, D: Clone, O>(
+@@ -452,7 +452,7 @@ async fn drive<F: Future, D: Clone, O>(
+ fn finished(called: Called<()>) -> FinishEnd {
+   match called {
+     Called::Returned(_) => FinishEnd::Returned,
+-    Called::Panicked(payload) => FinishEnd::Panicked(payload),
++    Called::Panicked(payload) => FinishEnd::Panicked(Held::new(payload)),
+     Called::Fenced => FinishEnd::Fenced,
+   }
+ }
+@@ -461,7 +461,7 @@ fn finished(called: Called<()>) -> FinishEnd {
  fn awaited<F, M>(called: Called<Result<(), Fault<F>>>) -> CallEnd<F, M> {
    match called {
      Called::Returned(returned) => CallEnd::Ended(Ended::Returned(returned)),
@@ -30,10 +39,10 @@ index e140441..4007904 100644
    }
  }
 diff --git a/src/driver.rs b/src/driver.rs
-index d29d3ad..5e1ebe4 100644
+index 8ff10b6..e2c2431 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -2954,9 +2954,7 @@ where
+@@ -3060,9 +3060,7 @@ where
      let attended = flusher::attended(words, generation, inner);
      let flusher_future = async move {
        let observer = outer_observer;
@@ -45,10 +54,10 @@ index d29d3ad..5e1ebe4 100644
          let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
          payloads.push(payload);
 diff --git a/src/flusher.rs b/src/flusher.rs
-index 73c460d..06e92ea 100644
+index 1e5d4e3..faecce5 100644
 --- a/src/flusher.rs
 +++ b/src/flusher.rs
-@@ -853,7 +853,7 @@ pub(crate) fn attended<F: Future>(
+@@ -854,7 +854,7 @@ pub(crate) fn attended<F: Future>(
    words: std::sync::Arc<FlusherWords>,
    generation: u64,
    inner: F,
@@ -57,7 +66,7 @@ index 73c460d..06e92ea 100644
    let inner = Held::new(inner);
    async move {
      let inner = pin!(inner.into_inner());
-@@ -866,7 +866,7 @@ pub(crate) fn attended<F: Future>(
+@@ -867,7 +867,7 @@ pub(crate) fn attended<F: Future>(
            // A runtime's waker that cannot be kept would leave the flusher with no wake: the clone's
            // panic ends it, as a panic of a poll does.
            inner.let_go();
@@ -66,7 +75,7 @@ index 73c460d..06e92ea 100644
          }
        };
        #[cfg(all(test, not(loom)))]
-@@ -891,7 +891,7 @@ pub(crate) fn attended<F: Future>(
+@@ -892,7 +892,7 @@ pub(crate) fn attended<F: Future>(
          Ok(Poll::Pending) => Poll::Pending,
          Err(payload) => {
            inner.let_go();
@@ -76,10 +85,10 @@ index 73c460d..06e92ea 100644
        }
      })
 diff --git a/src/park.rs b/src/park.rs
-index 1076de0..d717c8c 100644
+index 4125b0f..9bf3567 100644
 --- a/src/park.rs
 +++ b/src/park.rs
-@@ -311,7 +311,7 @@ impl<F> Drop for Pinned<'_, F> {
+@@ -317,7 +317,7 @@ impl<F> Drop for Pinned<'_, F> {
  pub(crate) fn attended<F: Future>(
    member: std::sync::Arc<MemberWaker>,
    inner: F,
@@ -88,7 +97,7 @@ index 1076de0..d717c8c 100644
    let inner = Held::new(inner);
    async move {
      let inner = pin!(inner.into_inner());
-@@ -322,7 +322,7 @@ pub(crate) fn attended<F: Future>(
+@@ -328,7 +328,7 @@ pub(crate) fn attended<F: Future>(
          // A runtime's waker that cannot be kept would leave the task with no wake: the clone's
          // panic ends it, as a panic of a poll does.
          inner.let_go();
@@ -97,7 +106,7 @@ index 1076de0..d717c8c 100644
        }
        member.run.enter();
        // The closure polls the pinned future alone: one that unwinds is let go below, whole or not.
-@@ -340,7 +340,7 @@ pub(crate) fn attended<F: Future>(
+@@ -346,7 +346,7 @@ pub(crate) fn attended<F: Future>(
          Ok(Poll::Pending) => Poll::Pending,
          Err(payload) => {
            inner.let_go();
@@ -106,7 +115,7 @@ index 1076de0..d717c8c 100644
          }
        }
      })
-@@ -354,7 +354,7 @@ pub(crate) enum Called<T> {
+@@ -360,7 +360,7 @@ pub(crate) enum Called<T> {
    /// It returned this.
    Returned(Held<T>),
    /// A poll of it panicked, with this.
@@ -115,7 +124,7 @@ index 1076de0..d717c8c 100644
    /// A write that begins a poll met the fence: the call's future was polled no more, and was let
    /// go.
    Fenced,
-@@ -438,7 +438,7 @@ pub(crate) fn in_call<F: Future>(
+@@ -444,7 +444,7 @@ pub(crate) fn in_call<F: Future>(
          }
          Err(payload) => {
            call.let_go();

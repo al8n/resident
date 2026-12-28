@@ -1704,6 +1704,15 @@ fn a_graceful_stop_advances_what_its_windows_hold() {
     sim.end_input();
     sim.release(m1);
     sim.advance(secs(1));
+    assert!(
+      !sim.table().lists.has_ended(),
+      "a graceful stop keeps the team open while a window holds items"
+    );
+    assert_eq!(
+      sim.state(m1),
+      MemberState::Leaving,
+      "the stream's owner stays until its window is empty"
+    );
     sim.open(g2);
     sim.advance(secs(2));
 

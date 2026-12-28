@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index e18c4df..fe0fa75 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -921,7 +921,7 @@ impl Supervisor {
+     }
+ 
+     let busy = watching.busy;
+-    let call = working.then(|| now.saturating_since(seen.at));
++    let call = (working && sample.heartbeat.call).then(|| now.saturating_since(seen.at));
+     // A wake is measured from its mark: under a call, from the mark alone; under a wait's word, on
+     // one heartbeat as well, once a sample before this one read it, as the fence measures it.
+     let starved = if working {
