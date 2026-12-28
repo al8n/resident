@@ -33,7 +33,7 @@ fairlane = { version = "0.2", default-features = false, features = ["derive", "p
 agnostic-lite = { version = "0.7", default-features = false, features = ["std", "time"] }
 futures-channel = { version = "0.3", default-features = false, features = ["std"] }
 # `Utf8Bytes`: the crate's one text carrier. No `String` in a public type.
-packvec = { version = "0.2", default-features = false, features = ["std"] }
+packvec = { version = "0.3", default-features = false, features = ["std"] }
 # `TeamLane::Bands`.
 hybrid-array = "0.4"
 typenum = "1"
