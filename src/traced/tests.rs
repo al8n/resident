@@ -79,7 +79,9 @@ fn a_listener_hears_a_callsite_that_another_thread_met_first() {
 }
 
 /// An observer whose own drop panics where it is `armed`.
-struct Goes(#[allow(dead_code, reason = "held for its drop")] Option<Box<dyn Any + Send>>);
+struct Goes {
+  _payload: Option<Box<dyn Any + Send>>,
+}
 
 // The payload is never shared: it is dropped alone.
 impl Observer for Mutex<Goes> {}
@@ -97,7 +99,12 @@ fn a_span_whose_close_panics_goes_before_the_observer() {
       ..Listener::new(&heard)
     };
     with_default(listener, || {
-      Traced::new(Mutex::new(Goes(payload(&drops, armed))), LABEL)
+      Traced::new(
+        Mutex::new(Goes {
+          _payload: payload(&drops, armed),
+        }),
+        LABEL,
+      )
     })
   };
 
@@ -494,8 +501,7 @@ fn a_span_is_never_left_in_an_unwind() {
         &Event::Defect(Defect::new("a defect")),
       )
     });
-    let lines = std::mem::take(&mut *lines.lock().unwrap());
-    lines
+    std::mem::take(&mut *lines.lock().unwrap())
   };
 
   let unwinds = Arc::new(AtomicUsize::new(0));

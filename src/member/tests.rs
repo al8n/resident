@@ -4129,8 +4129,10 @@ fn a_fenced_members_doors_agree_on_what_became_of_an_item() {
   let log = Log::default();
   let below = Below::new(8, &log);
   let cx = &mut Context::from_waker(Waker::noop());
+  /// A door check invoked against a fenced member's doors.
+  type DoorRefusal = fn(&mut MemberDoors<'_, Ticket, Edge<u64>>, &mut Context<'_>);
   // What the body was told, by each door that refuses at the fence.
-  let refusals: [fn(&mut MemberDoors<'_, Ticket, Edge<u64>>, &mut Context<'_>); 2] = [
+  let refusals: [DoorRefusal; 2] = [
     |doors, cx| {
       assert!(matches!(
         doors.emit_step(cx, &mut Emit::new(1, 80)),
@@ -4652,15 +4654,15 @@ fn member_loop_steps_build_enlist_turn_and_graceful_exit() {
 /// The loop of a pooled member whose claims are `G`s, over the node below `D`.
 type Stepping<G, D> = Loop<PooledIntake<Item, G, Priority, DefaultPolicy<Band<Priority>>>, D, u64>;
 
+/// A pooled sender carrying banded items for stepping tests.
+type SteppingSender<G> = Sender<Banded<Item, G, Priority>, Band<Priority>>;
+
 /// The loop of the member that holds `hands`, whose state is built, over a channel of its own; and
 /// the end that sends into that.
 fn stepping<G, D>(
   resolved: &Resolved<Priority>,
   hands: Hands<Item, G, D, u64>,
-) -> (
-  Stepping<G, D>,
-  Sender<Banded<Item, G, Priority>, Band<Priority>>,
-)
+) -> (Stepping<G, D>, SteppingSender<G>)
 where
   G: Claim<Fault = &'static str>,
   D: Downstream<G::Origin, u64>,

@@ -1319,7 +1319,7 @@ fn reference_run(kind: MemberKind, freeze: Freeze) -> Sim {
 
 fn reference_run_of(plan: Plan, kind: MemberKind, freeze: Freeze) -> Sim {
   let mut sim = Sim::new(plan);
-  sim.watch_clauses(format!("{kind:?}, {freeze:?}"));
+  sim.watch_pooled_clauses(format!("{kind:?}, {freeze:?}"));
   match freeze {
     Freeze::Nobody => sim.trace_places(),
     Freeze::After(index, count) => sim.freeze_after(index, count),
@@ -3255,7 +3255,7 @@ fn p32_g_every_declared_service_sees_its_end() {
     let mut sim = Sim::new(service_plan(kind));
     if let Some((index, count)) = freeze {
       sim.freeze_after(index, count);
-      sim.watch_clauses(format!("{kind:?} service freeze {index} after {count}"));
+      sim.watch_pooled_clauses(format!("{kind:?} service freeze {index} after {count}"));
     } else {
       sim.trace_places();
     }

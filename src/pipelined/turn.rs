@@ -93,10 +93,6 @@ impl<'t, W: Pipelined + ?Sized> Turn<'t, W> {
   /// # Errors
   ///
   /// As [`Turn::request`](crate::Turn::request)'s.
-  #[expect(
-    clippy::result_large_err,
-    reason = "the error variant carries the public RequestError type"
-  )]
   pub fn request<K: Service>(
     &mut self,
     service: K,
@@ -233,10 +229,6 @@ impl<'t, W: AsyncPipelined + ?Sized> AsyncTurn<'t, W> {
   /// # Panics
   ///
   /// Where the returned future is polled again after it has answered.
-  #[expect(
-    clippy::result_large_err,
-    reason = "the error variant carries the public RequestError type"
-  )]
   pub fn request<K: Service>(
     &mut self,
     service: K,

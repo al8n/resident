@@ -219,7 +219,6 @@ impl Finished {
   }
 
   /// One more hook returned. The count saturates: at its largest, it stays there.
-  #[allow(dead_code, reason = "called by the graceful-stop finish hook")]
   pub(crate) fn add(&self) {
     self.0.update(Ordering::AcqRel, Ordering::Acquire, |count| {
       count.saturating_add(1)

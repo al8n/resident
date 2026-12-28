@@ -10,7 +10,9 @@ use crate::{
   driver::Fact,
   fixtures::{
     Crash, DropsWith, Entry as Logged, Log,
-    keyed::{Call, PipelinedRig, Place, Prepared, answers, filed, of, story, the_next_default_panics},
+    keyed::{
+      Call, PipelinedRig, Place, Prepared, answers, filed, of, story, the_next_default_panics,
+    },
     table::{A, B, lost},
   },
   keyed::Movable,

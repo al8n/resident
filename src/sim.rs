@@ -1,7 +1,3 @@
-#![allow(
-  dead_code,
-  reason = "the tests' own team: not every test configuration calls every helper"
-)]
 //! One team (pooled, keyed, or pipelined), whole, on one thread: the supervisor, the real member
 //! loop machine and door steps, the real channel, words, cells, flusher, driver acts and hands,
 //! scripted bodies and builds, and an order of who moves next. It starts no thread, parks nothing,
@@ -30,7 +26,7 @@ use std::{
   sync::{Arc, Weak},
 };
 
-use fairlane::{Elapsed, FirstOf, Lane, Moment, PassLimit, Receiver, Sender};
+use fairlane::{Elapsed, FirstOf, Lane, Moment, PassLimit, Sender};
 use packvec::Utf8Bytes;
 
 use self::{
@@ -79,9 +75,6 @@ type Policy = FirstOf<PassLimit<Band<Priority>>, Elapsed<Band<Priority>, SimCloc
 
 /// The team's sender.
 type SimSender = Sender<Message, Band<Priority>, Policy>;
-
-/// The team's receiver.
-type SimReceiverEnd = Receiver<Message, Band<Priority>, Policy>;
 
 /// A generation's receiver cell.
 type SimReceiver = crate::cell::ReceiverCell<Message, Band<Priority>, Policy>;
@@ -383,10 +376,6 @@ where
     >,
 {
   /// Reserves capacity for item `id` on `lane` without sending it yet.
-  #[expect(
-    clippy::result_large_err,
-    reason = "simulator returns the public TryRefused type directly"
-  )]
   fn reserve(&mut self, lane: Priority, id: u64) -> Result<(), TryRefused> {
     assert!(
       self.staffed,

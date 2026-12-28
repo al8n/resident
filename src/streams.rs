@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "stream table for keyed and pipelined teams")]
 //! A keyed team's stream table: the pure machine that is told what happened to an item's stream,
 //! and answers which stream takes an item, which streams end, which one is next in its key's line,
 //! and what its driver closes and lists.
@@ -194,6 +193,7 @@ pub(crate) struct Scopes<C>(Vec<C>);
 
 impl<C> Scopes<C> {
   /// The scopes, in order.
+  #[cfg(test)]
   pub(crate) fn as_slice(&self) -> &[C] {
     &self.0
   }
@@ -253,16 +253,19 @@ impl<K, C, E> Default for Removed<K, C, E> {
 
 impl<K, C, E> Removed<K, C, E> {
   /// How many keys it holds.
+  #[cfg(test)]
   pub(crate) fn keys(&self) -> usize {
     self.keys.len()
   }
 
   /// How many scopes it holds.
+  #[cfg(test)]
   pub(crate) fn scopes(&self) -> usize {
     self.scopes.len()
   }
 
   /// How many handles on a stream's cells it holds.
+  #[cfg(test)]
   pub(crate) fn queues(&self) -> usize {
     self.queues.len()
   }
@@ -1484,6 +1487,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   }
 
   /// The member that the table keeps for the entry `id`, where it keeps one.
+  #[cfg(test)]
   pub(crate) fn member(&self, id: StreamId) -> Option<Member> {
     self.entries.get(&id).and_then(|record| record.member)
   }

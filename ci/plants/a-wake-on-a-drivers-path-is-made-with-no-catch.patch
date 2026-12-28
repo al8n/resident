@@ -1,10 +1,10 @@
 diff --git a/src/claim.rs b/src/claim.rs
-index 85b0d97..91e42e6 100644
+index 86fd8fd..29f6fbc 100644
 --- a/src/claim.rs
 +++ b/src/claim.rs
-@@ -85,10 +85,8 @@ pub(crate) fn let_go<T>(value: T, call: CallbackKind, caught: &mut Vec<Caught>)
+@@ -82,10 +82,8 @@ pub(crate) fn let_go<T>(value: T, call: CallbackKind, caught: &mut Vec<Caught>)
+ /// Wakes `waker`, which is not the crate's own code, or which wakes a runtime's, under a catch:
  /// what the wake panicked with goes into `caught`, as a `Waker`.
- #[allow(dead_code, reason = "used by member loops, flusher, and driver")]
  pub(crate) fn wake_caught(waker: &core::task::Waker, caught: &mut Vec<Caught>) {
 -  // The closure wakes the waker alone, and touches nothing of the crate's.
 -  if let Err(payload) = catch_unwind(AssertUnwindSafe(|| waker.wake_by_ref())) {

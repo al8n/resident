@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "team record shared by driver and handles")]
 //! What the supervisor keeps of one member, and the doors through which its state is written: a
 //! state leaves service only through its generation's reclaim.
 

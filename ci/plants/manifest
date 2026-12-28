@@ -59,6 +59,7 @@ the-lend-keeps-the-claims-in-the-members-hands.patch sim::tests::e41_a_hang_befo
 r19-a-lend-does-not-read-closed.patch sim::tests::e29_a_grace_between_a_take_and_its_lend_reads_stopped
 p30-a-pending-emit-keeps-its-clone.patch sim::tests::p32_one_member_frozen_at_each_instant_of_a_run
 pass-on-leaves-a-clone-with-a-wait-parked.patch sim::tests::p32_one_member_frozen_at_each_instant_of_a_run
+pass-on-leaves-a-clone-with-a-wait-parked.patch sim::tests::p32_c_every_member_but_one_frozen
 pass-on-leaves-a-parked-wait-for-work.patch sim::tests::p32_c_every_member_but_one_frozen
 a-blame-quarantines-before-its-claim-is-taken.patch member::tests::a_blame_whose_claim_was_settled_first_quarantines_nothing
 a-blame-quarantines-before-its-claim-is-taken.patch sim::tests::p32_a_member_frozen_before_its_blame_quarantines_nothing
@@ -710,10 +711,10 @@ a-look-ends-once-the-lists-are-closing.patch sim::keyed::tests::a_keyed_members_
 k17-a-departed-members-streams-stay-its-own.patch sim::keyed::tests::a_member_lost_in_a_graceful_stop_leaves_its_streams_to_others
 r10-a-late-check-in-reads-no-close.patch sim::keyed::tests::a_late_check_in_after_a_sweep
 k14-a-pinned-streams-end-waits-for-nobody.patch sim::keyed::tests::a_pinned_streams_end_waits_for_its_members_turn
-a-state-goes-under-idle.patch sim::keyed::tests::a_streams_state_that_hangs_in_its_drop_is_fenced
+a-non-call-work-is-not-fenced.patch sim::keyed::tests::a_streams_state_that_hangs_in_its_drop_is_fenced
 lookup-calls-its-opener-at-the-cap.patch sim::keyed::tests::a_keyed_team_bounds_what_it_queues
 a-lines-key-goes-under-the-tables-lock.patch wiring::tests::keyed_a_keys_drop_runs_outside_the_tables_lock
-a-launch-tries-no-lanes-queue.patch wiring::tests::keyed_an_unbuildable_queue_refuses_launch
+a-launch-refuses-a-queue-as-a-member.patch wiring::tests::keyed_an_unbuildable_queue_refuses_launch
 k12-a-give-up-seals-and-drains.patch wiring::tests::keyed_a_doom_crosses_two_teams_in_order
 k17-a-departed-members-streams-stay-its-own.patch sim::keyed::tests::a_cancelled_task_leaves_its_other_streams_to_others
 k17-an-ended-stream-waits-for-the-member-that-left.patch sim::keyed::tests::task_road_k_ended_stream_lent_to_hung_member_promotes_at_fence
@@ -730,7 +731,7 @@ a-look-ends-once-the-lists-are-closing.patch sim::keyed::tests::task_a_keyed_mem
 k17-a-departed-members-streams-stay-its-own.patch sim::keyed::tests::task_a_member_lost_in_a_graceful_stop_leaves_its_streams_to_others
 r10-a-late-check-in-reads-no-close.patch sim::keyed::tests::task_a_late_check_in_after_a_sweep
 k14-a-pinned-streams-end-waits-for-nobody.patch sim::keyed::tests::task_a_pinned_streams_end_waits_for_its_members_turn
-a-state-goes-under-idle.patch sim::keyed::tests::task_a_streams_state_that_hangs_in_its_drop_is_fenced
+a-non-call-work-is-not-fenced.patch sim::keyed::tests::task_a_streams_state_that_hangs_in_its_drop_is_fenced
 two-kinds-share-a-place.patch outcome::tests::every_kind_has_a_place_of_its_own
 a-count-follows-its-settle.patch claim::tests::a_count_stands_before_its_settle
 a-settle-is-not-counted.patch sim::tests::a_graceful_stop_serves_what_is_queued
@@ -776,7 +777,7 @@ k21-a-pass-leaves-a-members-own-streams.patch sim::pipelined::tests::a_front_beh
 an-ask-wakes-nobody.patch sim::pipelined::tests::two_kinds_of_listing_wake_two_members
 r14-a-take-asks-for-no-next.patch wiring::tests::pipelined_one_stream_is_prepared_by_two_threads
 a-snapshot-reads-one-count-twice.patch wiring::tests::pipelined_a_snapshot_reads_its_windows
-a-launch-tries-no-lanes-queue.patch wiring::tests::pipelined_a_launch_that_cannot_have_its_queues_is_refused
+a-launch-refuses-a-queue-as-a-member.patch wiring::tests::pipelined_a_launch_that_cannot_have_its_queues_is_refused
 an-awaited-prepares-fault-ends-its-call.patch body::tests::an_awaited_stage_ends_as_its_body_says
 a-stages-future-is-wrapped.patch body::tests::a_stages_future_that_panics_in_its_drop_costs_nothing
 an-awaited-pipelined-turn-gives-up-no-stream.patch pipelined::turn::tests::an_awaited_turn_works_through_its_items_doors

@@ -136,7 +136,6 @@ struct TraceContext {
   member: Member,
   key: u64,
   stream_id: Option<u64>,
-  default_panics: bool,
   drop_act: DropAct,
   log: Arc<Mutex<TraceLog>>,
 }
@@ -182,17 +181,13 @@ impl Default for Trace {
             ctx.member,
             ctx.key,
             ctx.stream_id,
-            ctx.default_panics,
             ctx.drop_act,
             Arc::clone(&ctx.log),
           )
         })
         .expect("Trace::default runs inside a keyed simulator step")
     });
-    let (member, key, stream_id, default_panics, drop_act, log) = ctx;
-    if default_panics {
-      panic!("a stream's Default that panics");
-    }
+    let (member, key, stream_id, drop_act, log) = ctx;
     let trace_id = log.lock().unwrap_or_else(PoisonError::into_inner).next_id();
     Self {
       trace_id,
@@ -619,6 +614,9 @@ pub(super) type WindowSimIntake<M> =
 /// Pipelined field over [`PipelinedIntake`] and [`Ahead`].
 pub(super) type WindowField<M> = KeyedField<M, WindowSimAhead, WindowSimIntake<M>>;
 
+/// One stream handle tracked by the keyed/pipelined simulator.
+type SimStream<M, B> = Stream<Item, Ticket, RestedAs<Ticket, Trace, M>, U2, B>;
+
 /// Hooks that specialize [`KeyedField`] between [`Straight`] (keyed) and [`Ahead`] (pipelined).
 pub(super) trait SimBetween<M: Mobility<Trace>, J>: Lifts<Item, Ticket> + 'static
 where
@@ -655,8 +653,7 @@ where
 
   fn current_stream(intake: &J) -> Option<StreamId>;
 
-  fn current_handles(intake: &J)
-  -> Vec<Stream<Item, Ticket, RestedAs<Ticket, Trace, M>, U2, Self>>;
+  fn current_handles(intake: &J) -> Vec<SimStream<M, Self>>;
 
   fn drops_the_state_in_hand(intake: &J) -> bool;
 
@@ -700,7 +697,7 @@ impl<M: Mobility<Trace>> SimBetween<M, KeyedIntake<u64, u64, Item, Ticket, Trace
 
   fn current_handles(
     intake: &KeyedIntake<u64, u64, Item, Ticket, Trace, M, U2>,
-  ) -> Vec<Stream<Item, Ticket, RestedAs<Ticket, Trace, M>, U2, Self>> {
+  ) -> Vec<SimStream<M, Self>> {
     intake.current_handle().into_iter().collect()
   }
 
@@ -774,9 +771,7 @@ impl<M: Mobility<Trace>> SimBetween<M, WindowSimIntake<M>> for WindowSimAhead {
     intake.current_stream()
   }
 
-  fn current_handles(
-    intake: &WindowSimIntake<M>,
-  ) -> Vec<Stream<Item, Ticket, RestedAs<Ticket, Trace, M>, U2, Self>> {
+  fn current_handles(intake: &WindowSimIntake<M>) -> Vec<SimStream<M, Self>> {
     intake.current_handles()
   }
 
@@ -796,10 +791,7 @@ impl<M: Mobility<Trace>> SimBetween<M, WindowSimIntake<M>> for WindowSimAhead {
     prep_log: &Arc<Mutex<Vec<PrepEvent>>>,
     here: &Here<'_>,
   ) {
-    let mut handles: BTreeMap<
-      StreamId,
-      Stream<Item, Ticket, RestedAs<Ticket, Trace, M>, U2, Self>,
-    > = BTreeMap::new();
+    let mut handles: BTreeMap<StreamId, SimStream<M, Self>> = BTreeMap::new();
     for stream in table.all_handles() {
       handles.insert(stream.id(), stream);
     }
@@ -1072,6 +1064,10 @@ where
       Seed = KeyedSeed<u64, u64, Item, Ticket, Trace, M, U2, B>,
     >,
 {
+  #[expect(
+    clippy::too_many_arguments,
+    reason = "simulator field constructor receives each shared team handle directly"
+  )]
   pub(super) fn new(
     plan: &Plan,
     clock: &SimClock,
@@ -1288,7 +1284,6 @@ where
       member,
       key,
       stream_id,
-      default_panics: ctx.plan.default_panics_for(key),
       drop_act: ctx.plan.stream_drop_of(key),
       log: Arc::clone(trace_log),
     };
@@ -1343,7 +1338,7 @@ where
     plan: &Plan,
     here: &Here<'_>,
   ) {
-    let extra: Vec<Stream<Item, Ticket, RestedAs<Ticket, Trace, M>, U2, B>> = gens
+    let extra: Vec<SimStream<M, B>> = gens
       .iter()
       .flat_map(|generation| B::current_handles(generation.intake()))
       .collect();

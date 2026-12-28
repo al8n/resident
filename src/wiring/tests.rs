@@ -150,7 +150,10 @@ fn public_futures_are_send() {
     }
   }
 
-  #[allow(dead_code, reason = "compile-time Send proof for public futures")]
+  #[expect(
+    clippy::too_many_arguments,
+    reason = "compile-time Send proof takes one fixture per public launch shape"
+  )]
   fn check_launch(
     options: pooled::Resolved<Priority>,
     keyed_options: keyed::Resolved<Priority>,
@@ -217,7 +220,6 @@ fn public_futures_are_send() {
     assert_send(&member);
   }
 
-  #[allow(dead_code, reason = "compile-time Send proof for public futures")]
   fn check_doors(
     producer: pooled::Producer<Item, Ticket, Priority>,
     keyed_producer: keyed::Producer<u64, u64, Item, Ticket, Priority, Pull>,
@@ -257,6 +259,11 @@ fn public_futures_are_send() {
     let emit = tail.emit((0, 0));
     assert_send(&emit);
   }
+
+  const _: () = {
+    let _ = check_launch;
+    let _ = check_doors;
+  };
 }
 
 #[tokio::test(start_paused = true)]
@@ -2918,7 +2925,9 @@ async fn a_refusal_that_no_launch_took_is_let_go_under_a_catch() {
 }
 
 /// A waker whose last drop panics.
-struct ShatterWaker(#[allow(dead_code, reason = "held for its drop")] Shatter);
+struct ShatterWaker {
+  _shatter: Shatter,
+}
 
 impl std::task::Wake for ShatterWaker {
   fn wake(self: Arc<Self>) {
@@ -2932,7 +2941,11 @@ async fn a_launch_and_a_shutdown_let_their_wakers_go_under_a_catch() {
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let order = Arc::new(Mutex::new(Vec::new()));
-  let waker = |tag| Waker::from(Arc::new(ShatterWaker(Shatter::new(tag, &order))));
+  let waker = |tag| {
+    Waker::from(Arc::new(ShatterWaker {
+      _shatter: Shatter::new(tag, &order),
+    }))
+  };
   let launch = |stepper: &Stepper| {
     let resolved = resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8);
     Box::pin(pooled::threads::<_, _, Ticket, _, _, _>(
@@ -9394,9 +9407,8 @@ async fn keyed_panics_in_key_scope_and_placer_leave_the_table_working() {
     ),
   ];
 
-  let mut next_id = 1_u64;
   let mut stubs = vec![(100, s0)];
-  for (name, bad_addr) in cases {
+  for (id, (name, bad_addr)) in (1_u64..).zip(cases) {
     let p = producer.clone();
     let err = tokio::spawn(async move {
       let _ = p.reserve(&bad_addr, Priority::Batch).await;
@@ -9409,8 +9421,6 @@ async fn keyed_panics_in_key_scope_and_placer_leave_the_table_working() {
     );
 
     // Table must remain intact and accept the next reserve.
-    let id = next_id;
-    next_id += 1;
     let (ticket, stub) = Ticket::new(id, &log);
     let good = Address::new(PanickyKey::good(10 + id)).ending();
     producer
@@ -9778,18 +9788,10 @@ async fn keyed_a_doom_crosses_two_teams_in_order() {
     }
   }
 
+  #[derive(Default)]
   struct TrackedStream {
     events: Option<Arc<Mutex<Vec<T2Event>>>>,
     dropped_tx: Option<std::sync::mpsc::Sender<()>>,
-  }
-
-  impl Default for TrackedStream {
-    fn default() -> Self {
-      Self {
-        events: None,
-        dropped_tx: None,
-      }
-    }
   }
 
   impl Drop for TrackedStream {
@@ -10993,9 +10995,8 @@ async fn task_keyed_panics_in_key_scope_and_placer_leave_the_table_working() {
     ),
   ];
 
-  let mut next_id = 1_u64;
   let mut stubs = vec![(100, s0)];
-  for (name, bad_addr) in cases {
+  for (id, (name, bad_addr)) in (1_u64..).zip(cases) {
     let p = producer.clone();
     let err = tokio::spawn(async move {
       let _ = p.reserve(&bad_addr, Priority::Batch).await;
@@ -11007,8 +11008,6 @@ async fn task_keyed_panics_in_key_scope_and_placer_leave_the_table_working() {
       "{name} panic must propagate as a task panic"
     );
 
-    let id = next_id;
-    next_id += 1;
     let (ticket, stub) = Ticket::new(id, &log);
     let good = Address::new(PanickyKey::good(10 + id)).ending();
     producer
@@ -12038,18 +12037,21 @@ async fn task_keyed_a_graceful_stop_finishes_each_open_stream_once() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn pipelined_one_stream_is_prepared_by_two_threads() {
+  /// Recorded `(item_id, prepared_result, is_last)` entries seen by `advance`.
+  type AdvancedLog = Arc<Mutex<Vec<(u64, Result<u64, &'static str>, bool)>>>;
+
   struct TwoBuild {
     gate0: crate::test_util::Gate,
     gate1: crate::test_util::Gate,
     gated: Arc<Mutex<Vec<(u64, std::thread::ThreadId)>>>,
-    advanced: Arc<Mutex<Vec<(u64, Result<u64, &'static str>, bool)>>>,
+    advanced: AdvancedLog,
   }
 
   struct TwoWork {
     gate0: crate::test_util::Gate,
     gate1: crate::test_util::Gate,
     gated: Arc<Mutex<Vec<(u64, std::thread::ThreadId)>>>,
-    advanced: Arc<Mutex<Vec<(u64, Result<u64, &'static str>, bool)>>>,
+    advanced: AdvancedLog,
   }
 
   impl Build for TwoBuild {
@@ -12827,11 +12829,14 @@ async fn pipelined_an_advance_asks_and_emits() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn task_pipelined_one_stream_is_prepared_by_two_tasks() {
+  /// Recorded `(item_id, prepared_result, is_last)` entries seen by `advance`.
+  type AdvancedLog = Arc<Mutex<Vec<(u64, Result<u64, &'static str>, bool)>>>;
+
   struct TwoTaskBuild {
     gate0: AsyncGate,
     gate1: AsyncGate,
     gated: Arc<Mutex<Vec<(u64, MemberIndex)>>>,
-    advanced: Arc<Mutex<Vec<(u64, Result<u64, &'static str>, bool)>>>,
+    advanced: AdvancedLog,
   }
 
   struct TwoTaskWork {
@@ -12839,7 +12844,7 @@ async fn task_pipelined_one_stream_is_prepared_by_two_tasks() {
     gate0: AsyncGate,
     gate1: AsyncGate,
     gated: Arc<Mutex<Vec<(u64, MemberIndex)>>>,
-    advanced: Arc<Mutex<Vec<(u64, Result<u64, &'static str>, bool)>>>,
+    advanced: AdvancedLog,
   }
 
   impl AsyncBuild for TwoTaskBuild {
@@ -13305,11 +13310,14 @@ async fn task_pipelined_an_advance_asks_and_emits() {
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn task_pipelined_a_window_of_answers_waits_on_one_stream() {
+  /// Recorded `(item_id, prepared_result, is_last)` entries seen by `advance`.
+  type AdvancedLog = Arc<Mutex<Vec<(u64, Result<u64, &'static str>, bool)>>>;
+
   struct RemoteBuild {
     gates: Arc<Vec<AsyncGate>>,
     replies: Arc<Vec<Mutex<Option<u64>>>>,
     waiting: Arc<Mutex<Vec<(u64, MemberIndex)>>>,
-    advanced: Arc<Mutex<Vec<(u64, Result<u64, &'static str>, bool)>>>,
+    advanced: AdvancedLog,
   }
 
   struct RemoteWork {
@@ -13317,7 +13325,7 @@ async fn task_pipelined_a_window_of_answers_waits_on_one_stream() {
     gates: Arc<Vec<AsyncGate>>,
     replies: Arc<Vec<Mutex<Option<u64>>>>,
     waiting: Arc<Mutex<Vec<(u64, MemberIndex)>>>,
-    advanced: Arc<Mutex<Vec<(u64, Result<u64, &'static str>, bool)>>>,
+    advanced: AdvancedLog,
   }
 
   impl AsyncBuild for RemoteBuild {
@@ -13517,17 +13525,20 @@ async fn task_pipelined_a_prepare_that_never_answers_is_cancelled() {
     }
   }
 
+  /// Recorded `(item_id, stream_count, prepared, member)` entries seen by `advance`.
+  type StreamSeenLog = Arc<Mutex<Vec<(u64, usize, u64, Member)>>>;
+
   struct CancelPrepBuild {
     gate_m1: AsyncGate,
     future_drops: Arc<AtomicUsize>,
-    stream2_seen: Arc<Mutex<Vec<(u64, usize, u64, Member)>>>,
+    stream2_seen: StreamSeenLog,
   }
 
   struct CancelPrepWork {
     member: Member,
     gate_m1: AsyncGate,
     future_drops: Arc<AtomicUsize>,
-    stream2_seen: Arc<Mutex<Vec<(u64, usize, u64, Member)>>>,
+    stream2_seen: StreamSeenLog,
   }
 
   impl AsyncBuild for CancelPrepBuild {
@@ -14319,7 +14330,7 @@ async fn a_timer_that_panics_is_told_and_made_again() {
     )
     .await;
     timers::fail(0, 0);
-    let refused = launched.err().expect("the launch is refused");
+    let refused = launched.expect_err("the launch is refused");
     assert!(matches!(refused.cause(), LaunchFailure::Member(_)));
   }
 }
@@ -14370,7 +14381,7 @@ async fn a_timer_whose_poll_panics_is_told_and_made_again() {
   )
   .await;
   TimerFault::end();
-  let refused = launched.err().expect("the launch is refused");
+  let refused = launched.expect_err("the launch is refused");
   assert!(matches!(refused.cause(), LaunchFailure::Member(_)));
   assert_eq!(observer.callback_panics(), [CallbackKind::Waker; 2]);
 }

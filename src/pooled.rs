@@ -317,7 +317,7 @@ impl<L: TeamLane> Resolved<L> {
 
   /// What one take of a member's may bring, as [`quota_over`] makes it over the caps as they were
   /// resolved.
-  #[allow(dead_code, reason = "used by unit tests to build a resolved quota")]
+  #[cfg(test)]
   pub(crate) fn quota(&self) -> Quota<Band<L>> {
     quota_over(&self.options.batch)
   }
@@ -515,7 +515,6 @@ impl<I, G: Claim> Envelope<I, G> {
   }
 
   /// The same envelope, whose item ends its stream.
-  #[allow(dead_code, reason = "sent by a keyed team's producer")]
   pub(crate) const fn ending(mut self) -> Self {
     self.last = true;
     self
@@ -587,7 +586,7 @@ pub(crate) enum Banded<I, G: Claim, L> {
   /// One item, in the caller's lane it was reserved in.
   Work(L, Envelope<I, G>),
   /// A wake token: it carries nothing, and a member that takes one lets it go.
-  #[allow(dead_code, reason = "constructed by keyed/pipelined teams and tests")]
+  #[cfg(test)]
   Wake,
 }
 
@@ -596,6 +595,7 @@ impl<I, G: Claim, L> Banded<I, G, L> {
   fn into_envelope(self) -> Option<Envelope<I, G>> {
     match self {
       Self::Suspect(envelope) | Self::Work(_, envelope) => Some(envelope),
+      #[cfg(test)]
       Self::Wake => None,
     }
   }
@@ -609,6 +609,7 @@ impl<I, G: Claim, L: TeamLane> Routed for Banded<I, G, L> {
     match self {
       Self::Suspect(_) => Band::Suspect,
       Self::Work(lane, _) => Band::Work(*lane),
+      #[cfg(test)]
       Self::Wake => Band::Wake,
     }
   }
@@ -846,10 +847,6 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   ///
   /// A poll of the channel's reserve that panics goes on through this one, once that reserve is let
   /// go: this future holds nothing else of its own.
-  #[expect(
-    clippy::result_large_err,
-    reason = "the refusal is the cold path, and its type is the public refusal"
-  )]
   pub(crate) async fn reserve(&self, lane: L) -> Result<InletPermit<'_, I, G, L, Y>, Refused> {
     if self.record.is_refusing() {
       return Err(self.refused());
@@ -862,10 +859,6 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   }
 
   /// A reserve of room in `lane` that never waits, read as [`reserve`](Self::reserve) reads it.
-  #[expect(
-    clippy::result_large_err,
-    reason = "the refusal is the cold path, and its type is the public refusal"
-  )]
   pub(crate) fn try_reserve(&self, lane: L) -> Result<InletPermit<'_, I, G, L, Y>, TryRefused> {
     if self.record.is_refusing() {
       return Err(TryRefused::Refused(self.refused()));
@@ -920,10 +913,6 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   /// hold the last of the inlet, whose release lets the team's observer go: a future that is
   /// dropped inside the panic's unwind, as a runtime drops a task whose poll panicked, then holds
   /// none of them.
-  #[expect(
-    clippy::result_large_err,
-    reason = "the refusal is the cold path, and its type is the public refusal"
-  )]
   pub(crate) fn reserve_owned(
     inlet: &Arc<Self>,
     lane: L,
@@ -952,10 +941,6 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Inlet<I, G, L, Y> {
   }
 
   /// Sends `item`, with `claim`, through `permit`: as [`send_with`](Self::send_with) sends it.
-  #[expect(
-    clippy::result_large_err,
-    reason = "a send handed back is the cold path, and its type is the public one"
-  )]
   pub(crate) fn send(
     &self,
     permit: InletPermit<'_, I, G, L, Y>,
@@ -1254,10 +1239,6 @@ impl<I, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Owned<I, G, L, Y> {
   /// token and the inlet go, with no unwind in progress; only then does the panic go on. The inlet
   /// may be the last, and its release lets the team's observer go: no drop of a caller's runs
   /// inside that unwind.
-  #[expect(
-    clippy::result_large_err,
-    reason = "a send handed back is the cold path, and its type is the public one"
-  )]
   pub(crate) fn send(self, item: I, claim: G) -> Result<(), Returned<I, G>> {
     let Self {
       permit,
@@ -1470,9 +1451,9 @@ impl<L: TeamLane> fmt::Debug for LiveOptions<L> {
 /// A team has no executor of its own. Whoever waits on it is woken on whichever thread makes its
 /// capacity, or closes its lane: a member's, inside a take; the team's supervisor's task; or
 /// another caller's, which lets its own reserve go. So this contract binds every caller of a
-/// producer, of [`Requests`](crate::Requests), and of a [`Team`]. It is `resident`'s own, and a
-/// part of what the crate asks of all [caller code](crate#caller-code). It includes `fairlane`'s,
-/// and is stricter than it in the first clause:
+/// producer, of [`Requests`](crate::Requests), and of a [`Team`](crate::Team). It is `resident`'s
+/// own, and a part of what the crate asks of all [caller code](crate#caller-code). It includes
+/// `fairlane`'s, and is stricter than it in the first clause:
 ///
 /// - the `Waker` of a task that waits here must not panic, must not block beyond a brief wait that
 ///   needs no other party (as std's `Thread::unpark` may wait for its thread to reach its park),
@@ -1511,10 +1492,6 @@ impl<I, G: Claim, L: TeamLane> Producer<I, G, L> {
   /// # Errors
   ///
   /// [`Refused`], where the team is stopping or has died.
-  #[expect(
-    clippy::result_large_err,
-    reason = "the refusal is the cold path, and its type is the public refusal"
-  )]
   pub async fn reserve(&self, lane: L) -> Result<crate::Permit<'_, I, G, L>, Refused> {
     let permit = self.inlet.reserve(lane).await?;
     Ok(crate::Permit::new(&self.inlet, permit))
@@ -1526,10 +1503,6 @@ impl<I, G: Claim, L: TeamLane> Producer<I, G, L> {
   ///
   /// [`TryRefused::Full`] where `lane` has no room now, or [`TryRefused::Refused`] where the team
   /// is stopping or has died.
-  #[expect(
-    clippy::result_large_err,
-    reason = "the refusal is the cold path, and its type is the public refusal"
-  )]
   pub fn try_reserve(&self, lane: L) -> Result<crate::Permit<'_, I, G, L>, TryRefused> {
     let permit = self.inlet.try_reserve(lane)?;
     Ok(crate::Permit::new(&self.inlet, permit))
@@ -1543,10 +1516,6 @@ impl<I, G: Claim, L: TeamLane> Producer<I, G, L> {
   /// # Errors
   ///
   /// [`Refused`], where the team is stopping or has died.
-  #[expect(
-    clippy::result_large_err,
-    reason = "the refusal is the cold path, and its type is the public refusal"
-  )]
   pub fn reserve_owned(
     &self,
     lane: L,

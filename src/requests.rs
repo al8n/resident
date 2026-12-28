@@ -402,10 +402,6 @@ where
 }
 
 /// Maps a oneshot reply outcome into the public `Result<Resp, RequestError<E, F>>`.
-#[expect(
-  clippy::result_large_err,
-  reason = "the error variant carries the public RequestError type"
-)]
 fn outcome_to_request<Resp, E, F>(
   outcome: Result<ReplyOutcome<Resp, E, F>, oneshot::Canceled>,
 ) -> Result<Resp, RequestError<E, F>> {
@@ -457,10 +453,6 @@ where
   /// [`RequestError::Failed`] if the service answered with its own error, or
   /// [`RequestError::Unanswered`] if the request was refused or left unanswered. Never returns
   /// [`RequestError::Undeclared`].
-  #[expect(
-    clippy::result_large_err,
-    reason = "the error variant carries the public RequestError type"
-  )]
   pub fn call(
     &self,
     lane: L,
@@ -517,10 +509,6 @@ where
   /// # Errors
   ///
   /// As [`call`](Self::call)'s.
-  #[expect(
-    clippy::result_large_err,
-    reason = "the error variant carries the public RequestError type"
-  )]
   pub fn call_blocking(&self, lane: L, request: Req) -> Result<Resp, RequestError<E, F>>
   where
     Req: Send,
@@ -1062,7 +1050,6 @@ impl<Res, Rep> RequestCell<Res, Rep> {
   }
 
   /// Whether either a reserve or a reply is currently parked here.
-  #[allow(dead_code, reason = "read by unit tests")]
   pub(crate) fn has_parked(&self) -> bool {
     matches!(
       &*lock(&self.state),
@@ -1070,7 +1057,6 @@ impl<Res, Rep> RequestCell<Res, Rep> {
     )
   }
 
-  #[allow(dead_code, reason = "read by unit tests")]
   pub(crate) fn is_closed(&self) -> bool {
     matches!(&*lock(&self.state), RequestState::Closed)
   }
@@ -1353,7 +1339,6 @@ pub(crate) struct ServiceCell {
 }
 
 impl ServiceCell {
-  #[allow(dead_code, reason = "used by Default and unit tests")]
   pub(crate) fn empty() -> Self {
     Self {
       state: Mutex::new(Some(Box::new([]))),
@@ -1413,7 +1398,7 @@ impl ServiceCell {
     }
   }
 
-  #[allow(dead_code, reason = "read by unit tests")]
+  #[cfg(test)]
   pub(crate) fn is_closed(&self) -> bool {
     lock(&self.state).is_none()
   }
@@ -1570,10 +1555,6 @@ impl<K: Service> Request<K> {
 
   /// Takes the final answer once [`Doors::request_step`](crate::work::Doors::request_step) has
   /// returned [`Stepped::Done`](crate::member::Stepped::Done).
-  #[expect(
-    clippy::result_large_err,
-    reason = "the error variant carries the public RequestError type"
-  )]
   pub(crate) fn take_answer(&mut self) -> RequestOutcome<K> {
     self
       .answer

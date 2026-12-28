@@ -198,6 +198,7 @@ impl<I: Send + 'static, G: Claim, L: TeamLane, Y: Policy<Band<L>>> Ways for Pool
       let (envelope, lane) = match received.into_item() {
         Banded::Work(lane, envelope) => (envelope, Some(lane)),
         Banded::Suspect(envelope) => (envelope, None),
+        #[cfg(test)]
         Banded::Wake => continue,
       };
       let (item, mut claim, origin) = envelope.open();

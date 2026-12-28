@@ -63,7 +63,6 @@ pub trait Claim: Send + 'static {
 ///
 /// A payload whose drop panics hands over a payload of its own, which may own something that only
 /// its drop gives back: so none is forgotten, however long the chain.
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) fn dispose(payload: Box<dyn Any + Send>) {
   let mut payload = payload;
   while let Err(again) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
@@ -73,7 +72,6 @@ pub(crate) fn dispose(payload: Box<dyn Any + Send>) {
 
 /// Drops `value`, a value of the caller's, under a catch: its destructor is the caller's code. What
 /// that drop panicked with goes into `caught`, under the name of `call`.
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) fn let_go<T>(value: T, call: CallbackKind, caught: &mut Vec<Caught>) {
   // The closure owns `value` alone: an unwind out of its drop leaves nothing half written.
   if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
@@ -83,7 +81,6 @@ pub(crate) fn let_go<T>(value: T, call: CallbackKind, caught: &mut Vec<Caught>) 
 
 /// Wakes `waker`, which is not the crate's own code, or which wakes a runtime's, under a catch:
 /// what the wake panicked with goes into `caught`, as a `Waker`.
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) fn wake_caught(waker: &core::task::Waker, caught: &mut Vec<Caught>) {
   // The closure wakes the waker alone, and touches nothing of the crate's.
   if let Err(payload) = catch_unwind(AssertUnwindSafe(|| waker.wake_by_ref())) {
@@ -93,7 +90,6 @@ pub(crate) fn wake_caught(waker: &core::task::Waker, caught: &mut Vec<Caught>) {
 
 /// Drops `value` under a catch, where nobody is there to be told: what its drop panicked with is
 /// disposed of.
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) fn discard<T>(value: T) {
   // The closure owns `value` alone: an unwind out of its drop leaves nothing half written.
   if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
@@ -103,7 +99,6 @@ pub(crate) fn discard<T>(value: T) {
 
 /// A caught panic's message, as text: a payload that is a `&'static str` or a `String`. Any other
 /// payload reads the empty text.
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) fn message(payload: &(dyn Any + Send)) -> Utf8Bytes {
   #[cfg(feature = "tracing")]
   if let Some(several) = payload.downcast_ref::<crate::traced::Payloads>() {
@@ -123,7 +118,6 @@ pub(crate) fn message(payload: &(dyn Any + Send)) -> Utf8Bytes {
 /// The call is the sender's own, and is not caught: where it unwinds, the claim is dropped under a
 /// catch, unsettled, with nobody to tell, and only then does its panic go on, as it was. So no drop
 /// of the caller's runs inside that unwind, where a second panic would abort the process.
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 fn origin_of<G: Claim>(claim: G) -> (G, G::Origin) {
   // The closure reads the claim, which stays this door's to let go, and writes nothing.
   match catch_unwind(AssertUnwindSafe(|| claim.origin())) {
@@ -138,7 +132,6 @@ fn origin_of<G: Claim>(claim: G) -> (G, G::Origin) {
 /// A claim that reads `Dropped` if it is let go: the backstop. Every claim the crate holds rests in
 /// one, with what its outputs are filed under, and where its item was first received: so whoever
 /// settles it tells its mark with no call into the caller's code but the mark itself.
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) struct Guarded<G: Claim> {
   /// `None` once it was settled, or handed back.
   claim: Option<G>,
@@ -155,10 +148,10 @@ pub(crate) struct Guarded<G: Claim> {
   print: Option<Box<Fingerprint>>,
 }
 
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 impl<G: Claim> Guarded<G> {
   /// Guards `claim`, and reads what its outputs are filed under: once, here. An `origin` that
   /// panics unwinds this call, as [`origin_of`] says.
+  #[cfg(test)]
   pub(crate) fn new(claim: G) -> Self {
     let (claim, origin) = origin_of(claim);
     Self {
@@ -199,6 +192,7 @@ impl<G: Claim> Guarded<G> {
   }
 
   /// What the item's outputs are filed under.
+  #[cfg(test)]
   pub(crate) const fn origin(&self) -> &G::Origin {
     self
       .origin
@@ -357,7 +351,6 @@ impl<G: Claim> Drop for Guarded<G> {
 ///
 /// The close takes the quarantine's lock inside its own, where a blame closes the claims. No door
 /// of the quarantine's takes another.
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) struct Claims<G: Claim> {
   book: Mutex<Book<G>>,
   /// Whether the claims were closed: set under the lock, by the close.
@@ -367,9 +360,9 @@ pub(crate) struct Claims<G: Claim> {
 /// What a member's settle of a claim it took answers: the fate the claim was settled with, where
 /// its `settled` mark waits to be told, and the member's own word, where the claims' close stood
 /// in its place.
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) struct Settlement<Origin, T> {
   /// The fate of the outcome the claim was settled with.
+  #[cfg(test)]
   pub(crate) fate: Fate,
   /// Where its `settled` mark waits to be told.
   pub(crate) mark: Owing<Origin>,
@@ -381,7 +374,6 @@ pub(crate) struct Settlement<Origin, T> {
 }
 
 /// Where a settled claim's `settled` mark waits to be told.
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) enum Owing<Origin> {
   /// In the claim's own place: whoever takes it from there tells it, the member that settled the
   /// claim or the claims' close. This is where the item was first received, which the member's act
@@ -394,7 +386,6 @@ pub(crate) enum Owing<Origin> {
 
 /// The claims' two states: open, with a place for each item of the turn; or closed by a
 /// settlement, with the outcome that closed them.
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 enum Book<G: Claim> {
   /// Open: a place for each item of the turn, and how many of those places hold a claim that is
   /// unsettled, at rest or out for a reading. The lend sets the count; a take of a claim that rests
@@ -412,7 +403,6 @@ enum Book<G: Claim> {
 }
 
 /// One item's place.
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 enum Spot<G: Claim> {
   /// The claim rests here.
   Resting(Guarded<G>),
@@ -425,7 +415,6 @@ enum Spot<G: Claim> {
   Owed(Owed<G::Origin>),
 }
 
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 impl<G: Claim> Claims<G> {
   /// Claims that are open, and empty.
   pub(crate) fn new() -> Self {
@@ -774,9 +763,11 @@ impl<G: Claim> Claims<G> {
         (outcome(own), None)
       }
     };
+    #[cfg(test)]
     let fate = Fate::of(outcome.kind());
     let (owed, after) = claim.settle_for_mark(outcome, into, true, caught);
     Settlement {
+      #[cfg(test)]
       fate,
       mark: self.owe_in_place(at, owed),
       own,
@@ -928,7 +919,6 @@ impl<G: Claim> fmt::Debug for Claims<G> {
 /// settles it with that outcome, and tells its `settled` mark. Let go before anybody did, as at the
 /// team's finish, it is settled with that outcome all the same, under a catch, with no mark: its
 /// drop never unwinds.
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) struct Unlent<G: Claim> {
   /// `None` once it was settled.
   claim: Option<Guarded<G>>,
@@ -944,7 +934,6 @@ pub(crate) struct Unlent<G: Claim> {
 /// finished once the mark is told; and what goes last.
 pub(crate) type Settled<Origin> = (Owed<Origin>, After<Origin>, Spent);
 
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 impl<G: Claim> Unlent<G> {
   /// The item that whoever closed its stream drained from its queue: it came to no turn, and reads
   /// `outcome`.
@@ -998,7 +987,6 @@ impl<G: Claim> Drop for Unlent<G> {
 }
 
 /// What waits among the team's late lends.
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) enum Lend<G: Claim> {
   /// A claim, to be settled, and told.
   Claim(Unlent<G>),
@@ -1023,7 +1011,6 @@ pub(crate) enum Lend<G: Claim> {
 /// after the finish, with no mark. A lend that finds the queue closed comes after the finish, and
 /// settles what it brought itself, with no mark. So no claim that the team settles before its
 /// finish is left without its mark by this road.
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) struct LateLends<G: Claim> {
   /// `None` once closed.
   list: Mutex<Option<VecDeque<Lend<G>>>>,
@@ -1032,7 +1019,6 @@ pub(crate) struct LateLends<G: Claim> {
   waiting: AtomicUsize,
 }
 
-#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 impl<G: Claim> LateLends<G> {
   pub(crate) fn new() -> Self {
     Self {

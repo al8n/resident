@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "supervisor driver for all team kinds")]
 //! What a member, or the flusher, tells its supervisor; and the team's record of words, which its
 //! handles write and the supervisor's driver reads.
 
@@ -943,14 +942,17 @@ impl<C, G: Claim, D> Reach<C, G, D> {
     &self.words
   }
 
+  #[cfg(test)]
   pub(crate) fn heartbeat(&self) -> &Heartbeat {
     self.words.heartbeat()
   }
 
+  #[cfg(test)]
   pub(crate) const fn waker(&self) -> &std::sync::Arc<MemberWaker> {
     &self.waker
   }
 
+  #[cfg(test)]
   pub(crate) fn stop(&self) -> &StopSignal {
     self.words.stop()
   }
@@ -1332,15 +1334,9 @@ impl<G: Claim, D, E, B> Guard<G, D, E, B> {
     self.last = Some(last);
     self
   }
-
-  pub(crate) fn is_empty(&self) -> bool {
-    self.letting.is_empty()
-      && self.build_errors.is_empty()
-      && self.build.is_none()
-      && self.last.is_none()
-  }
 }
 
+#[cfg(test)]
 impl<G: Claim, D> Guard<G, D> {
   /// Builds a guard over `letting` alone, with no build errors, or build factory.
   pub(crate) fn from_letting(
@@ -1419,10 +1415,6 @@ impl<Origin> FlusherDropGuard<Origin> {
       payloads,
       observer: Held::new(observer),
     }
-  }
-
-  pub(crate) fn is_empty(&self) -> bool {
-    self.origins.is_empty() && self.rest.is_empty() && self.payloads.is_empty()
   }
 }
 

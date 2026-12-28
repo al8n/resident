@@ -1,7 +1,3 @@
-#![allow(
-  dead_code,
-  reason = "re-exported under test-util; driven from the stepper's task and wiring tests"
-)]
 //! The `Stepper`'s scheduling core, under `test-util`: one lock, one condition variable, and no
 //! atomics.
 //!
@@ -10,16 +6,18 @@
 //! that waits on something other than the crate's park waits on a [`Gate`]; and [`Core::release`]
 //! unblocks every wait so a dropped runtime leaves no resident thread behind.
 
+#[cfg(test)]
+use core::marker::PhantomData;
 use core::{
   fmt,
   future::poll_fn,
-  marker::PhantomData,
   mem,
   task::{Poll, Waker},
 };
+#[cfg(test)]
+use std::rc::Rc;
 use std::{
   collections::BTreeMap,
-  rc::Rc,
   sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
   thread::{self, ThreadId},
 };
@@ -116,6 +114,7 @@ struct State {
   handed: bool,
   next_gate: u64,
   gates: BTreeMap<u64, GateEntry>,
+  #[cfg(test)]
   next_delegation: u64,
 }
 
@@ -147,6 +146,7 @@ impl Core {
         handed: false,
         next_gate: 0,
         gates: BTreeMap::new(),
+        #[cfg(test)]
         next_delegation: 0,
       }),
       condvar: Condvar::new(),
@@ -281,6 +281,7 @@ impl Core {
   }
 
   /// Holds `resident` out of selection while preserving its wakes.
+  #[cfg(test)]
   pub(crate) fn hold(&self, resident: Member) {
     let mut state = lock(&self.state);
     if let Some(entry) = state.rows.get_mut(&key(resident)) {
@@ -289,6 +290,7 @@ impl Core {
   }
 
   /// Releases a hold on `resident`, waking the stepper task if the resident is runnable.
+  #[cfg(test)]
   pub(crate) fn let_run(&self, resident: Member) {
     let wake = {
       let mut state = lock(&self.state);
@@ -349,6 +351,7 @@ impl Core {
 
   /// Registers the calling thread as the active delegated owner of `resident` until the returned
   /// [`Delegation`] guard is dropped on this thread.
+  #[cfg(test)]
   pub(crate) fn delegate(self: &Arc<Self>, resident: Member) -> Delegation {
     let me = thread::current().id();
     let mut state = lock(&self.state);
@@ -494,6 +497,7 @@ impl Stepping for Core {
 /// RAII guard registering the current thread as the active delegated owner of one resident.
 ///
 /// Not `Send` or `Sync`, so ownership is acquired and revoked on the same delegated thread.
+#[cfg(test)]
 pub(crate) struct Delegation {
   core: Arc<Core>,
   resident: Member,
@@ -501,6 +505,7 @@ pub(crate) struct Delegation {
   _not_send: PhantomData<Rc<()>>,
 }
 
+#[cfg(test)]
 impl Drop for Delegation {
   fn drop(&mut self) {
     let mut state = lock(&self.core.state);
@@ -729,21 +734,25 @@ impl Stepper {
   }
 
   /// Returns a shared handle to the underlying scheduling core.
+  #[cfg(test)]
   pub(crate) fn core(&self) -> Arc<Core> {
     Arc::clone(&self.core)
   }
 
   /// Returns a clone of the team's manual clock kept in sync with the runtime clock.
+  #[cfg(test)]
   pub(crate) fn clock(&self) -> fairlane::ManualClock {
     self.clock.clone()
   }
 
   /// Holds `resident` out of selection while preserving its wakes.
+  #[cfg(test)]
   pub(crate) fn hold(&self, resident: Member) {
     self.core.hold(resident);
   }
 
   /// Releases a hold on `resident`, allowing it to be chosen again.
+  #[cfg(test)]
   pub(crate) fn let_run(&self, resident: Member) {
     self.core.let_run(resident);
   }
@@ -773,6 +782,7 @@ impl Stepper {
   }
 
   /// Releases the underlying core immediately so every parked or gated resident unblocks.
+  #[cfg(test)]
   pub(crate) fn release(&self) {
     self.core.release();
   }

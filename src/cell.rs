@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "shared cells for members, flusher, and driver")]
 //! The cells a generation's member and its supervisor's driver share: one protocol, [`Slot`], and
 //! the cells built on it.
 //!
@@ -210,6 +209,7 @@ impl<T> Slot<T> {
   }
 
   /// What rests here, read under the lock with `read`: `None` where nothing rests.
+  #[cfg(test)]
   pub(crate) fn peek<R>(&self, read: impl FnOnce(&T) -> R) -> Option<R> {
     let state = lock(&self.state);
     match &*state {
@@ -859,6 +859,7 @@ impl<D, Origin> DownstreamCell<D, Origin> {
   }
 
   /// Whether the cell was vacated, and is not filled again yet: the word a sample reads.
+  #[cfg(test)]
   pub(crate) fn is_vacated(&self) -> bool {
     matches!(&*lock(&self.state), Down::Empty { vacated: true, .. })
   }
@@ -1311,14 +1312,12 @@ pub(crate) enum Took {
   Work,
   /// A stream came with no item to work: its state is dropped, or rests again. A channel's take
   /// brings none.
-  #[allow(dead_code, reason = "brought by a keyed or pipelined team's take")]
   State,
   /// A `finish` is owed: an open stream's, or, in a pooled team, this member's. A channel's take
   /// brings none.
   Finish,
   /// As many listings as one poll may spend were worth nothing: the member reads its stop, and
   /// takes again. A channel's take brings none.
-  #[allow(dead_code, reason = "brought by a keyed or pipelined team's take")]
   Yield,
   /// The channel is closed, and empty: the end of the member's work.
   Ended,
@@ -1428,6 +1427,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
   }
 
   /// Whether a wait for work is parked here.
+  #[cfg(test)]
   pub(crate) fn is_parked(&self) -> bool {
     self
       .slot

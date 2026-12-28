@@ -178,7 +178,6 @@ impl Fate {
 
   /// The fate of an item whose claim reads `kind`: `Answered` is whole, and every other name is
   /// given up.
-  #[allow(dead_code, reason = "used by claim settlement and marks")]
   pub(crate) const fn of(kind: OutcomeKind) -> Self {
     match kind {
       OutcomeKind::Answered => Self::Whole,
@@ -240,7 +239,7 @@ impl<'a, Origin> Parent<'a, Origin> {
 
   /// The parent `ordinal` of `lane`, filed under `origin`. It keeps the lane's index: a lane
   /// names no place past its vocabulary's end.
-  #[allow(dead_code, reason = "used by unit tests")]
+  #[cfg(test)]
   pub(crate) fn new<L: fairlane::Lane>(
     origin: &'a Origin,
     lane: L,
@@ -262,7 +261,6 @@ impl<'a, Origin> Parent<'a, Origin> {
   /// The parent an item's claim files its outputs under: `first` is where the item was first
   /// received, and `by` the member in whose turn it is told, where it is told in one. It is no
   /// tail.
-  #[allow(dead_code, reason = "used by member doors, flusher, and driver")]
   pub(crate) const fn filed(origin: &'a Origin, first: Position, by: Option<Member>) -> Self {
     Self {
       origin,

@@ -1,8 +1,8 @@
 diff --git a/src/pipelined/window.rs b/src/pipelined/window.rs
-index 5e506d3..332151b 100644
+index 6fb52f0..20af592 100644
 --- a/src/pipelined/window.rs
 +++ b/src/pipelined/window.rs
-@@ -304,9 +304,7 @@ impl<T, R> Window<T, R> {
+@@ -303,9 +303,7 @@ impl<T, R> Window<T, R> {
            );
            if let Some(cell) = cell {
              *cell = Cell::Prepared(rest);
@@ -13,10 +13,10 @@ index 5e506d3..332151b 100644
            } else {
              actions.push(Action::Discard(Discarded::Prepared(rest)));
            }
-@@ -324,23 +322,17 @@ impl<T, R> Window<T, R> {
+@@ -323,23 +321,17 @@ impl<T, R> Window<T, R> {
            }
          }
-         Input::Advancing(_) => {
+         Input::Advancing => {
 -          let front_prepared = matches!(self.cells.front(), Some(Cell::Prepared(_)));
 -          debug_assert!(
 -            front_prepared,

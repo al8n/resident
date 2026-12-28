@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "supervisor state machine driven by the driver")]
 //! A team's supervisor: the pure machine that is told what happened to the team's members, and
 //! answers what its driver does.
 

@@ -1,7 +1,3 @@
-#![allow(
-  dead_code,
-  reason = "driven from the supervisor's driver and the flusher's task"
-)]
 //! The team's flusher: one clone of the downstream, which flushes what the members' sends and
 //! marks made ready below, and tells each `settled` mark that the team owes, settling first each
 //! claim that a late lend handed to the team. Its cell, which the driver fills, advances and
@@ -390,6 +386,7 @@ impl<D> Flusher<D> {
     &self.cell
   }
 
+  #[cfg(test)]
   pub(crate) fn words(&self) -> &FlusherWords {
     &self.words
   }

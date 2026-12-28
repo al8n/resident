@@ -14,11 +14,11 @@ index 02dc701..8a7d3a8 100644
      Called::Fenced => CallEnd::Fenced,
    }
 diff --git a/src/member.rs b/src/member.rs
-index 092dcb8..7828eb3 100644
+index 89ebf6e..d62b14e 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -2636,7 +2636,7 @@ pub(crate) enum Lent {
- #[allow(dead_code, reason = "used by member loops, flusher, and driver")]
+@@ -2593,7 +2593,7 @@ pub(crate) enum Lent {
+ /// so that an end dropped with it lets it go under a catch.
  pub(crate) enum Ended<F> {
    /// It returned, with the body's own words.
 -  Returned(Held<Result<(), Fault<F>>>),
@@ -26,7 +26,7 @@ index 092dcb8..7828eb3 100644
    /// It panicked, with this payload.
    Panicked(Held<Box<dyn Any + Send>>),
    /// A `prepare` returned, and the state stands: with a value, where `whole`, or with a fault. The
-@@ -2651,7 +2651,7 @@ pub(crate) enum Ended<F> {
+@@ -2607,7 +2607,7 @@ pub(crate) enum Ended<F> {
  impl<F> Ended<F> {
    /// The end of a call that returned `returned`.
    pub(crate) const fn returned(returned: Result<(), Fault<F>>) -> Self {
@@ -35,7 +35,7 @@ index 092dcb8..7828eb3 100644
    }
  
    /// The end of a call that panicked with `payload`.
-@@ -3121,7 +3121,7 @@ where
+@@ -3072,7 +3072,7 @@ where
    pub(crate) fn conclude(&mut self, ended: Ended<G::Fault>) {
      self.back_to_their_places();
      let ended = match ended {
@@ -44,7 +44,7 @@ index 092dcb8..7828eb3 100644
        Ended::Panicked(payload) => Err(payload),
        Ended::Made { whole } => {
          // The fault is the item's `advance`'s to read: no claim takes a share of it.
-@@ -4864,7 +4864,7 @@ where
+@@ -4768,7 +4768,7 @@ where
        CallEnd::Ended(ended) => {
          self.lost = match &ended {
            Ended::Panicked(_) => true,

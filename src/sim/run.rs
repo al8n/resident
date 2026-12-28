@@ -53,11 +53,15 @@ impl Draw {
   }
 }
 
+/// Boxed pending keyed reserve future held by a simulator producer.
+type KeyedReserveFuture =
+  Pin<Box<dyn Future<Output = Result<OwnedPermit<Item, Ticket, Priority>, Refused>>>>;
+
 /// Waiting reserve held by a simulator producer across polls.
 enum ReserveSlot {
   None,
   Pooled(ReserveOwned<Message, Band<Priority>, Policy>),
-  Keyed(Pin<Box<dyn Future<Output = Result<OwnedPermit<Item, Ticket, Priority>, Refused>>>>),
+  Keyed(KeyedReserveFuture),
 }
 
 /// A producer of the tests': it sends one item, and waits for room where its lane or stream queue

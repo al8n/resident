@@ -33,10 +33,6 @@ impl<'a, I, G: Claim, L: TeamLane> Permit<'a, I, G, L> {
   /// [`Returned`], handing back `item` and `claim` unsettled, where the item's fingerprint is
   /// quarantined or the team refused the send; and where the lane reads another index than it did
   /// at the reserve, as [`Refused::Stopped`] says.
-  #[expect(
-    clippy::result_large_err,
-    reason = "a send handed back is the cold path, and its type is the public one"
-  )]
   pub fn send(self, item: I, claim: G) -> Result<(), Returned<I, G>> {
     self.inlet.send(self.permit, item, claim)
   }
@@ -93,10 +89,6 @@ impl<I, G: Claim, L: TeamLane> OwnedPermit<I, G, L> {
   /// [`Returned`], handing back `item` and `claim` unsettled, where the item's fingerprint is
   /// quarantined or the team refused the send; and where the lane reads another index than it did
   /// at the reserve, as [`Refused::Stopped`] says.
-  #[expect(
-    clippy::result_large_err,
-    reason = "a send handed back is the cold path, and its type is the public one"
-  )]
   pub fn send(self, item: I, claim: G) -> Result<(), Returned<I, G>> {
     match self.kind {
       OwnedKind::Pooled(owned) => owned.send(item, claim),

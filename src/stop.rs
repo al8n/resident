@@ -1,7 +1,3 @@
-#![allow(
-  dead_code,
-  reason = "driven from member threads, tasks, and the supervisor's driver"
-)]
 //! A member's stop signal: the flag that ends its waits at an aborting stop, and the wakers of its
 //! body's own waits for that flag.
 

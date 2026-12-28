@@ -1,8 +1,8 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 56b6395..76994fc 100644
+index 8ff10b6..1ae23f0 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -854,6 +854,40 @@ impl<G: Claim, D> Acts<G> for OnDrop<'_, G, D> {
+@@ -898,6 +898,42 @@ impl<G: Claim, D> Acts<G> for OnDrop<'_, G, D> {
    }
  }
  
@@ -13,6 +13,7 @@ index 56b6395..76994fc 100644
 +  cell: &'a DownstreamCell<D, G::Origin>,
 +  in_flight: Option<crate::entry::Position>,
 +  lends: &'a LateLends<G>,
++  record: &'a Record,
 +}
 +
 +impl<G: Claim, D> Acts<G> for Withholds<'_, G, D> {
@@ -28,7 +29,8 @@ index 56b6395..76994fc 100644
 +
 +  fn help(&mut self, handed: usize) {
 +    let lends = self.lends;
-+    work_off(self, lends, handed);
++    let record = self.record;
++    work_off(self, lends, &record.tally, handed);
 +  }
 +
 +  fn spend(&mut self, spent: Spent) {
@@ -43,13 +45,14 @@ index 56b6395..76994fc 100644
  /// What an enlistment answers.
  pub(crate) enum Enlisted {
    /// The team's ways enlisted the member, and then its downstream cell was filled.
-@@ -1088,7 +1122,18 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+@@ -1135,7 +1171,19 @@ impl<C, G: Claim, D> Reach<C, G, D> {
      let mut owed = Vec::new();
      let closed_with = outcome.clone().unwrap_or(Unanswered::Dropped);
      let answered = self.claims.close(closed_with, &mut owed);
 -    let reassigned = way.depart(&self.cells, self.member, outcome.as_ref(), acts);
 +    let mut withholds = Withholds {
 +      lends: acts.team.lends,
++      record: acts.team.record,
 +      cell: &*self.downstream,
 +      in_flight: closing.in_flight,
 +      acts: &mut *acts,

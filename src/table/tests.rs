@@ -227,26 +227,32 @@ fn a_pinned_streams_fate_waits_for_its_total() {
   assert_eq!(story(&rig.log), expected);
 }
 
+/// Keyed stream table used by standalone producer tests.
+type StandaloneTable<K, C> = StdArc<
+  StreamTable<
+    K,
+    C,
+    crate::fixtures::keyed::Parcel,
+    Ticket,
+    crate::keyed::intake::RestedAs<Ticket, crate::fixtures::keyed::Kept, Movable>,
+    typenum::U2,
+  >,
+>;
+
+/// Standalone keyed producer paired with its table, record, and late lends.
+type StandaloneProducer<K, C, U> = (
+  crate::keyed::Producer<K, C, crate::fixtures::keyed::Parcel, Ticket, crate::Priority, U>,
+  StandaloneTable<K, C>,
+  Arc<crate::driver::Record>,
+  Arc<LateLends<Ticket>>,
+);
+
 /// Builds a standalone keyed producer and its backing parts for single-threaded unit tests.
 fn standalone_producer<K, C, U>(
   depth: [usize; 2],
   placer: U,
   observer: StdArc<dyn crate::Observer>,
-) -> (
-  crate::keyed::Producer<K, C, crate::fixtures::keyed::Parcel, Ticket, crate::Priority, U>,
-  StdArc<
-    StreamTable<
-      K,
-      C,
-      crate::fixtures::keyed::Parcel,
-      Ticket,
-      crate::keyed::intake::RestedAs<Ticket, crate::fixtures::keyed::Kept, Movable>,
-      typenum::U2,
-    >,
-  >,
-  Arc<crate::driver::Record>,
-  Arc<LateLends<Ticket>>,
-)
+) -> StandaloneProducer<K, C, U>
 where
   K: Eq + Hash + Send + Sync + 'static,
   C: Ord + Send + Sync + 'static,

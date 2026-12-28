@@ -6,6 +6,7 @@
 One node's workers: a team of resident threads, or of tasks, under one supervision rule.
 
 [<img alt="github" src="https://img.shields.io/badge/github-al8n/resident-8da0cb?style=for-the-badge&logo=Github" height="22">][Github-url]
+<img alt="LoC" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fgist.githubusercontent.com%2Fal8n%2F327b2a8aef9003246e45c6e47fe63937%2Fraw%2Fresident" height="22">
 [<img alt="Build" src="https://img.shields.io/github/actions/workflow/status/al8n/resident/ci.yml?logo=Github-Actions&style=for-the-badge" height="22">][CI-url]
 [<img alt="codecov" src="https://img.shields.io/codecov/c/gh/al8n/resident?style=for-the-badge&logo=codecov" height="22">][codecov-url]
 
@@ -18,7 +19,7 @@ One node's workers: a team of resident threads, or of tasks, under one supervisi
 
 ## Introduction
 
-`resident` runs one node's workers: a team of resident threads, or of tasks, that serves the items of a bounded queue of several lanes, under one rule for a member whose state is lost. It is built on `fairlane`. Version 0.1 is under construction, and is not published.
+`resident` runs one node's workers: a team of resident threads, or of tasks, that serves the items of a bounded queue of several lanes, under one rule for a member whose state is lost. It is built on `fairlane`.
 
 ## Example
 
@@ -118,8 +119,6 @@ async fn run<R: RuntimeLite>(runtime: R) {
   assert!(matches!(&*answer.lock().unwrap(), Some(Outcome::Answered(42))));
 }
 ```
-
-Wrap a pooled team's downstream in `Reorder` (`Arrival` order) to deliver each lane's outputs downstream in the order their items were committed.
 
 ### Tasks
 
@@ -351,9 +350,150 @@ Where each item of a keyed stream has a heavy stage that needs nothing of the st
 followed by a stateful stage that must run in stream order, build a pipelined team with
 `pipelined::threads`, `Pipelined`, `pipelined::Turn`, and `pipelined::Options`. Any free member
 runs `prepare` side by side up to each stream's window, while the stream's owner runs `advance`
-over what was prepared, one item at a time in the stream's order. A free member advances what is ready before it prepares another item, and items enter through a
-keyed `Producer`. For an async `prepare` that waits for another party, build the same team on
-runtime tasks with `pipelined::tasks`, `AsyncPipelined`, and `pipelined::AsyncTurn`.
+over what was prepared, one item at a time in the stream's order. A free member advances what is
+ready before it prepares another item, and items enter through a keyed `Producer`. For an async
+`prepare` that waits for another party, build the same team on runtime tasks with
+`pipelined::tasks`, `AsyncPipelined`, and `pipelined::AsyncTurn`.
+
+```rust
+use core::{convert::Infallible, num::NonZeroUsize, time::Duration};
+use std::sync::{Arc, Mutex};
+
+use resident::{
+  Build, Claim, Deadline, Fault, Limit, Machine, Member, Outcome, Parts, Pipelined, Priority,
+  Shutdown, TeamOptions, Unbuilt, Width,
+  fairlane::PerLane,
+  keyed::{Address, Partitioner},
+  pipelined,
+  runtime::RuntimeLite,
+};
+
+struct Measure;
+
+impl Pipelined for Measure {
+  type Item = &'static str;
+  type Output = Infallible;
+  type Answer = usize;
+  type Fault = &'static str;
+  type Stream = usize;
+  type Prepared = usize;
+
+  fn prepare(&mut self, chunk: &&'static str) -> Result<usize, Fault<&'static str>> {
+    Ok(chunk.len())
+  }
+
+  fn advance(
+    &mut self,
+    begins: &mut usize,
+    length: Result<usize, &'static str>,
+    turn: &mut pipelined::Turn<'_, Self>,
+  ) -> Result<(), Fault<&'static str>> {
+    let length = length.map_err(Fault::Recoverable)?;
+    let _ = turn.answer(*begins);
+    *begins += length;
+    Ok(())
+  }
+}
+
+struct MeasureBuild;
+
+impl Build for MeasureBuild {
+  type State = Measure;
+  type Error = &'static str;
+
+  fn build(&self, _: Member) -> Result<Measure, Unbuilt<&'static str>> {
+    Ok(Measure)
+  }
+}
+
+struct Reply(Arc<Mutex<Option<Outcome<usize, &'static str>>>>);
+
+impl Claim for Reply {
+  type Answer = usize;
+  type Fault = &'static str;
+  type Origin = ();
+
+  fn origin(&self) {}
+
+  fn is_withdrawn(&self) -> bool {
+    false
+  }
+
+  fn settle(self, outcome: Outcome<usize, &'static str>) {
+    *self.0.lock().unwrap() = Some(outcome);
+  }
+}
+
+async fn run_pipelined<R: RuntimeLite>(runtime: R) {
+  let team = TeamOptions::new(
+    "measure",
+    Width::Fixed(NonZeroUsize::new(2).unwrap()),
+    Limit::After(Duration::from_secs(30)),
+    Limit::After(Duration::from_secs(30)),
+  );
+  let depth = PerLane::<NonZeroUsize, Priority>::from_fn(|_| NonZeroUsize::new(16).unwrap());
+  let resolved = pipelined::Options::new(team, depth)
+    .with_window(NonZeroUsize::new(4))
+    .resolve(&Machine::probe())
+    .unwrap();
+
+  let (team, producer) = pipelined::threads(
+    runtime,
+    resolved,
+    Partitioner::<u64, u64>::new(),
+    Parts::new(MeasureBuild, (), ()),
+  )
+  .await
+  .unwrap()
+  .into_parts();
+
+  let first = Arc::new(Mutex::new(None));
+  let second = Arc::new(Mutex::new(None));
+  let address = Address::new(1u64).under(1u64);
+  producer
+    .reserve(&address, Priority::Interactive)
+    .await
+    .unwrap()
+    .send("hello", Reply(Arc::clone(&first)))
+    .unwrap();
+  producer
+    .reserve(&address.clone().ending(), Priority::Interactive)
+    .await
+    .unwrap()
+    .send("world", Reply(Arc::clone(&second)))
+    .unwrap();
+
+  drop(producer);
+  let report = team
+    .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+    .await;
+  assert_eq!(report.detached(), 0);
+  assert!(matches!(&*first.lock().unwrap(), Some(Outcome::Answered(0))));
+  assert!(matches!(&*second.lock().unwrap(), Some(Outcome::Answered(5))));
+}
+```
+
+### Stopping a team
+
+Stop a running team with `Team::shutdown`, passing either `Shutdown::Graceful(Deadline)` or
+`Shutdown::Abort(Grace)`. A graceful stop serves what is queued and then runs `Work::finish` (or
+`AsyncWork::finish`, `Pipelined::finish`, `AsyncPipelined::finish`) once for each open stream that
+worked an item — or, in a pooled team, for each member that did — letting the body emit tail
+outputs through `Tail` or `AsyncTail` with `Parent::is_tail` reading `true`. `Deadline::unlimited`
+waits until done; `Deadline::after` turns the stop into an aborting stop once its time passes, with
+an optional grace added by `Deadline::with_grace`. `Shutdown::Abort(Grace::after(..))` settles
+queued items at once and waits its grace for turns in flight. `shutdown` returns a `ShutdownReport`
+carrying `finished`, `detached`, and `count` per `OutcomeKind`.
+
+### Reorder
+
+Wrap a pooled team's downstream in `Reorder::new(window, inner)` (`Arrival` order) to deliver each
+lane's outputs and `Downstream::settled` marks downstream in the order in which their items were
+committed, lane by lane. Give each team a `Reorder` of its own, over clones of one inner downstream
+where they share one. By default a panic of the inner downstream costs the one output it was called
+for and does not close its lane; `Reorder::with_panic_limit` closes a lane after a run of
+consecutive inner panics. Over a keyed or pipelined team, where each stream already keeps its own
+order, `Reorder` passes straight through to its inner downstream.
 
 ### Requests
 
@@ -535,7 +675,8 @@ progress. The crate's documentation has the whole contract, under *Caller code*.
 | `tracing` | no | Each of a team's events is told to the process's `tracing` subscriber too, under a span `team` with the team's label |
 | `loom` | no | Builds `fairlane` on loom, for the models. It takes effect only under `--cfg loom` |
 
-The crate is std-only: it starts threads, so it has no `alloc` or `no_std` tier.
+The crate is std-only: it starts threads, so it has no `alloc` or `no_std` tier. The minimum
+supported Rust version is 1.100 (`packvec`'s floor).
 
 #### License
 

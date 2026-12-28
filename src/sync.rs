@@ -1,4 +1,3 @@
-#![allow(dead_code, reason = "std and loom synchronization shims")]
 //! The locks, the atomics and the thread park that a member shares with its supervisor: std's, or
 //! loom's under `cfg(loom)`. Everything that loom must see goes through here.
 
