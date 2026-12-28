@@ -1,6 +1,6 @@
 #![allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 //! What runs a member: its generation's waker, which marks each wake in the run word and then
 //! wakes what stands behind it; a thread's park, the one door that enters and leaves a thread's

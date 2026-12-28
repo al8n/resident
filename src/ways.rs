@@ -3,7 +3,8 @@
 //!
 //! The [`Driver`](crate::driver::Driver) is the same for every team. What a generation takes its
 //! work from, what a reclaim tells of the member that left, and what a stop closes and sweeps, are
-//! its [`Ways`]': a pooled team's are its channel's, and a keyed team's its streams' table's.
+//! its [`Ways`]': a pooled team's are its channel's, and a keyed or pipelined team's its streams'
+//! table's.
 
 use core::{any::Any, convert::Infallible, task::Waker};
 

@@ -1,4 +1,4 @@
-#![allow(dead_code, reason = "driven from step 2")]
+#![allow(dead_code, reason = "shared heartbeat and run words")]
 //! A member's heartbeat, which it writes and its supervisor's driver fences; and what one sample
 //! reads of a member: its heartbeat, its run word, and where it stood.
 

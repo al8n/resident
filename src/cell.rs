@@ -1,4 +1,4 @@
-#![allow(dead_code, reason = "driven from step 2")]
+#![allow(dead_code, reason = "shared cells for members, flusher, and driver")]
 //! The cells a generation's member and its supervisor's driver share: one protocol, [`Slot`], and
 //! the cells built on it.
 //!
@@ -1311,14 +1311,14 @@ pub(crate) enum Took {
   Work,
   /// A stream came with no item to work: its state is dropped, or rests again. A channel's take
   /// brings none.
-  #[allow(dead_code, reason = "brought by a keyed team's take")]
+  #[allow(dead_code, reason = "brought by a keyed or pipelined team's take")]
   State,
   /// A `finish` is owed: an open stream's, or, in a pooled team, this member's. A channel's take
   /// brings none.
   Finish,
   /// As many listings as one poll may spend were worth nothing: the member reads its stop, and
   /// takes again. A channel's take brings none.
-  #[allow(dead_code, reason = "brought by a keyed team's take")]
+  #[allow(dead_code, reason = "brought by a keyed or pipelined team's take")]
   Yield,
   /// The channel is closed, and empty: the end of the member's work.
   Ended,
