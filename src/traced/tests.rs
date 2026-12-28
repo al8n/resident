@@ -65,6 +65,19 @@ fn two_payloads_whose_drops_panic_are_let_go_one_by_one() {
   assert_eq!(drops.load(Ordering::SeqCst), 6);
 }
 
+/// The laws run beside one another, on threads that have no subscriber: one that meets a callsite
+/// first keeps no listener from hearing it.
+#[test]
+fn a_listener_hears_a_callsite_that_another_thread_met_first() {
+  let say = || tracing::error!("a word");
+  let heard = Arc::new(Heard::default());
+  with_default(Listener::new(&heard), || {
+    std::thread::spawn(say).join().unwrap();
+    say();
+  });
+  assert_eq!(heard.take().len(), 1);
+}
+
 /// An observer whose own drop panics where it is `armed`.
 struct Goes(#[allow(dead_code, reason = "held for its drop")] Option<Box<dyn Any + Send>>);
 

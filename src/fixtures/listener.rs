@@ -4,12 +4,13 @@ use core::{
   fmt::{self, Write as _},
   sync::atomic::{AtomicU64, Ordering},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use tracing::{
-  Metadata, Subscriber,
+  Dispatch, Metadata, Subscriber,
   field::{Field, Visit},
   span::{Attributes, Id, Record},
+  subscriber::NoSubscriber,
 };
 
 /// What a subscriber heard, in order, and the span that is entered.
@@ -47,6 +48,10 @@ pub(crate) struct Listener {
 impl Listener {
   /// One that writes into `heard`, and does nothing else.
   pub(crate) fn new(heard: &Arc<Heard>) -> Self {
+    // While a process has one subscriber alone, `tracing` asks the thread that meets a callsite
+    // first, and no other, whether anybody wants it: a thread with none would turn it off for all.
+    static SECOND: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(NoSubscriber::new()));
+    LazyLock::force(&SECOND);
     Self {
       heard: Arc::clone(heard),
       on_span: Box::new(|| {}),
