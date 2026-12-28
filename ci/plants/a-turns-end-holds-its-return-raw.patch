@@ -1,8 +1,8 @@
 diff --git a/src/body.rs b/src/body.rs
-index 63a7723..de0840b 100644
+index 02dc701..8a7d3a8 100644
 --- a/src/body.rs
 +++ b/src/body.rs
-@@ -289,7 +289,9 @@ async fn drive<F: Future, D: Clone, O>(
+@@ -460,7 +460,9 @@ fn finished(called: Called<()>) -> FinishEnd {
  /// How an awaited call ended that deals with its turn's items itself: `work`, or `advance`.
  fn awaited<F, M>(called: Called<Result<(), Fault<F>>>) -> CallEnd<F, M> {
    match called {
@@ -14,11 +14,11 @@ index 63a7723..de0840b 100644
      Called::Fenced => CallEnd::Fenced,
    }
 diff --git a/src/member.rs b/src/member.rs
-index c1478a1..842db86 100644
+index 092dcb8..7828eb3 100644
 --- a/src/member.rs
 +++ b/src/member.rs
-@@ -2512,7 +2512,7 @@ pub(crate) enum Lent {
- #[allow(dead_code, reason = "driven from step 2")]
+@@ -2636,7 +2636,7 @@ pub(crate) enum Lent {
+ #[allow(dead_code, reason = "used by member loops, flusher, and driver")]
  pub(crate) enum Ended<F> {
    /// It returned, with the body's own words.
 -  Returned(Held<Result<(), Fault<F>>>),
@@ -26,7 +26,7 @@ index c1478a1..842db86 100644
    /// It panicked, with this payload.
    Panicked(Held<Box<dyn Any + Send>>),
    /// A `prepare` returned, and the state stands: with a value, where `whole`, or with a fault. The
-@@ -2527,7 +2527,7 @@ pub(crate) enum Ended<F> {
+@@ -2651,7 +2651,7 @@ pub(crate) enum Ended<F> {
  impl<F> Ended<F> {
    /// The end of a call that returned `returned`.
    pub(crate) const fn returned(returned: Result<(), Fault<F>>) -> Self {
@@ -35,7 +35,7 @@ index c1478a1..842db86 100644
    }
  
    /// The end of a call that panicked with `payload`.
-@@ -2986,7 +2986,7 @@ where
+@@ -3121,7 +3121,7 @@ where
    pub(crate) fn conclude(&mut self, ended: Ended<G::Fault>) {
      self.back_to_their_places();
      let ended = match ended {
@@ -44,7 +44,7 @@ index c1478a1..842db86 100644
        Ended::Panicked(payload) => Err(payload),
        Ended::Made { whole } => {
          // The fault is the item's `advance`'s to read: no claim takes a share of it.
-@@ -4502,7 +4502,7 @@ where
+@@ -4864,7 +4864,7 @@ where
        CallEnd::Ended(ended) => {
          self.lost = match &ended {
            Ended::Panicked(_) => true,

@@ -61,13 +61,13 @@ pub struct MemberIndex(u32);
 
 impl MemberIndex {
   /// The number.
-  #[allow(dead_code, reason = "driven from step 2")]
+  #[allow(dead_code, reason = "used by member loops, flusher, and driver")]
   pub(crate) const fn get(self) -> u32 {
     self.0
   }
 
   /// The place `index`.
-  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
+  #[allow(dead_code, reason = "called from the supervisor")]
   pub(crate) const fn new(index: u32) -> Self {
     Self(index)
   }
@@ -96,7 +96,7 @@ impl Generation {
   }
 
   /// The generation `generation`.
-  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
+  #[allow(dead_code, reason = "called from the supervisor")]
   pub(crate) const fn new(generation: u64) -> Self {
     Self(generation)
   }
@@ -121,14 +121,14 @@ impl Member {
   }
 
   /// The state `generation` of the place `index`.
-  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
+  #[allow(dead_code, reason = "called from the supervisor")]
   pub(crate) const fn new(index: MemberIndex, generation: Generation) -> Self {
     Self { index, generation }
   }
 }
 
 /// One caught panic of a caller's own call, with the call's name.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) struct Caught {
   /// The call that panicked.
   pub(crate) call: CallbackKind,
@@ -180,7 +180,7 @@ impl Caught {
 /// let go.
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 pub(crate) struct ExitGuard {
   /// Held, so that the release of the member's sender, which can wake the supervisor's receiver,
@@ -195,7 +195,7 @@ pub(crate) struct ExitGuard {
 /// What an exit guard was told.
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 enum Told {
   /// A stated end: the fact it sends.
@@ -208,7 +208,7 @@ enum Told {
 
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 impl ExitGuard {
   /// The exit guard of `member`, a member of `kind`, whose end fact goes to `facts`, and whose
@@ -275,7 +275,7 @@ impl Drop for ExitGuard {
 }
 
 /// One of the three marks a downstream is told of an item.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mark {
   /// The item is in a member's hands now.
@@ -288,14 +288,14 @@ pub(crate) enum Mark {
 
 /// What an item lent to a turn is filed under: the member's own copy of its claim's origin, made
 /// at the send; where it was first received; and the member that works it.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) struct Filed<Origin> {
   origin: Origin,
   first: Position,
   by: Option<Member>,
 }
 
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 impl<Origin> Filed<Origin> {
   /// Builds a filing for a test or model driving [`MemberDoors`] directly.
   #[cfg(test)]
@@ -346,7 +346,7 @@ impl<D, Origin> Copy for Downward<'_, D, Origin> {}
 /// hands it back: the team has finished, and the mark is let go, untold, under a catch, and what
 /// that drop panicked with goes into `caught`, as a `Drop`. Where a clone rests in the cell again,
 /// refilled since the mark found none, the mark is told on that clone instead.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 fn owe<Origin, O, D: Downstream<Origin, O>>(
   way: Downward<'_, D, Origin>,
   owed: Owed<Origin>,
@@ -424,7 +424,7 @@ fn let_go_untold<Origin>(untold: Option<Owed<Origin>>, caught: &mut Vec<Caught>)
 
 /// A generation's clone of the downstream, out of its cell for one poll or one mark. It goes back
 /// on every path: an unwind's too, through its drop.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 struct Out<'c, D, Origin> {
   way: Downward<'c, D, Origin>,
   clone: Option<D>,
@@ -433,7 +433,7 @@ struct Out<'c, D, Origin> {
   parked: Option<Waker>,
 }
 
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 impl<'c, D, Origin> Out<'c, D, Origin> {
   /// The clone, taken out of `way`'s cell with the waker it rested with, for an act that names the
   /// item first received at `place`, where it names one. Where no clone rests there, the cell's own
@@ -722,7 +722,7 @@ pub(crate) enum Marked {
 ///
 /// `parent` is read once the clone is out, and only then. A mark that panics goes into `caught`,
 /// as a `Mark`, and moves the team's count of the downstream's panics.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) fn mark<'p, Origin: 'p, O, D: Downstream<Origin, O>>(
   way: Downward<'_, D, Origin>,
   mark: Mark,
@@ -764,7 +764,7 @@ pub(crate) fn mark<'p, Origin: 'p, O, D: Downstream<Origin, O>>(
 ///   rests in the cell, and owed to the team where the cell holds none.
 ///
 /// What is left of the mark is let go once it is told, under a catch.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) fn settled_mark<G: Claim, O, D: Downstream<G::Origin, O>>(
   way: Downward<'_, D, G::Origin>,
   claims: &Claims<G>,
@@ -822,7 +822,7 @@ fn held_mark<Origin, O, D: Downstream<Origin, O>>(
 /// door answered.
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Stepped<T> {
@@ -839,7 +839,7 @@ pub(crate) enum Stepped<T> {
 /// vacated the downstream cell, and whether the body let go of a polled door before it answered.
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 pub(crate) struct DoorState<'t> {
   pub(crate) heartbeat: &'t Heartbeat,
@@ -1042,7 +1042,7 @@ enum Flushed {
 /// clear, and `Working` is written again after it; a write that meets the fence skips the poll and
 /// answers `Err(Fenced)`. The clone is out for that one poll, and goes back with the waker it came
 /// out with. A cell that is empty or closed polls nothing.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) fn flush_once<Origin, O, D: Downstream<Origin, O>>(
   way: Downward<'_, D, Origin>,
   heartbeat: &Heartbeat,
@@ -1080,7 +1080,7 @@ pub(crate) fn flush_once<Origin, O, D: Downstream<Origin, O>>(
 /// a cell closed meanwhile drops the clone, whose drop is another party's code, and a send that it
 /// leads to on another member, which clears that count, comes after this panic, and must find it
 /// counted.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 fn flush<Origin, O, D: Downstream<Origin, O>>(
   mut out: Out<'_, D, Origin>,
   cx: &mut Context<'_>,
@@ -1124,7 +1124,7 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
 }
 
 /// Tells `ledger` that the item at `at` emitted an output: at a loss, it is never asked again.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 fn emitted(ledger: &mut Ledger, at: usize) {
   // Empty, and so with nothing allocated: an output sent is recorded, and calls for nothing.
   let mut recorded = Vec::new();
@@ -1166,7 +1166,7 @@ fn close_lane(closed: &mut [bool], lane: usize) {
 /// A member's side of a turn's doors: its ledger, its claims, the way below, what each item is
 /// filed under, the generation's heartbeat, stop signal and flags, and what a caller's code
 /// panicked with at those doors.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) struct MemberDoors<'t, G: Claim, D> {
   ledger: &'t mut Ledger,
   claims: &'t Claims<G>,
@@ -1203,7 +1203,7 @@ pub(crate) struct MemberDoors<'t, G: Claim, D> {
   tail: bool,
 }
 
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
   /// The doors of one turn of `ledger`'s, over `claims`; its outputs go downstream through `way`,
   /// each filed under its item's place in `filed`, writing the generation's heartbeat and reading
@@ -2410,15 +2410,15 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
 }
 
 /// What the `Defect` of a full suspects lane says.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) const SUSPECTS_FULL: &str = "the suspects lane was full";
 
 /// What was said of a loss whose `Fatal` fault's `Display` panicked.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) const FAULT_UNWRITTEN: &str = "the fault's `Display` panicked";
 
 /// What a member's hands are made over: its shares of what the member and its team hold together.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) struct Shares<I, G: Claim, D> {
   /// The generation's claims, which its supervisor's driver closes.
   pub(crate) claims: Arc<Claims<G>>,
@@ -2456,7 +2456,7 @@ impl<I, G: Claim, D> Drop for Shares<I, G, D> {
   }
 }
 
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 impl<I, G: Claim, D> Shares<I, G, D> {
   /// The way below, for `member`: the generation's downstream cell, the team's late marks, its
   /// flusher's waker and its record.
@@ -2477,7 +2477,7 @@ impl<I, G: Claim, D> Shares<I, G, D> {
 /// under a catch: a round of the flusher settles each so, and tells its `settled` mark. Where the
 /// late lends are closed, the team has finished: each is settled here, with that outcome, and no
 /// mark. What a waker's call, or a `settle`, panicked with goes into `caught`.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) fn hand_back<G: Claim, D>(
   way: Downward<'_, D, G::Origin>,
   lends: &LateLends<G>,
@@ -2504,7 +2504,7 @@ pub(crate) fn hand_back<G: Claim, D>(
 }
 
 /// One payload of a turn, with what it is filed under.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 struct Place<I, Origin> {
   item: I,
   filed: Filed<Origin>,
@@ -2551,7 +2551,7 @@ impl<I, G: Claim> Opened<'_, I, G> {
 /// A member's hands, for one built state: they own its ledger, and run what it answers over the
 /// member's shares. They tell the observer nothing themselves: their holder drains what they
 /// caught, and their defects.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) struct Hands<I, G: Claim, D, O> {
   member: Member,
   label: Utf8Bytes,
@@ -2617,7 +2617,7 @@ pub(crate) struct Hands<I, G: Claim, D, O> {
 }
 
 /// What a lend did with what a take brought.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lent {
   /// The claims were lent: a turn begins.
@@ -2633,7 +2633,7 @@ pub(crate) enum Lent {
 
 /// How the body's call ended. What it holds of the caller's is held until the hands take it in,
 /// so that an end dropped with it lets it go under a catch.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) enum Ended<F> {
   /// It returned, with the body's own words.
   Returned(Held<Result<(), Fault<F>>>),
@@ -2647,7 +2647,7 @@ pub(crate) enum Ended<F> {
   },
 }
 
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 impl<F> Ended<F> {
   /// The end of a call that returned `returned`.
   pub(crate) const fn returned(returned: Result<(), Fault<F>>) -> Self {
@@ -2661,7 +2661,7 @@ impl<F> Ended<F> {
 }
 
 /// What one run of the hands did.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 #[derive(Debug)]
 pub(crate) enum Ran {
   /// One action ran: run again.
@@ -2687,14 +2687,14 @@ pub(crate) enum Ran {
 }
 
 /// A fact that waits for its member's last write.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) struct Unsealed {
   fact: Fact,
   /// A suspect's lost batch, where its loss explains that batch's.
   batch: Option<Arc<LostBatch>>,
 }
 
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 impl Unsealed {
   /// The fact, sealed. A `Lost` fact that follows an `Explain` explains its lost batch's loss where
   /// it is the first of that batch to be blamed alone: so it is sealed after the member's last
@@ -2726,7 +2726,7 @@ impl fmt::Debug for Unsealed {
 /// where the reading made one, each under its call's name. A claim that the reading settled, since
 /// it came back to closed claims, owes its `settled` mark to the team, through `way`, and what its
 /// stream left to be finished goes to `owes`.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 fn withdrawn<G: Claim, O, D: Downstream<G::Origin, O>>(
   claims: &Claims<G>,
   way: Downward<'_, D, G::Origin>,
@@ -2758,7 +2758,7 @@ fn withdrawn<G: Claim, O, D: Downstream<G::Origin, O>>(
 
 /// `item`'s fingerprint, as `read` answers it, under a catch. One that panics reads as none, and
 /// what it panicked with goes into `caught`, as a `Fingerprint`.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 fn read_fingerprint<I>(
   read: fn(&I) -> Option<Fingerprint>,
   item: &I,
@@ -2774,7 +2774,7 @@ fn read_fingerprint<I>(
   }
 }
 
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 impl<I, G: Claim, D: Downstream<G::Origin, O>, O> Hands<I, G, D, O>
 where
   G::Fault: fmt::Display,
@@ -3662,7 +3662,7 @@ impl<I, G: Claim, D, O> Drop for Hands<I, G, D, O> {
 /// What the hands hold in the place of their member's sender once they let it go, and what a keyed
 /// team's hold from the start: it sends nothing, and hands each suspect back as a closed channel
 /// does.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 pub(crate) struct Nowhere;
 
 impl<I, G: Claim> Suspects<I, G> for Nowhere {
@@ -3676,7 +3676,7 @@ impl<I, G: Claim> Suspects<I, G> for Nowhere {
 
 /// A turn's doors, whose caught panics go to their hands when the doors are dropped, and so does
 /// what their settles left to be finished: an unwind out of the body's call keeps them too.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops, flusher, and driver")]
 struct Drained<'a, 't, G: Claim, D> {
   doors: MemberDoors<'t, G, D>,
   into: &'a mut Vec<Caught>,
@@ -3744,21 +3744,21 @@ impl<G: Claim, D: Downstream<G::Origin, O>, O> Acts<G> for OnMember<'_, G, D, O>
 /// listings one take of a keyed member's may find worth nothing before it does.
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 pub(crate) const TAKES_PER_POLL: usize = 32;
 
 /// What a `Defect` says where a member's quota admitted no lane.
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 const NO_LANE: &str = "a member's quota admitted no lane";
 
 /// What a `Defect` says where a member's receiver cell read unfilled after enlistment.
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 const UNFILLED_RECEIVER: &str = "a member's receiver cell was unfilled after enlistment";
 
@@ -3766,7 +3766,7 @@ const UNFILLED_RECEIVER: &str = "a member's receiver cell was unfilled after enl
 /// (`Built` and `Recovered`), caught panics of callers' code, and defects of the crate's own.
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 #[derive(Default)]
 pub(crate) struct Outbox {
@@ -3781,7 +3781,7 @@ pub(crate) struct Outbox {
 /// How a generation's loop ended: what its [`ExitGuard`] is told.
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum End {
@@ -3798,7 +3798,7 @@ pub(crate) enum End {
 /// What one step of [`Loop`] asks of its runner. It borrows nothing from the machine.
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Ask {
@@ -3830,7 +3830,7 @@ pub(crate) enum Ask {
 /// How a runner's build ended, handed back to [`Loop::built`].
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum BuildEnd {
@@ -3845,7 +3845,7 @@ pub(crate) enum BuildEnd {
 /// How a body's call ended, handed back to [`Loop::called`].
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 pub(crate) enum CallEnd<F, M = Infallible> {
   /// The call returned, or panicked, with this end.
@@ -3987,7 +3987,7 @@ impl<'a, D, Origin> Cleanup<'a, D, Origin> {
 /// gave the turn's stream up, an unwind out of the body's call too.
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 pub(crate) struct Lending<'a, N: Intake, D> {
   items: &'a [N::Item],
@@ -4005,7 +4005,7 @@ pub(crate) struct Lending<'a, N: Intake, D> {
 
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 impl<'a, N: Intake, D> Lending<'a, N, D> {
   pub(crate) const fn items(&self) -> &'a [N::Item] {
@@ -4119,7 +4119,7 @@ impl<S, G: Claim, D> Drop for TailLending<'_, S, G, D> {
 /// Which step of [`Loop`] runs next.
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 enum Phase {
   Build,
@@ -4174,7 +4174,7 @@ enum Phase {
 /// nothing of the team's outside its cells.
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 pub(crate) struct Loop<N: Intake, D, O> {
   member: Member,
@@ -4217,7 +4217,7 @@ fn drain_hands<I, G: Claim, D: Downstream<G::Origin, O>, O>(
 
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 impl<N: Intake, D: Downstream<<N::Claim as Claim>::Origin, O>, O> Loop<N, D, O>
 where
