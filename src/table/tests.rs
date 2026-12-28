@@ -225,3 +225,211 @@ fn a_pinned_streams_fate_waits_for_its_total() {
   expected.push(Logged::Ended(GIVEN_UP, filed(10, 0)));
   assert_eq!(story(&rig.log), expected);
 }
+
+/// Builds a standalone keyed producer and its backing parts for single-threaded unit tests.
+fn standalone_producer<K, C, U>(
+  depth: [usize; 2],
+  placer: U,
+  observer: StdArc<dyn crate::Observer>,
+) -> (
+  crate::keyed::Producer<K, C, crate::fixtures::keyed::Parcel, Ticket, crate::Priority, U>,
+  StdArc<
+    StreamTable<
+      K,
+      C,
+      crate::fixtures::keyed::Parcel,
+      Ticket,
+      crate::keyed::intake::RestedAs<Ticket, crate::fixtures::keyed::Kept, Movable>,
+      typenum::U2,
+    >,
+  >,
+  Arc<crate::driver::Record>,
+  Arc<LateLends<Ticket>>,
+)
+where
+  K: Eq + Hash + Send + Sync + 'static,
+  C: Ord + Send + Sync + 'static,
+  U: crate::keyed::Placer<K> + Send + Sync + 'static,
+{
+  let policy = TeamPolicy::new(crate::policy::TeamClock::monotonic(), |_| None, |_| None);
+  let late = Arc::new(LateMarks::new());
+  let lends = Arc::new(LateLends::new());
+  let table = StreamTable::new(
+    Shape {
+      mobility: MobilityKind::Movable,
+      width: NonZeroUsize::new(1).expect("non-zero width"),
+      max_streams: None,
+      depth: Array([
+        NonZeroUsize::new(depth[0]).expect("non-zero depth"),
+        NonZeroUsize::new(depth[1]).expect("non-zero depth"),
+      ]),
+      policy: policy.clone(),
+      express: Array([false, false]),
+      plan: (),
+    },
+    late,
+    Arc::clone(&lends),
+    Waker::noop().clone(),
+  );
+  let (record, token) = crate::driver::Record::new();
+  let quarantine = Arc::new(crate::quarantine::Quarantine::new(0));
+  let checks = StdArc::new(crate::keyed::producer::Checks::new(
+    Arc::clone(&record),
+    quarantine,
+    |_| None,
+    observer,
+  ));
+  let producer = crate::keyed::Producer::new(checks, StdArc::clone(&table), placer, policy, token);
+  (producer, table, record, lends)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct BombValue {
+  id: u64,
+  panics: bool,
+}
+
+impl Drop for BombValue {
+  fn drop(&mut self) {
+    if self.panics {
+      panic!("bomb value {} drop panicked", self.id);
+    }
+  }
+}
+
+#[test]
+fn dropping_unpolled_reserve_owned_catches_panicking_key_drop() {
+  use std::panic::{AssertUnwindSafe, catch_unwind};
+
+  use crate::{
+    Priority,
+    keyed::{Address, Pull},
+  };
+
+  let (producer, _table, _record, _lends) =
+    standalone_producer::<BombValue, BombValue, _>([4, 4], Pull, StdArc::new(()));
+  let fut = {
+    let address = Address::new(BombValue {
+      id: 1,
+      panics: true,
+    })
+    .under(BombValue {
+      id: 10,
+      panics: false,
+    });
+    producer.reserve_owned(&address, Priority::Batch)
+  };
+  let dropped = catch_unwind(AssertUnwindSafe(move || drop(fut)));
+  assert!(
+    dropped.is_ok(),
+    "dropping an unpolled reserve_owned future must catch a panicking key destructor"
+  );
+}
+
+#[test]
+fn dropping_unpolled_reserve_owned_catches_panicking_scope_drop() {
+  use std::panic::{AssertUnwindSafe, catch_unwind};
+
+  use crate::{
+    Priority,
+    keyed::{Address, Pull},
+  };
+
+  let (producer, _table, _record, _lends) =
+    standalone_producer::<BombValue, BombValue, _>([4, 4], Pull, StdArc::new(()));
+  let fut = {
+    let address = Address::new(BombValue {
+      id: 2,
+      panics: false,
+    })
+    .under(BombValue {
+      id: 20,
+      panics: true,
+    });
+    producer.reserve_owned(&address, Priority::Batch)
+  };
+  let dropped = catch_unwind(AssertUnwindSafe(move || drop(fut)));
+  assert!(
+    dropped.is_ok(),
+    "dropping an unpolled reserve_owned future must catch a panicking scope destructor"
+  );
+}
+
+#[test]
+fn completed_reserve_owned_catches_panicking_key_drop() {
+  use core::{
+    future::Future,
+    pin::pin,
+    task::{Context, Poll},
+  };
+  use std::panic::{AssertUnwindSafe, catch_unwind};
+
+  use crate::{
+    Priority, Stopping,
+    keyed::{Address, Pull},
+  };
+
+  let (producer, _table, record, _lends) =
+    standalone_producer::<BombValue, BombValue, _>([4, 4], Pull, StdArc::new(()));
+  record.refuse_where_none(Unanswered::Stopped(Stopping::Graceful));
+  let fut = {
+    let address = Address::new(BombValue {
+      id: 3,
+      panics: true,
+    });
+    producer.reserve_owned(&address, Priority::Batch)
+  };
+  let polled = catch_unwind(AssertUnwindSafe(move || {
+    let mut fut = pin!(fut);
+    let mut cx = Context::from_waker(Waker::noop());
+    matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Err(_)))
+  }));
+  assert!(
+    matches!(polled, Ok(true)),
+    "completing reserve_owned with a refusal must catch a panicking key destructor"
+  );
+}
+
+struct BombPlacer;
+
+impl crate::keyed::Placer<u8> for BombPlacer {
+  fn place(&self, _key: &u8, _members: &crate::keyed::Members<'_>) -> Option<MemberIndex> {
+    None
+  }
+}
+
+impl Drop for BombPlacer {
+  fn drop(&mut self) {
+    panic!("placer drop panicked");
+  }
+}
+
+#[test]
+fn dropping_last_producer_catches_panicking_placer_drop() {
+  use std::panic::{AssertUnwindSafe, catch_unwind};
+
+  let (producer, _table, _record, _lends) =
+    standalone_producer::<u8, u8, _>([4, 4], BombPlacer, StdArc::new(()));
+  let dropped = catch_unwind(AssertUnwindSafe(move || drop(producer)));
+  assert!(
+    dropped.is_ok(),
+    "dropping the last keyed producer must catch a panicking placer destructor"
+  );
+}
+
+#[test]
+fn dropping_reserve_owned_catches_last_panicking_placer_drop() {
+  use std::panic::{AssertUnwindSafe, catch_unwind};
+
+  use crate::{Priority, keyed::Address};
+
+  let (producer, _table, _record, _lends) =
+    standalone_producer::<u8, u8, _>([4, 4], BombPlacer, StdArc::new(()));
+  let fut = producer.reserve_owned(&Address::new(K), Priority::Batch);
+  drop(producer);
+  let dropped = catch_unwind(AssertUnwindSafe(move || drop(fut)));
+  assert!(
+    dropped.is_ok(),
+    "dropping a reserve_owned future holding the last placer must catch its drop panic"
+  );
+}

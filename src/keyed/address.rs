@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use crate::claim::discard;
+
 /// Where an item goes: its key, whose items are worked one at a time and in order; the scope that
 /// its stream belongs to, where it has one; and whether it ends that stream.
 ///
@@ -83,6 +85,36 @@ impl<K, C> Clone for Address<K, C> {
       key: Arc::clone(&self.key),
       scope: self.scope.clone(),
       ends: self.ends,
+    }
+  }
+}
+
+/// An address that a future of the crate's keeps past the borrow it was made from. The last handle
+/// on its key, or on its scope, runs a drop of the caller's: however this goes, each is let go
+/// under a catch of its own, with nobody to tell.
+pub(crate) struct HeldAddress<K, C>(Option<Address<K, C>>);
+
+impl<K, C> HeldAddress<K, C> {
+  /// Keeps a clone of `address`.
+  pub(crate) fn of(address: &Address<K, C>) -> Self {
+    Self(Some(address.clone()))
+  }
+
+  /// The address.
+  pub(crate) const fn get(&self) -> &Address<K, C> {
+    self.0.as_ref().expect("an address is kept until it goes")
+  }
+}
+
+impl<K, C> Drop for HeldAddress<K, C> {
+  /// Never unwinds.
+  fn drop(&mut self) {
+    let Some(Address { key, scope, .. }) = self.0.take() else {
+      return;
+    };
+    discard(key);
+    if let Some(scope) = scope {
+      discard(scope);
     }
   }
 }

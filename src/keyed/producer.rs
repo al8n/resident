@@ -31,7 +31,7 @@ use crate::{
   entry::{Entry, Queue, Wakes},
   event::tell,
   held::Held,
-  keyed::{Address, Members, Placer, partitioner::Roster},
+  keyed::{Address, Members, Placer, address::HeldAddress, partitioner::Roster},
   lists::Row,
   member::Caught,
   policy::TeamPolicy,
@@ -406,7 +406,8 @@ pub struct Producer<K, C, I, G: Claim, L: TeamLane, U> {
   checks: StdArc<Checks<I>>,
   dir: StdArc<dyn Directory<K, C, I, G>>,
   limits: StdArc<dyn MaxStreams>,
-  placer: StdArc<U>,
+  /// Held: whichever producer, or pending reserve, goes last lets it go.
+  placer: StdArc<Held<U>>,
   policy: TeamPolicy<Row<L::N>>,
   token: Counted,
 }
@@ -435,7 +436,7 @@ impl<K, C, I, G: Claim, L: TeamLane, U> Producer<K, C, I, G, L, U> {
       checks,
       dir,
       limits,
-      placer: StdArc::new(placer),
+      placer: StdArc::new(Held::new(placer)),
       policy,
       token,
     }
@@ -509,16 +510,16 @@ where
     let dir = StdArc::clone(&self.dir);
     let placer = StdArc::clone(&self.placer);
     let token = self.token.clone();
-    let address = address.clone();
+    let address = HeldAddress::of(address);
     async move {
-      match reserve_with(&checks, &dir, &placer, &token, &address, lane).await {
+      match reserve_with(&checks, &dir, &placer, &token, address.get(), lane).await {
         ReserveOutcome::Ready(result) => result,
         ReserveOutcome::Panicked(panic) => {
           drop(token);
-          discard(placer);
+          drop(placer);
           discard(dir);
           discard(checks);
-          discard(address);
+          drop(address);
           resume_unwind(panic);
         }
       }
@@ -791,7 +792,7 @@ enum ReserveOutcome<I, G: Claim, L: TeamLane> {
 async fn reserve_with<K, C, I, G, L, U>(
   checks: &StdArc<Checks<I>>,
   dir: &StdArc<dyn Directory<K, C, I, G>>,
-  placer: &StdArc<U>,
+  placer: &Held<U>,
   token: &Counted,
   address: &Address<K, C>,
   lane: L,
@@ -814,7 +815,10 @@ where
      contract",
     L::N::USIZE
   );
-  let placed = placer.place(address.key(), &Members::of(&**dir));
+  let placed = placer
+    .get()
+    .expect("a producer keeps its placer until it goes")
+    .place(address.key(), &Members::of(&**dir));
   let mut caught = Vec::new();
   let mut joining = match dir.join(address, lane_index, placed, &mut caught) {
     Ok(joining) => {

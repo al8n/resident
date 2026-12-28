@@ -13982,3 +13982,177 @@ async fn a_member_left_behind_in_a_flush_does_not_keep_the_last_flush_waiting() 
   assert!(observer.has_stopped(), "nobody told the team's last flush");
   drop(team);
 }
+
+#[test]
+fn dropping_unpolled_keyed_launch_catches_panicking_placer_drop() {
+  struct PanickyDropPlacer;
+
+  impl Placer<u64> for PanickyDropPlacer {
+    fn place(&self, _key: &u64, _members: &Members<'_>) -> Option<MemberIndex> {
+      None
+    }
+  }
+
+  impl Drop for PanickyDropPlacer {
+    fn drop(&mut self) {
+      panic!("unpolled launch placer drop panicked");
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let opts = resolve_keyed_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 4, None);
+  let launch = keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, PanickyDropPlacer>(
+    TokioRuntime,
+    opts,
+    Partitioner::new().with_placer(PanickyDropPlacer),
+    Parts::new(answer_build(), below.edge(), EventLog::new()),
+  );
+  let dropped = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(launch)));
+  assert!(
+    dropped.is_ok(),
+    "dropping an unpolled keyed::threads launch future must catch a panicking placer destructor"
+  );
+}
+
+#[test]
+fn dropping_unpolled_pipelined_threads_launch_catches_panicking_placer_drop() {
+  struct PanickyDropPlacer;
+
+  impl Placer<u64> for PanickyDropPlacer {
+    fn place(&self, _key: &u64, _members: &Members<'_>) -> Option<MemberIndex> {
+      None
+    }
+  }
+
+  impl Drop for PanickyDropPlacer {
+    fn drop(&mut self) {
+      panic!("unpolled pipelined threads launch placer drop panicked");
+    }
+  }
+
+  struct DummyBuild;
+  struct DummyWork;
+
+  impl Build for DummyBuild {
+    type State = DummyWork;
+    type Error = core::convert::Infallible;
+
+    fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(DummyWork)
+    }
+  }
+
+  impl Pipelined for DummyWork {
+    type Item = Item;
+    type Prepared = u64;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn prepare(&mut self, item: &Self::Item) -> Result<Self::Prepared, Fault<Self::Fault>> {
+      Ok(item.id)
+    }
+
+    fn advance(
+      &mut self,
+      _: &mut Self::Stream,
+      _: Result<Self::Prepared, Self::Fault>,
+      _: &mut pipelined::Turn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      Ok(())
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let opts = resolve_pipelined_opts(
+    team_opts(1, Limit::Unlimited, Limit::Unlimited),
+    4,
+    Some(2),
+    None,
+  );
+  let launch = pipelined::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, PanickyDropPlacer>(
+    TokioRuntime,
+    opts,
+    Partitioner::new().with_placer(PanickyDropPlacer),
+    Parts::new(DummyBuild, below.edge(), EventLog::new()),
+  );
+  let dropped = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(launch)));
+  assert!(
+    dropped.is_ok(),
+    "dropping an unpolled pipelined::threads launch future must catch a panicking placer destructor"
+  );
+}
+
+#[test]
+fn dropping_unpolled_pipelined_tasks_launch_catches_panicking_placer_drop() {
+  struct PanickyDropPlacer;
+
+  impl Placer<u64> for PanickyDropPlacer {
+    fn place(&self, _key: &u64, _members: &Members<'_>) -> Option<MemberIndex> {
+      None
+    }
+  }
+
+  impl Drop for PanickyDropPlacer {
+    fn drop(&mut self) {
+      panic!("unpolled pipelined tasks launch placer drop panicked");
+    }
+  }
+
+  struct DummyBuild;
+  struct DummyWork;
+
+  impl AsyncBuild for DummyBuild {
+    type State = DummyWork;
+    type Error = core::convert::Infallible;
+
+    async fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(DummyWork)
+    }
+  }
+
+  impl AsyncPipelined for DummyWork {
+    type Item = Item;
+    type Prepared = u64;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    async fn prepare(&mut self, item: &Self::Item) -> Result<Self::Prepared, Fault<Self::Fault>> {
+      Ok(item.id)
+    }
+
+    async fn advance(
+      &mut self,
+      _: &mut Self::Stream,
+      _: Result<Self::Prepared, Self::Fault>,
+      _: &mut pipelined::AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      Ok(())
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let opts = resolve_pipelined_opts(
+    team_opts(1, Limit::Unlimited, Limit::Unlimited),
+    4,
+    Some(2),
+    None,
+  );
+  let launch = pipelined::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, PanickyDropPlacer>(
+    TokioRuntime,
+    opts,
+    Partitioner::new().with_placer(PanickyDropPlacer),
+    Parts::new(DummyBuild, below.edge(), EventLog::new()),
+  );
+  let dropped = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(launch)));
+  assert!(
+    dropped.is_ok(),
+    "dropping an unpolled pipelined::tasks launch future must catch a panicking placer destructor"
+  );
+}

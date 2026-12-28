@@ -4,7 +4,7 @@
 use core::marker::PhantomData;
 use std::collections::BTreeMap;
 
-use crate::MemberIndex;
+use crate::{MemberIndex, held::Held};
 
 /// Who names the member that a new stream goes to.
 ///
@@ -170,7 +170,8 @@ type Kinds<K, C, M> = fn() -> (K, C, M);
 ///
 /// [`new`](Self::new) is the common one: states move, and a free member pulls the next stream.
 pub struct Partitioner<K, C, M = Movable, U = Pull> {
-  placer: U,
+  /// Held: a launch keeps it across its waits, and refuses with it still in hand.
+  placer: Held<U>,
   kinds: PhantomData<Kinds<K, C, M>>,
 }
 
@@ -178,7 +179,7 @@ impl<K, C> Partitioner<K, C> {
   /// A partitioner whose streams' states are [`Movable`], and whose placer is [`Pull`].
   pub const fn new() -> Self {
     Self {
-      placer: Pull,
+      placer: Held::new(Pull),
       kinds: PhantomData,
     }
   }
@@ -204,19 +205,25 @@ impl<K, C, M, U> Partitioner<K, C, M, U> {
   #[must_use]
   pub fn with_placer<V: Placer<K>>(self, placer: V) -> Partitioner<K, C, M, V> {
     Partitioner {
-      placer,
+      placer: Held::new(placer),
       kinds: PhantomData,
     }
   }
 
   /// Its placer.
   pub const fn placer(&self) -> &U {
-    &self.placer
+    self
+      .placer
+      .get()
+      .expect("a partitioner keeps its placer until it goes")
   }
 
   /// Its placer, out of it.
   pub(crate) fn into_placer(self) -> U {
-    self.placer
+    self
+      .placer
+      .into_inner()
+      .expect("a partitioner keeps its placer until it goes")
   }
 }
 
