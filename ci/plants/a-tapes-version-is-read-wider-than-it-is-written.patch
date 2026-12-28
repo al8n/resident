@@ -1,0 +1,17 @@
+diff --git a/src/replay.rs b/src/replay.rs
+index 097cbf4..3421a81 100644
+--- a/src/replay.rs
++++ b/src/replay.rs
+@@ -329,10 +329,10 @@ impl<'de> Visitor<'de> for TapeVisitor {
+   }
+ 
+   fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Tape, A::Error> {
+-    let version: u32 = seq
++    let version: u64 = seq
+       .next_element()?
+       .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+-    check_version(version)?;
++    check_version(u32::try_from(version).unwrap_or(u32::MAX))?;
+     let launch: Option<Launch> = seq
+       .next_element()?
+       .ok_or_else(|| de::Error::invalid_length(1, &self))?;
