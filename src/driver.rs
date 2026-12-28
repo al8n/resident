@@ -595,7 +595,7 @@ pub(crate) fn sample<D, Origin, G: Claim, Res, Rep>(
 }
 
 /// A generation's words that its member and its driver share, in ONE allocation: its heartbeat,
-/// its stop signal, and its turn and item counts. Its waker, which holds its run word, is the
+/// its stop signal, and its turn, item and hook counts. Its waker, which holds its run word, is the
 /// generation's one other allocation of a fixed size: a clone of it may wait in a line or a cell
 /// after the generation, and it holds nothing else. The stop signal's list of a body's waits
 /// allocates apart, at a body's first wait, and holds those waits' wakers alone.
@@ -604,17 +604,19 @@ pub(crate) struct Words {
   stop: StopSignal,
   turns: AtomicU64,
   items: AtomicU64,
+  hooks: AtomicU64,
 }
 
 impl Words {
   /// The words of a generation that `member` wakes: a build's heartbeat, a stop not raised, and
-  /// zero turns and items.
+  /// zero turns, items and hooks.
   pub(crate) fn new(member: Waker) -> Self {
     Self {
       heartbeat: Heartbeat::new(),
       stop: StopSignal::new(member),
       turns: AtomicU64::new(0),
       items: AtomicU64::new(0),
+      hooks: AtomicU64::new(0),
     }
   }
 
@@ -634,6 +636,18 @@ impl Words {
   /// How many items this generation has taken into its turns, as last written by its member.
   pub(crate) fn items(&self) -> u64 {
     self.items.load(Ordering::Relaxed)
+  }
+
+  /// How many turns this generation has begun, and how many `finish`es: whatever its working time is
+  /// measured for, each from its own start.
+  pub(crate) fn works(&self) -> u64 {
+    let hooks = self.hooks.load(Ordering::Relaxed);
+    self.turns().saturating_add(hooks)
+  }
+
+  /// One `finish` more has begun, as its single member writer says.
+  pub(crate) fn count_hook(&self) {
+    self.hooks.fetch_add(1, Ordering::Relaxed);
   }
 
   /// Records the generation's turn count from its single member writer.
@@ -1163,7 +1177,8 @@ impl<C, G: Claim, D> Reach<C, G, D> {
     Reclaimed { defect, reassigned }
   }
 
-  /// A sample of the generation: its one reading, [`sample`], with `turns` for its count of turns.
+  /// A sample of the generation: its one reading, [`sample`], with `turns` for its count of turns
+  /// and `finish`es.
   /// Where the downstream cell read vacated, and the team's `late` marks were drained since its
   /// generation last owed them a mark, the act refills it: `make_clone` makes a fresh clone from
   /// the driver's own, under a catch, once the reading has let the cell's lock go; then the cell's
@@ -2569,7 +2584,7 @@ where
       if place.reach.member().generation() != generation {
         continue;
       }
-      let turns = place.reach.words().turns();
+      let turns = place.reach.words().works();
       let Some(way) = self.way.as_ref() else {
         continue;
       };

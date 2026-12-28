@@ -903,6 +903,7 @@ a-signal-passes-over-a-flush-whose-clone-is-gone.patch driver::tests::a_signal_w
 a-timers-reset-has-no-catch.patch wiring::tests::a_timer_that_panics_is_told_and_made_again
 a-timer-is-made-with-no-catch.patch wiring::tests::a_timer_that_panics_is_told_and_made_again
 a-team-waits-for-a-timer-that-nobody-makes.patch wiring::tests::a_timer_that_panics_is_told_and_made_again
+a-finish-inherits-its-turns-time.patch sim::tests::a_hooks_working_time_is_its_own
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress

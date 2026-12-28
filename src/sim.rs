@@ -1240,7 +1240,7 @@ impl<F: Field> Sim<F> {
     };
     let mut members = Vec::with_capacity(live.len());
     for g in live {
-      let turns = self.gens[g].turns();
+      let turns = self.gens[g].reach.words().works();
       let Some(way) = self.way.as_ref() else {
         continue;
       };

@@ -1901,10 +1901,10 @@ struct Watching {
   waiting: Option<Moment>,
   /// The count of polls of the last pass for a wake: woken and not run.
   passed_on: Option<u64>,
-  /// The count of turns last sampled.
+  /// The count of turns and `finish`es last sampled.
   turns: Option<u64>,
-  /// How long its turn has worked since that count moved: what the samples that read `Working`
-  /// credited it, each the time since the sample before, and a sample period at most.
+  /// How long its turn, or its `finish`, has worked since that count moved: what the samples that
+  /// read `Working` credited it, each the time since the sample before, and a sample period at most.
   busy: Duration,
   /// Whether the notice of a call's silence was told.
   told_call: bool,
@@ -1912,7 +1912,7 @@ struct Watching {
   told_woken: bool,
   /// Whether the notice of a poll's silence was told.
   told_in_poll: bool,
-  /// Whether the notice of this turn's working time was told.
+  /// Whether the notice of this turn's working time, or this `finish`'s, was told.
   told_turn: bool,
 }
 
@@ -2323,7 +2323,7 @@ impl Supervisor {
     }
   }
 
-  /// How long `member`'s current turn has worked, as last sampled.
+  /// How long `member`'s current turn, or its `finish`, has worked, as last sampled.
   pub(crate) fn turn_for(&self, member: MemberIndex) -> Duration {
     let record = &self.members[member.get() as usize];
     if record.state() == MemberState::Building {

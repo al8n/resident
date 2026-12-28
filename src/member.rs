@@ -4581,6 +4581,7 @@ where
           self.phase = Phase::LetGo;
           Ask::Go
         } else {
+          self.words.count_hook();
           self.phase = Phase::Finishing;
           Ask::Finish
         }

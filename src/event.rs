@@ -94,8 +94,9 @@ pub enum Event {
   Lost(LossReport),
   /// A member will not be built again.
   Retired(Retirement),
-  /// A member has been silent for longer than the stall notice, or its turn has worked for
-  /// longer: [`Stall::is_busy`] says which. A notice changes nothing.
+  /// A member has been silent for longer than the stall notice, or its turn, or its
+  /// [`finish`](crate::Work::finish), has worked for longer: [`Stall::is_busy`] says which. A notice
+  /// changes nothing.
   Slow(Stall),
   /// A member was taken out of service: a thread silent past its stall timeout or its build
   /// timeout, or a task that did not yield once it was cancelled. Nothing is built in its place
@@ -358,7 +359,8 @@ impl Built {
   }
 }
 
-/// A member that is silent, or whose turn has worked long: what was read of it at one sample.
+/// A member that is silent, or whose turn, or whose [`finish`](crate::Work::finish), has worked long:
+/// what was read of it at one sample.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stall {
   member: Member,
@@ -368,7 +370,7 @@ pub struct Stall {
   kind: StallKind,
 }
 
-/// What a stall is: one of three silences, or a turn's working time.
+/// What a stall is: one of three silences, or the working time of a turn or of a `finish`.
 #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StallKind {
@@ -378,7 +380,7 @@ enum StallKind {
   Starved,
   /// One poll that does not return.
   InPoll,
-  /// A turn's working time: no silence.
+  /// The working time of a turn, or of a `finish`: no silence.
   Busy,
 }
 
@@ -398,7 +400,8 @@ impl Stall {
     self.silence
   }
 
-  /// How long its turn has worked, its waits left out.
+  /// How long its turn, or its [`finish`](crate::Work::finish), has worked, its waits left out. Each
+  /// counts its own time alone.
   pub const fn busy_duration(&self) -> Duration {
     self.busy_duration
   }
@@ -420,9 +423,10 @@ impl Stall {
     matches!(self.kind, StallKind::InPoll)
   }
 
-  /// Whether this is a turn's working time, and no silence: the turn has worked for longer than
-  /// the stall notice, and [`busy_duration`](Self::busy_duration) is what passed it. Only a
-  /// [`Slow`](Event::Slow) notice reads so.
+  /// Whether this is a working time, and no silence: the member's turn, or its
+  /// [`finish`](crate::Work::finish), has worked for longer than the stall notice, and
+  /// [`busy_duration`](Self::busy_duration) is what passed it. Only a [`Slow`](Event::Slow) notice
+  /// reads so.
   pub const fn is_busy(&self) -> bool {
     matches!(self.kind, StallKind::Busy)
   }

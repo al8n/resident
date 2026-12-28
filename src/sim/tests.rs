@@ -978,6 +978,45 @@ fn an_item_that_a_stall_blames_is_quarantined() {
   });
 }
 
+#[test]
+fn a_hooks_working_time_is_its_own() {
+  // How often the time that a member worked without an end was told.
+  let told = |sim: &Sim| {
+    let events = sim.events();
+    events
+      .iter()
+      .filter(|(_, event)| matches!(event, Event::Slow(stall) if stall.is_busy()))
+      .count()
+  };
+  // A turn works for `turn` seconds, and then its member's hook for four or six: a notice comes at
+  // five.
+  for (turn, hook, notices) in [(3, 4, 0), (6, 4, 1), (3, 6, 1), (6, 6, 2)] {
+    both(|kind| {
+      let (x, turns, hooks) = (1, Gate(1), Gate(2));
+      let mut plan = Plan::standing(kind, 1).acts(x, &[Act::Stall(turns)]);
+      plan.stall_notice = Some(secs(5));
+      let mut sim = Sim::new(plan);
+      sim.launch();
+      sim.send(Priority::Batch, x);
+      sim.advance(secs(turn));
+      sim.open(turns);
+      sim.settle();
+      assert_eq!(sim.outcome(x), Some(Ok(x)));
+      let member = sim.worker(x).expect("the member worked its item");
+      sim.set_hook(member.index(), HookAct::Stall(hooks));
+      sim.end_input();
+      // The end of the input is read one second later, and the hook begins.
+      sim.advance(secs(turn + 1 + hook));
+      sim.open(hooks);
+      sim.settle();
+      assert_eq!(told(&sim), notices, "{kind:?}: {turn} s, then {hook} s");
+      sim.advance(secs(turn + 3 + hook));
+      assert_eq!(ended(&sim).map(|(_, counted)| counted), Some((1, 0)));
+      sim.finished();
+    });
+  }
+}
+
 /// A team of one member of `kind`, over a node below with no room: it worked the item 1, and its
 /// hook does `act`. Its input has not ended.
 fn hooked(kind: MemberKind, act: HookAct) -> (Sim, Member) {

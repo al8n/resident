@@ -639,7 +639,8 @@ impl MemberSnapshot {
     self.since
   }
 
-  /// How long this member's current turn has worked, waits excluded, as last sampled.
+  /// How long this member's current turn, or its current [`finish`](crate::Work::finish), has worked,
+  /// waits excluded, as last sampled.
   pub const fn turn_for(&self) -> Duration {
     self.turn_for
   }
