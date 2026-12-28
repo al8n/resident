@@ -1,6 +1,6 @@
-#![allow(dead_code, reason = "driven from the keyed team's driver")]
-//! Who finishes what an act of a keyed team's table leaves; and the one teller of the marks that
-//! are owed to the node below.
+#![allow(dead_code, reason = "driven from team drivers, flusher, and members")]
+//! Who finishes what an act of a keyed or pipelined team's table leaves; and the one teller of the
+//! marks that are owed to the node below.
 //!
 //! An act of the table answers an [`After`]: the streams' fates that it completed, which are told;
 //! the claims that it handed to the team's late lends, which are worked off; and what goes last.

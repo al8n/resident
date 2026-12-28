@@ -1,4 +1,4 @@
-//! Timing measurement for a pooled team of one resident thread at batch 1 and batch 32.
+//! Timing measurements for pooled, keyed, and pipelined teams.
 //!
 //! Runs with `harness = false` and exits immediately under Miri. It measures latency for each item,
 //! and counts no allocation.

@@ -1,10 +1,10 @@
 diff --git a/src/downstream.rs b/src/downstream.rs
-index f8ce859..c8aaf71 100644
+index dbff910..be1868f 100644
 --- a/src/downstream.rs
 +++ b/src/downstream.rs
-@@ -125,18 +125,8 @@ impl Fate {
+@@ -180,18 +180,8 @@ impl Fate {
    /// given up.
-   #[allow(dead_code, reason = "driven from step 2")]
+   #[allow(dead_code, reason = "used by claim settlement and marks")]
    pub(crate) const fn of(kind: OutcomeKind) -> Self {
 -    match kind {
 -      OutcomeKind::Answered => Self::Whole,

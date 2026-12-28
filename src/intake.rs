@@ -2,7 +2,8 @@
 //!
 //! A [`Loop`](crate::member::Loop) is the same machine for every team. What a take brings, what it
 //! lends its body beside the items, and what follows a turn, are its [`Intake`]'s: a pooled team's
-//! member takes a batch from its team's channel, and a keyed team's checks out one stream.
+//! member takes a batch from its team's channel, a keyed team's checks out one stream, and a
+//! pipelined team's also prepares items ahead.
 
 use core::{
   convert::Infallible,

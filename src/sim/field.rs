@@ -1,5 +1,6 @@
-//! Team-kind fields for [`Sim`](super::Sim): [`PoolField`] for pooled teams and
-//! [`KeyedField`] for keyed teams over the shipped [`StreamTable`] and [`keyed::Producer`].
+//! Team-kind fields for [`Sim`](super::Sim): [`PoolField`] for pooled teams, [`KeyedField`] for
+//! keyed teams, and [`WindowField`] for pipelined teams over the shipped [`StreamTable`] and
+//! [`keyed::Producer`].
 
 use core::{cell::RefCell, marker::PhantomData, num::NonZeroUsize, time::Duration};
 use std::{

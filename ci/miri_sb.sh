@@ -8,7 +8,7 @@ set -euo pipefail
 #
 # Usage: [SHARD=K/N] ci/miri_sb.sh <TARGET>
 #
-# Without `SHARD`, runs the whole suite as before. With `SHARD=K/N`, takes unit tests K, K + N,
+# Without `SHARD`, runs the whole suite. With `SHARD=K/N`, takes unit tests K, K + N,
 # K + 2N and so on from libtest's sorted listing for each pass, and runs the integration tests and
 # doctests on shard 1 alone.
 
@@ -31,8 +31,8 @@ fi
 
 TARGET="$1"
 
-# A C compiler for the target. `cargo miri test` builds the dev-dependencies for TARGET, and a
-# build script among them (criterion's `alloca` compiles C) needs one. Miri itself links nothing.
+# A C compiler for the target. `cargo miri test` builds dev-dependencies and their build scripts
+# for TARGET, which can compile C on cross targets. Miri itself links nothing.
 if [ "$(uname)" = "Linux" ]; then
   packages=""
   case "$TARGET" in
@@ -114,13 +114,11 @@ run_pass() {
   fi
 }
 
-# Two passes, the two ends of the feature range: everything on, then nothing on. The second is the
-# core tier, where code gated on `not(feature = "std")` lives and `--all-features` never compiles
-# it. Add a pass for any feature that gates `unsafe` code these two do not cover together.
+# Two passes, the two ends of the feature range: everything on, then no optional features. The
+# crate is std-only and forbids `unsafe`; the second pass exercises the default build without
+# optional feature code.
 #
-# No `--all-targets`: it would interpret the criterion benches, which are measurement code and not
-# code under test. The default selection runs the unit tests, the integration tests and the
-# doctests, and only builds the examples; when sharded, `--lib`, `--test '*'` and `--doc` cover
-# those three between them without building examples or benches.
+# No `--all-targets`: the default selection runs the unit tests, the integration tests and the
+# doctests; when sharded, `--lib`, `--test '*'` and `--doc` cover those three between them.
 run_pass --all-features
 run_pass --no-default-features

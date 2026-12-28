@@ -1,8 +1,8 @@
 diff --git a/src/work.rs b/src/work.rs
-index 60bd99f..6ebde0a 100644
+index d73a9fd..2976a64 100644
 --- a/src/work.rs
 +++ b/src/work.rs
-@@ -252,15 +252,6 @@ impl<O> Emit<O> {
+@@ -384,15 +384,6 @@ impl<O> Emit<O> {
    }
  }
  
@@ -16,5 +16,5 @@ index 60bd99f..6ebde0a 100644
 -}
 -
  /// A turn's doors, with the claim's and the downstream's types erased: what a [`Turn`] calls into.
- #[allow(dead_code, reason = "driven from step 2")]
+ #[allow(dead_code, reason = "used by member loops and turn doors")]
  pub(crate) trait Doors<O, A> {

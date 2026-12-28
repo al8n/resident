@@ -564,9 +564,10 @@ impl<F: Field> Sim<F> {
     }
   }
 
-  /// Every settled ticket was told `settled` once, except those left untold on one of the three
-  /// named untold roads: an aborting stop's finish closing the flusher cell, a member returning
-  /// after the team's last flush, or a downstream whose clone panicked at the team's last flush.
+  /// Every settled ticket was told `settled` once, except those left untold on one of the four
+  /// named untold roads: an aborting stop's finish closing the flusher cell, a mark withheld for an
+  /// act still in flight, a member returning after the team's last flush, or a downstream whose
+  /// clone panicked at the team's last flush.
   fn every_settled_item_has_its_mark(&self) {
     for id in self.stubs.keys() {
       if self.unsent.contains(id) || self.left_out.contains(id) {

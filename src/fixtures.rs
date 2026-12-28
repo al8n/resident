@@ -1,6 +1,6 @@
 #![allow(
   dead_code,
-  reason = "the tests' own parties: a door that only a later law calls is still theirs"
+  reason = "the tests' own parties: not every test configuration calls every helper"
 )]
 //! The tests' own parties: an item and its claim, the node below with its edges, a suspects lane,
 //! and a waker that counts. They write what they do into one log of their law's. They use std's

@@ -1,4 +1,4 @@
-#![allow(dead_code, reason = "driven from step 2")]
+#![allow(dead_code, reason = "supervisor driver for all team kinds")]
 //! What a member, or the flusher, tells its supervisor; and the team's record of words, which its
 //! handles write and the supervisor's driver reads.
 

@@ -38,6 +38,9 @@ pub trait Work {
 
   /// Works one turn: the items `turn` lends, with their stream's state.
   ///
+  /// A turn of a pooled team has up to its lane's batch cap of items, one by default. A turn of a
+  /// keyed or a pipelined team has one.
+  ///
   /// # Errors
   ///
   /// [`Fault::Recoverable`]: the call failed as a whole, and the state stands. What the turn left
@@ -124,6 +127,9 @@ pub trait AsyncWork {
   type Stream: Default;
 
   /// Works one turn: the items `turn` lends, with their stream's state.
+  ///
+  /// A turn of a pooled team has up to its lane's batch cap of items, one by default. A turn of a
+  /// keyed or a pipelined team has one.
   ///
   /// # Errors
   ///
@@ -258,7 +264,7 @@ impl<A> AlreadySettled<A> {
   }
 
   /// `answer`, handed back.
-  #[allow(dead_code, reason = "called from `MemberDoors`, which step 2 drives")]
+  #[allow(dead_code, reason = "called from `MemberDoors`")]
   pub(crate) const fn new(answer: A) -> Self {
     Self(answer)
   }
@@ -298,7 +304,7 @@ impl Fingerprint {
 /// write of the heartbeat, or one act, and moves this state to the step that follows.
 #[allow(
   dead_code,
-  reason = "driven from the member's thread and the supervisor's driver"
+  reason = "driven from member threads, tasks, and the supervisor's driver"
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EmitStep {
@@ -336,7 +342,7 @@ pub(crate) enum EmitStep {
 /// no output is kept back for a later drop: a destructor that runs during an unwind and catches a
 /// panic inside itself does not abort the process. Only a panic that leaves a destructor during an
 /// unwind does.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops and turn doors")]
 pub(crate) struct Emit<O> {
   /// The item's place in the turn.
   pub(crate) at: usize,
@@ -348,7 +354,7 @@ pub(crate) struct Emit<O> {
   pub(crate) step: EmitStep,
 }
 
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops and turn doors")]
 impl<O> Emit<O> {
   /// The `emit` of `output`, filed under the item at `at`, and not polled yet.
   pub(crate) const fn new(at: usize, output: O) -> Self {
@@ -388,7 +394,7 @@ impl<O> Drop for Emit<O> {
 }
 
 /// A turn's doors, with the claim's and the downstream's types erased: what a [`Turn`] calls into.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops and turn doors")]
 pub(crate) trait Doors<O, A> {
   /// Whether the item at `at` is settled.
   fn is_answered(&self, at: usize) -> bool;

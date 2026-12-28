@@ -1,4 +1,4 @@
-#![allow(dead_code, reason = "driven from step 3")]
+#![allow(dead_code, reason = "stream table for keyed and pipelined teams")]
 //! A keyed team's stream table: the pure machine that is told what happened to an item's stream,
 //! and answers which stream takes an item, which streams end, which one is next in its key's line,
 //! and what its driver closes and lists.

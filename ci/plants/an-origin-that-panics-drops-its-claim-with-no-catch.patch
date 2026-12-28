@@ -1,10 +1,10 @@
 diff --git a/src/claim.rs b/src/claim.rs
-index c8b5cb7..5d5e69d 100644
+index 85b0d97..cc3ba44 100644
 --- a/src/claim.rs
 +++ b/src/claim.rs
-@@ -91,14 +91,8 @@ pub(crate) fn message(payload: &(dyn Any + Send)) -> Utf8Bytes {
+@@ -125,14 +125,8 @@ pub(crate) fn message(payload: &(dyn Any + Send)) -> Utf8Bytes {
  /// of the caller's runs inside that unwind, where a second panic would abort the process.
- #[allow(dead_code, reason = "driven from step 2")]
+ #[allow(dead_code, reason = "used by member loops, flusher, and driver")]
  fn origin_of<G: Claim>(claim: G) -> (G, G::Origin) {
 -  // The closure reads the claim, which stays this door's to let go, and writes nothing.
 -  match catch_unwind(AssertUnwindSafe(|| claim.origin())) {

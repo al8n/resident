@@ -813,13 +813,14 @@ pub(crate) fn first_clone<D>(
 /// the last word is set, and the flusher is raised, as [`Flusher::flush`] does.
 ///
 /// The flusher's clone is never let go while the team runs, and no member is enlisted before the
-/// flusher's cell holds its first clone: so a cell that holds no clone here was never filled, no
-/// member was ever enlisted, and no late mark is owed. Where this clone panics too, the downstream
-/// itself is broken at the team's end, and a mark owed then would go untold: the one road of an
-/// untold mark that the flusher's cell adds. An aborting stop asks for no last flush, and its
-/// `Finish` waits for no flusher: a mark that has not been told when the finish closes the
-/// flusher's cell stays untold. [`LateMarks`] lists every road of an untold mark, and what the node
-/// below reads of its item.
+/// flusher's cell holds its first clone: so a cell that holds no clone here was never filled, and
+/// no member was ever enlisted. A pooled team owes no late mark there; a producer of a keyed or a
+/// pipelined team can give an item up before any member is enlisted. Where this clone panics too,
+/// the downstream itself is broken at the team's end, and a mark owed then would go untold: the
+/// one road of an untold mark that the flusher's cell adds. An aborting stop asks for no last
+/// flush, and its `Finish` waits for no flusher: a mark that has not been told when the finish
+/// closes the flusher's cell stays untold. [`LateMarks`] lists every road of an untold mark, and
+/// what the node below reads of its item.
 ///
 /// The last flush is done once a round's poll of `poll_flush` returns, and the flag reads clear
 /// after it ([`round`], step 7). So a node below whose `poll_flush` wakes the team's flusher waker

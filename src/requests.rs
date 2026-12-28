@@ -441,6 +441,8 @@ where
   F: Send + Sync + 'static,
 {
   /// Wraps a service team's [`Producer`] whose claim type is [`Reply`].
+  ///
+  /// A launch whose producer goes in here needs no type written: this names the team's claim.
   pub fn over(producer: Producer<Req, Reply<Resp, E, F>, L>) -> Self {
     Self { producer }
   }
