@@ -42,11 +42,10 @@
 
 #[cfg(test)]
 use core::hash::{BuildHasher, Hash};
-use core::{cmp::Ordering, convert::Infallible, mem, num::NonZeroUsize, panic::AssertUnwindSafe};
+use core::{cmp::Ordering, convert::Infallible, mem, num::NonZeroUsize};
 use std::{
   collections::{BTreeMap, BTreeSet},
   hash::RandomState,
-  panic::{catch_unwind, resume_unwind},
 };
 
 use hashbrown::HashTable;
@@ -199,38 +198,15 @@ impl<C> Scopes<C> {
     &self.0
   }
 
-  /// The scopes that `is_covered` answers `true` for, in their order: what `release` takes.
-  ///
-  /// `is_covered` is a caller's code, and a scope's drop may be one too: either may panic. So
-  /// `is_covered` reads each scope borrowed, under a catch, while the snapshot still holds every
-  /// clone; and each value that is let go here is let go under a catch of its own, outside any
-  /// unwind. Where `is_covered` panics, it is let go, and then every clone, and then its panic goes
-  /// on. Otherwise it is let go, and then each clone that it does not cover. What one of those
-  /// drops panics with is disposed of, with nobody to tell.
-  pub(crate) fn covered(mut self, mut is_covered: impl FnMut(&C) -> bool) -> Covered<C> {
-    let scopes = mem::take(&mut self.0);
-    let answers = catch_unwind(AssertUnwindSafe(|| {
-      scopes.iter().map(&mut is_covered).collect::<Vec<bool>>()
-    }));
-    discard(is_covered);
-    let answers = match answers {
-      Ok(answers) => answers,
-      Err(payload) => {
-        for scope in scopes {
-          discard(scope);
-        }
-        resume_unwind(payload)
-      }
-    };
-    let mut covered = Vec::new();
-    for (scope, covers) in scopes.into_iter().zip(answers) {
-      if covers {
-        covered.push(scope);
-      } else {
-        discard(scope);
-      }
-    }
-    Covered(covered)
+  /// The scopes that `is_covered` answers `true` for, in their order: what `release` takes. The
+  /// snapshot keeps every clone, however `is_covered`, which is a caller's code, ends.
+  pub(crate) fn covered(&self, mut is_covered: impl FnMut(&C) -> bool) -> Covered<'_, C> {
+    Covered(self.0.iter().filter(|scope| is_covered(scope)).collect())
+  }
+
+  /// The clones, for whoever lets them go. One of them may be the last of its scope by now.
+  pub(crate) fn into_inner(mut self) -> Vec<C> {
+    mem::take(&mut self.0)
   }
 }
 
@@ -242,18 +218,10 @@ impl<C> Drop for Scopes<C> {
   }
 }
 
-/// The scopes a release covers: some of `scopes()`'s answer, each once, in its order. Only
-/// `Scopes::covered` makes one, so `release` may search it by halves.
+/// The scopes a release covers: some of `scopes()`'s answer, borrowed, each once, in its order.
+/// Only `Scopes::covered` makes one, so `release` may search it by halves.
 #[derive(Debug)]
-pub(crate) struct Covered<C>(Vec<C>);
-
-impl<C> Drop for Covered<C> {
-  /// Never unwinds: each scope that a release covered is let go under a catch of its own, with
-  /// nobody to tell, so that none is dropped inside the unwind of another value's drop.
-  fn drop(&mut self) {
-    self.0.drain(..).for_each(discard);
-  }
-}
+pub(crate) struct Covered<'a, C>(Vec<&'a C>);
 
 /// The keys, the scopes and the handles that a door took out of the table. They have no order.
 #[derive(Debug)]
@@ -364,8 +332,9 @@ pub(crate) trait Cells {
   fn is_drained(&self, locked: &Locked) -> bool;
   /// Whether an item of the stream was ever committed.
   fn has_started(&self, locked: &Locked) -> bool;
-  /// The stream is closed: its member works no later item of it.
-  fn close(&self, locked: &Locked);
+  /// The stream is closed, for `why`: its member works no later item of it, and no send commits
+  /// one more. It is said once: a stream is closed by one door.
+  fn close(&self, locked: &Locked, why: &Unanswered<Infallible>);
   /// Publishes the stream's member, or that it has none.
   fn set_member(&self, locked: &Locked, member: Option<Member>);
   /// Under the stream's state cell's lock: where the state reads at rest, the stream's member is
@@ -393,9 +362,9 @@ pub(crate) trait Cells {
 /// which the table promises nothing.
 ///
 /// A key's or a scope's drop may panic. No door drops one: what leaves the table is handed back
-/// in a [`Removed`]. That holder, [`Scopes`], [`Covered`] and the table itself each let every key
-/// and scope they hold go under a catch of its own, with nobody to tell, so that none is dropped
-/// inside the unwind of another value's drop.
+/// in a [`Removed`]. That holder, [`Scopes`] and the table itself each let every key and scope they
+/// hold go under a catch of its own, with nobody to tell, so that none is dropped inside the unwind
+/// of another value's drop.
 #[derive(Debug)]
 pub(crate) struct Streams<K, C, E> {
   /// Where the team's streams keep their state between two items.
@@ -467,7 +436,7 @@ impl<C: Ord + Clone> ReleasedScopes<C> {
   }
 
   /// The place of each scope of `covered` that is not here yet, in order. It writes nothing.
-  fn places(&self, covered: &Covered<C>) -> Vec<Place> {
+  fn places(&self, covered: &Covered<'_, C>) -> Vec<Place> {
     if self.most == 0 {
       return Vec::new();
     }
@@ -481,7 +450,7 @@ impl<C: Ord + Clone> ReleasedScopes<C> {
   /// Takes in the scopes of `covered` that `places` names, each newer than the one before it. What
   /// is then past the most goes into `forgotten`, the oldest first to go; and of more scopes than
   /// the most, the first are never taken in. It compares nothing. O(r).
-  fn take_in(&mut self, covered: &Covered<C>, places: Vec<Place>, forgotten: &mut Vec<C>) {
+  fn take_in(&mut self, covered: &Covered<'_, C>, places: Vec<Place>, forgotten: &mut Vec<C>) {
     if places.is_empty() {
       return;
     }
@@ -499,7 +468,7 @@ impl<C: Ord + Clone> ReleasedScopes<C> {
         keep(scope, &mut held);
       }
       if let Some(age) = (had + nth).checked_sub(gone) {
-        held.push((covered.0[of].clone(), age));
+        held.push((C::clone(covered.0[of]), age));
       }
     }
     for (_, scope) in older {
@@ -1047,13 +1016,13 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
   /// where they stand, and handed back whole: the set frees its nodes as it shrinks, and a line
   /// that forgot none allocates nothing. Where lines leave, the table of lines is compacted, as
   /// `compact_lines` says.
-  pub(crate) fn release(&mut self, covered: &Covered<C>) -> (usize, Deferred<K, C, E>) {
+  pub(crate) fn release(&mut self, covered: &Covered<'_, C>) -> (usize, Deferred<K, C, E>) {
     let mut deferred = Deferred::default();
     if self.swept.is_some() {
       return (0, deferred);
     }
     // `covered` is a part of what `scopes` answered, in its order, so it is searched by halves.
-    let covers = |scope: &C| covered.0.binary_search(scope).is_ok();
+    let covers = |scope: &C| covered.0.binary_search(&scope).is_ok();
     // Every comparison is made once before the first write: one that panics changes nothing.
     for line in &self.lines {
       for scope in line.seen.iter().chain(&line.latest) {
@@ -1390,7 +1359,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     if by.is_some() {
       self.conclude(id, outcome, by, &mut deferred);
     } else {
-      queue.close(LOCKED);
+      queue.close(LOCKED, &outcome);
       self.remove(id, Some(outcome), &mut deferred);
     }
     deferred
@@ -1427,7 +1396,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
       let cells = match record.kind {
         Kind::Stream { queue, .. } => {
           self.open -= 1;
-          queue.close(LOCKED);
+          queue.close(LOCKED, &outcome);
           Some(queue)
         }
         Kind::Ended { cells, .. } => Some(cells),
@@ -1736,12 +1705,9 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     if *seal == Some(Seal::Closing) && queue.is_drained(LOCKED) {
       self.conclude(id, Unanswered::Displaced(Displacement::Ended), by, deferred);
     } else if seal.is_none() && queue.is_drained(LOCKED) && !queue.has_started(LOCKED) {
-      queue.close(LOCKED);
-      self.remove(
-        id,
-        Some(Unanswered::Displaced(Displacement::Ended)),
-        deferred,
-      );
+      let outcome = Unanswered::Displaced(Displacement::Ended);
+      queue.close(LOCKED, &outcome);
+      self.remove(id, Some(outcome), deferred);
     }
   }
 
@@ -1796,7 +1762,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
         return;
       }
     };
-    queue.close(LOCKED);
+    queue.close(LOCKED, &outcome);
     // Whether the stream never started is known only once its count reads drained: an item
     // committed, and one settled, take no lock. Where a reserve is still out, the other rules
     // decide. Whether the holder left comes last, and only there is the roster searched: a stream

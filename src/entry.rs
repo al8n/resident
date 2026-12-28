@@ -58,7 +58,7 @@ use crate::{
   member::Caught,
   pooled::Envelope,
   streams::{Cells, Dropper, Hold, Locked, Opening, Seal, StreamId},
-  sync::{Mutex, lock},
+  sync::{AtomicBool, Mutex, Ordering, lock},
 };
 
 mod ahead;
@@ -404,6 +404,9 @@ pub(crate) struct Entry<Q, O, S, N: ArraySize, B = Straight> {
   queue: Q,
   lists: Arc<Lists<Handle<Q, O, S, N, B>, N>>,
   team: Weak<dyn Hears<O>>,
+  /// Whether the table closed it, for a send, which takes no lock to read it. It is written in the
+  /// hold that writes the words' own `closed`, and their cause.
+  shut: AtomicBool,
   words: Mutex<Words<O, S, B>>,
 }
 
@@ -647,6 +650,7 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
       queue,
       lists,
       team,
+      shut: AtomicBool::new(false),
       words: Mutex::new(Words {
         first: !opening.waits,
         member: opening.member,
@@ -914,14 +918,21 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
     lock(&self.words).lower(ending)
   }
 
-  /// What closed the stream: what an item that comes to its closed queue is refused with.
+  /// Whether the table closed the stream: one load, and no lock. Its queue may still be open:
+  /// whoever closes that does so behind the table's lock, and another caller may have been refused
+  /// by the table meanwhile.
+  pub(crate) fn is_closed(&self) -> bool {
+    self.shut.load(Ordering::Acquire)
+  }
+
+  /// What closed the stream: what an item that comes to it from then on is refused with.
   pub(crate) fn refusal(&self) -> Option<Unanswered<Infallible>> {
     lock(&self.words).why.clone()
   }
 
-  /// The first step of the stream's close, once the table has closed it with `why`, and said by
-  /// `state` who drops its state. Where nobody does, the state that rests is answered: it goes with
-  /// what the close lets go, after the wakes.
+  /// The first step of the stream's close, once the table has closed it, and said by `state` who
+  /// drops its state. Where nobody does, the state that rests is answered: it goes with what the
+  /// close lets go, after the wakes. `why` is the cause where the table named none before.
   ///
   /// It counts, and lists nothing. A drop that is owed is looked for once the close has run, and a
   /// second close of a stream that was swept can end the drop that the first one left owed: where
@@ -958,8 +969,8 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
   /// goes into `into`, and what its `prepare` made into `spent`. An item in a member's hands stays
   /// with that member, which brings it back to a closed stream.
   ///
-  /// From here on nothing is taken in, and whoever is refused reads what
-  /// [`close_with`](Self::close_with) wrote.
+  /// From here on nothing is taken in, and whoever is refused reads the cause that the table's
+  /// close wrote.
   pub(crate) fn lift<I, G: Claim<Origin = O>>(&self, into: &mut Vec<Kept<I, G>>, spent: &mut Spent)
   where
     B: Lifts<I, G>,
@@ -1091,10 +1102,14 @@ impl<Q, O, S, N: ArraySize, B: Between> Cells for Handle<Q, O, S, N, B> {
     lock(&self.words).started
   }
 
-  fn close(&self, _: &Locked) {
+  fn close(&self, _: &Locked, why: &Unanswered<Infallible>) {
     let mut wakes = Wakes::none();
     let mut words = lock(&self.words);
     words.closed = true;
+    if words.why.is_none() {
+      words.why = Some(why.clone());
+    }
+    self.shut.store(true, Ordering::Release);
     self.unlist(&mut words);
     if let Some(ticket) = words.asked.take() {
       self.lists.take_back_ask(self.lane, ticket);
@@ -1213,11 +1228,6 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
   /// How many of its items were committed, and not taken.
   pub(crate) fn queued(&self) -> usize {
     lock(&self.words).queued
-  }
-
-  /// Whether the table closed it.
-  pub(crate) fn is_closed(&self) -> bool {
-    lock(&self.words).closed
   }
 
   /// Whether a state rests in it.

@@ -634,8 +634,10 @@ fn the_drivers_doors_leave_the_table_whole() {
   assert_eq!(passed.outcome(), Some(Ok(11)));
   rig.table.audit();
 
-  let covered = rig.table.scopes().covered(|scope| **scope == 2);
-  rig.table.release(&covered, &mut Vec::new());
+  let scopes = rig.table.scopes();
+  rig
+    .table
+    .release(&scopes.covered(|scope| **scope == 2), &mut Vec::new());
   rig.table.audit();
   rig.item(of(J), 21);
   rig.close();
@@ -692,7 +694,8 @@ fn a_stream_that_leaves_with_its_member_is_listed_nowhere() {
   let (place, mut a) = rig.member(A);
   let (stream, _) = rig.item(of(K).under(1).on(A), 10);
   assert!(a.run(answers).is_none());
-  let covered = rig.table.scopes().covered(|_| true);
+  let scopes = rig.table.scopes();
+  let covered = scopes.covered(|_| true);
   assert_eq!(rig.table.release(&covered, &mut Vec::new()), 1);
   // The drop of its state is the member's, and listed with it alone.
   assert!(matches!(stream.listing(), Some((_, Some(member))) if member == A));

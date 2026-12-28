@@ -409,8 +409,29 @@ where
 
   /// Ends every stream under a scope that `covered` holds, and forgets each such scope. How many
   /// streams it ended. It is a caller's door.
-  pub(crate) fn release(&self, covered: &Covered<StdArc<C>>, caught: &mut Vec<Caught>) -> usize {
+  pub(crate) fn release(
+    &self,
+    covered: &Covered<'_, StdArc<C>>,
+    caught: &mut Vec<Caught>,
+  ) -> usize {
     self.act_as_caller(|streams| streams.release(covered), caught)
+  }
+
+  /// Lets `scopes` go as a caller's door lets go what it took out: the flusher does. Where the team
+  /// has finished, this call does, each under a catch.
+  pub(crate) fn let_go(&self, scopes: Scopes<StdArc<C>>, caught: &mut Vec<Caught>) {
+    let scopes = scopes.into_inner();
+    if scopes.is_empty() {
+      return;
+    }
+    let mut after = After::<G::Origin>::default();
+    after.spent.push(Each(scopes));
+    after.finish::<G>(&mut OnCaller {
+      late: &self.late,
+      lends: &self.lends,
+      flusher: &self.flusher,
+      caught,
+    });
   }
 
   /// Current stream-table readings: the lists' count, then the table's counts and open handles
@@ -523,8 +544,12 @@ where
     StreamTable::scopes(self)
   }
 
-  fn release(&self, covered: &Covered<StdArc<C>>, caught: &mut Vec<Caught>) -> usize {
+  fn release(&self, covered: &Covered<'_, StdArc<C>>, caught: &mut Vec<Caught>) -> usize {
     StreamTable::release(self, covered, caught)
+  }
+
+  fn let_go(&self, scopes: Scopes<StdArc<C>>, caught: &mut Vec<Caught>) {
+    StreamTable::let_go(self, scopes, caught);
   }
 
   fn readings(&self) -> StreamReadings {

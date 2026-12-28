@@ -5,6 +5,7 @@ use core::{
 };
 use std::{
   collections::{BTreeSet, VecDeque},
+  panic::{AssertUnwindSafe, catch_unwind},
   rc::Rc,
 };
 
@@ -206,7 +207,7 @@ impl Cells for Probe {
     self.0.started.get()
   }
 
-  fn close(&self, _: &Locked) {
+  fn close(&self, _: &Locked, _: &Unanswered<Infallible>) {
     self.record(Call::Close);
     self.0.closed.set(true);
   }
@@ -383,10 +384,8 @@ impl Table {
 
   /// A release of those of `scopes` that the table knows.
   fn release(&mut self, scopes: &[u64]) -> (usize, Deferred<u64, u64, Probe>) {
-    let covered = self
-      .streams
-      .scopes()
-      .covered(|scope| scopes.contains(scope));
+    let known = self.streams.scopes();
+    let covered = known.covered(|scope| scopes.contains(scope));
     let answer = self.streams.release(&covered);
     self.streams.audit();
     answer
@@ -740,7 +739,8 @@ impl Armed {
   /// A release of B2, whose comparisons panic against `against` from the door on: what a release
   /// asks of `scopes` is asked before.
   fn release(&mut self, against: Option<u64>) -> String {
-    let covered = self.streams.scopes().covered(|scope| scope.number == B2);
+    let known = self.streams.scopes();
+    let covered = known.covered(|scope| scope.number == B2);
     self.scopes.set(against);
     let (ended, step) = self.streams.release(&covered);
     as_text(ended, step)
@@ -1962,7 +1962,9 @@ fn a_lookup_hashes_nothing() {
     queue.lower();
     drop(streams.dropped(*id, false));
   }
-  drop(streams.release(&streams.scopes().covered(|_| true)));
+  let known = streams.scopes();
+  drop(streams.release(&known.covered(|_| true)));
+  drop(known);
   read("a door that takes lines out");
   drop(streams.closing(Unanswered::Stopped(Stopping::Graceful)));
   drop(streams.swept(Unanswered::Stopped(Stopping::Aborting)));
@@ -1970,80 +1972,36 @@ fn a_lookup_hashes_nothing() {
 }
 
 #[test]
-fn covered_lets_every_clone_go_outside_its_predicates_unwind() {
-  let (scope_drops, held_drops) = (Rc::new(Drops::default()), Rc::new(Drops::default()));
-  let brittle = |number| Brittle {
-    number,
-    drops: Rc::clone(&scope_drops),
-  };
-  let scopes = Scopes(vec![brittle(1), brittle(2), brittle(3)]);
-  // The predicate owns a value whose drop panics too. It covers 1, passes 2 by, and panics at 3.
-  let held = Brittle {
-    number: 0,
-    drops: Rc::clone(&held_drops),
-  };
-  let covered = catch_unwind(AssertUnwindSafe(move || {
-    scopes.covered(move |scope: &Brittle| {
-      // Name the whole value, so the closure captures it and not only its `number` field.
-      let held = &held;
-      assert_eq!(held.number, 0);
-      match scope.number {
-        1 => true,
-        2 => false,
-        _ => panic!("a predicate that panics"),
-      }
-    })
+fn a_predicate_that_panics_leaves_the_snapshot_whole() {
+  let drops = Rc::new(Drops::default());
+  let scopes = Scopes((1..=3).map(|number| brittle(number, &drops)).collect());
+  // It covers 1, passes 2 by, and panics at 3.
+  let covered = catch_unwind(AssertUnwindSafe(|| {
+    let covered = scopes.covered(|scope| match scope.number {
+      1 => true,
+      2 => false,
+      _ => panic!("a predicate that panics"),
+    });
+    covered.0.len()
   }));
   let Err(payload) = covered else {
     panic!("the predicate's panic goes on");
   };
-  // The panic that goes on is the predicate's. Each clone, and the predicate's value, was let go
-  // once, and none inside an unwind.
   assert_eq!(message(&*payload).as_str(), "a predicate that panics");
-  assert_eq!(scope_drops.dropped.get(), 3);
-  assert_eq!(held_drops.dropped.get(), 1);
-  assert_eq!(
-    (scope_drops.unwinding.get(), held_drops.unwinding.get()),
-    (0, 0)
-  );
+  assert_eq!(drops.dropped.get(), 0);
+  dropped_whole(scopes, &drops, 3);
 }
 
 #[test]
-fn covered_lets_each_clone_it_does_not_cover_go_under_a_catch() {
-  let (scope_drops, held_drops) = (Rc::new(Drops::default()), Rc::new(Drops::default()));
-  let brittle = |number| Brittle {
-    number,
-    drops: Rc::clone(&scope_drops),
-  };
-  let scopes = Scopes(vec![brittle(1), brittle(2), brittle(3)]);
-  // The predicate owns a value whose drop panics too. It covers 1 and 3, and passes 2 by.
-  let held = Brittle {
-    number: 0,
-    drops: Rc::clone(&held_drops),
-  };
-  let covered = catch_unwind(AssertUnwindSafe(move || {
-    scopes.covered(move |scope: &Brittle| {
-      // Name the whole value, so the closure captures it and not only its `number` field.
-      let held = &held;
-      assert_eq!(held.number, 0);
-      scope.number != 2
-    })
-  }));
-  let Ok(covered) = covered else {
-    panic!("a drop's panic left `covered`");
-  };
+fn covered_borrows_its_scopes_and_lets_none_go() {
+  let drops = Rc::new(Drops::default());
+  let scopes = Scopes((1..=3).map(|number| brittle(number, &drops)).collect());
+  let covered = scopes.covered(|scope| scope.number != 2);
   let numbers: Vec<u64> = covered.0.iter().map(|scope| scope.number).collect();
   assert_eq!(numbers, [1, 3]);
-  // The clone it passed by, and the predicate's value, were let go once, outside any unwind.
-  assert_eq!(scope_drops.dropped.get(), 1);
-  assert_eq!(held_drops.dropped.get(), 1);
-  assert_eq!(
-    (scope_drops.unwinding.get(), held_drops.unwinding.get()),
-    (0, 0)
-  );
-  // The covered clones are the caller's to let go.
   drop(covered);
-  assert_eq!(scope_drops.dropped.get(), 3);
+  assert_eq!(drops.dropped.get(), 0);
+  dropped_whole(scopes, &drops, 3);
 }
 
 #[test]
@@ -2051,13 +2009,6 @@ fn scopes_lets_each_scope_go_under_a_catch_of_its_own() {
   let drops = Rc::new(Drops::default());
   let scopes = Scopes((1..=3).map(|number| brittle(number, &drops)).collect());
   dropped_whole(scopes, &drops, 3);
-}
-
-#[test]
-fn covered_lets_each_scope_go_under_a_catch_of_its_own() {
-  let drops = Rc::new(Drops::default());
-  let covered = Covered((1..=3).map(|number| brittle(number, &drops)).collect());
-  dropped_whole(covered, &drops, 3);
 }
 
 #[test]

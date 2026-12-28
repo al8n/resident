@@ -55,6 +55,9 @@ pub(crate) trait OpenStream: Send + Sync {
   /// Notes that a reserve or permit went unsent; where the table must hear of it, tells the table.
   fn unsent(&self, ending: bool, caught: &mut Vec<Caught>);
 
+  /// Whether the table closed this stream: one load, and no lock.
+  fn is_closed(&self) -> bool;
+
   /// The outcome that closed this stream, where it is closed.
   fn refusal(&self) -> Option<Unanswered<Infallible>>;
 
@@ -85,6 +88,10 @@ where
     {
       team.dropped(self.id(), ending, caught);
     }
+  }
+
+  fn is_closed(&self) -> bool {
+    Entry::is_closed(self)
   }
 
   fn refusal(&self) -> Option<Unanswered<Infallible>> {
@@ -126,7 +133,10 @@ pub(crate) trait Directory<K, C, I, G: Claim>: Roster + MaxStreams + Send + Sync
 
   /// Ends every stream under a scope in `covered` and forgets those scopes; returns how many
   /// streams ended.
-  fn release(&self, covered: &Covered<StdArc<C>>, caught: &mut Vec<Caught>) -> usize;
+  fn release(&self, covered: &Covered<'_, StdArc<C>>, caught: &mut Vec<Caught>) -> usize;
+
+  /// Leaves `scopes`, a snapshot that is done with, to the team, which lets each go.
+  fn let_go(&self, scopes: Scopes<StdArc<C>>, caught: &mut Vec<Caught>);
 
   /// Current stream-table counts under one short hold.
   fn readings(&self) -> StreamReadings;
@@ -294,15 +304,28 @@ impl<I, G: Claim> Joined<I, G> {
     // Drop `self` now with empty slots so nothing runs on an early return or unwind.
     drop(self);
 
-    if let Some(loss) = checks.quarantined(&item) {
-      let mut caught = Vec::new();
-      stream.blamed(loss.clone(), &mut caught);
+    let mut caught = Vec::new();
+    let refused = match checks.quarantined(&item) {
+      Some(loss) => {
+        stream.blamed(loss.clone(), &mut caught);
+        Some(Refused::Quarantined(loss))
+      }
+      // The table closes a stream before anyone closes the stream's queue, and other callers are
+      // refused from then on. The queue would still take this item, behind their refusals.
+      None if stream.is_closed() => Some(
+        stream
+          .refusal()
+          .map_or_else(|| checks.refused(), Refused::of),
+      ),
+      None => None,
+    };
+    if let Some(refused) = refused {
       discard(permit);
       stream.unsent(ends, &mut caught);
       checks.tell_caught(caught);
       drop(token);
       discard(stream);
-      return Err(Returned::new(item, claim, Refused::Quarantined(loss)));
+      return Err(Returned::new(item, claim, refused));
     }
 
     let envelope = match catch_unwind(AssertUnwindSafe(|| {
@@ -578,7 +601,8 @@ where
   /// them, whatever `covered` would say of it: an item that comes under it later opens a stream.
   ///
   /// The table's scopes are snapshotted first, and `covered` is called for each scope with no lock
-  /// held. A panic in `covered` unwinds out of this call, leaving the table as it was.
+  /// held. A panic in `covered` unwinds out of this call, leaving the table as it was. The closure
+  /// itself is dropped on the calling thread.
   ///
   /// This call never waits and may be made from inside another team's downstream mark: while this
   /// team runs, it settles no claim and drops no caller value on the calling thread, leaving that
@@ -593,11 +617,20 @@ where
   /// `ended` mark.
   pub fn release(&self, mut covered: impl FnMut(&C) -> bool) -> usize {
     let scopes = self.dir.scopes();
-    let covered = scopes.covered(move |scope| covered(&**scope));
     let mut caught = Vec::new();
-    let ended = self.dir.release(&covered, &mut caught);
+    // Another call may have ended these scopes meanwhile, and the snapshot's clones be the last. So
+    // the snapshot outlives a panic of the closure's, or of a comparison's, and goes to the team.
+    let ended = catch_unwind(AssertUnwindSafe(|| {
+      let covered = scopes.covered(|scope| covered(&**scope));
+      self.dir.release(&covered, &mut caught)
+    }));
+    let_go(covered, CallbackKind::Drop, &mut caught);
+    self.dir.let_go(scopes, &mut caught);
     self.checks.tell_caught(caught);
-    ended
+    match ended {
+      Ok(ended) => ended,
+      Err(panic) => resume_unwind(panic),
+    }
   }
 
   /// Gives up the newest open stream of `address`'s key under its scope (or under any scope where

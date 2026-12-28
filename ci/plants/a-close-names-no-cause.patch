@@ -1,0 +1,15 @@
+diff --git a/src/entry.rs b/src/entry.rs
+index 4504abc..0492fcb 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -1106,9 +1106,7 @@ impl<Q, O, S, N: ArraySize, B: Between> Cells for Handle<Q, O, S, N, B> {
+     let mut wakes = Wakes::none();
+     let mut words = lock(&self.words);
+     words.closed = true;
+-    if words.why.is_none() {
+-      words.why = Some(why.clone());
+-    }
++    let _ = why;
+     self.shut.store(true, Ordering::Release);
+     self.unlist(&mut words);
+     if let Some(ticket) = words.asked.take() {

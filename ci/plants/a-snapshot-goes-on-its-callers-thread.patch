@@ -1,0 +1,13 @@
+diff --git a/src/keyed/producer.rs b/src/keyed/producer.rs
+index 08cf53d..6a87f1c 100644
+--- a/src/keyed/producer.rs
++++ b/src/keyed/producer.rs
+@@ -625,7 +625,7 @@ where
+       self.dir.release(&covered, &mut caught)
+     }));
+     let_go(covered, CallbackKind::Drop, &mut caught);
+-    self.dir.let_go(scopes, &mut caught);
++    drop(scopes);
+     self.checks.tell_caught(caught);
+     match ended {
+       Ok(ended) => ended,
