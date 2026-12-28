@@ -154,7 +154,8 @@ impl<L: TeamLane> Options<L> {
     &self.team
   }
 
-  /// How many items one stream may hold in `lane`.
+  /// How many items one stream may hold that was opened in `lane`: every item of the stream counts,
+  /// whatever lane its own reserve names.
   pub fn depth(&self, lane: L) -> NonZeroUsize {
     *self.depth.get(lane)
   }
@@ -261,7 +262,7 @@ impl<L: TeamLane> Resolved<L> {
     self.width
   }
 
-  /// How many items one stream may hold in `lane`.
+  /// How many items one stream may hold that was opened in `lane`.
   pub(crate) fn depth(&self, lane: L) -> NonZeroUsize {
     self.options.depth(lane)
   }
@@ -289,6 +290,11 @@ impl<L: TeamLane> Resolved<L> {
 
 /// Launches a keyed team of resident OS threads whose items of one key's stream are worked one at a
 /// time, in order, on one stream state.
+///
+/// A thread cannot be ended from outside. One that is taken out of service for its silence is left to
+/// itself, and may still run, with the state of the stream it had, while another member starts the
+/// key's next stream. What that call holds outside its team, such as a file or a session under the
+/// key's name, is not free until it returns.
 ///
 /// Resolves once every member's first state stands, or the launch is refused. Where the build
 /// timeout is [`Limit::Unlimited`], a first build that never returns means this future never

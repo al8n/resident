@@ -1363,6 +1363,39 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
     self.queues()
   }
 
+  /// Nothing of the stream `id` is left to do in a team that stops gracefully: its queue is closed,
+  /// each item that it took was worked, and no other comes, whoever still holds room in it. Where a
+  /// stream of its key waits behind it, it ends here, with the stop's outcome: that one runs next,
+  /// and what it holds is served as every queued item is. The key's newest stream keeps nobody
+  /// waiting, and stays for the sweep.
+  ///
+  /// `by`: the member that has its state in hand, whose `finish` is over, and who drops it. None:
+  /// the stream has no state. Nothing changes before [`closing`](Self::closing), or after the sweep.
+  pub(crate) fn finished(&mut self, id: StreamId, by: Option<Member>) -> Deferred<K, C, E> {
+    let mut deferred = Deferred::default();
+    if self.swept.is_some() {
+      return deferred;
+    }
+    let Some(outcome) = self.closing.clone() else {
+      return deferred;
+    };
+    let Some(Record {
+      kind: Kind::Stream { queue, .. },
+      next: Some(_),
+      ..
+    }) = self.entries.get(&id)
+    else {
+      return deferred;
+    };
+    if by.is_some() {
+      self.conclude(id, outcome, by, &mut deferred);
+    } else {
+      queue.close(LOCKED);
+      self.remove(id, Some(outcome), &mut deferred);
+    }
+    deferred
+  }
+
   /// Each open stream's handle, in the order of the ids.
   pub(crate) fn queues(&self) -> Vec<E> {
     self

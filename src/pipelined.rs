@@ -117,7 +117,8 @@ impl<L: TeamLane> Options<L> {
     self.keyed.team()
   }
 
-  /// How many items one stream may hold in `lane`.
+  /// How many items one stream may hold that was opened in `lane`, as a keyed team's
+  /// [`depth`](keyed::Options::depth) says.
   pub fn depth(&self, lane: L) -> NonZeroUsize {
     self.keyed.depth(lane)
   }
@@ -224,7 +225,8 @@ impl<L: TeamLane> Resolved<L> {
 /// An item and a fault go from the member that prepares to the one that advances, so both are
 /// `Send`. The state of a pinned stream stays on its owner's thread, and need not be.
 ///
-/// [`keyed::threads`] says when this future resolves, and what dropping it lets go of.
+/// [`keyed::threads`] says when this future resolves, what dropping it lets go of, and what becomes
+/// of a thread that is taken out of service.
 ///
 /// # Errors
 ///

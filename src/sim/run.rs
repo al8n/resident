@@ -11,6 +11,10 @@ use core::{
 use std::{collections::VecDeque, sync::Arc, task::Waker};
 
 use fairlane::{Lane as _, Moment, ReserveOwned, TryReserveError};
+use proptest::{
+  prelude::{Just, Strategy},
+  prop_oneof,
+};
 
 use super::{
   Message, Plan, Policy, Sim,
@@ -89,10 +93,13 @@ impl Producer {
 pub(super) enum Timed {
   /// A producer sends the item to the lane.
   Send(Priority, u64),
-  /// Reserves capacity for `id` on `lane` and holds the permit until [`Self::DropHeld`].
+  /// Reserves capacity for `id` on `lane` and holds the permit until [`Self::DropHeld`], or
+  /// [`Self::SendHeld`].
   Reserve(Priority, u64),
   /// Drops any held permit for `id` unsent.
   DropHeld(u64),
+  /// Sends the item `id` through any permit held for it.
+  SendHeld(u64),
   /// Gives up `key`'s newest stream under `scope`.
   GiveUp(u64, Option<u64>),
   /// Releases every stream covered by `scope`.
@@ -101,6 +108,8 @@ pub(super) enum Timed {
   Drain,
   /// The input ends.
   EndInput,
+  /// A graceful stop, with no deadline.
+  Graceful,
   /// An aborting stop, with that grace.
   Abort(Duration),
 }
@@ -115,6 +124,92 @@ pub(super) struct Script {
   /// generation is frozen; with it, the input ends at the first period at or after the freeze's
   /// moment, the stall timeout and two sample periods, and after the last send.
   pub(super) freeze: Option<(MemberIndex, u64)>,
+}
+
+/// How a graceful stop ends a drawn run, while its producers hold permits.
+#[derive(Debug, Clone)]
+pub(super) struct DrawnStop {
+  /// The second it begins in.
+  second: u64,
+  /// An abort that comes so many seconds behind it, with its grace in seconds.
+  abort: Option<(u64, u64)>,
+  /// What the producer of each item does, in the order of their ids: one for each of the 12 items
+  /// that a drawn run has at most.
+  holds: Vec<Hold>,
+}
+
+/// What a producer does with an item that its run sends.
+#[derive(Debug, Clone, Copy)]
+enum Hold {
+  /// It sends the item as it comes.
+  Never,
+  /// It holds a permit for so many seconds, and then sends the item through it.
+  Sent(u64),
+  /// It holds a permit for so many seconds, and then drops it.
+  Dropped(u64),
+  /// It holds a permit past the run's end.
+  ForGood,
+}
+
+/// A graceful stop of a drawn run: about half of what the run sends has its permit held.
+pub(super) fn drawn_stop() -> impl Strategy<Value = DrawnStop> {
+  let hold = prop_oneof![
+    4 => Just(Hold::Never),
+    1 => (1..=9_u64).prop_map(Hold::Sent),
+    1 => (1..=9_u64).prop_map(Hold::Dropped),
+    2 => Just(Hold::ForGood),
+  ];
+  (
+    2..=9_u64,
+    proptest::option::of((0..=2_u64, 0..=2_u64)),
+    proptest::collection::vec(hold, 12),
+  )
+    .prop_map(|(second, abort, holds)| DrawnStop {
+      second,
+      abort,
+      holds,
+    })
+}
+
+impl Script {
+  /// The same run, but that its input does not end: `stop` ends it.
+  pub(super) fn stopped(self, stop: &DrawnStop) -> Self {
+    let after = |at: Moment, seconds: u64| {
+      let nanos = Duration::from_secs(seconds).as_nanos();
+      Moment::from_nanos(at.as_nanos() + u64::try_from(nanos).expect("seconds in nanoseconds"))
+    };
+    let mut acts = Vec::with_capacity(self.acts.len() + stop.holds.len() + 2);
+    for (at, act) in self.acts {
+      let Timed::Send(lane, id) = act else {
+        if !matches!(act, Timed::EndInput) {
+          acts.push((at, act));
+        }
+        continue;
+      };
+      let nth = usize::try_from(id - 1).expect("an id fits in memory");
+      let then = match stop.holds[nth] {
+        Hold::Never => {
+          acts.push((at, act));
+          continue;
+        }
+        Hold::Sent(seconds) => Some((after(at, seconds), Timed::SendHeld(id))),
+        Hold::Dropped(seconds) => Some((after(at, seconds), Timed::DropHeld(id))),
+        Hold::ForGood => None,
+      };
+      acts.push((at, Timed::Reserve(lane, id)));
+      acts.extend(then);
+    }
+    let begins = after(Moment::default(), stop.second);
+    acts.push((begins, Timed::Graceful));
+    if let Some((seconds, grace)) = stop.abort {
+      acts.push((
+        after(begins, seconds),
+        Timed::Abort(Duration::from_secs(grace)),
+      ));
+    }
+    acts.sort_by_key(|&(at, _)| at);
+    Self { acts, ..self }
+  }
 }
 
 /// Who makes the next step.
@@ -389,6 +484,10 @@ impl<F: Field> Sim<F> {
       Timed::Send(lane, id) => self.produce(lane, id),
       Timed::Reserve(lane, id) => {
         let (ticket, stub) = Ticket::new(id, &self.log);
+        if self.plan.withdrawn(id) {
+          stub.let_go();
+          self.withdrawn.insert(id);
+        }
         self.stubs.insert(id, stub);
         self.lanes.insert(id, lane.index());
         self.unsent.insert(id);
@@ -399,6 +498,16 @@ impl<F: Field> Sim<F> {
       Timed::DropHeld(id) => {
         self.field.drop_held(id);
         self.drain_heard();
+        self.audit("a producer");
+      }
+      Timed::SendHeld(id) => {
+        let sent = self.field.send_held(&self.plan, id);
+        self.drain_heard();
+        if sent {
+          self.unsent.remove(&id);
+          self.unsettled.insert(id);
+          self.note_commits();
+        }
         self.audit("a producer");
       }
       Timed::GiveUp(key, scope) => {
@@ -413,6 +522,7 @@ impl<F: Field> Sim<F> {
       }
       Timed::Drain => self.below.drain(1),
       Timed::EndInput => self.end_input(),
+      Timed::Graceful => self.stop(Stopping::Graceful, None),
       Timed::Abort(grace) => self.stop(Stopping::Aborting, Some(grace)),
     }
   }
@@ -452,6 +562,7 @@ impl<F: Field> Sim<F> {
           Timed::Send(..)
             | Timed::Reserve(..)
             | Timed::DropHeld(..)
+            | Timed::SendHeld(..)
             | Timed::GiveUp(..)
             | Timed::ReleaseScope(..)
         )

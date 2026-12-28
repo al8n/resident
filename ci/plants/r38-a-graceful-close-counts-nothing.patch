@@ -1,8 +1,8 @@
 diff --git a/src/keyed/ways.rs b/src/keyed/ways.rs
-index a2e7414..b630174 100644
+index a6c9162..714921d 100644
 --- a/src/keyed/ways.rs
 +++ b/src/keyed/ways.rs
-@@ -148,9 +148,6 @@ where
+@@ -175,9 +175,6 @@ where
      let mut wakes = Wakes::none();
      for stream in &streams {
        stream.queue().close(acts.caught());
@@ -10,5 +10,5 @@ index a2e7414..b630174 100644
 -      let (_, woken) = stream.counted_in(stream.queue().total(), None, &mut after);
 -      wakes.join(woken);
      }
-     wakes.join(self.table.lists.closing());
-     wakes.wake(acts.caught());
+     for stream in streams.iter().filter(|stream| stream.is_spent()) {
+       let id = stream.id();

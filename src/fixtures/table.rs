@@ -406,7 +406,7 @@ impl Team<()> {
   pub(crate) fn works(&self, stream: &Stream<()>, me: Member, ticket: Ticket) -> Option<Marble> {
     use crate::entry::Checked;
 
-    let (checked, wakes) = stream.check_out(me, ticket);
+    let (checked, _, wakes) = stream.check_out(me, ticket);
     wake(wakes);
     match checked {
       Checked::Work(state) => state,

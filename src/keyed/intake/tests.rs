@@ -1,16 +1,32 @@
-use core::task::Waker;
+use core::{cell::RefCell, task::Waker};
+use std::{hash::BuildHasher as _, rc::Rc};
 
 use super::*;
 use crate::{
+  OutcomeKind,
+  entry::{After, Wakes},
   fixtures::{
     keyed::{KeyedStream, Rig, TakesOf, answers, of},
     table::{A, B, at},
   },
   keyed::Movable,
+  streams::Deferred,
   ways::Ways as _,
 };
 
-/// The key of the law's stream.
+std::thread_local! {
+  /// A law's hook, which the next take of this thread runs between its check-out and its pop.
+  static BEHIND_A_CHECK_OUT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+/// Runs the law's hook, where one is set on this thread.
+pub(super) fn checked_out() {
+  if let Some(hook) = BEHIND_A_CHECK_OUT.with(|hook| hook.borrow_mut().take()) {
+    hook();
+  }
+}
+
+/// The key of the laws' stream.
 const K: u8 = 1;
 
 /// The item that `tail` is filed under, and its place in its stream.
@@ -53,4 +69,79 @@ fn a_state_rests_with_its_tail() {
   rig.drive(|_, acts| intake.boundary(None, acts));
   assert_eq!(at_rest(&stream), Some((11, 1)));
   assert!(caught.is_empty() && rig.caught.is_empty());
+}
+
+/// Another thread gives the stream up, closes its queue, and has drained the item that this member
+/// checked out, by the time this member takes: what it finds is the item behind it, which goes the
+/// way of every item that the close drained.
+#[test]
+fn an_item_behind_the_one_checked_out_is_worked_by_nobody() {
+  let mut rig = Rig::<Movable>::new();
+  let (_place, _a) = rig.member(A);
+  let (stream, first) = rig.item(of(K).on(A), 10);
+  let (_, second) = rig.item(of(K), 11);
+  let drained = Rc::new(RefCell::new(Vec::new()));
+  let kept = Rc::new(RefCell::new(None));
+  BEHIND_A_CHECK_OUT.with(|hook| {
+    let (table, stream) = (Arc::clone(&rig.table), Arc::clone(&stream));
+    let (drained, kept) = (Rc::clone(&drained), Rc::clone(&kept));
+    *hook.borrow_mut() = Some(Box::new(move || {
+      let key = Arc::new(K);
+      let (deferred, _) = table.act(
+        |streams| {
+          let hash = streams.hasher().hash_one(&key);
+          let (found, deferred) = streams.give_up(&key, hash, None);
+          assert!(found);
+          (deferred, Deferred::default())
+        },
+        Fates::Late,
+        &mut Vec::new(),
+      );
+      let [crate::streams::Action::Close { outcome, state, .. }] = &deferred.actions[..] else {
+        panic!("the stream closes, and no other stands behind it");
+      };
+      let mut caught = Vec::new();
+      let (rests, wakes) = stream.close_with(outcome.clone(), *state);
+      assert!(rests.is_none());
+      wakes.wake(&mut caught);
+      stream.queue().close(&mut caught);
+      stream.queue().pop(&mut drained.borrow_mut(), &mut caught);
+      assert!(caught.is_empty());
+      *kept.borrow_mut() = Some(deferred);
+    }));
+  });
+
+  let mut intake = TakesOf::<Movable>::over(KeyedSeed {
+    me: A,
+    table: Arc::clone(&rig.table),
+  });
+  let mut caught = Vec::new();
+  let took = intake.poll_take(&mut Context::from_waker(Waker::noop()), &mut caught);
+  // It has the closed stream's state, or none, to let go, and no item.
+  assert!(matches!(took, Poll::Ready(Took::State)), "{took:?}");
+  assert_eq!(intake.taken(), 0);
+  assert_eq!(rig.lends.waiting(), 1);
+  assert!(caught.is_empty());
+
+  // The other thread goes on: the item that it drained, and the rest of its close.
+  let received = drained.borrow_mut().pop().expect("the first item came out");
+  let mut after = After::default();
+  let (item, wakes) = (open_from(&stream, received), Wakes::none());
+  rig
+    .table
+    .hand_over(&stream, item, wakes, &mut after, &mut caught);
+  let deferred = kept.borrow_mut().take().expect("its hook ran");
+  let ((), rest) = rig.table.act(|_| ((), deferred), Fates::Late, &mut caught);
+  after.join(rest);
+  after.let_go(&mut caught);
+  rig.drive(|_, acts| intake.boundary(None, acts));
+  drop(rig.round());
+  for stub in [first, second] {
+    let outcome = stub
+      .outcome()
+      .map(|outcome| outcome.map_err(|why| why.kind()));
+    assert_eq!(outcome, Some(Err(OutcomeKind::Displaced)));
+  }
+  assert!(caught.is_empty() && rig.caught.is_empty());
+  rig.table.audit();
 }

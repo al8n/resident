@@ -972,6 +972,18 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
       .lift(why.unwrap_or(Unanswered::Dropped), into, spent);
   }
 
+  /// Whether nothing of the open stream is left to do, and it has no state: a graceful stop closed
+  /// its queue and counted it in, and each item that it took was worked. A stream that has its state
+  /// yet owes its `finish`. Once this is so, it stays so.
+  pub(crate) fn is_spent(&self) -> bool {
+    let words = lock(&self.words);
+    !words.closed
+      && words.total.is_some()
+      && words.queued == 0
+      && !words.between.holds()
+      && matches!(words.room, Room::Empty)
+  }
+
   /// The stream's close has run: what its queue held is settled, or handed over. Whoever drops its
   /// state may look for it from now on.
   pub(crate) fn swept(self: &Arc<Self>) -> Wakes {
@@ -986,15 +998,26 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
 // Where nothing stands between: a stream with a window has a take and a front in the place of this.
 impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
   /// `me` takes what the listing `ticket`, which it picked, was made for: an item, the stream's
-  /// `finish`, or the drop of a closed stream's state. The state comes out to it.
+  /// `finish`, or the drop of a closed stream's state. The state comes out to it; and, with
+  /// [`Checked::Work`], the ordinal of the item that it is to pop.
+  ///
+  /// The queue has a lock of its own. Whoever closes the stream behind this check-out drains the
+  /// queue while the member pops: what the member pops then may be a later item, and is not its.
   ///
   /// A ticket that is not the stream's listing any more changes nothing: the stream was closed,
   /// handed off, or listed again since.
-  pub(crate) fn check_out(self: &Arc<Self>, me: Member, ticket: Ticket) -> (Checked<S>, Wakes) {
-    self.take_out(me, ticket, |words| {
+  pub(crate) fn check_out(
+    self: &Arc<Self>,
+    me: Member,
+    ticket: Ticket,
+  ) -> (Checked<S>, Option<u64>, Wakes) {
+    let mut ordinal = None;
+    let (checked, wakes) = self.take_out(me, ticket, |words| {
       words.queued -= 1;
+      ordinal = Some(words.taken);
       words.taken += 1;
-    })
+    });
+    (checked, ordinal, wakes)
   }
 }
 
@@ -1030,7 +1053,8 @@ impl<Q, O: Send + 'static, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
     (owes, wakes)
   }
 
-  /// The stream left the table: its state was dropped, or nobody drops it. No sweep finds it from
+  /// The stream left the table: its state was dropped, or nobody drops it. Whoever that drop was
+  /// listed for may have left with it, so its listing is taken back. No sweep finds the stream from
   /// now on, so a fate that is complete, and that nobody took, is owed here, as
   /// [`counted_in`](Self::counted_in) owes one: that of a stream which a graceful stop counted in
   /// while it was open. It answers whether the flusher is owed a wake.
@@ -1042,6 +1066,7 @@ impl<Q, O: Send + 'static, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
   ) -> (bool, Wakes) {
     let mut wakes = Wakes::none();
     let mut words = lock(&self.words);
+    self.unlist(&mut words);
     words.owes = Owes::Done;
     let owes = words.owe(late, after);
     self.publish(&mut words, &mut wakes);

@@ -604,7 +604,7 @@ impl Play {
         ticket,
         own: true,
       } => {
-        let (checked, wakes) = stream.check_out(me, ticket);
+        let (checked, _, wakes) = stream.check_out(me, ticket);
         wake(wakes);
         match checked {
           Checked::Stale | Checked::Skip => Doing::Idle,

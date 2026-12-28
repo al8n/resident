@@ -2890,7 +2890,7 @@ impl KeyedRig {
     let Look::Own(_, ticket) = looked.look else {
       panic!("the stream is A's, and has an item");
     };
-    let (checked, wakes) = stream.check_out(A, ticket);
+    let (checked, _, wakes) = stream.check_out(A, ticket);
     wake(wakes);
     assert!(matches!(checked, Checked::Work(None)));
     let mut popped = Vec::new();

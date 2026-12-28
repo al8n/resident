@@ -10,6 +10,12 @@ use crate::claim::discard;
 ///
 /// The key and the scope are shared: a clone of an address clones neither.
 ///
+/// # Its lane
+///
+/// An address names no lane. The item that opens a stream decides the stream's lane, by its reserve,
+/// and every later item of that stream is worked in it, whatever lane its own reserve names: see
+/// [`Producer`](super::Producer).
+///
 /// # Its scope
 ///
 /// A scope tells one stream of a key from the next, such as a batch, a session or an epoch. A key's
@@ -20,7 +26,9 @@ use crate::claim::discard;
 /// - a later scope gives the key's earlier stream up: what is queued of it reads
 ///   [`Superseded`](crate::Displacement::Superseded), and the later stream starts once the earlier
 ///   one's state is dropped. Where the earlier stream's ending item is reserved or sent already,
-///   that stream completes first, and the later one starts after it;
+///   that stream completes first, and the later one starts after it. A member that was taken out of
+///   service is waited for no longer: its thread cannot be ended, and may still run with the earlier
+///   stream's state while another member starts the later one;
 /// - an item of an earlier scope is refused, as `Superseded` too;
 /// - an item of a scope that was released is refused as
 ///   [`Released`](crate::Displacement::Released), for as long as the team remembers the release: see

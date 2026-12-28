@@ -1,8 +1,8 @@
 diff --git a/src/entry.rs b/src/entry.rs
-index 9f636f6..f6a497f 100644
+index 06d6f23..09f0896 100644
 --- a/src/entry.rs
 +++ b/src/entry.rs
-@@ -759,6 +759,8 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
+@@ -785,6 +785,8 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
          Checked::Skip
        }
      } else if words.member == Some(me) && !is_out && words.between.is_ready(words.queued) {
@@ -11,12 +11,12 @@ index 9f636f6..f6a497f 100644
        begin(&mut words);
        words.in_turn = true;
        Checked::Work(words.lend(me))
-@@ -962,7 +964,7 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
-   /// handed off, or listed again since.
-   pub(crate) fn check_out(self: &Arc<Self>, me: Member, ticket: Ticket) -> (Checked<S>, Wakes) {
-     self.take_out(me, ticket, |words| {
+@@ -1013,7 +1015,7 @@ impl<Q, O, S, N: ArraySize> Entry<Q, O, S, N> {
+   ) -> (Checked<S>, Option<u64>, Wakes) {
+     let mut ordinal = None;
+     let (checked, wakes) = self.take_out(me, ticket, |words| {
 -      words.queued -= 1;
 +      words.queued = words.queued.saturating_sub(1);
+       ordinal = Some(words.taken);
        words.taken += 1;
-     })
-   }
+     });

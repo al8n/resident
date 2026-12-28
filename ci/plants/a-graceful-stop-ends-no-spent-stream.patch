@@ -1,0 +1,20 @@
+diff --git a/src/keyed/ways.rs b/src/keyed/ways.rs
+index a6c9162..44b107e 100644
+--- a/src/keyed/ways.rs
++++ b/src/keyed/ways.rs
+@@ -179,15 +179,6 @@ where
+       let (_, woken) = stream.counted_in(stream.queue().total(), None, &mut after);
+       wakes.join(woken);
+     }
+-    for stream in streams.iter().filter(|stream| stream.is_spent()) {
+-      let id = stream.id();
+-      let ((), more) = self.table.act(
+-        |streams| ((), streams.finished(id, None)),
+-        Fates::Own,
+-        acts.caught(),
+-      );
+-      after.join(more);
+-    }
+     wakes.join(self.table.lists.closing());
+     wakes.wake(acts.caught());
+     if !streams.is_empty() {

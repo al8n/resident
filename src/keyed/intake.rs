@@ -20,7 +20,7 @@ use crate::{
   between::{Between, Lifts, Straight},
   cell::{Owed, Took},
   claim::{dispose, let_go},
-  entry::{Checked, CheckedIn},
+  entry::{After, Checked, CheckedIn, Wakes},
   held::Held,
   intake::{Finishing, Intake},
   keyed::Mobility,
@@ -215,6 +215,15 @@ where
     }
     let tail = mem::replace(&mut self.tail, Held::empty());
     let finishing = mem::take(&mut self.finishing);
+    if finishing {
+      // The stream's `finish` was its last act: a stream of its key that waits behind it runs next.
+      let ((), after) = self.table.act(
+        |streams| ((), streams.finished(id, Some(me))),
+        Fates::Own,
+        acts.caught(),
+      );
+      after.finish(acts);
+    }
     // The shelf has no state of this stream here: an id is never given twice, so only this member
     // ever put one there, and the check-out took it from there before the turn. Where the check-out
     // found none, the state in hand is the first that this stream has.
@@ -315,7 +324,7 @@ where
         Look::Ended => return Poll::Ready(Took::Ended),
         Look::Closed => return Poll::Ready(Took::Closed),
       };
-      let (checked, wakes) = stream.check_out(self.me, ticket);
+      let (checked, ordinal, wakes) = stream.check_out(self.me, ticket);
       wakes.wake(caught);
       match checked {
         Checked::Stale | Checked::Skip => let_go(stream, CallbackKind::Drop, caught),
@@ -324,9 +333,24 @@ where
           return Poll::Ready(Took::State);
         }
         Checked::Work(rests) => {
+          #[cfg(all(test, not(loom)))]
+          tests::checked_out();
           stream.queue().pop(&mut self.popped, caught);
+          // Whoever closed the stream since its check-out may have drained the item. Then nothing
+          // came; or one behind it did, which reads what closed the stream, as the drained one does.
+          if let Some(later) = self
+            .popped
+            .pop_if(|received| Some(received.ordinal()) != ordinal)
+          {
+            let kept = open_from(&stream, later);
+            let mut after = After::default();
+            self
+              .table
+              .hand_over(&stream, kept, Wakes::none(), &mut after, caught);
+            // A take works nothing off: the flusher does, and was woken for it.
+            after.let_go(caught);
+          }
           self.hold(stream, rests);
-          // Whoever closed the stream since its check-out may have drained the item.
           return Poll::Ready(if self.popped.is_empty() {
             Took::State
           } else {

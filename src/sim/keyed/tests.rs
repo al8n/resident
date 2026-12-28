@@ -9,7 +9,7 @@ use super::super::{
   field::{KeyedField, Trace},
   freeze::landings,
   plan::{Act, DropAct, Gate, Plan},
-  run::{Draw, Script, Timed},
+  run::{Draw, DrawnStop, Script, Timed, drawn_stop},
 };
 use crate::{
   Displacement, Event, Fate, MemberIndex, OutcomeKind, Priority, Refused, Stopping, Unanswered,
@@ -2408,6 +2408,28 @@ fn run_drawn_keyed(drawn: &DrawnKeyed, kind: MemberKind, freeze: Option<(MemberI
   }
 }
 
+/// A drawn run, and the graceful stop that ends it. Its items share two keys, so that more of its
+/// streams wait behind another.
+fn drawn_keyed_stop() -> impl Strategy<Value = (DrawnKeyed, DrawnStop)> {
+  (drawn_keyed(true, false), drawn_stop()).prop_map(|(mut drawn, stop)| {
+    for item in &mut drawn.items {
+      item.key = 1 + item.key % 2;
+    }
+    (drawn, stop)
+  })
+}
+
+fn run_drawn_keyed_stop(drawn: &DrawnKeyed, stop: &DrawnStop, kind: MemberKind) {
+  let (plan, script) = build_drawn_keyed(drawn, kind, None);
+  let script = script.stopped(stop);
+  let label = format!("{kind:?}, {drawn:?}, {stop:?}");
+  if drawn.pinned {
+    let _ = Sim::<KeyedField<Pinned>>::run_keyed(plan, script, drawn.seed, &label);
+  } else {
+    let _ = Sim::<KeyedField<Movable>>::run_keyed(plan, script, drawn.seed, &label);
+  }
+}
+
 fn keyed_reference(kind: MemberKind) -> (Plan, Script) {
   let mut plan = Plan::standing(kind, 3)
     .depth(2)
@@ -2593,8 +2615,18 @@ proptest! {
   }
 
   #[test]
+  fn keyed_a_graceful_stop_ends_whatever_is_held((drawn, stop) in drawn_keyed_stop()) {
+    run_drawn_keyed_stop(&drawn, &stop, MemberKind::Thread);
+  }
+
+  #[test]
   fn task_keyed_every_schedule_ends_on_its_oracles(drawn in drawn_keyed(true, true)) {
     run_drawn_keyed(&drawn, MemberKind::Task, None);
+  }
+
+  #[test]
+  fn task_keyed_a_graceful_stop_ends_whatever_is_held((drawn, stop) in drawn_keyed_stop()) {
+    run_drawn_keyed_stop(&drawn, &stop, MemberKind::Task);
   }
 
   #[test]
@@ -2819,6 +2851,87 @@ fn task_keyed_one_member_frozen_at_each_instant_of_a_run() {
 }
 
 #[test]
+fn graceful_shutdown_serves_successor_behind_unsent_ending_permit() {
+  let plan = Plan::standing(MemberKind::Thread, 2)
+    .address(1, 10, Some(1), true)
+    .address(2, 10, Some(2), true);
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+
+  // Hold an unsent ending permit under scope 1, then send an item under scope 2.
+  sim
+    .reserve(Priority::Batch, 1)
+    .expect("reserve ending permit on scope 1");
+  sim.send(Priority::Batch, 2);
+  sim.settle();
+
+  // Graceful shutdown with unlimited deadline must serve queued scope 2 and reach Stopped.
+  sim.stop(Stopping::Graceful, None);
+  sim.advance(Duration::from_secs(5));
+  assert_eq!(
+    sim.outcome(2),
+    Some(Ok(2)),
+    "queued successor stream must be served during graceful shutdown"
+  );
+  sim.finished();
+}
+
+#[test]
+fn graceful_shutdown_serves_successor_behind_worked_predecessor_with_unsent_ending_permit() {
+  let plan = Plan::standing(MemberKind::Thread, 2)
+    .address(1, 10, Some(1), false)
+    .address(2, 10, Some(1), true)
+    .address(3, 10, Some(2), true);
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+
+  // Work item 1 on scope 1 so its stream holds a resting state, then hold an unsent ending permit.
+  sim.send(Priority::Batch, 1);
+  sim.settle();
+  assert_eq!(sim.outcome(1), Some(Ok(1)));
+  sim
+    .reserve(Priority::Batch, 2)
+    .expect("reserve ending permit on worked scope 1");
+  sim.send(Priority::Batch, 3);
+  sim.settle();
+
+  // Graceful shutdown with unlimited deadline must finish scope 1's state, promote scope 2, and stop.
+  sim.stop(Stopping::Graceful, None);
+  sim.advance(Duration::from_secs(5));
+  assert_eq!(
+    sim.outcome(3),
+    Some(Ok(3)),
+    "queued successor stream must be served after worked predecessor's final state hand-out"
+  );
+  sim.finished();
+}
+
+#[test]
+fn a_graceful_stop_waits_for_no_permit_of_a_stream_in_front() {
+  // The first stream's ending reserve is let go behind a second stream, and a permit of its own is
+  // held on: nothing ends it, and nothing comes to it once the team refuses.
+  for kind in [MemberKind::Thread, MemberKind::Task] {
+    let plan = Plan::standing(kind, 2)
+      .address(1, 10, Some(1), false)
+      .address(2, 10, Some(1), true)
+      .address(3, 10, Some(2), true);
+    let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+    sim.launch();
+    sim.reserve(Priority::Batch, 1).expect("a permit under 1");
+    sim.reserve(Priority::Batch, 2).expect("the last under 1");
+    sim.send(Priority::Batch, 3);
+    sim.drop_reserve(2);
+    sim.settle();
+    assert_eq!(sim.outcome(3), None, "it waits behind the first stream");
+
+    sim.stop(Stopping::Graceful, None);
+    sim.advance(Duration::from_secs(5));
+    assert_eq!(sim.outcome(3), Some(Ok(3)), "{kind:?}");
+    sim.finished();
+  }
+}
+
+#[test]
 fn release_ends_stream_opened_under_implicit_latest_scope() {
   let g1 = Gate(1);
   let plan = Plan::standing(MemberKind::Thread, 1)
@@ -2918,5 +3031,31 @@ fn released_scope_stays_refused_after_empty_line_is_reclaimed() {
     ),
     "expected Released refusal, got {refused:?}"
   );
+  end(&mut sim);
+}
+
+#[test]
+fn a_later_item_is_filed_under_the_lane_its_stream_was_opened_in() {
+  let g1 = Gate(1);
+  let plan = Plan::standing(MemberKind::Thread, 1)
+    .address(1, 10, None, false)
+    .address(2, 10, None, true)
+    .acts(1, &[Act::Stall(g1)]);
+  let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+  sim.launch();
+
+  // The stream is opened in Batch, and item 2 joins it by a reserve that names Interactive.
+  sim.send(Priority::Batch, 1);
+  sim.settle();
+  sim.send(Priority::Interactive, 2);
+  sim.open(g1);
+  sim.settle();
+  assert_eq!(sim.outcome(2), Some(Ok(2)));
+
+  let item2_lane = sim.log_entries().into_iter().find_map(|entry| match entry {
+    Logged::Mark(Mark::Begun, filing) if filing.origin == 2 => Some(filing.lane),
+    _ => None,
+  });
+  assert_eq!(item2_lane, Some(fairlane::Lane::index(Priority::Batch)));
   end(&mut sim);
 }

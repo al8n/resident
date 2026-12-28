@@ -54,7 +54,7 @@ fn worked(team: &Team<()>) -> Stream<()> {
 /// item to work.
 fn takes(team: &Team<()>, stream: &Stream<()>, me: Member, ticket: Ticket) -> bool {
   team.assign(stream, me);
-  let (checked, wakes) = stream.check_out(me, ticket);
+  let (checked, _, wakes) = stream.check_out(me, ticket);
   wake(wakes);
   matches!(checked, Checked::Work(_))
 }
@@ -253,7 +253,7 @@ fn r30_two_members_against_one_item() {
     let a = {
       let stream = Arc::clone(&stream);
       thread::spawn(move || {
-        let (checked, wakes) = stream.check_out(A, ticket);
+        let (checked, _, wakes) = stream.check_out(A, ticket);
         wake(wakes);
         matches!(checked, Checked::Work(_))
       })
@@ -374,7 +374,7 @@ fn r40_a_finish_against_its_teams_sweep() {
     let member = {
       let (stream, log) = (Arc::clone(&stream), Arc::clone(&log));
       thread::spawn(move || {
-        let (checked, wakes) = stream.check_out(A, ticket);
+        let (checked, _, wakes) = stream.check_out(A, ticket);
         wake(wakes);
         let Checked::Finish(state) = checked else {
           return;

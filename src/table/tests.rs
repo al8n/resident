@@ -434,3 +434,28 @@ fn dropping_reserve_owned_catches_last_panicking_placer_drop() {
     "dropping a reserve_owned future holding the last placer must catch its drop panic"
   );
 }
+
+#[test]
+fn a_streams_depth_is_that_of_the_lane_it_was_opened_in() {
+  use crate::{
+    Priority, TryRefused,
+    keyed::{Address, Pull},
+  };
+
+  // One item fits in a stream that is opened in Interactive, and three in one of Batch.
+  let (producer, _table, _record, _lends) =
+    standalone_producer::<u8, u8, _>([1, 3], Pull, StdArc::new(()));
+  let reserve = |key, lane| producer.try_reserve(&Address::new(key), lane);
+  let _held = [
+    Priority::Batch,
+    Priority::Interactive,
+    Priority::Interactive,
+  ]
+  .map(|lane| reserve(K, lane).expect("the stream is one of Batch"));
+  assert!(matches!(reserve(K, Priority::Batch), Err(TryRefused::Full)));
+  let _other = reserve(K + 1, Priority::Interactive).expect("it opens its key's stream");
+  assert!(matches!(
+    reserve(K + 1, Priority::Batch),
+    Err(TryRefused::Full)
+  ));
+}

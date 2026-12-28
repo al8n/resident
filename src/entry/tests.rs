@@ -68,7 +68,7 @@ fn at_rest(team: &Team<()>) -> (Stream<()>, Arc<core::sync::atomic::AtomicUsize>
 
 /// `me` checks `stream` out for its `finish`: the state.
 fn finishes(stream: &Stream<()>, me: Member, ticket: Ticket) -> Marble {
-  let (checked, wakes) = stream.check_out(me, ticket);
+  let (checked, _, wakes) = stream.check_out(me, ticket);
   wake(wakes);
   match checked {
     Checked::Finish(state) => state,
@@ -96,7 +96,7 @@ fn a_stale_ticket_takes_nothing_and_writes_nothing() {
   team.pass(A);
   let listing = stream.listing();
   assert!(listing.is_some_and(|(ticket, to)| ticket != stale && to.is_none()));
-  let (checked, wakes) = stream.check_out(A, stale);
+  let (checked, _, wakes) = stream.check_out(A, stale);
   assert!(matches!(checked, Checked::Stale));
   assert!(wakes.is_none());
   assert_eq!(stream.listing(), listing);
@@ -219,7 +219,7 @@ fn a_sweep_in_a_drop_turn_wakes_the_member_that_waits() {
   assert!(team.interrupt(&stream, None).rests.is_empty());
   // A picks the closed stream, whose state rests, and drops that state.
   let (_, ticket, _) = team.look(A).expect("the state's drop is listed");
-  let (checked, wakes) = stream.check_out(A, ticket);
+  let (checked, _, wakes) = stream.check_out(A, ticket);
   wake(wakes);
   let Checked::Drop(Some(state)) = checked else {
     panic!("the state is A's to drop");
@@ -404,7 +404,7 @@ fn a_state_at_rest_is_dropped_by_whoever_is_free() {
   assert!(!team.lists.has_ended());
   let (picked, ticket, own) = team.look(B).expect("the state's drop is listed");
   assert!(!own && picked.id() == stream.id());
-  let (checked, wakes) = stream.check_out(B, ticket);
+  let (checked, _, wakes) = stream.check_out(B, ticket);
   wake(wakes);
   let Checked::Drop(Some(state)) = checked else {
     panic!("the state is B's to drop");
@@ -683,7 +683,7 @@ fn a_passed_over_members_finish_goes_to_another() {
   assert!(!own && team.assign(&stream, B));
   drop(finishes(&stream, B, ticket));
   assert_eq!(drops.load(Ordering::SeqCst), 1);
-  let (checked, wakes) = stream.check_out(A, stale);
+  let (checked, _, wakes) = stream.check_out(A, stale);
   assert!(matches!(checked, Checked::Stale));
   assert!(wakes.is_none());
   assert!(!checked_in(stream.check_in(B, None, false)).0);

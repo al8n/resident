@@ -375,6 +375,12 @@ pub(super) trait Field: Sized + 'static {
   /// Drops any held permit for `id` (no-op on pooled).
   fn drop_held(&mut self, _id: u64) {}
 
+  /// Sends the item `id` through any permit held for it, and answers whether it was committed
+  /// (never on pooled).
+  fn send_held(&mut self, _plan: &Plan, _id: u64) -> bool {
+    false
+  }
+
   /// Gives up `key`'s newest stream under `scope` (no-op on pooled).
   fn give_up_key(&mut self, _key: u64, _scope: Option<u64>) {}
 
@@ -1535,6 +1541,17 @@ where
       drop(held.permit);
       drop(held.ticket);
     }
+  }
+
+  fn send_held(&mut self, plan: &Plan, id: u64) -> bool {
+    let Some(held) = self.held_permits.remove(&id) else {
+      return false;
+    };
+    let sent = held.permit.send(plan.item(id), held.ticket).is_ok();
+    if sent {
+      self.note_committed(id, held.stream_id);
+    }
+    sent
   }
 
   fn give_up_key(&mut self, key: u64, scope: Option<u64>) {

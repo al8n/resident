@@ -1,0 +1,13 @@
+diff --git a/src/keyed/intake.rs b/src/keyed/intake.rs
+index 6e11335..7b27b8f 100644
+--- a/src/keyed/intake.rs
++++ b/src/keyed/intake.rs
+@@ -340,7 +340,7 @@ where
+           // came; or one behind it did, which reads what closed the stream, as the drained one does.
+           if let Some(later) = self
+             .popped
+-            .pop_if(|received| Some(received.ordinal()) != ordinal)
++            .pop_if(|received| ordinal.is_none() && received.ordinal() > 0)
+           {
+             let kept = open_from(&stream, later);
+             let mut after = After::default();

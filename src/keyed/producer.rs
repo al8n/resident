@@ -387,6 +387,15 @@ impl<I, G: Claim> Drop for Joined<I, G> {
 /// [`pooled::Producer`](crate::pooled::Producer) and the crate's [caller code](crate#caller-code)
 /// contract.
 ///
+/// # Lanes
+///
+/// The lane belongs to the stream, and the item that opens the stream decides it. An item that
+/// comes while its stream is open joins it there, whatever lane its own reserve names. So the
+/// opening item's lane is the one whose [`depth`](crate::keyed::Options::depth) bounds the stream's
+/// queue, in which the stream waits for a member, under which a snapshot counts it, and which
+/// [`Parent::lane_index`](crate::Parent::lane_index) names below. Give items that belong to two
+/// lanes two keys.
+///
 /// # Scopes, releases, and bounds
 ///
 /// Each item names a key and an optional scope through [`Address`], whose scope order governs
@@ -458,8 +467,9 @@ where
   L: TeamLane,
   U: Placer<K>,
 {
-  /// Reserves one unit of capacity for `address` in `lane`, waiting until room is available in
-  /// that stream's queue or the team refuses.
+  /// Reserves one unit of capacity for `address`, waiting until room is available in that stream's
+  /// queue or the team refuses. `lane` is the stream's lane where this item opens the stream; an
+  /// open stream keeps the lane that it was opened in, as [`Producer`](Self) says.
   ///
   /// The refusing flag, placer, key hash, and table lookup run on the first poll of the returned
   /// future; nothing is cloned before that poll. A panic of the placer, of a key's `Hash` or `Eq`,
@@ -493,8 +503,9 @@ where
     }
   }
 
-  /// Reserves an owned unit of capacity for `address` in `lane` whose future does not borrow
-  /// `self` or `address`.
+  /// Reserves an owned unit of capacity for `address`, by a future that does not borrow `self` or
+  /// `address`. `lane` is the stream's lane where this item opens the stream, as
+  /// [`reserve`](Self::reserve) says.
   ///
   /// Keeps the team's input open while the reserve is pending and until the returned
   /// [`OwnedPermit`] is sent or dropped.
@@ -532,7 +543,8 @@ where
     }
   }
 
-  /// Reserves one unit of capacity for `address` in `lane` without waiting.
+  /// Reserves one unit of capacity for `address` without waiting. `lane` is the stream's lane where
+  /// this item opens the stream, as [`reserve`](Self::reserve) says.
   ///
   /// Polls the reserve once with a no-op waker; if the stream's queue has no room, the reserve is
   /// dropped and any stream opened by this call leaves again.

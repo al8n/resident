@@ -685,3 +685,19 @@ fn a_pinned_state_goes_with_its_member() {
   assert_eq!(a.run(answers), Some(End::Quiet));
   assert_eq!(states_gone(), 1);
 }
+
+#[test]
+fn a_stream_that_leaves_with_its_member_is_listed_nowhere() {
+  let mut rig = Rig::<Pinned>::new();
+  let (place, mut a) = rig.member(A);
+  let (stream, _) = rig.item(of(K).under(1).on(A), 10);
+  assert!(a.run(answers).is_none());
+  let covered = rig.table.scopes().covered(|_| true);
+  assert_eq!(rig.table.release(&covered, &mut Vec::new()), 1);
+  // The drop of its state is the member's, and listed with it alone.
+  assert!(matches!(stream.listing(), Some((_, Some(member))) if member == A));
+
+  rig.reclaimer(&place, lost())();
+  assert_eq!(stream.listing(), None);
+  rig.table.audit();
+}
