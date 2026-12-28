@@ -1,0 +1,15 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index bc96d0d..b8bcf42 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -2074,9 +2074,7 @@ impl<K, C, E> Drop for Streams<K, C, E> {
+       }
+       line.seen.into_iter().for_each(discard);
+     }
+-    for (scope, _) in mem::take(&mut self.released.held) {
+-      discard(scope);
+-    }
++    self.released.held.clear();
+   }
+ }
+ 

@@ -1,8 +1,8 @@
 diff --git a/src/streams.rs b/src/streams.rs
-index 437b6ad..d09f270 100644
+index bc96d0d..71685a3 100644
 --- a/src/streams.rs
 +++ b/src/streams.rs
-@@ -702,10 +702,11 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+@@ -827,10 +827,11 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
          // for stream ids.
          line.epoch = line.epoch.and_then(|epoch| epoch.checked_add(1));
          line.released = false;
@@ -14,4 +14,4 @@ index 437b6ad..d09f270 100644
 +        opened
        }
        Ordering::Less => {
-         line.see(scope);
+         // One that was released is not seen again: no second release would take it out.

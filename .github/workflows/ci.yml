@@ -349,6 +349,18 @@ jobs:
             ${{ runner.os }}-cross-${{ matrix.target }}-
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
+      # `parking_lot_core` imports its Windows functions as `raw-dylib`, and on the windows-gnu
+      # targets rustc makes their import libraries with MinGW's `dlltool`, which the runner lacks.
+      - name: Install MinGW's binutils for ${{ matrix.target }}
+        if: endsWith(matrix.target, '-windows-gnu')
+        run: |
+          case "${{ matrix.target }}" in
+            x86_64-*) package=binutils-mingw-w64-x86-64 ;;
+            i686-*) package=binutils-mingw-w64-i686 ;;
+            *) echo "::error::no MinGW binutils are named for ${{ matrix.target }}"; exit 1 ;;
+          esac
+          sudo apt-get update
+          sudo apt-get install -y "$package"
       - name: cargo build --all-features --target ${{ matrix.target }}
         run: |
           rustup target add ${{ matrix.target }}

@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index bd74476..7001bb5 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1972,7 +1972,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+   }
+ 
+   fn is_given_up(&self, at: usize) -> bool {
+-    <Self as Doors<O, G::Answer>>::is_answered(self, at) && !self.ledger.is_answered(at)
++    !self.claims.holds(at) && !self.ledger.is_answered(at)
+   }
+ 
+   /// A caller's `is_withdrawn` that panics reads `false`, and its payload is kept under that

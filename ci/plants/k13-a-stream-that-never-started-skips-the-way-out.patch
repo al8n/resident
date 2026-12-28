@@ -1,16 +1,12 @@
 diff --git a/src/streams.rs b/src/streams.rs
-index e0f2566..6b6d2f4 100644
+index fe68e27..7f400c6 100644
 --- a/src/streams.rs
 +++ b/src/streams.rs
-@@ -1150,11 +1150,20 @@ impl<K: Hash + Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
-       self.conclude(id, Unanswered::Displaced(Displacement::Ended), by, deferred);
+@@ -1707,7 +1707,20 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
      } else if seal.is_none() && queue.is_drained(LOCKED) && !queue.has_started(LOCKED) {
-       queue.close(LOCKED);
--      self.remove(
--        id,
--        Some(Unanswered::Displaced(Displacement::Ended)),
--        deferred,
--      );
+       let outcome = Unanswered::Displaced(Displacement::Ended);
+       queue.close(LOCKED, &outcome);
+-      self.remove(id, Some(outcome), deferred);
 +      if let Some(Record {
 +        scope,
 +        kind: Kind::Stream { queue, .. },
@@ -21,7 +17,7 @@ index e0f2566..6b6d2f4 100644
 +        deferred.removed.scopes.extend(scope);
 +        deferred.actions.push(Action::Close {
 +          queue,
-+          outcome: Unanswered::Displaced(Displacement::Ended),
++          outcome,
 +          state: Dropper::Nobody,
 +        });
 +      }

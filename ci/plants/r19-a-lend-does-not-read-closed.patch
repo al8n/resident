@@ -1,8 +1,8 @@
 diff --git a/src/claim.rs b/src/claim.rs
-index 226735a..e2cbc56 100644
+index 8c1d70d..f1396a7 100644
 --- a/src/claim.rs
 +++ b/src/claim.rs
-@@ -136,9 +136,6 @@ impl<G: Claim> Claims<G> {
+@@ -484,9 +484,6 @@ impl<G: Claim> Claims<G> {
    pub(crate) fn lend(&self, claims: &mut Vec<Guarded<G>>) -> Option<Unanswered<Infallible>> {
      // A closed cell answers before any room is made, so that its `lend` cannot fail, whatever the
      // count of the claims it leaves where they are.
@@ -12,11 +12,11 @@ index 226735a..e2cbc56 100644
      // The room is made outside the lock: a reservation that panics unwinds with every claim
      // still in `claims`. Under the lock the claims move into room that is already there, which
      // neither allocates nor unwinds.
-@@ -151,7 +148,10 @@ impl<G: Claim> Claims<G> {
+@@ -502,7 +499,10 @@ impl<G: Claim> Claims<G> {
            Ok(mem::replace(spots, places))
          }
          // A close that landed between the two looks.
--        Book::Closed(outcome) => Err(outcome.clone()),
+-        Book::Closed(outcome) => Err(past_the_close(outcome)),
 +        Book::Closed(_) => {
 +          places.extend(claims.drain(..).map(Spot::Resting));
 +          Ok(places)

@@ -1,0 +1,13 @@
+diff --git a/src/pipelined/intake.rs b/src/pipelined/intake.rs
+index c9fd62a..5944065 100644
+--- a/src/pipelined/intake.rs
++++ b/src/pipelined/intake.rs
+@@ -184,7 +184,7 @@ where
+   /// Each turn of the loop spends one listing, or one ask, or ends the poll. As a keyed member's,
+   /// the turns have an end, and nothing is parked here.
+   fn poll_take(&mut self, _cx: &mut Context<'_>, caught: &mut Vec<Caught>) -> Poll<Took> {
+-    for _ in 0..TAKES_PER_POLL {
++    loop {
+       let Looked {
+         look,
+         let_go: before,

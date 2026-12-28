@@ -16,9 +16,9 @@ use super::{
   run::{Script, Timed},
 };
 use crate::{
-  Activity, CallbackKind, DeathCause, Displacement, EmitError, Event, Fate, Generation, Loss,
-  LossKind, LossReport, Member, MemberIndex, MemberState, OutcomeKind, Priority, RequestError,
-  RetirementCause, ShutdownReport, Stall, Stopping, Unanswered,
+  Activity, CallbackKind, DeathCause, Displacement, EmitError, Event, Fate, Fingerprint,
+  Generation, Loss, LossKind, LossReport, Member, MemberIndex, MemberState, OutcomeKind, Priority,
+  RequestError, RetirementCause, ShutdownReport, Stall, Stopping, Unanswered,
   cell::Taken,
   fixtures::{Entry, LABEL},
   member::Mark,
@@ -936,6 +936,85 @@ fn d107_a_stop_report_counts_every_hook_that_returned() {
     Some((2, 0))
   );
   sim.finished();
+}
+
+#[test]
+fn an_item_that_a_stall_blames_is_quarantined() {
+  both(|kind| {
+    let (x, same) = (1, 2);
+    let content = Fingerprint::new([9; 32]);
+    let plan = Plan::standing(kind, 2)
+      .acts(x, &[Act::Stall(Gate(1))])
+      .fingerprint(x, 9)
+      .fingerprint(same, 9);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+    sim.send(Priority::Batch, x);
+    sim.advance(secs(59));
+    assert!(sim.outcome(x).is_none() && sim.quarantine.is_empty());
+    let known = Arc::new(std::sync::Mutex::new(None));
+    sim.stubs[&x].in_settle({
+      let (quarantine, known) = (Arc::clone(&sim.quarantine), Arc::clone(&known));
+      move || *known.lock().unwrap() = quarantine.blamed(&content)
+    });
+    sim.advance(secs(62));
+    let Some(Err(Unanswered::Blamed(blamed))) = sim.outcome(x) else {
+      panic!("{kind:?}: {:?}", sim.outcome(x));
+    };
+    assert_eq!(*known.lock().unwrap(), Some(blamed), "{kind:?}");
+
+    // The same content is never worked again.
+    sim.send(Priority::Batch, same);
+    sim.settle();
+    let refused = sim.outcome(same);
+    assert!(
+      matches!(refused, Some(Err(Unanswered::Quarantined(_)))),
+      "{kind:?}: {refused:?}"
+    );
+    sim.end_input();
+    sim.open(Gate(1));
+    sim.advance(secs(70));
+    sim.finished();
+  });
+}
+
+#[test]
+fn a_hooks_working_time_is_its_own() {
+  // How often the time that a member worked without an end was told.
+  let told = |sim: &Sim| {
+    let events = sim.events();
+    events
+      .iter()
+      .filter(|(_, event)| matches!(event, Event::Slow(stall) if stall.is_busy()))
+      .count()
+  };
+  // A turn works for `turn` seconds, and then its member's hook for four or six: a notice comes at
+  // five.
+  for (turn, hook, notices) in [(3, 4, 0), (6, 4, 1), (3, 6, 1), (6, 6, 2)] {
+    both(|kind| {
+      let (x, turns, hooks) = (1, Gate(1), Gate(2));
+      let mut plan = Plan::standing(kind, 1).acts(x, &[Act::Stall(turns)]);
+      plan.stall_notice = Some(secs(5));
+      let mut sim = Sim::new(plan);
+      sim.launch();
+      sim.send(Priority::Batch, x);
+      sim.advance(secs(turn));
+      sim.open(turns);
+      sim.settle();
+      assert_eq!(sim.outcome(x), Some(Ok(x)));
+      let member = sim.worker(x).expect("the member worked its item");
+      sim.set_hook(member.index(), HookAct::Stall(hooks));
+      sim.end_input();
+      // The end of the input is read one second later, and the hook begins.
+      sim.advance(secs(turn + 1 + hook));
+      sim.open(hooks);
+      sim.settle();
+      assert_eq!(told(&sim), notices, "{kind:?}: {turn} s, then {hook} s");
+      sim.advance(secs(turn + 3 + hook));
+      assert_eq!(ended(&sim).map(|(_, counted)| counted), Some((1, 0)));
+      sim.finished();
+    });
+  }
 }
 
 /// A team of one member of `kind`, over a node below with no room: it worked the item 1, and its
@@ -3846,6 +3925,61 @@ fn p32_c_a_unit_granted_to_a_lane_is_used_while_its_body_waits_at_another_window
   sim.open(gate);
   sim.settle();
   assert_eq!(sent_ids(&sim), [sent, waits]);
+  end(&mut sim);
+}
+
+/// And where the member's clone goes, and the flush's place with it. The flush behind an answer is
+/// polled on the member's own clone, with the flusher's waker, and finds no room for a later item's
+/// output. In the same poll the body lets go of a door that waited at another lane's window: so the
+/// member's clone is changed for a fresh one.
+#[test]
+fn p32_c_a_unit_granted_behind_a_changed_clone_is_used() {
+  let (slow, next, first, waits, second) = (1, 2, 3, 4, 5);
+  let (gate, answers, rests) = (Gate(1), Gate(2), Gate(3));
+  let plan = Plan::standing(MemberKind::Task, 3)
+    .batch(2)
+    .room(0)
+    .ordered(2)
+    .acts(slow, &[Act::Await(gate)])
+    .acts(first, &[Act::Await(answers)])
+    .acts(waits, &[Act::PollEmit, Act::LetGo, Act::Await(rests)])
+    .acts(second, &[Act::Emit]);
+  let mut sim = Sim::new(plan);
+  sim.launch();
+  // A send wakes the member that has waited longest. Member 0 takes the batch lane's oldest item,
+  // and keeps it; member 1 answers the next.
+  let (b, a) = (MemberIndex::new(1), MemberIndex::new(2));
+  sim.send(Priority::Batch, slow);
+  sim.settle();
+  sim.send(Priority::Batch, next);
+  sim.settle();
+  assert_eq!(sim.outcome(next), Some(Ok(next)));
+  // One turn of member 2's has the interactive lane's oldest item, and the batch lane's third.
+  sim.hold(a);
+  sim.hold(b);
+  sim.send(Priority::Interactive, first);
+  sim.send(Priority::Batch, waits);
+  sim.release(a);
+  sim.settle();
+  // Member 1's output for `second` rests in the order, behind `first`.
+  sim.send(Priority::Interactive, second);
+  sim.release(b);
+  sim.settle();
+  assert_eq!(sim.outcome(second), Some(Ok(second)));
+  assert!(told_below(&sim).is_empty());
+  sim.open(answers);
+  sim.settle();
+  assert_eq!(sim.outcome(first), Some(Ok(first)));
+  assert_eq!(told_below(&sim), [(first, Fate::Whole)]);
+  assert!(sent_ids(&sim).is_empty());
+  sim.below().widen(1);
+  sim.settle();
+  assert!(sim.below().idle_grants().is_empty());
+  assert_eq!(sent_ids(&sim), [second]);
+  assert_eq!(sim.outcome(waits), None, "its body waits on");
+  sim.open(rests);
+  sim.open(gate);
+  sim.settle();
   end(&mut sim);
 }
 

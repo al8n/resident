@@ -53,7 +53,8 @@ pub trait Service: Copy + Send + Sync + 'static {
 pub trait Calls<K: Service> {}
 
 /// A request that got no answer.
-#[derive(Debug)]
+#[derive(Debug, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum RequestError<E, F> {
   /// The service's body answered with its own error.
@@ -559,6 +560,53 @@ where
   }
 }
 
+/// The handle of the service `S`: [`Requests`], with the types that `S` names as a [`Service`].
+///
+/// It is that very type under a shorter name, so either is taken where the other is. An alias
+/// carries no bound: code that is generic over `S` writes those of [`Requests`] itself.
+///
+/// # Examples
+///
+/// ```
+/// use core::any::TypeId;
+///
+/// use resident::{Priority, Requests, Service, ServiceRequests};
+///
+/// /// The team that measures a text.
+/// #[derive(Clone, Copy)]
+/// struct Length;
+///
+/// impl Service for Length {
+///   type Request = String;
+///   type Response = usize;
+///   type Error = &'static str;
+///   type Fault = String;
+///   type Lane = Priority;
+/// }
+///
+/// /// Whoever asks that team keeps its handle.
+/// struct Caller {
+///   lengths: ServiceRequests<Length>,
+/// }
+///
+/// type Spelled = Requests<String, usize, &'static str, String, Priority>;
+/// assert_eq!(TypeId::of::<ServiceRequests<Length>>(), TypeId::of::<Spelled>());
+/// ```
+pub type ServiceRequests<S> = Requests<
+  <S as Service>::Request,
+  <S as Service>::Response,
+  <S as Service>::Error,
+  <S as Service>::Fault,
+  <S as Service>::Lane,
+>;
+
+/// The claim type of the team that answers for the service `S`: [`Reply`], with the types that `S`
+/// names as a [`Service`].
+///
+/// That team's launch names it: `pooled::threads::<_, _, ServiceReply<S>, _, _, _>(..)`.
+pub type ServiceReply<S> =
+  Reply<<S as Service>::Response, <S as Service>::Error, <S as Service>::Fault>;
+
 /// Parked reply receiver for a request sent through [`Requests`].
 ///
 /// Unwraps any buffered outcome on normal drop so [`ErasedReply::drop_catching`] catches a
@@ -911,6 +959,19 @@ impl<Res, Rep> RequestCell<Res, Rep> {
     }
   }
 
+  /// Takes out a parked reply, beside the waker that it was parked with. A parked reserve stays,
+  /// and so does a closed cell.
+  pub(crate) fn take_reply(&self) -> Option<(Rep, Waker)> {
+    let mut state = lock(&self.state);
+    match mem::replace(&mut *state, RequestState::Empty) {
+      RequestState::Reply(reply, waker) => Some((reply, waker)),
+      other => {
+        *state = other;
+        None
+      }
+    }
+  }
+
   /// Takes a parked reserve out of the cell, lets it go outside the lock under a catch, and wakes
   /// the waker it was parked with. A parked reply stays untouched. Answers whether a reserve was
   /// passed on.
@@ -936,6 +997,35 @@ impl<Res, Rep> RequestCell<Res, Rep> {
     reserve.release(caught);
     wake_parked(waker, caught);
     true
+  }
+
+  /// The member's stop is raised: where a wait is parked here with another waker than `member`, the
+  /// member's own, that waker is woken, and `member` takes its place. What a body holds beside its
+  /// door may poll only what was woken, and the door's own poll is what reads the stop. The wait
+  /// stays, and reads parked as before.
+  ///
+  /// It is called behind the stop's own word: a wait that parks later reads the stop once it is
+  /// parked. What the wake, or the waker's drop, panicked with goes into `caught`, as a `Waker`.
+  pub(crate) fn rouse(&self, member: &Waker, caught: &mut Vec<Caught>) {
+    // The member's waker is the crate's own: its clone and its drop are a count.
+    let own = member.clone();
+    let parked = {
+      let mut state = lock(&self.state);
+      match &mut *state {
+        RequestState::Reserve(_, waker) | RequestState::Reply(_, waker)
+          if !waker.will_wake(member) =>
+        {
+          Some(mem::replace(waker, own))
+        }
+        RequestState::Empty
+        | RequestState::Reserve(..)
+        | RequestState::Reply(..)
+        | RequestState::Closed => None,
+      }
+    };
+    if let Some(waker) = parked {
+      wake_parked(waker, caught);
+    }
   }
 
   /// Closes the cell. A parked reserve is let go at once outside the lock under a catch and its

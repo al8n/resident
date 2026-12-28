@@ -585,17 +585,18 @@ fn the_policy_numbers_are_fairlanes_defaults() {
 
   let pipelined = pipelined::Options::new(team(), depths::<Priority>(8))
     .with_pass_limit(Priority::Batch, None)
-    .with_max_streams(Some(cap(16)));
+    .with_max_streams(Some(cap(16)))
+    .with_released_scopes(0);
   assert_eq!(pipelined.pass_limit(Priority::Batch), None);
   assert_eq!(
     pipelined.max_wait(Priority::Batch),
     Some(fairlane::DEFAULT_MAX_WAIT)
   );
   assert_eq!(pipelined.max_streams(), Some(cap(16)));
-  assert_eq!(
-    keyed::Options::new(team(), depths::<Priority>(8)).max_streams(),
-    None
-  );
+  assert_eq!(pipelined.released_scopes(), 0);
+  let keyed = keyed::Options::new(team(), depths::<Priority>(8));
+  assert_eq!(keyed.max_streams(), None);
+  assert_eq!(keyed.released_scopes(), DEFAULT_RELEASED_SCOPES);
 }
 
 /// A pipelined team's window, where none was written, is the width, read at `resolve`.

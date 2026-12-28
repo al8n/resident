@@ -734,6 +734,62 @@ fn a_claim_taken_before_its_close_reads_the_closing_outcome() {
 }
 
 #[test]
+fn a_blame_that_closes_the_claims_blames_what_was_left_alone() {
+  // A member answers the first of its two items as its call is given up for the second.
+  let claims = Claims::new();
+  let (first, first_log) = kept(false);
+  let (second, second_log) = kept(false);
+  assert!(claims.lend(&mut vec![first, second]).is_none());
+  let first = claims.take(0).expect("the claim rests at its place");
+  assert_eq!(claims.in_hand(), 1);
+  let blamed: Unanswered<Infallible> = Unanswered::Blamed(lost());
+  let left = claims.close(blamed.clone(), &mut Vec::new());
+  assert_eq!(left.len(), 1);
+  for claim in left {
+    assert!(settled(claim, Outcome::Unanswered(blamed.cast())).is_empty());
+  }
+  assert_eq!(names(&second_log), [OutcomeKind::Blamed]);
+
+  let settlement = claims.settle_taken(
+    0,
+    first,
+    (),
+    Outcome::Answered,
+    |_| {},
+    &Tally::new(),
+    &mut Vec::new(),
+  );
+  assert_eq!(names(&first_log), [OutcomeKind::Displaced]);
+  assert_eq!(settlement.fate, Fate::GivenUp(OutcomeKind::Displaced));
+  assert_eq!(settlement.own, Some(()));
+
+  // Nor is one blamed that comes to its member only now.
+  let (late, _) = kept(false);
+  assert_eq!(
+    claims.lend(&mut vec![late]),
+    Some(Unanswered::Displaced(Displacement::Lost(lost())))
+  );
+}
+
+#[test]
+fn a_claim_out_for_a_reading_is_the_one_that_its_loss_blames() {
+  let claims = Claims::new();
+  let (claim, log) = kept(false);
+  assert!(claims.lend(&mut vec![claim]).is_none());
+  let read = claims.read(0, &Tally::new(), &mut Vec::new(), unowed, |_| {
+    // It is the one item in hand, wherever it is.
+    assert_eq!(claims.in_hand(), 1);
+    assert!(
+      claims
+        .close(Unanswered::Blamed(lost()), &mut Vec::new())
+        .is_empty()
+    );
+  });
+  assert!(read.is_some());
+  assert_eq!(names(&log), [OutcomeKind::Blamed]);
+}
+
+#[test]
 fn one_reading_decides_the_blame_and_the_outcome() {
   let closing: Unanswered<Infallible> = Unanswered::Displaced(Displacement::Lost(lost()));
   let blamed: Unanswered<()> = Unanswered::Blamed(lost());

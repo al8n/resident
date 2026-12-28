@@ -161,8 +161,11 @@ where
   fn shut(&self, _cells: &(), _caught: &mut Vec<Caught>) {}
 
   /// From here on every item is refused, and what is queued is still worked. Each stream's queue is
-  /// closed, and then counted in with its total, which is final by then; and once the lists hear
-  /// that the team is closing, they end with the last stream that has work.
+  /// closed, and then counted in with its total, which is final by then. A stream that is spent by
+  /// that ends, where one of its key waits behind it: a permit that is still out would keep it in
+  /// front for ever. One that a member has in hand by then has its state, and ends with its
+  /// `finish`; or its turn interrupts it. And once the lists hear that the team is closing, they end
+  /// with the last stream that has work.
   fn close(&self, _payloads: &mut Vec<Box<dyn Any + Send>>, acts: Doing<'_, Self>) {
     let aborting = Unanswered::Stopped(Stopping::Aborting);
     self.record.refuse_where_none(aborting.clone());
@@ -175,6 +178,15 @@ where
       // With no late marks to owe a fate to, the flusher is owed nothing.
       let (_, woken) = stream.counted_in(stream.queue().total(), None, &mut after);
       wakes.join(woken);
+    }
+    for stream in streams.iter().filter(|stream| stream.is_spent()) {
+      let id = stream.id();
+      let ((), more) = self.table.act(
+        |streams| ((), streams.finished(id, None)),
+        Fates::Own,
+        acts.caught(),
+      );
+      after.join(more);
     }
     wakes.join(self.table.lists.closing());
     wakes.wake(acts.caught());

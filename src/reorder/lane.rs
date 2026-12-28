@@ -9,6 +9,7 @@ use core::{
   any::Any,
   mem,
   num::{NonZeroU32, NonZeroUsize},
+  ops::Deref,
   panic::AssertUnwindSafe,
   task::{Context, Poll, Waker},
 };
@@ -29,9 +30,22 @@ use crate::{
 };
 
 /// What the clones of one ordered downstream share.
-pub(crate) struct Shared<S, Origin, O> {
+pub(crate) struct Lanes<S, Origin, O> {
   table: Mutex<Table<S, Origin, O>>,
   window: NonZeroUsize,
+}
+
+/// One clone's own handle on what the clones share.
+///
+/// Its waits stand in the lanes under its number. In one lane a clone has one place for its wait at
+/// the window, and one for its flush: a later poll takes the place of the one before, whatever waker
+/// it brings, so that an output that waits long holds one waker. Two clones that are polled with one
+/// waker have two places. A clone's places go with it, and whoever its flush was polled for is
+/// woken: that wait is the downstream's, and not the clone's.
+pub(crate) struct Shared<S, Origin, O> {
+  lanes: Arc<Lanes<S, Origin, O>>,
+  /// The clone's number: no other clone of the order has it, or had it.
+  of: u64,
 }
 
 struct Table<S, Origin, O> {
@@ -42,6 +56,8 @@ struct Table<S, Origin, O> {
   /// What a poll that answered `Pending` had caught: it goes on through the first poll that is
   /// done.
   resting: Held<Box<dyn Any + Send>>,
+  /// The next clone's number.
+  next: u64,
 }
 
 /// One lane. `Arc` is std's, under loom too: a lane is a `Wake`.
@@ -53,7 +69,8 @@ pub(crate) struct Lane<S, Origin, O> {
 struct State<S, Origin, O> {
   ordinals: Ordinals<Origin, O>,
   inner: Inner<S>,
-  waiters: Vec<(Waker, For)>,
+  /// The clones' waits, in the order in which they came.
+  waiters: Vec<Waiter>,
   /// The outputs that a panic cost this lane in a row, since the last one that went below: a
   /// `send` that returned `Ok`.
   panics: u32,
@@ -67,6 +84,14 @@ enum Inner<S> {
   In(S),
   /// Out, inside one poll of `poll_flush`.
   Out,
+}
+
+/// The place of one clone's wait.
+struct Waiter {
+  waker: Waker,
+  wait: For,
+  /// The number of the clone that waits.
+  of: u64,
 }
 
 /// What a waker waits for.
@@ -90,16 +115,25 @@ enum Entry<S, Origin, O> {
   Lane(Arc<Lane<S, Origin, O>>, Option<NonZeroU32>),
 }
 
-/// The first panic caught in one call: kept in a `Held` so that an uncaught unwind never drops it
-/// without a catch; any later panic in the same call is disposed of.
-pub(super) struct Thrown(Held<Box<dyn Any + Send>>);
+/// What was caught in one call: the first panic, which goes on, and the later ones, which are let
+/// go at the call's end. The drop of what a panic left is another party's code, and may block: by
+/// then the call's words are written, and every wake that it owes is made.
+///
+/// Each is kept in a `Held`, so that an uncaught unwind never drops one without a catch.
+pub(super) struct Thrown {
+  first: Held<Box<dyn Any + Send>>,
+  later: Vec<Held<Box<dyn Any + Send>>>,
+}
 
 impl Thrown {
   pub(super) const fn new() -> Self {
-    Self(Held::empty())
+    Self {
+      first: Held::empty(),
+      later: Vec::new(),
+    }
   }
 
-  /// Runs `f` under a catch, keeping the first panic and disposing of any later one.
+  /// Runs `f` under a catch, keeping what it panicked with.
   pub(super) fn catch<R>(&mut self, f: impl FnOnce() -> R) -> Option<R> {
     match catch_unwind(AssertUnwindSafe(f)) {
       Ok(value) => Some(value),
@@ -110,12 +144,12 @@ impl Thrown {
     }
   }
 
-  /// Keeps `payload` where none is held yet; disposes of it otherwise.
+  /// Keeps `payload`: as the first, where there is none yet.
   fn keep(&mut self, payload: Box<dyn Any + Send>) {
-    if self.0.get().is_none() {
-      let _ = self.0.replace(payload);
+    if self.first.get().is_none() {
+      let _ = self.first.replace(payload);
     } else {
-      dispose(payload);
+      self.later.push(Held::new(payload));
     }
   }
 
@@ -134,14 +168,17 @@ impl Thrown {
     }
   }
 
-  /// Takes the kept payload out, if any.
+  /// The call's end: lets every later payload go, and answers the first, if any.
   fn take(&mut self) -> Option<Box<dyn Any + Send>> {
-    self.0.take()
+    for payload in self.later.drain(..).filter_map(Held::into_inner) {
+      dispose(payload);
+    }
+    self.first.take()
   }
 
-  /// Resumes unwinding with the kept payload, if any.
+  /// The call's end, as [`take`](Self::take): resumes unwinding with the first payload, if any.
   pub(super) fn finish(mut self) {
-    if let Some(payload) = self.0.take() {
+    if let Some(payload) = self.take() {
       resume_unwind(payload);
     }
   }
@@ -153,21 +190,40 @@ fn refused<E>(answer: &Result<(), E>) -> bool {
 }
 
 impl<S, Origin, O> State<S, Origin, O> {
-  /// Whether a waker that wakes `waker` is already waiting for `wait`.
-  fn has_waiter(&self, waker: &Waker, wait: For) -> bool {
+  /// The place of the clone `of`: at the window, where `wait` is for that; else its flush's.
+  fn place_of(&self, of: u64, wait: For) -> Option<usize> {
+    let at_window = wait == For::Window;
     self
       .waiters
       .iter()
-      .any(|(kept, kind)| *kind == wait && kept.will_wake(waker))
+      .position(|kept| kept.of == of && (kept.wait == For::Window) == at_window)
   }
 
-  /// Registers `waker` for `wait`. Where one that wakes the same task for the same wait is there
-  /// already, hands `waker` back for its caller to drop with no lock.
-  fn join(&mut self, waker: Waker, wait: For) -> Option<Waker> {
-    if self.has_waiter(&waker, wait) {
+  /// Whether the clone `of` has its place already, with a waker that wakes `waker`: it is for `wait`
+  /// from now on, and no waker is cloned for it.
+  fn renew(&mut self, of: u64, waker: &Waker, wait: For) -> bool {
+    let kept = self
+      .place_of(of, wait)
+      .and_then(|at| self.waiters.get_mut(at))
+      .filter(|kept| kept.waker.will_wake(waker));
+    let Some(kept) = kept else {
+      return false;
+    };
+    kept.wait = wait;
+    true
+  }
+
+  /// The clone `of` waits for `wait` with `waker`, in its own place. Answers the waker that goes,
+  /// this one or the one that a poll before left, for its caller to drop with no lock.
+  fn join(&mut self, of: u64, waker: Waker, wait: For) -> Option<Waker> {
+    if self.renew(of, &waker, wait) {
       return Some(waker);
     }
-    self.waiters.push((waker, wait));
+    if let Some(at) = self.place_of(of, wait) {
+      let kept = mem::replace(&mut self.waiters[at], Waiter { waker, wait, of });
+      return Some(kept.waker);
+    }
+    self.waiters.push(Waiter { waker, wait, of });
     None
   }
 
@@ -175,22 +231,33 @@ impl<S, Origin, O> State<S, Origin, O> {
   fn take(&mut self, waits: &[For], into: &mut Vec<Waker>) {
     let mut i = 0;
     while i < self.waiters.len() {
-      if waits.contains(&self.waiters[i].1) {
-        into.push(self.waiters.remove(i).0);
+      if waits.contains(&self.waiters[i].wait) {
+        into.push(self.waiters.remove(i).waker);
       } else {
         i += 1;
       }
     }
   }
 
-  /// Moves out the waiter for room that wakes `me`, for the poll that joined it in this very call:
-  /// it is dropped with no lock, and not woken. None, where the lane's own waker took it already.
-  fn leave(&mut self, me: &Waker) -> Option<Waker> {
-    let mine = self
-      .waiters
-      .iter()
-      .position(|(kept, wait)| *wait == For::Room && kept.will_wake(me))?;
-    Some(self.waiters.remove(mine).0)
+  /// Moves out the place of the flush of the clone `of`, for a poll of it that has nothing left to
+  /// wait for: its waker is dropped with no lock, and not woken. None, where the lane's own waker
+  /// took it already.
+  fn leave(&mut self, of: u64) -> Option<Waker> {
+    let at = self.place_of(of, For::Room)?;
+    Some(self.waiters.remove(at).waker)
+  }
+
+  /// Moves out every place of the clone `of`, which goes: no poll of it is to come. The waker of
+  /// its flush goes into `flushes`, to be woken: whoever polled that flush may go on through
+  /// another clone. The one at the window goes into `windows`, unwoken.
+  fn forget(&mut self, of: u64, flushes: &mut Vec<Waker>, windows: &mut Vec<Waker>) {
+    for kept in self.waiters.extract_if(.., |kept| kept.of == of) {
+      if kept.wait == For::Window {
+        windows.push(kept.waker);
+      } else {
+        flushes.push(kept.waker);
+      }
+    }
   }
 
   /// Records one output lost to a panic of the inner downstream, closing the lane when the limit
@@ -214,33 +281,88 @@ impl<S: Send + 'static, Origin: Send + 'static, O: Send + 'static> Wake for Lane
     self.wake_by_ref();
   }
 
+  /// Every waiter is woken before anything that a wake panicked with goes: nobody is told of it.
   fn wake_by_ref(self: &Arc<Self>) {
     let mut wakers = Vec::new();
     lock(&self.state).take(&[For::Room, For::Turn], &mut wakers);
-    for waker in &wakers {
-      if let Err(payload) = catch_unwind(AssertUnwindSafe(|| waker.wake_by_ref())) {
-        dispose(payload);
-      }
-    }
-    for waker in wakers {
-      discard(waker);
+    let mut thrown = Thrown::new();
+    thrown.wake_all(wakers);
+    if let Some(payload) = thrown.take() {
+      dispose(payload);
     }
   }
 }
 
 impl<S, Origin, O> Shared<S, Origin, O> {
-  /// Shared state for an ordered downstream with `window` and no panic limit.
+  /// The first clone's handle on the shared state of an ordered downstream with `window` and no
+  /// panic limit.
   pub(crate) fn new(window: NonZeroUsize) -> Self {
-    Self {
+    let lanes = Lanes {
       table: Mutex::new(Table {
         lanes: Vec::new(),
         panic_limit: None,
         resting: Held::empty(),
+        next: 1,
       }),
       window,
+    };
+    Self {
+      lanes: Arc::new(lanes),
+      of: 0,
     }
   }
+}
 
+impl<S, Origin, O> Deref for Shared<S, Origin, O> {
+  type Target = Lanes<S, Origin, O>;
+
+  fn deref(&self) -> &Self::Target {
+    &self.lanes
+  }
+}
+
+impl<S, Origin, O> Clone for Shared<S, Origin, O> {
+  /// Another clone's handle, under a number of its own, with no wait.
+  fn clone(&self) -> Self {
+    let of = {
+      let mut table = lock(&self.table);
+      let next = table.next;
+      table.next += 1;
+      next
+    };
+    Self {
+      lanes: Arc::clone(&self.lanes),
+      of,
+    }
+  }
+}
+
+impl<S, Origin, O> Drop for Shared<S, Origin, O> {
+  /// Never unwinds: the clone's places leave each lane, one lane's lock at a time. With no lock
+  /// held, the waker of each flush's place is woken, and then every waker goes, each under a catch.
+  fn drop(&mut self) {
+    let (mut flushes, mut windows) = (Vec::new(), Vec::new());
+    let mut at = 0;
+    loop {
+      match self.lane_at(at) {
+        Entry::Past => break,
+        Entry::Empty => {}
+        Entry::Lane(lane, _) => lock(&lane.state).forget(self.of, &mut flushes, &mut windows),
+      }
+      at += 1;
+    }
+    let mut thrown = Thrown::new();
+    thrown.wake_all(flushes);
+    for waker in windows {
+      thrown.drop_val(waker);
+    }
+    if let Some(payload) = thrown.take() {
+      dispose(payload);
+    }
+  }
+}
+
+impl<S, Origin, O> Lanes<S, Origin, O> {
   /// Sets how many panics of the inner downstream in a row close a lane.
   pub(crate) fn set_panic_limit(&self, panic_limit: Option<NonZeroU32>) {
     lock(&self.table).panic_limit = panic_limit;
@@ -291,6 +413,14 @@ impl<S, Origin, O> Shared<S, Origin, O> {
 
 #[cfg(test)]
 impl<S, Origin, O> Shared<S, Origin, O> {
+  /// What the clones share, held weakly: a strong handle would keep the lanes' inners alive.
+  pub(crate) fn downgrade(&self) -> std::sync::Weak<Lanes<S, Origin, O>> {
+    Arc::downgrade(&self.lanes)
+  }
+}
+
+#[cfg(test)]
+impl<S, Origin, O> Lanes<S, Origin, O> {
   /// How many lanes hold an inner of their own now. The table's lock is let go before a lane's.
   pub(crate) fn inners(&self) -> usize {
     let lanes: Vec<_> = lock(&self.table).lanes.iter().flatten().cloned().collect();
@@ -299,9 +429,26 @@ impl<S, Origin, O> Shared<S, Origin, O> {
       .filter(|lane| matches!(lock(&lane.state).inner, Inner::In(_)))
       .count()
   }
+
+  /// How many places of waits the lanes hold now.
+  pub(crate) fn waiters(&self) -> usize {
+    let lanes: Vec<_> = lock(&self.table).lanes.iter().flatten().cloned().collect();
+    lanes
+      .iter()
+      .map(|lane| lock(&lane.state).waiters.len())
+      .sum()
+  }
+
+  /// Whether nobody holds the table's lock, nor a lane's.
+  pub(crate) fn is_free(&self) -> bool {
+    self.table.try_lock().is_ok_and(|table| {
+      let mut lanes = table.lanes.iter().flatten();
+      lanes.all(|lane| lane.state.try_lock().is_ok())
+    })
+  }
 }
 
-impl<S, Origin, O> Drop for Shared<S, Origin, O> {
+impl<S, Origin, O> Drop for Lanes<S, Origin, O> {
   /// Breaks the ring `Lane -> inner -> node reserve -> bell -> Lane` by emptying every lane under
   /// its own lock, then dropping every inner first, then every waiter, then every buffered output
   /// or origin, and last any resting panic payload, each under a catch of its own.
@@ -318,7 +465,7 @@ impl<S, Origin, O> Drop for Shared<S, Origin, O> {
         inners.push(inner);
       }
       state.ordinals.empty(&mut spent);
-      wakers.extend(state.waiters.drain(..).map(|(waker, _)| waker));
+      wakers.extend(state.waiters.drain(..).map(|kept| kept.waker));
     }
     for inner in inners {
       discard(inner);
@@ -335,8 +482,9 @@ impl<S, Origin, O> Drop for Shared<S, Origin, O> {
   }
 }
 
-impl<S, Origin: Clone, O> Shared<S, Origin, O> {
-  /// Records that `by` holds `ordinal` of `lane` in hand. Wakes nobody.
+impl<S, Origin: Clone, O> Lanes<S, Origin, O> {
+  /// Records that `by` holds `ordinal` of `lane` in hand, also where cloning `origin` panics. Wakes
+  /// nobody.
   pub(crate) fn begun(&self, lane: usize, ordinal: u64, by: Option<Member>, origin: &Origin) {
     let lane = self.lane(lane);
     let mut thrown = Thrown::new();
@@ -349,8 +497,9 @@ impl<S, Origin: Clone, O> Shared<S, Origin, O> {
         false
       }
     };
-    if wants && let Some(cloned) = thrown.catch(|| origin.clone()) {
-      let unused = lock(&lane.state).ordinals.hold(ordinal, by, Some(cloned));
+    if wants {
+      let cloned = thrown.catch(|| origin.clone());
+      let unused = lock(&lane.state).ordinals.hold(ordinal, by, cloned);
       if let Some(unused) = unused {
         thrown.drop_val(unused);
       }
@@ -359,7 +508,7 @@ impl<S, Origin: Clone, O> Shared<S, Origin, O> {
   }
 
   /// Records that `ordinal` of `lane` left its member's hands unsettled, and wakes every `Window`
-  /// waiter of that lane.
+  /// waiter of that lane, also where cloning `origin` panics.
   pub(crate) fn requeued(&self, lane: usize, ordinal: u64, origin: &Origin) {
     let lane = self.lane(lane);
     let mut thrown = Thrown::new();
@@ -374,9 +523,10 @@ impl<S, Origin: Clone, O> Shared<S, Origin, O> {
         false
       }
     };
-    let unused = if wants && let Some(cloned) = thrown.catch(|| origin.clone()) {
+    let unused = if wants {
+      let cloned = thrown.catch(|| origin.clone());
       let mut state = lock(&lane.state);
-      let unused = state.ordinals.hold(ordinal, None, Some(cloned));
+      let unused = state.ordinals.hold(ordinal, None, cloned);
       state.take(&[For::Window], &mut wakes);
       unused
     } else {
@@ -421,9 +571,11 @@ impl<S, Origin: Clone, O> Shared<S, Origin, O> {
     }
     thrown.finish();
   }
+}
 
-  /// Checks whether `by` may send an output for `ordinal` of `lane` now, registering `cx`'s waker
-  /// for `Window` where it must wait.
+impl<S, Origin: Clone, O> Shared<S, Origin, O> {
+  /// Checks whether `by` may send an output for `ordinal` of `lane` now. Where it must wait, `cx`'s
+  /// waker takes this clone's place at the `Window`.
   pub(crate) fn gate(
     &self,
     lane: usize,
@@ -471,7 +623,7 @@ impl<S, Origin: Clone, O> Shared<S, Origin, O> {
         let mut state = lock(&lane.state);
         let gate = state.ordinals.gate(ordinal, by, tail);
         let unused_waker = if gate == Gate::Wait {
-          state.join(waker, For::Window)
+          state.join(self.of, waker, For::Window)
         } else {
           Some(waker)
         };
@@ -490,7 +642,9 @@ impl<S, Origin: Clone, O> Shared<S, Origin, O> {
     thrown.finish();
     gate
   }
+}
 
+impl<S, Origin: Clone, O> Lanes<S, Origin, O> {
   /// Buffers `output` at `ordinal` of `lane` (or its tail). Hands `output` back where the lane or
   /// item is closed; where cloning `origin` panics, drops `output` under a catch before resuming.
   pub(crate) fn send(
@@ -567,7 +721,7 @@ where
         Entry::Past => break,
         Entry::Empty => {}
         Entry::Lane(lane, panic_limit) => {
-          if drive(&lane, panic_limit, cx, own, &mut thrown).is_pending() {
+          if drive(&lane, self.of, panic_limit, cx, own, &mut thrown).is_pending() {
             pending = true;
           }
         }
@@ -616,9 +770,8 @@ enum Start<S, Origin, O> {
   Pending(Option<Waker>),
   /// Nothing may leave, so nobody waits for the inner or for room.
   Ready(Option<Waker>),
-  /// This poll took the inner downstream and one step out. The last word says whether the waiter
-  /// for room that wakes this poll is one that this very call made.
-  Work(Option<S>, Leaving<Origin>, Step<O>, Option<Waker>, bool),
+  /// This poll took the inner downstream and one step out, and waits for room.
+  Work(Option<S>, Leaving<Origin>, Step<O>, Option<Waker>),
 }
 
 /// How one step against the inner downstream ended.
@@ -637,9 +790,11 @@ enum Finished<O> {
   MarkPanicked,
 }
 
-/// Drives one lane until nothing more may leave or the inner downstream waits for room.
+/// Drives one lane, for the clone `of`, until nothing more may leave or the inner downstream waits
+/// for room.
 fn drive<S, Origin, O>(
   lane: &Arc<Lane<S, Origin, O>>,
+  of: u64,
   panic_limit: Option<NonZeroU32>,
   cx: &mut Context<'_>,
   own: &mut S,
@@ -651,43 +806,42 @@ where
   O: Send + 'static,
 {
   let mut cached_waker: Option<Waker> = None;
-  let (mut hands, mut leaving, mut step, joined) = loop {
+  let (mut hands, mut leaving, mut step) = loop {
     let start = {
       let mut state = lock(&lane.state);
       match &state.inner {
         Inner::Out => {
-          if cached_waker.is_none() && !state.has_waiter(cx.waker(), For::Turn) {
+          if cached_waker.is_none() && !state.renew(of, cx.waker(), For::Turn) {
             Start::NeedWaker
           } else {
-            let duplicate = cached_waker
+            let displaced = cached_waker
               .take()
-              .and_then(|waker| state.join(waker, For::Turn));
-            Start::Pending(duplicate)
+              .and_then(|waker| state.join(of, waker, For::Turn));
+            Start::Pending(displaced)
           }
         }
         Inner::Missing | Inner::In(_) => {
           if !state.ordinals.may_leave() {
             debug_assert!(
-              !state.waiters.iter().any(|(_, wait)| *wait != For::Window),
+              !state.waiters.iter().any(|kept| kept.wait != For::Window),
               "who waits for room or for the inner has something to wait for"
             );
             Start::Ready(cached_waker.take())
-          } else if cached_waker.is_none() && !state.has_waiter(cx.waker(), For::Room) {
+          } else if cached_waker.is_none() && !state.renew(of, cx.waker(), For::Room) {
             Start::NeedWaker
           } else if let Some((leaving, step)) = state.ordinals.leave() {
-            let mine = cached_waker.take();
-            let came = mine.is_some();
-            let duplicate = mine.and_then(|waker| state.join(waker, For::Room));
-            let joined = came && duplicate.is_none();
+            let displaced = cached_waker
+              .take()
+              .and_then(|waker| state.join(of, waker, For::Room));
             let hands = match mem::replace(&mut state.inner, Inner::Out) {
               Inner::In(inner) => Some(inner),
               Inner::Missing => None,
               Inner::Out => unreachable!("inner was checked not to be Out"),
             };
-            Start::Work(hands, leaving, step, duplicate, joined)
+            Start::Work(hands, leaving, step, displaced)
           } else {
             debug_assert!(
-              !state.waiters.iter().any(|(_, wait)| *wait != For::Window),
+              !state.waiters.iter().any(|kept| kept.wait != For::Window),
               "who waits for room or for the inner has something to wait for"
             );
             Start::Ready(cached_waker.take())
@@ -699,8 +853,8 @@ where
       Start::NeedWaker => {
         cached_waker = Some(cx.waker().clone());
       }
-      Start::Pending(duplicate) => {
-        if let Some(waker) = duplicate {
+      Start::Pending(displaced) => {
+        if let Some(waker) = displaced {
           thrown.drop_val(waker);
         }
         return Poll::Pending;
@@ -711,11 +865,11 @@ where
         }
         return Poll::Ready(());
       }
-      Start::Work(hands, leaving, step, duplicate, joined) => {
-        if let Some(waker) = duplicate {
+      Start::Work(hands, leaving, step, displaced) => {
+        if let Some(waker) = displaced {
           thrown.drop_val(waker);
         }
-        break (hands, leaving, step, joined);
+        break (hands, leaving, step);
       }
     }
   };
@@ -851,14 +1005,9 @@ where
               Some(inner) => Inner::In(inner),
               None => Inner::Missing,
             };
-            // Its own waiter first, and that one alone: while this call has the inner out nobody
-            // else joins for room, so the one it joined is known. Whoever else waits with a waker
-            // like it waits for a poll of its own.
-            let mine = if joined {
-              state.leave(cx.waker())
-            } else {
-              None
-            };
+            // This poll's own place first, unwoken. Whoever else waits, with a waker like it too,
+            // waits for a poll of its own.
+            let mine = state.leave(of);
             state.take(&[For::Room, For::Turn], &mut wakes);
             After::Done(wakes, mine, old_inner)
           }

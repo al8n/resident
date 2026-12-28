@@ -1,14 +1,18 @@
 use core::{
   convert::Infallible,
   num::{NonZeroU32, NonZeroUsize},
-  task::{Context, Poll},
+  task::{Context, Poll, Waker},
+};
+use std::{
+  sync::{Arc, Mutex},
+  task::Wake,
 };
 
 use super::*;
 use crate::{
   Build, DownstreamClosed, Event, Fault, Member, Observer, Parts, Priority, Staffed, Turn, Unbuilt,
   Work,
-  fixtures::{Below, Edge as Node, Item, Log, Ticket},
+  fixtures::{Below, Counter, Edge as Node, Item, Log, Ticket},
   pooled,
   runtime::RuntimeLite,
 };
@@ -118,8 +122,22 @@ fn told(origin: &u64, lane: usize, ordinal: u64, streamed: bool) -> Parent<'_, u
     last: false,
     streamed,
   };
-  let by = Member::new(crate::MemberIndex::new(0), crate::Generation::new(0));
-  Parent::filed(origin, at, Some(by))
+  Parent::filed(origin, at, Some(member(0)))
+}
+
+/// Item `origin`, at `ordinal` of lane `lane`, in the turn of the member `by`, and in no stream.
+fn told_by(by: u32, origin: &u64, lane: usize, ordinal: u64) -> Parent<'_, u64> {
+  let at = crate::entry::Position {
+    lane,
+    ordinal,
+    last: false,
+    streamed: false,
+  };
+  Parent::filed(origin, at, Some(member(by)))
+}
+
+const fn member(index: u32) -> Member {
+  Member::new(crate::MemberIndex::new(index), crate::Generation::new(0))
 }
 
 fn cx() -> Context<'static> {
@@ -444,4 +462,112 @@ async fn a_tail_leaves_after_every_earlier_item() {
     below.standings().last().map(|s| (s.origin, s.tail)),
     Some((2, true))
   );
+}
+
+/// A node that never has room, and keeps no waker.
+#[derive(Clone)]
+struct Full;
+
+impl Downstream<u64, u64> for Full {
+  fn poll_ready(
+    &mut self,
+    _: &mut Context<'_>,
+    _: Parent<'_, u64>,
+  ) -> Poll<Result<(), DownstreamClosed<()>>> {
+    Poll::Pending
+  }
+
+  fn send(&mut self, _: Parent<'_, u64>, output: u64) -> Result<(), DownstreamClosed<u64>> {
+    Err(DownstreamClosed::new(output))
+  }
+}
+
+/// A waker that notes, as it goes, whether the order's locks were free.
+struct Notes {
+  lanes: Weak<Lanes<Full, u64, u64>>,
+  free: Arc<Mutex<Vec<bool>>>,
+}
+
+impl Wake for Notes {
+  fn wake(self: Arc<Self>) {}
+}
+
+impl Drop for Notes {
+  fn drop(&mut self) {
+    if let Some(lanes) = self.lanes.upgrade() {
+      self.free.lock().unwrap().push(lanes.is_free());
+    }
+  }
+}
+
+/// A clone's wait has one place in its lane, at the window and at the lane's end, however often it
+/// is polled, and whatever wakers it is polled with: each poll's waker takes the place of the one
+/// before it, which goes with no lock held; and the places go with the clone.
+#[test]
+fn a_wait_has_one_place_however_often_it_is_polled() {
+  let mut holds = Reorder::new(NonZeroUsize::MIN, Full);
+  let free = Arc::new(Mutex::new(Vec::new()));
+  let gone = || std::mem::take(&mut *free.lock().unwrap());
+  let fresh = |ordered: &Reorder<Full, u64, u64>| {
+    Waker::from(Arc::new(Notes {
+      lanes: ordered.lanes(),
+      free: Arc::clone(&free),
+    }))
+  };
+
+  // Member 0 holds the one item that the window lets through, and a member behind it waits.
+  holds.begun(told(&10, 0, 0, false));
+  let mut waits = holds.clone();
+  for poll in 0..4 {
+    let waker = fresh(&holds);
+    let behind = told_by(1, &11, 0, 1);
+    let polled = waits.poll_ready(&mut Context::from_waker(&waker), behind);
+    drop(waker);
+    assert!(polled.is_pending());
+    assert_eq!(holds.waiters(), 1, "poll {poll}");
+    assert_eq!(gone(), vec![true; usize::from(poll > 0)], "poll {poll}");
+  }
+  drop(waits);
+  assert_eq!(holds.waiters(), 0);
+  assert_eq!(gone(), [true]);
+
+  // Its output finds no room below: the flush waits, and one of another clone beside it.
+  assert!(holds.send(told(&10, 0, 0, false), 7).is_ok());
+  for poll in 0..4 {
+    let waker = fresh(&holds);
+    let polled = holds.poll_flush(&mut Context::from_waker(&waker));
+    drop(waker);
+    assert!(polled.is_pending());
+    assert_eq!(holds.waiters(), 1, "poll {poll}");
+    assert_eq!(gone(), vec![true; usize::from(poll > 0)], "poll {poll}");
+  }
+  let mut beside = holds.clone();
+  assert!(beside.poll_flush(&mut cx()).is_pending());
+  assert!(holds.poll_flush(&mut cx()).is_pending());
+  assert_eq!(holds.waiters(), 2);
+  assert_eq!(gone(), [true]);
+  drop(beside);
+  assert_eq!(holds.waiters(), 1);
+}
+
+/// A flush may be polled for a party that goes on through another clone. Where the polled clone
+/// goes while its flush waits for room, that party is woken, and its next poll uses the room that
+/// came.
+#[test]
+fn a_clone_that_goes_tells_whoever_its_flush_was_polled_with() {
+  let log = Log::default();
+  let below = Below::<u64>::new(0, &log);
+  let mut stays = Reorder::new(WINDOW, below.edge());
+  let mut goes = stays.clone();
+  assert!(emit(&mut goes, told(&10, 0, 0, false), 7));
+  let (count, waker) = Counter::waker();
+  let mut cx = Context::from_waker(&waker);
+  assert!(goes.poll_flush(&mut cx).is_pending());
+  assert_eq!(count.wakes(), 0);
+
+  drop(goes);
+  assert_eq!(count.wakes(), 1);
+  below.widen(1);
+  assert!(stays.poll_flush(&mut cx).is_ready());
+  assert_eq!(below.sent().len(), 1);
 }

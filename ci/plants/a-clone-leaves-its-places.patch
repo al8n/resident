@@ -1,0 +1,13 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 2a8f17f..ceb9f3b 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -347,7 +347,7 @@ impl<S, Origin, O> Drop for Shared<S, Origin, O> {
+       match self.lane_at(at) {
+         Entry::Past => break,
+         Entry::Empty => {}
+-        Entry::Lane(lane, _) => lock(&lane.state).forget(self.of, &mut flushes, &mut windows),
++        Entry::Lane(lane, _) => lock(&lane.state).forget(u64::MAX, &mut flushes, &mut windows),
+       }
+       at += 1;
+     }

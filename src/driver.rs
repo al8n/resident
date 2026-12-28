@@ -41,7 +41,7 @@ use crate::{
     Caught, ExitGuard, LaunchSlot, Shares, TaskArgs, ThreadArgs, member_loop, task_loop,
     thread_name,
   },
-  park::{self, MemberWaker, Raced},
+  park::{self, MemberWaker, Pinned, Raced},
   quarantine::Quarantine,
   requests::{ErasedReply, GenRequestCell, RequestCell, ServiceCell},
   stop::StopSignal,
@@ -223,6 +223,16 @@ impl Record {
   /// The recorded refusal, where one is.
   pub(crate) fn refusal(&self) -> Option<Unanswered<Infallible>> {
     lock(&self.refusal).clone()
+  }
+
+  /// Whether the team is ending with no `finish` that has not begun: by an aborting stop, or by its
+  /// death. The refusal that says so is written before the team's input is closed, and before any
+  /// member is signalled.
+  pub(crate) fn is_ended_early(&self) -> bool {
+    !matches!(
+      &*lock(&self.refusal),
+      None | Some(Unanswered::Stopped(Stopping::Graceful))
+    )
   }
 
   /// Writes the published snapshot rows in place, under the record's lock: `write` reads the
@@ -585,7 +595,7 @@ pub(crate) fn sample<D, Origin, G: Claim, Res, Rep>(
 }
 
 /// A generation's words that its member and its driver share, in ONE allocation: its heartbeat,
-/// its stop signal, and its turn and item counts. Its waker, which holds its run word, is the
+/// its stop signal, and its turn, item and hook counts. Its waker, which holds its run word, is the
 /// generation's one other allocation of a fixed size: a clone of it may wait in a line or a cell
 /// after the generation, and it holds nothing else. The stop signal's list of a body's waits
 /// allocates apart, at a body's first wait, and holds those waits' wakers alone.
@@ -594,17 +604,19 @@ pub(crate) struct Words {
   stop: StopSignal,
   turns: AtomicU64,
   items: AtomicU64,
+  hooks: AtomicU64,
 }
 
 impl Words {
   /// The words of a generation that `member` wakes: a build's heartbeat, a stop not raised, and
-  /// zero turns and items.
+  /// zero turns, items and hooks.
   pub(crate) fn new(member: Waker) -> Self {
     Self {
       heartbeat: Heartbeat::new(),
       stop: StopSignal::new(member),
       turns: AtomicU64::new(0),
       items: AtomicU64::new(0),
+      hooks: AtomicU64::new(0),
     }
   }
 
@@ -624,6 +636,18 @@ impl Words {
   /// How many items this generation has taken into its turns, as last written by its member.
   pub(crate) fn items(&self) -> u64 {
     self.items.load(Ordering::Relaxed)
+  }
+
+  /// How many turns this generation has begun, and how many `finish`es: whatever its working time is
+  /// measured for, each from its own start.
+  pub(crate) fn works(&self) -> u64 {
+    let hooks = self.hooks.load(Ordering::Relaxed);
+    self.turns().saturating_add(hooks)
+  }
+
+  /// One `finish` more has begun, as its single member writer says.
+  pub(crate) fn count_hook(&self) {
+    self.hooks.fetch_add(1, Ordering::Relaxed);
   }
 
   /// Records the generation's turn count from its single member writer.
@@ -1153,7 +1177,8 @@ impl<C, G: Claim, D> Reach<C, G, D> {
     Reclaimed { defect, reassigned }
   }
 
-  /// A sample of the generation: its one reading, [`sample`], with `turns` for its count of turns.
+  /// A sample of the generation: its one reading, [`sample`], with `turns` for its count of turns
+  /// and `finish`es.
   /// Where the downstream cell read vacated, and the team's `late` marks were drained since its
   /// generation last owed them a mark, the act refills it: `make_clone` makes a fresh clone from
   /// the driver's own, under a catch, once the reading has let the cell's lock go; then the cell's
@@ -1208,10 +1233,15 @@ impl<C, G: Claim, D> Reach<C, G, D> {
     self.words.heartbeat().fence(from)
   }
 
-  /// The driver's signal: the stop is raised, and then the member is woken. What a task's runtime
-  /// waker panicked with goes into `caught`, as a `Waker`.
+  /// The driver's signal: the stop is raised, and THEN the member is woken, and so is each wait of
+  /// its doors that was parked with another waker than the member's own. A door puts its wait in, and
+  /// THEN reads the stop: so either the signal finds the wait, or the door finds the stop raised.
+  /// What a waker panicked with goes into `caught`, as a `Waker`.
   pub(crate) fn signal(&self, caught: &mut Vec<Caught>) {
     self.words.stop().raise(caught);
+    let member = Waker::from(std::sync::Arc::clone(&self.waker));
+    self.request.rouse(&member, caught);
+    self.downstream.rouse(&member, caught);
   }
 }
 
@@ -2209,6 +2239,57 @@ where
     self.tell_caught(vec![Caught::new(CallbackKind::Waker, payload)]);
   }
 
+  /// Sets the runtime's timer to `instant`: the one that stands is reset; and where none does, or
+  /// its reset panicked, one is made. Answers whether a timer is set.
+  ///
+  /// A timer is another party's code: each call of it is made under a catch, and what one panicked
+  /// with is told. One that cannot be made is not asked for again and again: its caller decides.
+  fn set_timer(&mut self, timer: &mut Pinned<'_, R::Sleep>, instant: R::Instant) -> bool {
+    if let Some(standing) = timer.future() {
+      // The closure resets the pinned timer alone: one that unwinds is let go below, whole or not.
+      let Err(payload) = catch_unwind(AssertUnwindSafe(|| standing.reset(instant))) else {
+        return true;
+      };
+      self.tell_runtime(payload);
+      self.let_timer_go(timer);
+    }
+    // The closure makes a timer, and touches nothing of the crate's.
+    match catch_unwind(AssertUnwindSafe(|| R::sleep_until(instant))) {
+      Ok(fresh) => {
+        timer.fill(fresh);
+        true
+      }
+      Err(payload) => {
+        self.tell_runtime(payload);
+        false
+      }
+    }
+  }
+
+  /// Lets the runtime's timer go, where one stands, under a catch; what its drop panicked with is
+  /// told.
+  fn let_timer_go(&mut self, timer: &mut Pinned<'_, R::Sleep>) {
+    let mut left = Vec::new();
+    timer.let_go_into(&mut left);
+    for payload in left.into_iter().filter_map(Held::into_inner) {
+      self.tell_runtime(payload);
+    }
+  }
+
+  /// The runtime sets no timer: nobody is left to time a stall, a rebuild, a deadline or a grace.
+  /// The team stops as at an aborting stop that gives no grace, and one that aborts already ends its
+  /// grace, whether a timer was armed for it or not. So the team is finished, whatever its phase.
+  fn stop_untimed(&mut self, frame: &mut DriverFrame<M, W, R>) {
+    let now = self.now();
+    let stop = Input::Stop {
+      stopping: Stopping::Aborting,
+      limit: None,
+      grace: None,
+    };
+    self.feed(now, stop, frame);
+    self.feed(now, Input::Fired(Timer::Grace), frame);
+  }
+
   /// Writes the current supervisor state into the record's published snapshot rows, in place: the
   /// rows were allocated once, at the launch.
   fn publish(&self, now: Moment) {
@@ -2270,8 +2351,13 @@ where
       self.hand_over();
     }
 
-    let mut sleep = pin!(R::sleep_until(self.launch));
-    let mut sleep_at: Option<R::Instant> = None;
+    let timer = pin!(None::<R::Sleep>);
+    let mut timer = Pinned::new(timer);
+    let mut timer_at: Option<R::Instant> = None;
+    // Whether the runtime sets a timer when it is asked: once it does not, facts alone end the team.
+    let mut is_timed = true;
+    // Whether a poll that panicked ended the last race.
+    let mut panicked = false;
 
     while !self.finished {
       if self.flusher_spawn_deferred && self.timers.deadline(self.launch).is_none() {
@@ -2283,16 +2369,24 @@ where
           self.hand_over();
         }
       }
-      let deadline = self.timers.deadline(self.launch);
+      let deadline = self.timers.deadline(self.launch).filter(|_| is_timed);
+      if let Some(instant) = deadline
+        && timer_at != Some(instant)
+      {
+        is_timed = self.set_timer(&mut timer, instant);
+        if !is_timed {
+          self.stop_untimed(frame);
+          continue;
+        }
+        timer_at = Some(instant);
+      }
       let Some(facts_rx) = self.facts_rx.get_mut() else {
         break;
       };
-      let (raced, yielded) = if let Some(instant) = deadline {
-        if sleep_at != Some(instant) {
-          sleep.as_mut().reset(instant);
-          sleep_at = Some(instant);
-        }
-        track_yield(park::race(facts_rx.recv(), sleep.as_mut())).await
+      let (raced, yielded) = if deadline.is_some()
+        && let Some(sleep) = timer.future()
+      {
+        track_yield(park::race(facts_rx.recv(), sleep)).await
       } else {
         track_yield(park::race(facts_rx.recv(), pending::<R::Instant>())).await
       };
@@ -2306,6 +2400,7 @@ where
         }
       }
 
+      let panicked_before = mem::replace(&mut panicked, raced.raced.is_err());
       let now = self.now();
       match raced.raced {
         Ok(Raced::First(Ok(fact))) => {
@@ -2316,22 +2411,30 @@ where
         }
         Ok(Raced::First(Err(_))) => {
           self.fire_due(now, frame);
-          if self.timers.deadline(self.launch).is_none() {
+          if !is_timed || self.timers.deadline(self.launch).is_none() {
             break;
           }
         }
         Ok(Raced::Second(_)) => {
-          sleep_at = None;
+          timer_at = None;
           self.drain_facts(now, frame);
           self.fire_due(now, frame);
         }
         Err(payload) => {
-          sleep_at = None;
+          timer_at = None;
           if let Some(payload) = payload.into_inner() {
             self.tell_runtime(payload);
           }
-          self.drain_facts(now, frame);
-          self.fire_due(now, frame);
+          // The timer may be what panicked: it is not polled again, and the next race has another.
+          self.let_timer_go(&mut timer);
+          if panicked_before && !yielded {
+            // This race had that other one, and ended at its first poll: nothing can be waited for.
+            is_timed = false;
+            self.stop_untimed(frame);
+          } else {
+            self.drain_facts(now, frame);
+            self.fire_due(now, frame);
+          }
         }
       }
 
@@ -2498,7 +2601,7 @@ where
       if place.reach.member().generation() != generation {
         continue;
       }
-      let turns = place.reach.words().turns();
+      let turns = place.reach.words().works();
       let Some(way) = self.way.as_ref() else {
         continue;
       };

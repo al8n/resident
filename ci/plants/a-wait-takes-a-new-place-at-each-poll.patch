@@ -1,0 +1,15 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 2a8f17f..e42de5b 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -219,10 +219,6 @@ impl<S, Origin, O> State<S, Origin, O> {
+     if self.renew(of, &waker, wait) {
+       return Some(waker);
+     }
+-    if let Some(at) = self.place_of(of, wait) {
+-      let kept = mem::replace(&mut self.waiters[at], Waiter { waker, wait, of });
+-      return Some(kept.waker);
+-    }
+     self.waiters.push(Waiter { waker, wait, of });
+     None
+   }

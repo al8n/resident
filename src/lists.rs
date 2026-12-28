@@ -15,13 +15,17 @@
 //!   away, ends by waking places from the front of the line until the free ones are as many as those
 //!   listings of both kinds together, or until none waits. One count serves both: a place that was
 //!   woken takes whichever it finds.
+//! - **A look makes one choice of a lane,** over the lanes of the member's own streams and the more
+//!   urgent ones of those that no member has: so the numbers of the team's policy hold between the
+//!   two as well. How often a lane was passed over is counted with the rows it is served from: a
+//!   member counts its own lanes, and the team those of the streams that no member has.
 //! - **The end is one word,** set where the streams that keep the team busy fall to none while it is
 //!   closing. It wakes every place that waits.
 //! - **No code of a caller's runs under the lock.** A lane is read by its index, through the crate's
 //!   own [`Row`]; an entry is a handle whose clone is a count; and what a door lets go of is
 //!   answered, for its caller to drop once the lock is let go. So is every wake.
 
-use core::{fmt, marker::PhantomData, mem, task::Waker};
+use core::{fmt, marker::PhantomData, mem, ops::Range, task::Waker};
 use std::collections::BTreeMap;
 
 use fairlane::{Lane, LaneView, PerLane, Policy, choice};
@@ -194,33 +198,18 @@ impl<E, N: ArraySize> Rows<E, N> {
     self.rows.iter().position(|row| !row.is_empty())
   }
 
-  /// Takes the next listing of the first `below` lanes, as the channel chooses an item's lane: the
-  /// first express lane that waits; else the lane that `policy` owes service, or the most urgent
-  /// one, and the choice is counted. From the lane's row, its oldest listing.
-  fn pick(
-    &mut self,
-    below: usize,
-    policy: &TeamPolicy<Row<N>>,
-    express: &Array<bool, N>,
-  ) -> Option<(E, Ticket)> {
-    let ahead = (0..below).find(|&lane| express[lane] && !self.rows[lane].is_empty());
-    let lane = match ahead {
-      Some(lane) => lane,
-      None => {
-        let mut view = LaneView::new(policy.stamp());
-        for lane in 0..below {
-          if let Some((_, (_, oldest))) = self.rows[lane].first_key_value() {
-            let row = Row::at(lane);
-            let passed_over = *self.passed_over.get(row);
-            view = view.with_lane(row, self.rows[lane].len(), Some(*oldest), passed_over);
-          }
-        }
-        let served = choice::choose(&view, policy)?;
-        choice::count(&mut self.passed_over, served, &view);
-        served.index()
+  /// Takes the oldest listing of `lane`'s row, where a choice of `lanes` served it; and keeps how
+  /// often each of those was passed over by then.
+  fn serve(&mut self, lanes: Range<usize>, choice: &Choice<N>) -> Option<(E, Ticket)> {
+    if let Some(passed_over) = &choice.passed_over {
+      for row in lanes.clone().map(Row::at) {
+        *self.passed_over.get_mut(row) = *passed_over.get(row);
       }
-    };
-    let (ticket, (entry, _)) = self.rows[lane].pop_first()?;
+    }
+    if !lanes.contains(&choice.lane) {
+      return None;
+    }
+    let (ticket, (entry, _)) = self.rows[choice.lane].pop_first()?;
     self.len -= 1;
     Some((entry, ticket))
   }
@@ -231,6 +220,50 @@ impl<E, N: ArraySize> Rows<E, N> {
       into.extend(mem::take(row).into_values().map(|(entry, _)| entry));
     }
     self.len = 0;
+  }
+}
+
+/// Which lane is served next.
+struct Choice<N: ArraySize> {
+  lane: usize,
+  /// How often each lane has been passed over once this choice is made. None: the lane is express,
+  /// and is served before the others are asked.
+  passed_over: Option<PerLane<u64, Row<N>>>,
+}
+
+impl<N: ArraySize> Choice<N> {
+  /// The choice over the lanes, where `rows` says which rows a lane is served from, as the channel
+  /// chooses an item's lane: the first express lane that waits; else the lane that `policy` owes
+  /// service, or the most urgent one, and it is counted. None where every row is empty.
+  fn of<'a, E: 'a>(
+    rows: impl Fn(usize) -> &'a Rows<E, N>,
+    policy: &TeamPolicy<Row<N>>,
+    express: &Array<bool, N>,
+  ) -> Option<Self> {
+    let waits = |&lane: &usize| !rows(lane).rows[lane].is_empty();
+    let ahead = (0..N::USIZE).filter(|&lane| express[lane]).find(waits);
+    if let Some(lane) = ahead {
+      return Some(Self {
+        lane,
+        passed_over: None,
+      });
+    }
+    let mut passed_over = PerLane::default();
+    let mut view = LaneView::new(policy.stamp());
+    for lane in 0..N::USIZE {
+      let (rows, row) = (rows(lane), Row::at(lane));
+      let count = *rows.passed_over.get(row);
+      *passed_over.get_mut(row) = count;
+      if let Some((_, (_, oldest))) = rows.rows[lane].first_key_value() {
+        view = view.with_lane(row, rows.rows[lane].len(), Some(*oldest), count);
+      }
+    }
+    let served = choice::choose(&view, policy)?;
+    choice::count(&mut passed_over, served, &view);
+    Some(Self {
+      lane: served.index(),
+      passed_over: Some(passed_over),
+    })
   }
 }
 
@@ -314,6 +347,29 @@ impl<E, N: ArraySize> Board<E, N> {
     });
     self.step_out(at);
     waited.flatten()
+  }
+
+  /// Takes what the member at `at` is to work next: a stream of its own, or one that no member has
+  /// in a lane more urgent than every lane in which one of its own is listed. One choice serves
+  /// both, so a lane of its own that is owed service goes before the more urgent ones.
+  fn pick(
+    &mut self,
+    at: usize,
+    policy: &TeamPolicy<Row<N>>,
+    express: &Array<bool, N>,
+  ) -> Option<Look<E>> {
+    let own = &self.seats.get(at)?.as_ref()?.own;
+    let below = own.first().unwrap_or(N::USIZE);
+    let unassigned = &self.unassigned;
+    let rows = |lane| if lane < below { unassigned } else { own };
+    let choice = Choice::of(rows, policy, express)?;
+    let urgent = self.unassigned.serve(0..below, &choice);
+    let own = self.change(at, |seat| seat.own.serve(below..N::USIZE, &choice));
+    match (urgent, own.flatten()) {
+      (Some((entry, ticket)), _) => Some(Look::Unassigned(entry, ticket)),
+      (None, Some((entry, ticket))) => Some(Look::Own(entry, ticket)),
+      (None, None) => None,
+    }
   }
 
   /// The last line of every door but the two that take back: wakes places from the front of the
@@ -583,10 +639,10 @@ impl<E: Clone, N: ArraySize> Lists<E, N> {
     Some(ticket)
   }
 
-  /// `me` looks for its next stream: one that no member has, in a lane more urgent than every lane
-  /// in which a stream of its own is listed; else one of its own; else one that asks for an item to
-  /// be prepared, so that what is prepared already goes first. What it picks leaves its row, and
-  /// its seat keeps a handle on it, with its ticket, until its next look.
+  /// `me` looks for its next stream: one of its own, or one that no member has, in a lane more
+  /// urgent than every lane in which one of its own is listed, as one choice of a lane says; else
+  /// one that asks for an item to be prepared, so that what is prepared already goes first. What it
+  /// picks leaves its row, and its seat keeps a handle on it, with its ticket, until its next look.
   ///
   /// Where there is nothing, its place joins the back of the line, in this same hold: a listing that
   /// comes next finds it there.
@@ -602,30 +658,20 @@ impl<E: Clone, N: ArraySize> Lists<E, N> {
       };
     };
     board.step_out(at);
-    let own = board.change(at, |seat| seat.own.first()).flatten();
-    let below = own.unwrap_or(N::USIZE);
-    let look =
-      if let Some((entry, ticket)) = board.unassigned.pick(below, &self.policy, &self.express) {
-        Look::Unassigned(entry, ticket)
-      } else if let Some((entry, ticket)) = board
-        .change(at, |seat| {
-          seat.own.pick(N::USIZE, &self.policy, &self.express)
-        })
-        .flatten()
-      {
-        Look::Own(entry, ticket)
-      } else if let Some((entry, ticket)) =
-        board.to_prepare.pick(N::USIZE, &self.policy, &self.express)
-      {
-        Look::Prepare(entry, ticket)
-      } else if board.ended {
-        Look::Ended
-      } else {
-        let join = board.count();
-        board.line.insert(join, at);
-        board.change(at, |seat| seat.place = Place::Queued(join));
-        Look::Waiting
-      };
+    let look = if let Some(look) = board.pick(at, &self.policy, &self.express) {
+      look
+    } else if let Some(choice) = Choice::of(|_| &board.to_prepare, &self.policy, &self.express)
+      && let Some((entry, ticket)) = board.to_prepare.serve(0..N::USIZE, &choice)
+    {
+      Look::Prepare(entry, ticket)
+    } else if board.ended {
+      Look::Ended
+    } else {
+      let join = board.count();
+      board.line.insert(join, at);
+      board.change(at, |seat| seat.place = Place::Queued(join));
+      Look::Waiting
+    };
     let holding = match &look {
       Look::Own(entry, ticket) | Look::Unassigned(entry, ticket) | Look::Prepare(entry, ticket) => {
         Some((entry.clone(), *ticket))

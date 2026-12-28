@@ -62,7 +62,7 @@ const POOLED: &str = r#""lanes":{"interactive":{"capacity":64},"batch":{"capacit
 
 /// What `keyed::Options::new(team(), depths(8))` writes after its team, and a pipelined team of
 /// no window too.
-const KEYED: &str = r#""depth":{"interactive":8,"batch":8},"max_streams":"unlimited","pass_limit":{"interactive":8,"batch":8},"max_wait":{"interactive":"2s","batch":"2s"}"#;
+const KEYED: &str = r#""depth":{"interactive":8,"batch":8},"max_streams":"unlimited","released_scopes":1024,"pass_limit":{"interactive":8,"batch":8},"max_wait":{"interactive":"2s","batch":"2s"}"#;
 
 /// A team's document with its three required fields alone.
 const SMALL_TEAM: &str = r#"{"width":{"fixed":2},"stall_timeout":"30s","build_timeout":"3m"}"#;
@@ -255,6 +255,7 @@ fn odd_depths() -> PerLane<NonZeroUsize, Priority> {
 fn odd_keyed() -> keyed::Options<Priority> {
   keyed::Options::new(odd_team("caption"), odd_depths())
     .with_max_streams(Some(cap(100)))
+    .with_released_scopes(7)
     .with_pass_limit(Priority::Interactive, None)
     .with_pass_limit(Priority::Batch, NonZeroU32::new(3))
     .with_max_wait(Priority::Interactive, Some(Duration::from_millis(500)))
@@ -265,6 +266,7 @@ fn odd_keyed() -> keyed::Options<Priority> {
 fn odd_pipelined() -> pipelined::Options<Priority> {
   pipelined::Options::new(odd_team("caption"), odd_depths())
     .with_max_streams(Some(cap(100)))
+    .with_released_scopes(7)
     .with_pass_limit(Priority::Interactive, None)
     .with_pass_limit(Priority::Batch, NonZeroU32::new(3))
     .with_max_wait(Priority::Interactive, Some(Duration::from_millis(500)))
@@ -427,6 +429,10 @@ fn a_null_is_refused_by_name() {
   assert_holds(
     &json_refusal::<keyed::Options<Priority>>(&keyed_with(r#""max_streams":null"#)),
     "`max_streams` is `null`, which is no value: write one, or leave it out",
+  );
+  assert_holds(
+    &json_refusal::<keyed::Options<Priority>>(&keyed_with(r#""released_scopes":null"#)),
+    "`released_scopes` is `null`, which is no value: write one, or leave it out",
   );
   assert_holds(
     &json_refusal::<pooled::Options<Priority>>(&pooled_with(r#""pass_limit":{"batch":null}"#)),
@@ -730,6 +736,7 @@ interactive = "unlimited"
 
   let pipelined_text = r#"
 max_streams = 256
+released_scopes = 0
 window = 4
 
 [team]
@@ -751,6 +758,7 @@ batch = 8
   });
   let expected = pipelined::Options::new(team.clone(), depth.clone())
     .with_max_streams(Some(cap(256)))
+    .with_released_scopes(0)
     .with_pass_limit(Priority::Batch, NonZeroU32::new(8))
     .with_window(Some(cap(4)));
   assert_eq!(
@@ -759,6 +767,7 @@ batch = 8
   );
   let expected = keyed::Options::new(team, depth)
     .with_max_streams(Some(cap(256)))
+    .with_released_scopes(0)
     .with_pass_limit(Priority::Batch, NonZeroU32::new(8));
   assert_eq!(
     from_toml::<keyed::Options<Priority>>(&pipelined_text.replace("window = 4\n", "")),

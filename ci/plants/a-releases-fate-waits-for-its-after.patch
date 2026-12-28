@@ -1,11 +1,11 @@
 diff --git a/src/table.rs b/src/table.rs
-index 718a55d..a758642 100644
+index 08795b3..a3caf92 100644
 --- a/src/table.rs
 +++ b/src/table.rs
-@@ -406,7 +406,14 @@ where
-   /// Ends every stream under a scope that `covered` holds, and forgets each such scope. How many
-   /// streams it ended. It is a caller's door.
-   pub(crate) fn release(&self, covered: &Covered<StdArc<C>>, caught: &mut Vec<Caught>) -> usize {
+@@ -414,7 +414,14 @@ where
+     covered: &Covered<'_, StdArc<C>>,
+     caught: &mut Vec<Caught>,
+   ) -> usize {
 -    self.act_as_caller(|streams| streams.release(covered), caught)
 +    let (ended, after) = self.act(|streams| streams.release(covered), Fates::Own, caught);
 +    after.finish::<G>(&mut OnCaller {
@@ -17,4 +17,4 @@ index 718a55d..a758642 100644
 +    ended
    }
  
-   /// Current stream-table readings: the lists' count, then the table's counts and open handles
+   /// Lets `scopes` go as a caller's door lets go what it took out: the flusher does. Where the team

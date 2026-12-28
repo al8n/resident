@@ -1,0 +1,15 @@
+diff --git a/src/keyed/address.rs b/src/keyed/address.rs
+index 3d662c0..3af9c04 100644
+--- a/src/keyed/address.rs
++++ b/src/keyed/address.rs
+@@ -124,9 +124,7 @@ impl<K, C> Drop for HeldAddress<K, C> {
+       return;
+     };
+     discard(key);
+-    if let Some(scope) = scope {
+-      discard(scope);
+-    }
++    drop(scope);
+   }
+ }
+ 

@@ -1,0 +1,40 @@
+diff --git a/src/keyed/producer.rs b/src/keyed/producer.rs
+index 53d8f93..3b34d54 100644
+--- a/src/keyed/producer.rs
++++ b/src/keyed/producer.rs
+@@ -422,7 +422,7 @@ pub struct Producer<K, C, I, G: Claim, L: TeamLane, U> {
+   dir: StdArc<dyn Directory<K, C, I, G>>,
+   limits: StdArc<dyn MaxStreams>,
+   /// Held: whichever producer, or pending reserve, goes last lets it go.
+-  placer: StdArc<Held<U>>,
++  placer: StdArc<U>,
+   policy: TeamPolicy<Row<L::N>>,
+   token: Counted,
+ }
+@@ -451,7 +451,7 @@ impl<K, C, I, G: Claim, L: TeamLane, U> Producer<K, C, I, G, L, U> {
+       checks,
+       dir,
+       limits,
+-      placer: StdArc::new(Held::new(placer)),
++      placer: StdArc::new(placer),
+       policy,
+       token,
+     }
+@@ -813,7 +813,7 @@ enum ReserveOutcome<I, G: Claim, L: TeamLane> {
+ async fn reserve_with<K, C, I, G, L, U>(
+   checks: &StdArc<Checks<I>>,
+   dir: &StdArc<dyn Directory<K, C, I, G>>,
+-  placer: &Held<U>,
++  placer: &StdArc<U>,
+   token: &Counted,
+   address: &Address<K, C>,
+   lane: L,
+@@ -837,8 +837,6 @@ where
+     L::N::USIZE
+   );
+   let placed = placer
+-    .get()
+-    .expect("a producer keeps its placer until it goes")
+     .place(address.key(), &Members::of(&**dir));
+   let mut caught = Vec::new();
+   let mut joining = match dir.join(address, lane_index, placed, &mut caught) {

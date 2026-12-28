@@ -147,6 +147,7 @@ pub(super) struct Plan {
   /// Capacity per lane of the simulated service beside the team, if declared.
   pub(super) service_capacity: Option<usize>,
   pub(super) stall_timeout: Duration,
+  pub(super) stall_notice: Option<Duration>,
   pub(super) sample_period: Duration,
   pub(super) restart_limit: u32,
   pub(super) backoff: Duration,
@@ -184,6 +185,7 @@ impl Plan {
       panic_limit: None,
       service_capacity: None,
       stall_timeout: Duration::from_secs(60),
+      stall_notice: None,
       sample_period: Duration::from_secs(1),
       restart_limit: 5,
       backoff: Duration::from_secs(1),
@@ -433,7 +435,7 @@ impl Plan {
       Limit::After(self.stall_timeout),
       Limit::Unlimited,
     )
-    .with_stall_notice(None)
+    .with_stall_notice(self.stall_notice)
     .with_sample_period(self.sample_period)
     .with_restart_limit(self.restart_limit)
     .with_backoff(self.backoff)

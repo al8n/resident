@@ -38,9 +38,9 @@ pub(crate) mod window;
 ///
 /// Behind the `serde` feature a pipelined team's document is a keyed team's, flat, with `window`
 /// beside its fields: a number above zero, which may be left out, and is then the width, read at
-/// `resolve`. It is written where it is set. In TOML, `max_streams` and `window` stand above the
-/// first table header. Reading builds the options as a keyed team's reading builds them, so it
-/// panics where [`new`](Self::new) does.
+/// `resolve`. It is written where it is set. In TOML, `max_streams`, `released_scopes` and `window`
+/// stand above the first table header. Reading builds the options as a keyed team's reading builds
+/// them, so it panics where [`new`](Self::new) does.
 ///
 /// ```toml
 /// max_streams = 256
@@ -117,7 +117,8 @@ impl<L: TeamLane> Options<L> {
     self.keyed.team()
   }
 
-  /// How many items one stream may hold in `lane`.
+  /// How many items one stream may hold that was opened in `lane`, as a keyed team's
+  /// [`depth`](keyed::Options::depth) says.
   pub fn depth(&self, lane: L) -> NonZeroUsize {
     self.keyed.depth(lane)
   }
@@ -131,6 +132,20 @@ impl<L: TeamLane> Options<L> {
   #[must_use]
   pub fn with_max_streams(mut self, max_streams: Option<NonZeroUsize>) -> Self {
     self.keyed = self.keyed.with_max_streams(max_streams);
+    self
+  }
+
+  /// How many released scopes the team remembers.
+  /// [`DEFAULT_RELEASED_SCOPES`](crate::DEFAULT_RELEASED_SCOPES) by default.
+  pub const fn released_scopes(&self) -> usize {
+    self.keyed.released_scopes()
+  }
+
+  /// The same options, with the newest `released_scopes` released scopes remembered: see
+  /// [`keyed::Options::with_released_scopes`].
+  #[must_use]
+  pub fn with_released_scopes(mut self, released_scopes: usize) -> Self {
+    self.keyed = self.keyed.with_released_scopes(released_scopes);
     self
   }
 
@@ -210,7 +225,8 @@ impl<L: TeamLane> Resolved<L> {
 /// An item and a fault go from the member that prepares to the one that advances, so both are
 /// `Send`. The state of a pinned stream stays on its owner's thread, and need not be.
 ///
-/// [`keyed::threads`] says when this future resolves, and what dropping it lets go of.
+/// [`keyed::threads`] says when this future resolves, what dropping it lets go of, and what becomes
+/// of a thread that is taken out of service.
 ///
 /// # Errors
 ///

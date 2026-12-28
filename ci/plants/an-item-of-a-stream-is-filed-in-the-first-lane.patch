@@ -1,0 +1,13 @@
+diff --git a/src/table.rs b/src/table.rs
+index 2853737..10466d5 100644
+--- a/src/table.rs
++++ b/src/table.rs
+@@ -623,7 +623,7 @@ where
+   let ordinal = received.ordinal();
+   let envelope = received.into_item();
+   let at = Position {
+-    lane: stream.lane(),
++    lane: 0,
+     ordinal,
+     last: envelope.is_last(),
+     streamed: true,

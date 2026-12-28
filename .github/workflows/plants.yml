@@ -40,6 +40,9 @@ jobs:
     name: plants (shard ${{ matrix.shard }})
     if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'plants'
     runs-on: ubuntu-latest
+    # A law that never ends under its plant would hold its shard until GitHub ends the job, after six
+    # hours.
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:

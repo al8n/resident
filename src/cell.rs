@@ -303,6 +303,18 @@ enum Down<D, Origin> {
   Closed(InFlight<Origin>),
 }
 
+impl<D, Origin> Down<D, Origin> {
+  /// The waker of each wait that is kept here.
+  const fn wakers(&mut self) -> [Option<&mut Waker>; 2] {
+    match self {
+      Self::Empty { waiting, .. } => [waiting.as_mut(), None],
+      Self::Resting(_, parked, waiter) => [parked.as_mut(), waiter.as_mut()],
+      Self::Out(_, waiter) => [None, waiter.as_mut()],
+      Self::Closed(_) => [None, None],
+    }
+  }
+}
+
 /// What a closed downstream cell holds of an act that was in flight at its close.
 enum InFlight<Origin> {
   /// Nothing is out, or the clone is out for an act that names no item.
@@ -969,6 +981,28 @@ impl<D, Origin> DownstreamCell<D, Origin> {
     Ok(old)
   }
 
+  /// The member's stop is raised: each wait that is kept here with another waker than `member`, the
+  /// member's own, is woken, one wake for each waiter, and `member` takes its waker's place. What a
+  /// body holds beside its door may poll only what was woken, and the door's own poll is what reads
+  /// the stop. The waits stay, as they were.
+  ///
+  /// It is called behind the stop's own word: a wait that comes later reads the stop once its waker
+  /// is here. What a wake, or a waker's drop, panicked with goes into `caught`, as a `Waker`.
+  pub(crate) fn rouse(&self, member: &Waker, caught: &mut Vec<Caught>) {
+    // The member's waker is the crate's own: its clone and its drop are a count.
+    let mut own = [Some(member.clone()), Some(member.clone())];
+    let [first, second] = {
+      let mut state = lock(&self.state);
+      let mut spare = own.iter_mut();
+      state.wakers().map(|kept| {
+        let kept = kept.filter(|kept| !kept.will_wake(member))?;
+        let own = spare.next()?.take()?;
+        Some(mem::replace(kept, own))
+      })
+    };
+    wake_each(first, second, caught);
+  }
+
   /// Closes the cell, and answers the clone that rested here, and the first place of the item that
   /// an act in flight names, where the clone is out for one. Whatever waited here is woken, outside
   /// the lock: a member that waits for its enlistment, a door's wait that is parked in the clone,
@@ -1282,6 +1316,10 @@ pub(crate) enum Took {
   /// A `finish` is owed: an open stream's, or, in a pooled team, this member's. A channel's take
   /// brings none.
   Finish,
+  /// As many listings as one poll may spend were worth nothing: the member reads its stop, and
+  /// takes again. A channel's take brings none.
+  #[allow(dead_code, reason = "brought by a keyed team's take")]
+  Yield,
   /// The channel is closed, and empty: the end of the member's work.
   Ended,
   /// The cell is closed: the generation was reclaimed.
@@ -1592,6 +1630,7 @@ impl<T: Send + 'static, L: Lane, Y: Policy<L>> ReceiverCell<T, L, Y> {
         Took::Work
         | Took::State
         | Took::Finish
+        | Took::Yield
         | Took::Ended
         | Took::Closed
         | Took::Unfilled

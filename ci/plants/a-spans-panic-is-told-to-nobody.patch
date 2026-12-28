@@ -1,0 +1,16 @@
+diff --git a/src/traced.rs b/src/traced.rs
+index 658c506..960004f 100644
+--- a/src/traced.rs
++++ b/src/traced.rs
+@@ -35,7 +35,10 @@ impl<Obs: Observer> Traced<Obs> {
+     ));
+     let (span, unmade) = match made {
+       Ok(span) => (span, Held::empty()),
+-      Err(payload) => (Span::none(), Held::new(payload)),
++      Err(payload) => {
++        dispose(payload);
++        (Span::none(), Held::empty())
++      }
+     };
+     Self {
+       observer,

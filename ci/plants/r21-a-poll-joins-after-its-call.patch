@@ -1,24 +1,22 @@
 diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
-index 9c0c869..32d781c 100644
+index 2a8f17f..1c8cd15 100644
 --- a/src/reorder/lane.rs
 +++ b/src/reorder/lane.rs
-@@ -661,13 +661,9 @@ where
+@@ -827,12 +827,8 @@ where
                "who waits for room or for the inner has something to wait for"
              );
              Start::Ready(cached_waker.take())
--          } else if cached_waker.is_none() && !state.has_waiter(cx.waker(), For::Room) {
+-          } else if cached_waker.is_none() && !state.renew(of, cx.waker(), For::Room) {
 -            Start::NeedWaker
            } else if let Some((leaving, step)) = state.ordinals.leave() {
--            let mine = cached_waker.take();
--            let came = mine.is_some();
--            let duplicate = mine.and_then(|waker| state.join(waker, For::Room));
--            let joined = came && duplicate.is_none();
-+            let duplicate = cached_waker.take();
-+            let joined = false;
+-            let displaced = cached_waker
+-              .take()
+-              .and_then(|waker| state.join(of, waker, For::Room));
++            let displaced = cached_waker.take();
              let hands = match mem::replace(&mut state.inner, Inner::Out) {
                Inner::In(inner) => Some(inner),
                Inner::Missing => None,
-@@ -764,11 +760,12 @@ where
+@@ -929,11 +925,12 @@ where
      };
  
      enum After<S, Origin, O> {
@@ -28,33 +26,29 @@ index 9c0c869..32d781c 100644
        Done(Vec<Waker>, Option<Waker>, Option<S>),
      }
  
-+    let pending_waker = matches!(outcome, StepOutcome::Pending(_)).then(|| cx.waker().clone());
++    let late = matches!(outcome, StepOutcome::Pending(_)).then(|| cx.waker().clone());
      let after = {
        let mut state = lock(&lane.state);
        let mut wakes = Vec::new();
-@@ -777,12 +774,13 @@ where
-           if let Some(origin) = state.ordinals.returned(leaving, Returned::Unsent(output)) {
-             spent.push(Spent::Origin(origin));
-           }
-+          let duplicate = pending_waker.and_then(|waker| state.join(waker, For::Room));
-           state.inner = match hands.take() {
+@@ -946,8 +943,9 @@ where
              Some(inner) => Inner::In(inner),
              None => Inner::Missing,
            };
++          let displaced = late.and_then(|waker| state.join(of, waker, For::Room));
            state.take(&[For::Turn], &mut wakes);
 -          After::Pending(wakes)
-+          After::Pending(wakes, duplicate)
++          After::Pending(wakes, displaced)
          }
          StepOutcome::Done(finished) => {
            let old_inner = match finished {
-@@ -856,8 +854,11 @@ where
+@@ -1016,8 +1014,11 @@ where
      };
  
      match after {
 -      After::Pending(wakes) => {
-+      After::Pending(wakes, duplicate) => {
++      After::Pending(wakes, displaced) => {
          thrown.wake_all(wakes);
-+        if let Some(waker) = duplicate {
++        if let Some(waker) = displaced {
 +          thrown.drop_val(waker);
 +        }
          for entry in spent {

@@ -1,0 +1,16 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index bc96d0d..6dc8cda 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -1448,11 +1448,6 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+       deferred.removed.line(line);
+     }
+     self.lines.shrink_to(0, |line| line.hash);
+-    let released = mem::take(&mut self.released.held).into_iter();
+-    deferred
+-      .removed
+-      .scopes
+-      .extend(released.map(|(scope, _)| scope));
+     for place in self.roster.values_mut() {
+       place.open = 0;
+     }

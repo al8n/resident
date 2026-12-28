@@ -33,6 +33,9 @@ pub const DEFAULT_SAMPLE_PERIOD: Duration = Duration::from_secs(1);
 /// How many blamed fingerprints a team remembers.
 pub const DEFAULT_QUARANTINE: usize = 1024;
 
+/// How many released scopes a keyed or a pipelined team remembers.
+pub const DEFAULT_RELEASED_SCOPES: usize = 1024;
+
 /// How many members a team has: a number, or a formula over the machine's cores.
 ///
 /// It has no default: each team kind states its own. A formula is a decision, and the number it
@@ -49,7 +52,8 @@ pub const DEFAULT_QUARANTINE: usize = 1024;
 /// ```toml
 /// width = { cores = { per = 2, at_most = 4 } }
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum Width {
   /// So many members.
@@ -146,7 +150,8 @@ const UNLIMITED: &str = "unlimited";
 /// the `serde` feature a limit is that one string.
 ///
 /// [`Display`]: fmt::Display
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum Limit {
   /// The limit is this long.
@@ -248,7 +253,8 @@ impl std::error::Error for ParseLimitError {}
 
 /// Where an option's value is written, lowest first. A higher tier's word stands over a lower
 /// one's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, vitrina::View)]
+#[view(view = none)]
 #[non_exhaustive]
 pub enum Tier {
   /// The team kind's default: the constructor's own argument.
@@ -276,7 +282,8 @@ impl fmt::Display for Tier {
 ///
 /// [`Tier::Live`] is the live tier's alone, and [`Tier::Default`] is the constructor's own
 /// argument: neither can be written through this.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, vitrina::View)]
+#[view(view = none)]
 #[non_exhaustive]
 pub enum Override {
   /// The declaration of the node that uses that team kind.
@@ -628,7 +635,8 @@ impl TeamOptions {
     self
   }
 
-  /// The same options, with `quarantine` blamed fingerprints remembered.
+  /// The same options, with `quarantine` blamed fingerprints remembered. With 0 the team remembers
+  /// none, refuses no item for its content, and asks no body for a `fingerprint`.
   #[must_use]
   pub fn with_quarantine(mut self, quarantine: usize) -> Self {
     self.quarantine = quarantine;
@@ -657,7 +665,8 @@ impl TeamOptions {
 }
 
 /// Options that no team can be made from, refused by name.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum ResolveError {
   /// A lane's batch cap is above its ceiling.
@@ -763,7 +772,8 @@ where
 ///
 /// `Interactive` is lane 0, and is served first. `Batch` is lane 1, and the policy keeps it from
 /// starving.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, fairlane::Lane)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, fairlane::Lane, vitrina::View)]
+#[view(view = none)]
 #[non_exhaustive]
 pub enum Priority {
   /// What someone waits for: lane 0, served first.

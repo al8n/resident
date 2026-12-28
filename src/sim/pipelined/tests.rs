@@ -8,7 +8,7 @@ use super::super::{
   field::{PrepEvent, Trace, WindowField},
   freeze::landings,
   plan::{Act, BuildAct, FAIL, Gate, Plan},
-  run::{Script, Timed},
+  run::{DrawnStop, Script, Timed, drawn_stop},
 };
 use crate::{
   DeathCause, Displacement, Event, Fate, Generation, LossKind, Member, MemberIndex, MemberState,
@@ -322,6 +322,28 @@ fn run_drawn_pipelined(
   }
 }
 
+/// A drawn run, and the graceful stop that ends it. Its items share two keys, so that more of its
+/// streams wait behind another.
+fn drawn_pipelined_stop() -> impl Strategy<Value = (DrawnPipelined, DrawnStop)> {
+  (drawn_pipelined(true, false), drawn_stop()).prop_map(|(mut drawn, stop)| {
+    for item in &mut drawn.items {
+      item.key = 1 + item.key % 2;
+    }
+    (drawn, stop)
+  })
+}
+
+fn run_drawn_pipelined_stop(drawn: &DrawnPipelined, stop: &DrawnStop, kind: MemberKind) {
+  let (plan, script) = build_drawn_pipelined(drawn, kind, None);
+  let script = script.stopped(stop);
+  let label = format!("{kind:?}, {drawn:?}, {stop:?}");
+  if drawn.pinned {
+    let _ = Sim::<WindowField<Pinned>>::run_pipelined(plan, script, drawn.seed, &label);
+  } else {
+    let _ = Sim::<WindowField<Movable>>::run_pipelined(plan, script, drawn.seed, &label);
+  }
+}
+
 fn pipelined_reference(kind: MemberKind) -> (Plan, Script) {
   let mut plan = Plan::standing(kind, 3)
     .window(2)
@@ -507,6 +529,19 @@ proptest! {
   }
 
   #[test]
+  fn pipelined_a_graceful_stop_ends_whatever_is_held(
+    (drawn, stop) in drawn_pipelined_stop(),
+    task in any::<bool>(),
+  ) {
+    let kind = if task {
+      MemberKind::Task
+    } else {
+      MemberKind::Thread
+    };
+    run_drawn_pipelined_stop(&drawn, &stop, kind);
+  }
+
+  #[test]
   fn pipelined_freeze_holds_over_random_schedules(
     drawn in drawn_pipelined(false, false),
     member in 0..3_u32,
@@ -514,6 +549,55 @@ proptest! {
   ) {
     let width = u32::try_from(drawn.width).expect("width fits in u32");
     run_drawn_pipelined(&drawn, MemberKind::Thread, Some((MemberIndex::new(member % width), count)));
+  }
+}
+
+/// A release, or an item of a later scope, closes a stream whose state rests with a member that
+/// hangs in the `prepare` of the stream's next item: the drop of that state is owed to the member,
+/// and listed with it alone. The member is lost, and its lists with it: the stream is listed nowhere
+/// from then on.
+#[test]
+fn a_closed_stream_leaves_the_lists_with_its_lost_member() {
+  let item = |period, scope, prepare| DrawnPipelinedItem {
+    period,
+    lane: Priority::Interactive,
+    key: 1,
+    scope,
+    ends: false,
+    drop_reserve: false,
+    prepare,
+    prepare_again: 0,
+    advance: 0,
+    let_go: false,
+    fingerprint: 0,
+  };
+  let closed_by = |items, extras| DrawnPipelined {
+    pinned: true,
+    width: 1,
+    window: 1,
+    depth: 1,
+    max_streams: None,
+    room: 1,
+    items,
+    extras,
+    end: DrawnEnd::Input,
+    seed: 0,
+  };
+  let release = DrawnExtra::Release {
+    period: 3,
+    scope: 3,
+  };
+  let later = DrawnPipelinedItem {
+    drop_reserve: true,
+    ..item(2, Some(1), 0)
+  };
+  let released = closed_by(
+    vec![item(3, Some(3), 4), item(1, Some(3), 0)],
+    vec![release],
+  );
+  let superseded = closed_by(vec![item(2, None, 4), item(1, None, 0), later], Vec::new());
+  for drawn in [released, superseded] {
+    both(|kind| run_drawn_pipelined(&drawn, kind, None));
   }
 }
 

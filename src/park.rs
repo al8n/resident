@@ -274,6 +274,12 @@ impl<'a, F> Pinned<'a, F> {
     self.0.as_mut().as_pin_mut()
   }
 
+  /// Puts `future` into the place, which is empty: none was there yet, or it was let go.
+  pub(crate) fn fill(&mut self, future: F) {
+    debug_assert!(self.0.is_none(), "a future goes under a catch, not here");
+    self.0.set(Some(future));
+  }
+
   /// Lets the future go in its place, under a catch.
   pub(crate) fn let_go(&mut self) {
     let_go_in_place(self.0.as_mut());

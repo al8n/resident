@@ -123,8 +123,10 @@ pub trait Downstream<Origin, O>: Clone + Send + 'static {
 
   /// Moves on whatever is ready to go.
   ///
-  /// `Pending`: it has taken nothing out that it did not send. What it waits on is the
-  /// downstream's, and not one clone's: any clone's next poll goes on from it.
+  /// `Pending`: it has taken nothing out that it did not send, and the waker of this clone's last
+  /// poll is woken when it can go on. What it waits on is the downstream's, and not one clone's:
+  /// any clone's next poll goes on from it. So that wake is owed also where this clone is dropped
+  /// first, at its drop or when the wait ends.
   fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
     let _ = cx;
     Poll::Ready(())
@@ -152,7 +154,8 @@ impl<Origin> Downstream<Origin, Infallible> for () {
 
 /// What became of an item, as the node below is told it with the item's
 /// [`settled`](Downstream::settled) mark; or of a stream, with its [`ended`](Downstream::ended).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, vitrina::View)]
+#[view(view = none, skip(is), unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum Fate {
   /// The body answered the item, and every output it made of the item went below.

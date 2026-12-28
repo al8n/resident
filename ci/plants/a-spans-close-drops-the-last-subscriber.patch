@@ -1,0 +1,16 @@
+diff --git a/src/traced.rs b/src/traced.rs
+index 658c506..da79f62 100644
+--- a/src/traced.rs
++++ b/src/traced.rs
+@@ -85,11 +85,7 @@ impl<Obs> Drop for Traced<Obs> {
+   /// and goes under a catch of its own: so the subscriber is never dropped inside the unwind of its
+   /// own panic.
+   fn drop(&mut self) {
+-    let subscriber = self
+-      .span
+-      .with_subscriber(|(_, subscriber)| subscriber.clone());
+     discard(mem::replace(&mut self.span, Span::none()));
+-    discard(subscriber);
+     let unmade = lock(&self.unmade).take();
+     if let Some(payload) = unmade {
+       dispose(payload);

@@ -1,0 +1,24 @@
+diff --git a/src/claim.rs b/src/claim.rs
+index 8c1d70d..84f8710 100644
+--- a/src/claim.rs
++++ b/src/claim.rs
+@@ -699,18 +699,7 @@ impl<G: Claim> Claims<G> {
+       else {
+         return Vec::new();
+       };
+-      if let (Unanswered::Blamed(loss), Some(quarantine)) = (&outcome, &*quarantine) {
+-        for spot in walk(spots) {
+-          let print = match spot {
+-            Spot::Resting(claim) => claim.fingerprint(),
+-            Spot::Out(print) => *print,
+-            Spot::Taken | Spot::Owed(_) => None,
+-          };
+-          if let Some(print) = print {
+-            quarantine.add(print, loss.clone());
+-          }
+-        }
+-      }
++      let _ = quarantine;
+       let spots = mem::take(spots);
+       *book = Book::Closed(outcome);
+       self.closed.store(true, Ordering::SeqCst);

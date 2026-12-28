@@ -9,11 +9,12 @@ use std::{
 use packvec::Utf8Bytes;
 
 use crate::{
-  CallbackKind, Fate, Outcome, Unanswered,
+  CallbackKind, Displacement, Fate, Fingerprint, Outcome, Unanswered,
   cell::{DownstreamCell, LateMarks, Moved, Owed},
   entry::{After, One, Position, Spent, Streamed},
   member::Caught,
-  sync::{AtomicBool, AtomicUsize, Mutex, Ordering, lock},
+  quarantine::Quarantine,
+  sync::{Arc, AtomicBool, AtomicUsize, Mutex, Ordering, lock},
   team::Tally,
 };
 
@@ -47,7 +48,9 @@ pub trait Claim: Send + 'static {
     false
   }
 
-  /// Reports the item's one outcome. It must not block.
+  /// Reports the item's one outcome. It must not block. An answer is reported inside the body's own
+  /// call: one that hangs there is taken for a body that hangs, and where the call has one other item
+  /// in hand, and no more, that item is blamed for it and quarantined.
   ///
   /// A claim is settled before the node below is told [`settled`](crate::Downstream::settled) for
   /// its item. At a loss or a stop it may be settled while an output of its item is still on its
@@ -146,6 +149,10 @@ pub(crate) struct Guarded<G: Claim> {
   /// The item's stream, where it has one: written by whoever takes the item out of its queue, and
   /// never at the send.
   stream: Option<std::sync::Arc<dyn Streamed<G::Origin>>>,
+  /// The item's fingerprint, as its first turn read it, before the turn's call: whoever blames the
+  /// item from then on quarantines this, and calls no code of the body's. `None` before that turn,
+  /// where the item has none, and in a team that quarantines nothing.
+  print: Option<Box<Fingerprint>>,
 }
 
 #[allow(dead_code, reason = "driven from step 2")]
@@ -159,6 +166,7 @@ impl<G: Claim> Guarded<G> {
       origin: Some(origin),
       first: None,
       stream: None,
+      print: None,
     }
   }
 
@@ -185,6 +193,7 @@ impl<G: Claim> Guarded<G> {
       origin: Some(origin),
       first: None,
       stream: None,
+      print: None,
     };
     (guarded, copy)
   }
@@ -200,6 +209,11 @@ impl<G: Claim> Guarded<G> {
   /// Where the item was first received. `None` until then.
   pub(crate) const fn first(&self) -> Option<Position> {
     self.first
+  }
+
+  /// The item's fingerprint, where its first turn read one.
+  fn fingerprint(&self) -> Option<Fingerprint> {
+    self.print.as_deref().copied()
   }
 
   /// The item, which has no stream, was received at `ordinal` of `lane`, a lane of the caller's.
@@ -340,6 +354,9 @@ impl<G: Claim> Drop for Guarded<G> {
 /// The global allocator is not a caller's code. A door may allocate under the lock, as std's own
 /// collections do: an allocation that fails aborts, and never unwinds.
 /// Cloning the outcome that closed the cell allocates there, for one.
+///
+/// The close takes the quarantine's lock inside its own, where a blame closes the claims. No door
+/// of the quarantine's takes another.
 #[allow(dead_code, reason = "driven from step 2")]
 pub(crate) struct Claims<G: Claim> {
   book: Mutex<Book<G>>,
@@ -383,9 +400,13 @@ enum Book<G: Claim> {
   /// unsettled, at rest or out for a reading. The lend sets the count; a take of a claim that rests
   /// moves it down by one; a reading, a mark owed in its place, its take and a compaction leave it
   /// as it is. So a reading of the count walks no place.
+  ///
+  /// And the team's quarantine, once the member's hands were made over these claims: where a blame
+  /// that closes them puts its item's fingerprint.
   Open {
     spots: Vec<Spot<G>>,
     unsettled: usize,
+    quarantine: Option<Arc<Quarantine>>,
   },
   Closed(Unanswered<Infallible>),
 }
@@ -395,8 +416,8 @@ enum Book<G: Claim> {
 enum Spot<G: Claim> {
   /// The claim rests here.
   Resting(Guarded<G>),
-  /// Its member has it out, for a reading.
-  Out,
+  /// Its member has it out, for a reading. The item's fingerprint stays, where it has one.
+  Out(Option<Fingerprint>),
   /// It was taken: whoever took it settles it.
   Taken,
   /// Its member settled it, and its `settled` mark is owed here: until the member takes it, to tell
@@ -412,16 +433,54 @@ impl<G: Claim> Claims<G> {
       book: Mutex::new(Book::Open {
         spots: Vec::new(),
         unsettled: 0,
+        quarantine: None,
       }),
       closed: AtomicBool::new(false),
     }
   }
 
+  /// From now on a blame that closes these claims puts its item's fingerprint into `quarantine`.
+  /// Nothing, where they are closed.
+  pub(crate) fn blame_into(&self, quarantine: Arc<Quarantine>) {
+    if let Book::Open {
+      quarantine: into, ..
+    } = &mut *lock(&self.book)
+    {
+      *into = Some(quarantine);
+    }
+  }
+
+  /// Each of `prints` goes with the claim that rests at its place, which its item's first turn has
+  /// read it for. It empties the list, and changes nothing where the cell is closed.
+  pub(crate) fn keep_prints(&self, prints: &mut Vec<(usize, Box<Fingerprint>)>) {
+    let mut book = lock(&self.book);
+    for (at, print) in prints.drain(..) {
+      if let Book::Open { spots, .. } = &mut *book
+        && let Some(Spot::Resting(claim)) = spots.get_mut(at)
+      {
+        claim.print = Some(print);
+      }
+    }
+  }
+
+  /// The fingerprint that the claim which rests at `at` has. `None` where it has none, and where no
+  /// claim rests there.
+  pub(crate) fn fingerprint(&self, at: usize) -> Option<Fingerprint> {
+    match &*lock(&self.book) {
+      Book::Open { spots, .. } => match spots.get(at) {
+        Some(Spot::Resting(claim)) => claim.fingerprint(),
+        Some(Spot::Out(_) | Spot::Taken | Spot::Owed(_)) | None => None,
+      },
+      Book::Closed(_) => None,
+    }
+  }
+
   /// Lends `claims` to the cell. Open: the places of the turn before give way, the claims are
   /// moved out of `claims` to rest in places 0 to n − 1, and it answers `None`. Closed: `claims`
-  /// is left as it is, and it answers the outcome that closed the cell: none of them rests here,
-  /// and whoever brought them hands them to the team's [`LateLends`], unsettled, with that
-  /// outcome. Whether the cell is closed is read under the lock, where the close writes it.
+  /// is left as it is, and it answers what [`past_the_close`] says of the outcome that closed the
+  /// cell: none of them rests here, and whoever brought them hands them to the team's
+  /// [`LateLends`], unsettled, with that answer. Whether the cell is closed is read under the lock,
+  /// where the close writes it.
   pub(crate) fn lend(&self, claims: &mut Vec<Guarded<G>>) -> Option<Unanswered<Infallible>> {
     // A closed cell answers before any room is made, so that its `lend` cannot fail, whatever the
     // count of the claims it leaves where they are.
@@ -435,13 +494,15 @@ impl<G: Claim> Claims<G> {
     let before = {
       let mut book = lock(&self.book);
       match &mut *book {
-        Book::Open { spots, unsettled } => {
+        Book::Open {
+          spots, unsettled, ..
+        } => {
           places.extend(claims.drain(..).map(Spot::Resting));
           *unsettled = places.len();
           Ok(mem::replace(spots, places))
         }
         // A close that landed between the two looks.
-        Book::Closed(outcome) => Err(outcome.clone()),
+        Book::Closed(outcome) => Err(past_the_close(outcome)),
       }
     };
     match before {
@@ -462,12 +523,13 @@ impl<G: Claim> Claims<G> {
     self.closed.load(Ordering::SeqCst)
   }
 
-  /// The outcome that closed the cell; `None` where it is open.
+  /// What a claim reads that the close of the cell did not find there, as [`past_the_close`] says;
+  /// `None` where the cell is open.
   fn closing_outcome(&self) -> Option<Unanswered<Infallible>> {
     let book = lock(&self.book);
     match &*book {
       Book::Open { .. } => None,
-      Book::Closed(outcome) => Some(outcome.clone()),
+      Book::Closed(outcome) => Some(past_the_close(outcome)),
     }
   }
 
@@ -476,7 +538,10 @@ impl<G: Claim> Claims<G> {
   /// to take a claim settles it.
   pub(crate) fn take(&self, at: usize) -> Option<Guarded<G>> {
     let mut book = lock(&self.book);
-    let Book::Open { spots, unsettled } = &mut *book else {
+    let Book::Open {
+      spots, unsettled, ..
+    } = &mut *book
+    else {
       return None;
     };
     let spot = spots.get_mut(at)?;
@@ -498,7 +563,9 @@ impl<G: Claim> Claims<G> {
   pub(crate) fn holds(&self, at: usize) -> bool {
     let book = lock(&self.book);
     match &*book {
-      Book::Open { spots, .. } => matches!(spots.get(at), Some(Spot::Resting(_) | Spot::Out)),
+      Book::Open { spots, .. } => {
+        matches!(spots.get(at), Some(Spot::Resting(_) | Spot::Out(_)))
+      }
       Book::Closed(_) => false,
     }
   }
@@ -525,7 +592,11 @@ impl<G: Claim> Claims<G> {
         return None;
       };
       let spot = spots.get_mut(at)?;
-      match mem::replace(spot, Spot::Out) {
+      let print = match spot {
+        Spot::Resting(claim) => claim.fingerprint(),
+        Spot::Out(_) | Spot::Taken | Spot::Owed(_) => return None,
+      };
+      match mem::replace(spot, Spot::Out(print)) {
         Spot::Resting(claim) => claim,
         other => {
           *spot = other;
@@ -551,7 +622,7 @@ impl<G: Claim> Claims<G> {
     };
     if let Some(displaced) = displaced {
       debug_assert!(
-        matches!(displaced, Spot::Out),
+        matches!(displaced, Spot::Out(_)),
         "a claim out for a reading comes back to its own place"
       );
       drop(displaced);
@@ -575,7 +646,7 @@ impl<G: Claim> Claims<G> {
       let mut book = lock(&self.book);
       match &mut *book {
         Book::Open { spots, .. } => {
-          let out = walk(spots).any(|spot| matches!(spot, Spot::Out));
+          let out = walk(spots).any(|spot| matches!(spot, Spot::Out(_)));
           let mut gone = Vec::new();
           if !out {
             if walk(spots).any(|spot| matches!(spot, Spot::Owed(_))) {
@@ -583,7 +654,7 @@ impl<G: Claim> Claims<G> {
               // of a caller's is dropped here.
               let (kept, left): (Vec<_>, Vec<_>) = mem::take(spots)
                 .into_iter()
-                .partition(|spot| matches!(spot, Spot::Resting(_) | Spot::Out));
+                .partition(|spot| matches!(spot, Spot::Resting(_) | Spot::Out(_)));
               *spots = kept;
               gone = left;
             } else {
@@ -607,10 +678,14 @@ impl<G: Claim> Claims<G> {
   }
 
   /// Takes every claim that rests, and closes the cell with `outcome`, which settles a claim that
-  /// is out, one lent later, and one that its member took and settles after this close. Every
-  /// `settled` mark that is still owed in its place goes into `owed`, for the driver to tell: its
-  /// member finds it gone, and tells nothing. A cell that is closed already answers nothing, and
-  /// keeps its first outcome.
+  /// is out too. One lent later, and one that its member took and settles after this close, read
+  /// what [`past_the_close`] says. Every `settled` mark that is still owed in its place goes into
+  /// `owed`, for the driver to tell: its member finds it gone, and tells nothing. A cell that is
+  /// closed already answers nothing, and keeps its first outcome.
+  ///
+  /// Where `outcome` blames the item that it finds here, at rest or out, that item's fingerprint is
+  /// quarantined first, where it has one: in this same hold, so that no caller hears of the blame,
+  /// and no member of the close, before the content is quarantined.
   pub(crate) fn close(
     &self,
     outcome: Unanswered<Infallible>,
@@ -618,9 +693,24 @@ impl<G: Claim> Claims<G> {
   ) -> Vec<Guarded<G>> {
     let spots = {
       let mut book = lock(&self.book);
-      let Book::Open { spots, .. } = &mut *book else {
+      let Book::Open {
+        spots, quarantine, ..
+      } = &mut *book
+      else {
         return Vec::new();
       };
+      if let (Unanswered::Blamed(loss), Some(quarantine)) = (&outcome, &*quarantine) {
+        for spot in walk(spots) {
+          let print = match spot {
+            Spot::Resting(claim) => claim.fingerprint(),
+            Spot::Out(print) => *print,
+            Spot::Taken | Spot::Owed(_) => None,
+          };
+          if let Some(print) = print {
+            quarantine.add(print, loss.clone());
+          }
+        }
+      }
       let spots = mem::take(spots);
       *book = Book::Closed(outcome);
       self.closed.store(true, Ordering::SeqCst);
@@ -636,7 +726,7 @@ impl<G: Claim> Claims<G> {
           owed.push(mark);
           None
         }
-        Spot::Out | Spot::Taken => None,
+        Spot::Out(_) | Spot::Taken => None,
       })
       .collect()
   }
@@ -650,8 +740,9 @@ impl<G: Claim> Claims<G> {
   /// - Clear: `blame` runs, with no lock of the claims' held, and the claim is settled with `own`,
   ///   which `outcome` makes an outcome. A close that lands after the reading leaves the member's
   ///   outcome, and its blame, standing together.
-  /// - Set: `blame` does not run, and the claim is settled with the outcome that closed the claims.
-  ///   `own` is handed back, for its caller to let go, or to hand back to the body.
+  /// - Set: `blame` does not run, and the claim is settled with what [`past_the_close`] says of the
+  ///   outcome that closed the claims. `own` is handed back, for its caller to let go, or to hand
+  ///   back to the body.
   ///
   /// It costs one atomic load; the lock, and a clone of the closing outcome, only where the flag is
   /// set. The outcome is counted in `into`, and the claim's `settle` and its origin's are caught, as
@@ -779,6 +870,16 @@ impl<G: Claim> Claims<G> {
   }
 }
 
+/// What a claim reads that the close of its member's claims did not find among them: one that the
+/// member had taken by then, and settles after; or one that is lent later. A loss blames the one item
+/// that was left as the claims were closed, and displaces every other.
+fn past_the_close(outcome: &Unanswered<Infallible>) -> Unanswered<Infallible> {
+  match outcome {
+    Unanswered::Blamed(loss) => Unanswered::Displaced(Displacement::Lost(loss.clone())),
+    outcome => outcome.clone(),
+  }
+}
+
 /// The places of `spots`, for a walk of them: each door that walks the places walks them through
 /// this, so that a law of the cost can count the places a door walks.
 fn walk<G: Claim>(spots: &[Spot<G>]) -> core::slice::Iter<'_, Spot<G>> {
@@ -796,7 +897,7 @@ fn let_go_of_spots<G: Claim>(spots: Vec<Spot<G>>) {
     match spot {
       Spot::Resting(claim) => drop(claim),
       Spot::Owed(owed) => owed.discard(),
-      Spot::Out | Spot::Taken => {}
+      Spot::Out(_) | Spot::Taken => {}
     }
   }
 }

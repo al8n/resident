@@ -21,13 +21,21 @@ use crate::{
 };
 
 /// A keyed team's fields, in the order they are written.
-pub(crate) const FIELDS: &[&str] = &["team", "depth", "max_streams", "pass_limit", "max_wait"];
+pub(crate) const FIELDS: &[&str] = &[
+  "team",
+  "depth",
+  "max_streams",
+  "released_scopes",
+  "pass_limit",
+  "max_wait",
+];
 
 /// A pipelined team's fields: a keyed team's, and the window.
 const PIPELINED_FIELDS: &[&str] = &[
   "team",
   "depth",
   "max_streams",
+  "released_scopes",
   "pass_limit",
   "max_wait",
   "window",
@@ -51,6 +59,7 @@ pub(crate) fn write_fields<L: TeamLane, S: SerializeStruct>(
   state.serialize_field("team", &options.team)?;
   state.serialize_field("depth", &options.depth)?;
   state.serialize_field("max_streams", &NumberOrUnlimited(options.max_streams))?;
+  state.serialize_field("released_scopes", &options.released_scopes)?;
   let table = LaneTable::new(&options.pass_limit, |&limit| Some(NumberOrUnlimited(limit)));
   state.serialize_field("pass_limit", &table)?;
   let table = LaneTable::new(&options.max_wait, |&wait| Some(limit_of(wait)));
@@ -128,6 +137,7 @@ impl<'de, L: TeamLane> Visitor<'de> for KeyedReader<L> {
     let mut team: Option<TeamOptions> = None;
     let mut depth: Option<PerLane<NonZeroUsize, L>> = None;
     let mut max_streams: Option<NumberOrUnlimited<NonZeroUsize>> = None;
+    let mut released_scopes: Option<usize> = None;
     let mut pass_limit: Option<Named<NumberOrUnlimited<NonZeroU32>, L>> = None;
     let mut max_wait: Option<Named<Limit, L>> = None;
     let mut window: Option<NonZeroUsize> = None;
@@ -139,6 +149,9 @@ impl<'de, L: TeamLane> Visitor<'de> for KeyedReader<L> {
         Field::Team => read_required(&mut map, &mut team, "team")?,
         Field::Depth => read_required(&mut map, &mut depth, "depth")?,
         Field::MaxStreams => read_optional(&mut map, &mut max_streams, "max_streams")?,
+        Field::ReleasedScopes => {
+          read_optional(&mut map, &mut released_scopes, "released_scopes")?;
+        }
         Field::PassLimit => read_table(&mut map, &mut pass_limit, "pass_limit")?,
         Field::MaxWait => read_table(&mut map, &mut max_wait, "max_wait")?,
         Field::Window => read_optional(&mut map, &mut window, "window")?,
@@ -149,6 +162,9 @@ impl<'de, L: TeamLane> Visitor<'de> for KeyedReader<L> {
     let mut options = Options::new(team, depth);
     if let Some(max_streams) = max_streams {
       options = options.with_max_streams(max_streams.0);
+    }
+    if let Some(released_scopes) = released_scopes {
+      options = options.with_released_scopes(released_scopes);
     }
     apply(&mut options.pass_limit, pass_limit.as_ref(), |limit| {
       limit.0
@@ -165,6 +181,7 @@ enum Field {
   Team,
   Depth,
   MaxStreams,
+  ReleasedScopes,
   PassLimit,
   MaxWait,
   Window,
@@ -196,6 +213,7 @@ impl Visitor<'_> for FieldKey {
       "team" => Ok(Field::Team),
       "depth" => Ok(Field::Depth),
       "max_streams" => Ok(Field::MaxStreams),
+      "released_scopes" => Ok(Field::ReleasedScopes),
       "pass_limit" => Ok(Field::PassLimit),
       "max_wait" => Ok(Field::MaxWait),
       "window" if self.window => Ok(Field::Window),

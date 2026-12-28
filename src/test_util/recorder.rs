@@ -62,7 +62,8 @@ impl<O> Passage<O> {
 }
 
 /// One line of a [`Recorder`]'s log.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum Record<O> {
   /// A claim was settled.

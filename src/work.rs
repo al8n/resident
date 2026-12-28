@@ -57,6 +57,12 @@ pub trait Work {
   /// quarantine. The team remembers `quarantine` fingerprints, the oldest out first, and one that
   /// has left can be blamed once more.
   ///
+  /// Each item is asked for once, by the member that takes it first, before its call: the team blames
+  /// an item whose call never returns, and has to know its content by then. A batch is read whole
+  /// there, and that time counts towards the member's stall timeout. A sender asks too, for as long as
+  /// the quarantine holds anything. A team that remembers no fingerprint never asks: that is
+  /// [`with_quarantine`](crate::TeamOptions::with_quarantine) of 0.
+  ///
   /// A panic here is caught, and told to the observer: the item reads as one with no fingerprint,
   /// and is neither refused nor quarantined.
   fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
@@ -135,6 +141,12 @@ pub trait AsyncWork {
   /// quarantine. The team remembers `quarantine` fingerprints, the oldest out first, and one that
   /// has left can be blamed once more.
   ///
+  /// Each item is asked for once, by the member that takes it first, before its call: the team blames
+  /// an item whose call never returns, and has to know its content by then. A batch is read whole
+  /// there, and that time counts towards the member's stall timeout. A sender asks too, for as long as
+  /// the quarantine holds anything. A team that remembers no fingerprint never asks: that is
+  /// [`with_quarantine`](crate::TeamOptions::with_quarantine) of 0.
+  ///
   /// A panic here is caught, and told to the observer: the item reads as one with no fingerprint,
   /// and is neither refused nor quarantined.
   fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
@@ -156,7 +168,8 @@ pub trait AsyncWork {
 }
 
 /// How a call into the body failed as a whole.
-#[derive(Debug)]
+#[derive(Debug, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum Fault<F> {
   /// The state stands. What the turn left unanswered reads
@@ -184,6 +197,8 @@ impl<F: fmt::Debug + fmt::Display> std::error::Error for Fault<F> {}
 /// [`GivenUp`](Self::GivenUp), as with `expect`, loses its member's state, and no other item of the
 /// turn is blamed for it: each is asked again alone where it emitted nothing. A body that hangs on
 /// one of the three leaves the turn's one other item [`Blamed`](crate::Unanswered::Blamed).
+#[derive(vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum EmitError<O> {
   /// The item it was made from was already answered.
@@ -387,9 +402,9 @@ pub(crate) trait Doors<O, A> {
   /// is cleaned up between polls; hands the flush that the door still waited for to the team's
   /// flusher; and writes the heartbeat as the body's own.
   fn door_dropped(&self);
-  /// Notes that the body let go of a request door that was polled before it answered, so its
-  /// parked reserve or reply is cleaned up between polls; and writes the heartbeat as the body's
-  /// own.
+  /// Notes that the body let go of a request door that was polled before it answered: a request that
+  /// was sent is withdrawn at once; its parked reserve or reply is cleaned up between polls; and the
+  /// heartbeat is written as the body's own.
   fn request_dropped(&self);
   /// Settles the item at `at` with `answer`, or hands `answer` back where it was settled before.
   fn answer(&mut self, at: usize, answer: A) -> Result<(), AlreadySettled<A>>;

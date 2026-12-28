@@ -1,7 +1,7 @@
 //! What the `Sim` reads of its team: after every step, and at the end of a run.
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use fairlane::Moment;
 
@@ -11,7 +11,8 @@ use super::{
   plan::Act,
 };
 use crate::{
-  Displacement, Event, Fate, Member, MemberState, OutcomeKind, RetirementCause, Unanswered,
+  Displacement, Event, Fate, Fingerprint, Member, MemberState, OutcomeKind, RetirementCause,
+  Unanswered,
   cell::Taken,
   fixtures::{Entry, Filing, KINDS, Log},
   member::Mark,
@@ -585,7 +586,8 @@ impl<F: Field> Sim<F> {
   }
 
   /// An item reads `Blamed` only where its own script panics or stalls; `Quarantined` only where
-  /// an item of its fingerprint read `Blamed`. In a run with no fence, no death of the team, and no
+  /// an item of its fingerprint read `Blamed`. The quarantine holds each fingerprint that an item
+  /// was blamed under, and no other. In a run with no fence, no death of the team, and no
   /// stop before its last item was settled, every item whose caller did not let go, and whose
   /// script is empty or `Emit` alone, reads `Answered`, or `Quarantined`; or `Faulted`, where an
   /// item of its turn returned `Recoverable`; or `Displaced(Undelivered)`, where it emits into a
@@ -598,6 +600,31 @@ impl<F: Field> Sim<F> {
       .copied()
       .filter(|&id| matches!(outcome(id), Some(Err(Unanswered::Blamed(_)))))
       .collect();
+    let mut losses: Vec<Member> = Vec::new();
+    for &id in &blamed {
+      if let Some(Err(Unanswered::Blamed(lost))) = outcome(id) {
+        assert!(
+          !losses.contains(&lost.member()),
+          "one loss blames item {id} beside another: {lost:?}"
+        );
+        losses.push(lost.member());
+      }
+    }
+    let contents: HashSet<Fingerprint> = blamed
+      .iter()
+      .filter_map(|&id| self.plan.fingerprint_of(id))
+      .collect();
+    for content in &contents {
+      assert!(
+        self.quarantine.blamed(content).is_some(),
+        "an item was blamed, and its content is not quarantined: {content:?}"
+      );
+    }
+    assert_eq!(
+      self.quarantine.len(),
+      contents.len(),
+      "a content is quarantined that no item was blamed under"
+    );
     let frozen: Vec<Member> = self
       .gens
       .iter()

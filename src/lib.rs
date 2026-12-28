@@ -117,15 +117,15 @@ pub use event::{
 pub use member::{Generation, Member, MemberIndex};
 pub use options::{
   AboveCeiling, DEFAULT_BACKOFF, DEFAULT_BATCH, DEFAULT_MAX_BACKOFF, DEFAULT_QUARANTINE,
-  DEFAULT_RESTART_LIMIT, DEFAULT_SAMPLE_PERIOD, DEFAULT_STALL_NOTICE, Effective, Limit, Machine,
-  Override, ParseLimitError, Priority, ResolveError, Share, TeamLane, TeamOptions, Tier, Tiered,
-  Width,
+  DEFAULT_RELEASED_SCOPES, DEFAULT_RESTART_LIMIT, DEFAULT_SAMPLE_PERIOD, DEFAULT_STALL_NOTICE,
+  Effective, Limit, Machine, Override, ParseLimitError, Priority, ResolveError, Share, TeamLane,
+  TeamOptions, Tier, Tiered, Width,
 };
 pub use outcome::{Displacement, Outcome, OutcomeKind, Unanswered};
 pub use permit::{OwnedPermit, Permit, Refused, Returned, TryRefused};
 pub use pipelined::body::{AsyncPipelined, Pipelined};
 pub use reorder::{Arrival, Reorder};
-pub use requests::{Calls, Reply, RequestError, Requests, Service};
+pub use requests::{Calls, Reply, RequestError, Requests, Service, ServiceReply, ServiceRequests};
 pub use tail::{AsyncTail, Tail};
 pub use team::{
   Activity, BuildFailure, Deadline, Grace, LaneSnapshot, LaunchFailure, LiveOptions, MemberFailure,

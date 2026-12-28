@@ -1,0 +1,13 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index fe68e27..9fc42ce 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -451,7 +451,7 @@ impl<C: Ord + Clone> ReleasedScopes<C> {
+   /// is then past the most goes into `forgotten`, the oldest first to go; and of more scopes than
+   /// the most, the first are never taken in. It compares nothing. O(r).
+   fn take_in(&mut self, covered: &Covered<'_, C>, places: Vec<Place>, forgotten: &mut Vec<C>) {
+-    if places.is_empty() {
++    if places.is_empty() || self.held.len() == self.most {
+       return;
+     }
+     let had = self.held.len();

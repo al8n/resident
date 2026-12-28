@@ -1,0 +1,20 @@
+diff --git a/src/keyed/intake.rs b/src/keyed/intake.rs
+index 6e11335..0be643d 100644
+--- a/src/keyed/intake.rs
++++ b/src/keyed/intake.rs
+@@ -215,15 +215,6 @@ where
+     }
+     let tail = mem::replace(&mut self.tail, Held::empty());
+     let finishing = mem::take(&mut self.finishing);
+-    if finishing {
+-      // The stream's `finish` was its last act: a stream of its key that waits behind it runs next.
+-      let ((), after) = self.table.act(
+-        |streams| ((), streams.finished(id, Some(me))),
+-        Fates::Own,
+-        acts.caught(),
+-      );
+-      after.finish(acts);
+-    }
+     // The shelf has no state of this stream here: an id is never given twice, so only this member
+     // ever put one there, and the check-out took it from there before the turn. Where the check-out
+     // found none, the state in hand is the first that this stream has.

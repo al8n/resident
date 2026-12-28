@@ -1,8 +1,8 @@
 diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
-index 9c0c869..779d7f7 100644
+index 2a8f17f..4d67cbf 100644
 --- a/src/reorder/lane.rs
 +++ b/src/reorder/lane.rs
-@@ -836,10 +836,6 @@ where
+@@ -1001,14 +1001,15 @@ where
            if let Some((next_leaving, next_step)) = state.ordinals.leave() {
              After::Next(next_leaving, next_step, wakes, old_inner)
            } else {
@@ -10,13 +10,9 @@ index 9c0c869..779d7f7 100644
 -              Some(inner) => Inner::In(inner),
 -              None => Inner::Missing,
 -            };
-             // Its own waiter first, and that one alone: while this call has the inner out nobody
-             // else joins for room, so the one it joined is known. Whoever else waits with a waker
-             // like it waits for a poll of its own.
-@@ -848,7 +844,12 @@ where
-             } else {
-               None
-             };
+             // This poll's own place first, unwoken. Whoever else waits, with a waker like it too,
+             // waits for a poll of its own.
+             let mine = state.leave(of);
 -            state.take(&[For::Room, For::Turn], &mut wakes);
 +            if let Some(inner) = hands.take() {
 +              state.inner = Inner::In(inner);

@@ -1,0 +1,15 @@
+diff --git a/src/streams.rs b/src/streams.rs
+index bc96d0d..ba71941 100644
+--- a/src/streams.rs
++++ b/src/streams.rs
+@@ -834,9 +834,7 @@ impl<K: Eq + Clone, C: Ord + Clone, E: Cells + Clone> Streams<K, C, E> {
+       }
+       Ordering::Less => {
+         // One that was released is not seen again: no second release would take it out.
+-        if !self.released.has(scope) {
+-          line.see(scope);
+-        }
++        line.see(scope);
+         Lookup::Refused(Unanswered::Displaced(Displacement::Superseded))
+       }
+       Ordering::Equal if line.released => released(),

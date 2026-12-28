@@ -1,0 +1,13 @@
+diff --git a/src/traced.rs b/src/traced.rs
+index 658c506..9a52d8e 100644
+--- a/src/traced.rs
++++ b/src/traced.rs
+@@ -63,7 +63,7 @@ impl<Obs: Observer> Observer for Traced<Obs> {
+       self.span.in_scope(|| told = Some(tell()));
+     }))
+     .err();
+-    let told = told.unwrap_or_else(tell);
++    let told = told.unwrap_or(None);
+     let heard = catch_unwind(AssertUnwindSafe(|| self.observer.observe(event))).err();
+     // Where no span was made, none was entered or left: it is one of the two at most.
+     let left = lock(&self.unmade).take().or(left);

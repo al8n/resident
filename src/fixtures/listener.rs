@@ -4,12 +4,13 @@ use core::{
   fmt::{self, Write as _},
   sync::atomic::{AtomicU64, Ordering},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use tracing::{
-  Metadata, Subscriber,
+  Dispatch, Metadata, Subscriber,
   field::{Field, Visit},
   span::{Attributes, Id, Record},
+  subscriber::NoSubscriber,
 };
 
 /// What a subscriber heard, in order, and the span that is entered.
@@ -34,12 +35,13 @@ impl Heard {
 /// What another party's code does where it is called.
 pub(crate) type Act = Box<dyn Fn() + Send + Sync>;
 
-/// A subscriber by hand: it writes a line for each span, each event and each close, and then does
-/// its act for it.
+/// A subscriber by hand: it writes a line for each span, each event and each close, and does its act
+/// for each of its calls.
 pub(crate) struct Listener {
   pub(crate) heard: Arc<Heard>,
   pub(crate) on_span: Act,
   pub(crate) on_event: Act,
+  pub(crate) on_enter: Act,
   pub(crate) on_exit: Act,
   pub(crate) on_close: Act,
 }
@@ -47,10 +49,15 @@ pub(crate) struct Listener {
 impl Listener {
   /// One that writes into `heard`, and does nothing else.
   pub(crate) fn new(heard: &Arc<Heard>) -> Self {
+    // While a process has one subscriber alone, `tracing` asks the thread that meets a callsite
+    // first, and no other, whether anybody wants it: a thread with none would turn it off for all.
+    static SECOND: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(NoSubscriber::new()));
+    LazyLock::force(&SECOND);
     Self {
       heard: Arc::clone(heard),
       on_span: Box::new(|| {}),
       on_event: Box::new(|| {}),
+      on_enter: Box::new(|| {}),
       on_exit: Box::new(|| {}),
       on_close: Box::new(|| {}),
     }
@@ -106,6 +113,7 @@ impl Subscriber for Listener {
   }
 
   fn enter(&self, span: &Id) {
+    (self.on_enter)();
     self.heard.entered.store(span.into_u64(), Ordering::SeqCst);
   }
 

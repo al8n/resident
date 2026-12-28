@@ -27,7 +27,7 @@ use crate::{
   cell::{Back, LateMarks, Moved, Owed, Taken},
   claim::{Guarded, LateLends},
   driver::{Letting, OnDriver, Reach, Record, TeamWords},
-  entry::{Checked, Ending, Spent},
+  entry::{After, Checked, Ending, Spent, Wakes},
   fixtures::table::{A, Marble, at, checked_in, lost, wake},
   flusher::{Flusher, RoundLists, round},
   keyed::{
@@ -123,7 +123,7 @@ impl Play {
 
   /// A takes the item that it picked under `ticket`: its claim, where one came.
   fn take(&self, stream: &Open, ticket: Ticket) -> Taking {
-    let (checked, wakes) = stream.check_out(A, ticket);
+    let (checked, ordinal, wakes) = stream.check_out(A, ticket);
     wake(wakes);
     let Checked::Work(rests) = checked else {
       return Taking::Nothing;
@@ -131,11 +131,22 @@ impl Play {
     assert!(rests.is_none(), "no model's stream has a state");
     let (mut popped, mut caught) = (Vec::new(), Vec::new());
     stream.queue().pop(&mut popped, &mut caught);
-    assert!(caught.is_empty());
-    let claim = popped.pop().map(|received| {
-      let ((), claim, _) = open_from(stream, received);
-      claim
+    let claim = popped.pop().and_then(|received| {
+      let is_own = Some(received.ordinal()) == ordinal;
+      let ((), claim, origin) = open_from(stream, received);
+      if is_own {
+        return Some(claim);
+      }
+      // As the intake does: an item behind the one that the close drained reads what closed the
+      // stream.
+      let (kept, mut after) = (((), claim, origin), After::default());
+      self
+        .table
+        .hand_over(stream, kept, Wakes::none(), &mut after, &mut caught);
+      after.let_go(&mut caught);
+      None
     });
+    assert!(caught.is_empty());
     Taking::Turn(claim)
   }
 
@@ -172,6 +183,7 @@ impl<B: Lifts<(), Tally> + 'static> Play<B> {
       mobility: MobilityKind::Movable,
       width: NonZeroUsize::MIN,
       max_streams: None,
+      released_scopes: 0,
       depth: Array([NonZeroUsize::new(items).expect("a model of at least one item")]),
       policy: TeamPolicy::new(TeamClock::monotonic(), |_| None, |_| None),
       express: Array([false]),

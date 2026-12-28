@@ -32,7 +32,10 @@ use crate::{
   Width, Work,
   driver::{Guard, Letting},
   entry::{One, Spent},
-  fixtures::{Below, Edge, Entry, Item, KINDS, LABEL, Log, Ticket},
+  fixtures::{
+    Below, Edge, Entry, Item, KINDS, LABEL, Log, Ticket,
+    timers::{self, FaultyTimers},
+  },
   keyed::{self, Address, Members, Movable, Partitioner, Pinned, Placer, Pull},
   member::Mark,
   pipelined, pooled,
@@ -13981,4 +13984,458 @@ async fn a_member_left_behind_in_a_flush_does_not_keep_the_last_flush_waiting() 
   assert_eq!(below.marks().len(), 4, "two begun, and two settled");
   assert!(observer.has_stopped(), "nobody told the team's last flush");
   drop(team);
+}
+
+#[test]
+fn dropping_unpolled_keyed_launch_catches_panicking_placer_drop() {
+  struct PanickyDropPlacer;
+
+  impl Placer<u64> for PanickyDropPlacer {
+    fn place(&self, _key: &u64, _members: &Members<'_>) -> Option<MemberIndex> {
+      None
+    }
+  }
+
+  impl Drop for PanickyDropPlacer {
+    fn drop(&mut self) {
+      panic!("unpolled launch placer drop panicked");
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let opts = resolve_keyed_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 4, None);
+  let launch = keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, PanickyDropPlacer>(
+    TokioRuntime,
+    opts,
+    Partitioner::new().with_placer(PanickyDropPlacer),
+    Parts::new(answer_build(), below.edge(), EventLog::new()),
+  );
+  let dropped = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(launch)));
+  assert!(
+    dropped.is_ok(),
+    "dropping an unpolled keyed::threads launch future must catch a panicking placer destructor"
+  );
+}
+
+#[test]
+fn dropping_unpolled_pipelined_threads_launch_catches_panicking_placer_drop() {
+  struct PanickyDropPlacer;
+
+  impl Placer<u64> for PanickyDropPlacer {
+    fn place(&self, _key: &u64, _members: &Members<'_>) -> Option<MemberIndex> {
+      None
+    }
+  }
+
+  impl Drop for PanickyDropPlacer {
+    fn drop(&mut self) {
+      panic!("unpolled pipelined threads launch placer drop panicked");
+    }
+  }
+
+  struct DummyBuild;
+  struct DummyWork;
+
+  impl Build for DummyBuild {
+    type State = DummyWork;
+    type Error = core::convert::Infallible;
+
+    fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(DummyWork)
+    }
+  }
+
+  impl Pipelined for DummyWork {
+    type Item = Item;
+    type Prepared = u64;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn prepare(&mut self, item: &Self::Item) -> Result<Self::Prepared, Fault<Self::Fault>> {
+      Ok(item.id)
+    }
+
+    fn advance(
+      &mut self,
+      _: &mut Self::Stream,
+      _: Result<Self::Prepared, Self::Fault>,
+      _: &mut pipelined::Turn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      Ok(())
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let opts = resolve_pipelined_opts(
+    team_opts(1, Limit::Unlimited, Limit::Unlimited),
+    4,
+    Some(2),
+    None,
+  );
+  let launch = pipelined::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, PanickyDropPlacer>(
+    TokioRuntime,
+    opts,
+    Partitioner::new().with_placer(PanickyDropPlacer),
+    Parts::new(DummyBuild, below.edge(), EventLog::new()),
+  );
+  let dropped = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(launch)));
+  assert!(
+    dropped.is_ok(),
+    "dropping an unpolled pipelined::threads launch future must catch a panicking placer destructor"
+  );
+}
+
+#[test]
+fn dropping_unpolled_pipelined_tasks_launch_catches_panicking_placer_drop() {
+  struct PanickyDropPlacer;
+
+  impl Placer<u64> for PanickyDropPlacer {
+    fn place(&self, _key: &u64, _members: &Members<'_>) -> Option<MemberIndex> {
+      None
+    }
+  }
+
+  impl Drop for PanickyDropPlacer {
+    fn drop(&mut self) {
+      panic!("unpolled pipelined tasks launch placer drop panicked");
+    }
+  }
+
+  struct DummyBuild;
+  struct DummyWork;
+
+  impl AsyncBuild for DummyBuild {
+    type State = DummyWork;
+    type Error = core::convert::Infallible;
+
+    async fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(DummyWork)
+    }
+  }
+
+  impl AsyncPipelined for DummyWork {
+    type Item = Item;
+    type Prepared = u64;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    async fn prepare(&mut self, item: &Self::Item) -> Result<Self::Prepared, Fault<Self::Fault>> {
+      Ok(item.id)
+    }
+
+    async fn advance(
+      &mut self,
+      _: &mut Self::Stream,
+      _: Result<Self::Prepared, Self::Fault>,
+      _: &mut pipelined::AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      Ok(())
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let opts = resolve_pipelined_opts(
+    team_opts(1, Limit::Unlimited, Limit::Unlimited),
+    4,
+    Some(2),
+    None,
+  );
+  let launch = pipelined::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, PanickyDropPlacer>(
+    TokioRuntime,
+    opts,
+    Partitioner::new().with_placer(PanickyDropPlacer),
+    Parts::new(DummyBuild, below.edge(), EventLog::new()),
+  );
+  let dropped = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(launch)));
+  assert!(
+    dropped.is_ok(),
+    "dropping an unpolled pipelined::tasks launch future must catch a panicking placer destructor"
+  );
+}
+
+/// A body whose calls never return.
+struct NeverEnds;
+
+impl AsyncBuild for NeverEnds {
+  type State = Self;
+  type Error = &'static str;
+
+  fn build(
+    &self,
+    _member: Member,
+  ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
+    ready(Ok(Self))
+  }
+}
+
+impl AsyncWork for NeverEnds {
+  type Item = Item;
+  type Output = (u64, u64);
+  type Answer = u64;
+  type Fault = &'static str;
+  type Stream = ();
+
+  fn work(
+    &mut self,
+    _stream: &mut (),
+    _turn: &mut AsyncTurn<'_, Self>,
+  ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
+    core::future::pending()
+  }
+}
+
+/// How every timer of a runtime fails, from one moment on.
+#[derive(Debug, Clone, Copy)]
+enum TimerFault {
+  /// None is reset, and none is made.
+  Unset,
+  /// One that is polled panics. The next 64 polls do, and none after them: so a driver that polls
+  /// one timer after another without an end goes on, and its law reads that it did.
+  Unpolled,
+}
+
+impl TimerFault {
+  fn begin(self) {
+    match self {
+      Self::Unset => timers::fail(u32::MAX, u32::MAX),
+      Self::Unpolled => timers::fail_polls(64),
+    }
+  }
+
+  fn end() {
+    timers::fail(0, 0);
+    timers::fail_polls(0);
+  }
+}
+
+/// What a team does whose runtime's timers fail it as `fault` says: as an aborting stop that gives
+/// `grace` begins, or, with none, in service.
+async fn runs_out_of_timers(fault: TimerFault, grace: Option<Duration>) {
+  let case = format!("{fault:?}, {grace:?}");
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let (team, producer) = pooled::tasks::<_, _, Ticket, _, _, _>(
+    FaultyTimers,
+    resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8),
+    Parts::new(NeverEnds, below.edge(), observer.clone()),
+  )
+  .await
+  .expect("the team is launched")
+  .into_parts();
+  let in_hand = send_item(&producer, Priority::Batch, 1, &log).await;
+  advance_secs(2).await;
+  assert!(observer.callback_panics().is_empty());
+  let queued = send_item(&producer, Priority::Batch, 2, &log).await;
+
+  let asked = timers::asked();
+  if let Some(grace) = grace {
+    // The stop settles what is queued before it arms its grace.
+    queued.in_settle(move || fault.begin());
+    let stop = shutdown_after(team, Shutdown::Abort(Grace::after(grace)), 2);
+    // This timer is tokio's own, and does not fail.
+    let report = tokio::time::timeout(Duration::from_secs(30), stop)
+      .await
+      .unwrap_or_else(|_| panic!("{case}: the stop waits for a grace that nothing ends"));
+    assert_eq!(report.detached(), 0);
+  } else {
+    fault.begin();
+    advance_secs(2).await;
+    assert!(
+      observer.has_stopped(),
+      "{case}: the team waits for no timer"
+    );
+    let _ = team
+      .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+      .await;
+  }
+  TimerFault::end();
+  assert!(observer.has_stopped(), "{case}");
+  // The timer that failed, and the one that is made in its place: neither is tried over and over.
+  let told = [CallbackKind::Waker, CallbackKind::Waker];
+  assert_eq!(observer.callback_panics(), told, "{case}");
+  assert_eq!(timers::asked() - asked, 1, "{case}");
+  for stub in [in_hand, queued] {
+    assert_eq!(
+      stub.outcome(),
+      Some(Err(Unanswered::Stopped(Stopping::Aborting))),
+      "{case}"
+    );
+  }
+  assert!(matches!(
+    producer.try_reserve(Priority::Batch).map(drop),
+    Err(TryRefused::Refused(Refused::Stopped(Stopping::Aborting)))
+  ));
+}
+
+/// The runtime's timers are caller code: a panic of one is told, and unwinds nobody. One whose
+/// reset panicked is made again; and where that panics too, nobody is left to time a stall or a
+/// grace, and the team stops in order, at once. No team is launched on a runtime that makes none.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn a_timer_that_panics_is_told_and_made_again() {
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let (team, producer) = pooled::tasks::<_, _, Ticket, _, _, _>(
+    FaultyTimers,
+    resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8),
+    Parts::new(async_answer_build(), below.edge(), observer.clone()),
+  )
+  .await
+  .expect("the team is launched")
+  .into_parts();
+  timers::fail(1, 0);
+  advance_secs(4).await;
+  assert_eq!(observer.callback_panics(), [CallbackKind::Waker]);
+  let stub = send_item(&producer, Priority::Batch, 1, &log).await;
+  advance_secs(2).await;
+  assert_eq!(stub.outcome(), Some(Ok(1)));
+
+  // The stop is read at a sample, whose moment a timer brings.
+  let how = Shutdown::Graceful(Deadline::unlimited());
+  let report = shutdown_after(team, how, 4).await;
+  assert_eq!(report.detached(), 0);
+  assert!(observer.has_stopped());
+  assert_eq!(observer.callback_panics(), [CallbackKind::Waker]);
+
+  runs_out_of_timers(TimerFault::Unset, None).await;
+  runs_out_of_timers(TimerFault::Unset, Some(Duration::from_secs(600))).await;
+
+  // Refused as where its supervisor is dropped, whether or not it must time its builds.
+  for builds in [Limit::Unlimited, Limit::After(Duration::from_secs(60))] {
+    timers::fail(0, u32::MAX);
+    let launched = pooled::tasks::<_, _, Ticket, _, _, _>(
+      FaultyTimers,
+      resolve_opts(team_opts(1, Limit::Unlimited, builds), 1, 1, 8),
+      Parts::new(NeverEnds, below.edge(), observer.clone()),
+    )
+    .await;
+    timers::fail(0, 0);
+    let refused = launched.err().expect("the launch is refused");
+    assert!(matches!(refused.cause(), LaunchFailure::Member(_)));
+  }
+}
+
+/// A timer whose poll panicked is not polled again: another is made. Where each panics as its time
+/// comes, it has timed that much, and the team serves on. Where the one that is made in its place
+/// panics at once too, the runtime times nothing, and the team stops as where it makes none.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn a_timer_whose_poll_panics_is_told_and_made_again() {
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let (team, producer) = pooled::tasks::<_, _, Ticket, _, _, _>(
+    FaultyTimers,
+    resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8),
+    Parts::new(async_answer_build(), below.edge(), observer.clone()),
+  )
+  .await
+  .expect("the team is launched")
+  .into_parts();
+  let asked = timers::asked();
+  for periods in 1..=3 {
+    timers::fail_polls(1);
+    advance_secs(1).await;
+    let told = vec![CallbackKind::Waker; periods];
+    assert_eq!(observer.callback_panics(), told);
+    assert_eq!((timers::asked() - asked) as usize, periods);
+  }
+  let stub = send_item(&producer, Priority::Batch, 1, &log).await;
+  advance_secs(2).await;
+  assert_eq!(stub.outcome(), Some(Ok(1)));
+  let how = Shutdown::Graceful(Deadline::unlimited());
+  let report = shutdown_after(team, how, 4).await;
+  assert_eq!(report.detached(), 0);
+  assert_eq!(observer.callback_panics(), [CallbackKind::Waker; 3]);
+
+  runs_out_of_timers(TimerFault::Unpolled, None).await;
+  runs_out_of_timers(TimerFault::Unpolled, Some(Duration::from_secs(600))).await;
+
+  // No team is launched on such a runtime.
+  let observer = EventLog::new();
+  TimerFault::Unpolled.begin();
+  let launched = pooled::tasks::<_, _, Ticket, _, _, _>(
+    FaultyTimers,
+    resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8),
+    Parts::new(NeverEnds, below.edge(), observer.clone()),
+  )
+  .await;
+  TimerFault::end();
+  let refused = launched.err().expect("the launch is refused");
+  assert!(matches!(refused.cause(), LaunchFailure::Member(_)));
+  assert_eq!(observer.callback_panics(), [CallbackKind::Waker; 2]);
+}
+
+/// A grace whose end no clock can read is a grace all the same: a stop that nothing times any more
+/// waits for it no longer than for one of ten minutes.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn a_grace_with_no_end_is_over_where_nothing_times_it() {
+  runs_out_of_timers(TimerFault::Unset, Some(Duration::MAX)).await;
+}
+
+/// An item of a scope that was released is refused, on every key, for as long as the team remembers
+/// that release: as many of them as its options say, the oldest forgotten first.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn a_team_remembers_the_released_scopes_that_its_options_say() {
+  // Scope 1 is released before scope 2.
+  for (most, refused) in [
+    (crate::DEFAULT_RELEASED_SCOPES, [true, true]),
+    (1, [false, true]),
+    (0, [false, false]),
+  ] {
+    let log = Log::default();
+    let below = Below::<(u64, u64)>::new(8, &log);
+    let team = team_opts(1, Limit::Unlimited, Limit::Unlimited);
+    let depths = fairlane::PerLane::from_fn(|_| nz(8));
+    let options = keyed::Options::new(team, depths).with_released_scopes(most);
+    let resolved = options
+      .resolve(&crate::Machine::with_cores(nz(1)))
+      .expect("the options resolve");
+    let (team, producer) = keyed::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+      TokioRuntime,
+      resolved,
+      Partitioner::new(),
+      Parts::new(answer_build(), below.edge(), EventLog::new()),
+    )
+    .await
+    .expect("the team is launched")
+    .into_parts();
+    for scope in [1, 2] {
+      let opens = Address::new(10 * scope).under(scope);
+      let permit = producer.reserve(&opens, Priority::Batch).await;
+      let (ticket, _stub) = Ticket::new(scope, &log);
+      assert!(
+        permit
+          .expect("nothing is released yet")
+          .send(Item::new(scope), ticket)
+          .is_ok()
+      );
+      assert_eq!(producer.release(|&released| released == scope), 1);
+    }
+    for (scope, refused) in [1, 2].into_iter().zip(refused) {
+      // A key that no stream was opened for.
+      let late = Address::new(10 * scope + 1).under(scope);
+      let answer = producer.reserve(&late, Priority::Batch).await.map(drop);
+      match answer {
+        Err(Refused::Displaced(Displacement::Released)) if refused => {}
+        Ok(()) if !refused => {}
+        answer => panic!("scope {scope}, of {most} remembered: {answer:?}"),
+      }
+    }
+    drop(producer);
+    let how = Shutdown::Graceful(Deadline::unlimited());
+    let report = shutdown_after(team, how, 4).await;
+    assert_eq!(report.detached(), 0);
+  }
 }

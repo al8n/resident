@@ -1,8 +1,8 @@
 diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
-index 9c0c869..02eebc3 100644
+index 2a8f17f..b73123e 100644
 --- a/src/reorder/lane.rs
 +++ b/src/reorder/lane.rs
-@@ -784,6 +784,19 @@ where
+@@ -949,6 +949,15 @@ where
            state.take(&[For::Turn], &mut wakes);
            After::Pending(wakes)
          }
@@ -11,18 +11,14 @@ index 9c0c869..02eebc3 100644
 +            spent.push(Spent::Origin(origin));
 +          }
 +          state.inner = Inner::Missing;
-+          let mine = if joined {
-+            state.leave(cx.waker())
-+          } else {
-+            None
-+          };
++          let mine = state.leave(of);
 +          state.take(&[For::Room, For::Turn], &mut wakes);
 +          After::Done(wakes, mine, None)
 +        }
          StepOutcome::Done(finished) => {
            let old_inner = match finished {
              Finished::Sent => {
-@@ -808,14 +821,7 @@ where
+@@ -973,14 +982,7 @@ where
                state.take(&[For::Window], &mut wakes);
                None
              }

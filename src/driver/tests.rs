@@ -847,6 +847,81 @@ fn a_signal_whose_runtime_wake_panics_keeps_the_panic() {
   assert_eq!(caught[0].call, CallbackKind::Waker);
 }
 
+/// A door may wait under a waker of its own, and whoever polls it may poll only what was woken. The
+/// signal wakes each such wait, once, and leaves it where it stands; a wait under the member's own
+/// waker is woken with its member.
+#[test]
+fn a_signal_wakes_each_door_that_waits_under_its_own_waker() {
+  use crate::requests::{ErasedReply, ErasedReserve, ParkedRequest};
+
+  let log = crate::fixtures::Log::default();
+  let below = crate::fixtures::Below::<u64>::new(0, &log);
+  let late = LateMarks::new();
+  for reply in [false, true] {
+    // A request's door, a door that waits for room below, and one that waits for a flush.
+    let reach = generation();
+    let mut caught = Vec::new();
+    let ((asks, asking), (room, waiting), (flush, flushing)) = (
+      crate::fixtures::Counter::waker(),
+      crate::fixtures::Counter::waker(),
+      crate::fixtures::Counter::waker(),
+    );
+    let request = if reply {
+      ParkedRequest::Reply(ErasedReply::new(7_u32))
+    } else {
+      ParkedRequest::Reserve(ErasedReserve::new(HookReserve::new(|| {})))
+    };
+    assert!(reach.request().park(request, asking).is_ok());
+    let cell = reach.downstream();
+    assert!(cell.fill(below.edge(), &mut caught).is_ok());
+    let Taken::Held((clone, None)) = cell.take(None) else {
+      panic!("a clone rests here, with no wait parked in it");
+    };
+    assert!(cell.put(clone, Some(waiting), &late).is_ok());
+    let Taken::Held((clone, parked, false)) = cell.take_flushing(&flushing) else {
+      panic!("a clone rests here, with no waiter of a flush");
+    };
+    let put = cell.put_flushed(clone, parked, Some(flushing), &late);
+    assert!(matches!(put, Ok(None)));
+
+    reach.signal(&mut caught);
+    assert_eq!(
+      [asks.wakes(), room.wakes(), flush.wakes()],
+      [1; 3],
+      "reply: {reply}"
+    );
+    assert!(reach.request().has_parked());
+    assert_eq!(reach.request().is_parked(), !reply);
+    assert!(cell.is_parked() && cell.has_waiter());
+    assert!(caught.is_empty());
+  }
+
+  // A waiter of a flush stays in its cell while the clone is out for another door of its body's,
+  // and once that clone is gone.
+  for gone in [false, true] {
+    let reach = generation();
+    let mut caught = Vec::new();
+    let (flush, flushing) = crate::fixtures::Counter::waker();
+    let cell = reach.downstream();
+    assert!(cell.fill(below.edge(), &mut caught).is_ok());
+    let Taken::Held((clone, parked, false)) = cell.take_flushing(&flushing) else {
+      panic!("a clone rests here, with no waiter of a flush");
+    };
+    let put = cell.put_flushed(clone, parked, Some(flushing), &late);
+    assert!(matches!(put, Ok(None)));
+    let Taken::Held((clone, None)) = cell.take(None) else {
+      panic!("a clone rests here, with no wait parked in it");
+    };
+    if gone {
+      assert!(cell.vacate(&late).is_ok());
+    }
+    reach.signal(&mut caught);
+    assert_eq!(flush.wakes(), 1, "gone: {gone}");
+    drop(clone);
+    assert!(caught.is_empty());
+  }
+}
+
 #[test]
 fn a_reclaim_whose_flusher_wake_panics_completes() {
   let log = crate::fixtures::Log::default();
@@ -2890,7 +2965,7 @@ impl KeyedRig {
     let Look::Own(_, ticket) = looked.look else {
       panic!("the stream is A's, and has an item");
     };
-    let (checked, wakes) = stream.check_out(A, ticket);
+    let (checked, _, wakes) = stream.check_out(A, ticket);
     wake(wakes);
     assert!(matches!(checked, Checked::Work(None)));
     let mut popped = Vec::new();

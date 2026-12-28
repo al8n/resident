@@ -1,0 +1,12 @@
+diff --git a/src/claim.rs b/src/claim.rs
+index 8c1d70d..850a7b4 100644
+--- a/src/claim.rs
++++ b/src/claim.rs
+@@ -875,7 +875,6 @@ impl<G: Claim> Claims<G> {
+ /// that was left as the claims were closed, and displaces every other.
+ fn past_the_close(outcome: &Unanswered<Infallible>) -> Unanswered<Infallible> {
+   match outcome {
+-    Unanswered::Blamed(loss) => Unanswered::Displaced(Displacement::Lost(loss.clone())),
+     outcome => outcome.clone(),
+   }
+ }

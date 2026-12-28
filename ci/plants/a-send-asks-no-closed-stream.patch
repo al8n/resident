@@ -1,0 +1,16 @@
+diff --git a/src/keyed/producer.rs b/src/keyed/producer.rs
+index 08cf53d..a64384b 100644
+--- a/src/keyed/producer.rs
++++ b/src/keyed/producer.rs
+@@ -312,11 +312,6 @@ impl<I, G: Claim> Joined<I, G> {
+       }
+       // The table closes a stream before anyone closes the stream's queue, and other callers are
+       // refused from then on. The queue would still take this item, behind their refusals.
+-      None if stream.is_closed() => Some(
+-        stream
+-          .refusal()
+-          .map_or_else(|| checks.refused(), Refused::of),
+-      ),
+       None => None,
+     };
+     if let Some(refused) = refused {

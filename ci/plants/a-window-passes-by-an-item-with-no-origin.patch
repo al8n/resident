@@ -1,0 +1,13 @@
+diff --git a/src/reorder/ordinals.rs b/src/reorder/ordinals.rs
+index d91516a..86c1c3c 100644
+--- a/src/reorder/ordinals.rs
++++ b/src/reorder/ordinals.rs
+@@ -204,7 +204,7 @@ impl<Origin, O> Ordinals<Origin, O> {
+     }
+     let holder = match self.items.get(&self.open) {
+       Some(item) => item.holder,
+-      None => self.held.get(&self.open).copied(),
++      None => None,
+     };
+     if let Some(holder) = holder
+       && me != Some(holder)

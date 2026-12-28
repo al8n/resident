@@ -23,7 +23,7 @@ use crate::{
   claim::Lend,
   fixtures::{
     self, Below, Counter, CountsSettled, DropsWith, Edge, Entry, Filing, Item, LABEL, Log, Resent,
-    Rx, Settling, Stub, Ticket, Tx, Watched, fingerprint,
+    Rx, Settling, Stub, Ticket, Tx, Watched, fingerprint, fingerprints_read,
   },
   heartbeat::{Reading, Standing},
   intake::{PooledIntake, PooledSeed, open_batch},
@@ -106,7 +106,7 @@ fn calls(caught: &[Caught]) -> Vec<CallbackKind> {
 
 /// Per-generation door plumbing for tests.
 struct DoorPlumbing {
-  heartbeat: Heartbeat,
+  heartbeat: Arc<Heartbeat>,
   beat: Beat,
   stop: StopSignal,
   closed: [bool; 2],
@@ -120,7 +120,7 @@ struct DoorPlumbing {
 impl DoorPlumbing {
   fn new() -> Self {
     Self {
-      heartbeat: Heartbeat::new(),
+      heartbeat: Arc::new(Heartbeat::new()),
       beat: Beat::new(),
       stop: StopSignal::new(Waker::noop().clone()),
       closed: [false; 2],
@@ -1736,6 +1736,121 @@ fn a_blame_whose_claim_was_settled_first_quarantines_nothing() {
 }
 
 #[test]
+fn a_blame_from_the_team_quarantines_its_item_before_it_is_told() {
+  let blamed = loss(LossKind::Stalled, 1, "");
+  let outcome: Unanswered<Infallible> = Unanswered::Blamed(blamed.clone());
+  for out in [false, true] {
+    let bench = Bench::new(None);
+    let (_hands, stubs) = bench.turn(&[Item::new(1).with_fingerprint(9)]);
+    let found = Arc::new(Mutex::new(Vec::new()));
+    stubs[0].in_settle({
+      let (quarantine, found) = (Arc::clone(&bench.quarantine), Arc::clone(&found));
+      move || {
+        let known = quarantine.blamed(&Fingerprint::new([9; 32]));
+        found.lock().unwrap().push(known);
+      }
+    });
+    // The driver's reclaim of a member whose call has stood for too long.
+    let reclaim = || {
+      for claim in bench.claims.close(outcome.clone(), &mut Vec::new()) {
+        claim.settle(
+          Outcome::Unanswered(outcome.cast()),
+          &Tally::new(),
+          &mut Vec::new(),
+        );
+      }
+    };
+    if out {
+      // Its claim is out with its member, for its own `is_withdrawn`, and comes back behind it.
+      let owe = |owed: Owed<u64>, after: After<u64>, caught: &mut Vec<Caught>| {
+        owed.let_go(caught);
+        after.let_go(caught);
+      };
+      let read = bench
+        .claims
+        .read(0, &Tally::new(), &mut Vec::new(), owe, |_| reclaim());
+      assert!(read.is_some());
+    } else {
+      reclaim();
+    }
+    assert_eq!(
+      stubs[0].outcome(),
+      Some(Err(Unanswered::Blamed(blamed.clone()))),
+      "out: {out}"
+    );
+    assert_eq!(*found.lock().unwrap(), [Some(blamed.clone())], "out: {out}");
+  }
+}
+
+/// An item's fingerprint is read once, before the call of its first turn, and goes with its claim:
+/// whoever blames the item reads it there, and so does its second turn, alone. A team whose
+/// quarantine remembers nothing reads none.
+#[test]
+fn an_items_fingerprint_is_read_once() {
+  let bench = Bench::new(None);
+  let before = fingerprints_read();
+  let read = || fingerprints_read() - before;
+  let (first, second) = (
+    Item::new(1).with_fingerprint(7),
+    Item::new(2).with_fingerprint(9),
+  );
+  let (mut hands, stubs) = bench.turn(&[first, second]);
+  assert_eq!(
+    read(),
+    2,
+    "each is read, before the call, with nothing in quarantine"
+  );
+  // The call panics: each of the two is turned alone, and the second one panics again.
+  hands.conclude(silent());
+  let _ = finish(&mut hands);
+  assert_eq!(read(), 2);
+  let suspects = bench.suspects.take();
+  assert_eq!(suspects.len(), 2);
+  for (suspect, stub) in suspects.into_iter().zip(&stubs) {
+    assert!(pooled::resend(&bench.tx, suspect).is_ok());
+    let mut batch = bench.take();
+    let mut hands = bench.hands();
+    assert_eq!(hands.lend(|into| open_batch(&mut batch, into)), Lent::Turn);
+    hands.begin();
+    while matches!(
+      hands.run(&bench.doors.heartbeat, &bench.doors.beat),
+      Ran::More
+    ) {}
+    let blamed = Arc::ptr_eq(stub, &stubs[1]);
+    hands.conclude(if blamed {
+      silent()
+    } else {
+      Ended::returned(Ok(()))
+    });
+    let _ = finish(&mut hands);
+    assert!(hands.caught().is_empty());
+  }
+  assert_eq!(read(), 2);
+  assert!(matches!(
+    stubs[1].outcome(),
+    Some(Err(Unanswered::Blamed(_)))
+  ));
+  let print = |item: &Item| item.fingerprint.expect("it has one");
+  assert!(bench.quarantine.blamed(&print(&second)).is_some());
+  assert!(bench.quarantine.blamed(&print(&first)).is_none());
+
+  // A team that remembers no blamed content asks for none.
+  let bench = Bench {
+    quarantine: Arc::new(Quarantine::new(0)),
+    ..Bench::new(None)
+  };
+  let before = fingerprints_read();
+  let (mut hands, stubs) = bench.turn(&[first]);
+  hands.conclude(silent());
+  let _ = finish(&mut hands);
+  assert!(matches!(
+    stubs[0].outcome(),
+    Some(Err(Unanswered::Blamed(_)))
+  ));
+  assert_eq!(fingerprints_read(), before);
+}
+
+#[test]
 fn a_fingerprint_that_panics_reads_as_none() {
   let bench = Bench::new(None);
   bench
@@ -1746,8 +1861,8 @@ fn a_fingerprint_that_panics_reads_as_none() {
   assert_eq!(calls(&hands.caught()), [CallbackKind::Fingerprint]);
   hands.conclude(silent());
   let _ = finish(&mut hands);
-  // So did the reading of its blame: nothing more was quarantined.
-  assert_eq!(calls(&hands.caught()), [CallbackKind::Fingerprint]);
+  // It is read once: its blame read nothing more, and quarantined nothing.
+  assert!(hands.caught().is_empty());
   assert_eq!(bench.quarantine.len(), 1);
   assert!(matches!(
     stubs[0].outcome(),
@@ -4010,6 +4125,82 @@ fn a_fenced_member_takes_no_claim_and_sends_nothing() {
 }
 
 #[test]
+fn a_fenced_members_doors_agree_on_what_became_of_an_item() {
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let cx = &mut Context::from_waker(Waker::noop());
+  // What the body was told, by each door that refuses at the fence.
+  let refusals: [fn(&mut MemberDoors<'_, Ticket, Edge<u64>>, &mut Context<'_>); 2] = [
+    |doors, cx| {
+      assert!(matches!(
+        doors.emit_step(cx, &mut Emit::new(1, 80)),
+        Stepped::Done(Err(EmitError::GivenUp(80)))
+      ));
+    },
+    |doors, _| {
+      let answered = Doors::<u64, u64>::answer(doors, 1, 8);
+      assert_eq!(answered.map_err(AlreadySettled::into_inner), Err(8));
+    },
+  ];
+  for refused in refusals {
+    let mut turn = by_hand(&[7, 8], &log);
+    let cell = filled(&below);
+    {
+      let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+      assert!(Doors::<u64, u64>::answer(&mut doors, 0, 7).is_ok());
+      assert!(!Doors::<u64, u64>::is_answered(&doors, 1));
+      assert!(!Doors::<u64, u64>::is_given_up(&doors, 1));
+    }
+    let heartbeat = &turn.doors.heartbeat;
+    assert!(heartbeat.fence(heartbeat.read()));
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    refused(&mut doors, cx);
+    // The team's own reclaim has not come yet: the claim still rests here.
+    assert!(Doors::<u64, u64>::is_answered(&doors, 1));
+    assert!(Doors::<u64, u64>::is_given_up(&doors, 1));
+    // One that was answered before the fence stays answered.
+    assert!(Doors::<u64, u64>::is_answered(&doors, 0));
+    assert!(!Doors::<u64, u64>::is_given_up(&doors, 0));
+    drop(doors);
+    assert!(turn.claims.holds(1));
+  }
+}
+
+/// An item that reads as settled reads as withdrawn no more, whatever its caller said: that holds
+/// from the fence on, while the claim still rests with the member.
+#[test]
+fn a_fenced_members_door_reads_no_withdrawal() {
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  // The fence stands as the claim is read, or comes while it answers.
+  for in_reading in [false, true] {
+    let mut turn = by_hand(&[7], &log);
+    let cell = filled(&below);
+    let stub = Arc::clone(&turn.stubs[0]);
+    let heartbeat = Arc::clone(&turn.doors.heartbeat);
+    let doors = doors_of(&mut turn, &cell, Waker::noop());
+    stub.let_go();
+    assert!(Doors::<u64, u64>::is_withdrawn(&doors, 0));
+    // What the fence answers is read below: a panic inside the reading would be caught.
+    let fence = move || {
+      let _ = heartbeat.fence(heartbeat.read());
+    };
+    if in_reading {
+      stub.in_reading(fence);
+    } else {
+      fence();
+    }
+    assert!(
+      !Doors::<u64, u64>::is_withdrawn(&doors, 0),
+      "in_reading: {in_reading}"
+    );
+    assert!(Doors::<u64, u64>::is_answered(&doors, 0));
+    drop(doors);
+    assert!(turn.claims.holds(0));
+  }
+}
+
+#[test]
 fn change_parked_clone_replaces_a_dropped_doors_clone_under_emitting() {
   let log = Log::default();
   let below = Below::new(0, &log);
@@ -5107,6 +5298,109 @@ fn a_stop_raised_at_the_end_of_the_work_gives_no_hook() {
     })
   );
   assert_eq!(bench.record.finished.read(), 0);
+}
+
+#[test]
+fn an_input_that_an_abort_ended_gives_no_hook() {
+  let cause = crate::DeathCause::Downstream;
+  for (refusal, hooks) in [
+    (None, 1),
+    (Some(Unanswered::Stopped(Stopping::Graceful)), 1),
+    (Some(Unanswered::Stopped(Stopping::Aborting)), 0),
+    (
+      Some(Unanswered::Stranded(crate::Death::new(member(), cause))),
+      0,
+    ),
+  ] {
+    let bench = Bench::new(None);
+    let (mut machine, _stubs) = worked(&bench, &[1]);
+    // A stop refuses, and ends the input, before it raises its members' signals: one that waits
+    // for its next item finds its input ended, and its signal clear.
+    if let Some(refusal) = refusal.clone() {
+      bench.record.refuse(refusal);
+    }
+    let mut begun = 0;
+    to_its_end(
+      &mut machine,
+      &mut Outbox::default(),
+      |_| FinishEnd::Returned,
+      |what| begun += usize::from(what == "Finish"),
+    );
+    assert_eq!(begun, hooks, "{refusal:?}");
+    assert_eq!(bench.record.finished.read(), hooks, "{refusal:?}");
+  }
+}
+
+/// A loop of `kind` that has asked for its build.
+fn building(bench: &Bench, kind: MemberKind) -> Stepping<Ticket, Edge<u64>> {
+  let (tx, rx) = fixtures::channel(&bench.resolved);
+  drop(tx);
+  let receiver = Arc::new(ReceiverCell::new());
+  assert!(receiver.fill(rx).is_ok());
+  let mut machine = Loop::new(
+    member(),
+    kind,
+    Arc::new(crate::driver::Words::new(Waker::noop().clone())),
+    Waker::noop().clone(),
+    PooledSeed {
+      receiver,
+      caps: Arc::new(Caps::new(&bench.resolved)),
+    },
+    bench.hands(),
+  );
+  assert_eq!(machine.step(&mut Outbox::default()), Ask::Build);
+  machine
+}
+
+#[test]
+fn a_build_that_fails_past_its_limit_says_how() {
+  type Failed = Result<Unbuilt<Utf8Bytes>, Utf8Bytes>;
+  let reason = || Utf8Bytes::from_static("no licence");
+  let failed: [fn(Utf8Bytes) -> Failed; 3] = [
+    |reason| Ok(Unbuilt::Later(reason)),
+    |reason| Ok(Unbuilt::Never(reason)),
+    Err,
+  ];
+  for kind in [MemberKind::Thread, MemberKind::Task] {
+    for failed in failed {
+      for fenced in [false, true] {
+        let bench = Bench::new(None);
+        let mut machine = building(&bench, kind);
+        let heartbeat = machine.words.heartbeat();
+        assert!(!fenced || heartbeat.fence(heartbeat.read()));
+        machine.built(match failed(reason()) {
+          Ok(unbuilt) => BuildEnd::Unbuilt(unbuilt),
+          Err(message) => BuildEnd::Panicked(message),
+        });
+        let end = to_its_hook(&mut machine, &mut Outbox::default());
+        assert_eq!(
+          end,
+          Ask::End(End::Stated(Fact::Unbuilt(member(), failed(reason())))),
+          "{kind:?}, fenced {fenced}"
+        );
+      }
+    }
+  }
+}
+
+#[test]
+fn a_state_built_past_its_limit_is_dropped_and_never_enlisted() {
+  for (kind, fact) in [
+    (MemberKind::Thread, Fact::Late(member())),
+    (MemberKind::Task, Fact::Crashed(member())),
+  ] {
+    let bench = Bench::new(None);
+    let mut machine = building(&bench, kind);
+    let heartbeat = machine.words.heartbeat();
+    assert!(heartbeat.fence(heartbeat.read()));
+    machine.built(BuildEnd::Built);
+    let mut out = Outbox::default();
+    assert_eq!(to_its_hook(&mut machine, &mut out), Ask::DropState);
+    machine.state_dropped();
+    let end = to_its_hook(&mut machine, &mut out);
+    assert_eq!(end, Ask::End(End::Stated(fact)), "{kind:?}");
+    assert!(out.facts.is_empty(), "{:?}", out.facts);
+  }
 }
 
 #[test]
@@ -6240,6 +6534,7 @@ struct ScriptedControl {
   started: AtomicUsize,
   released: AtomicUsize,
   reply_dropped: AtomicUsize,
+  withdrawn: AtomicUsize,
   sent: Mutex<Vec<u32>>,
   answer: Mutex<Option<crate::requests::RequestOutcome<TestSvc>>>,
   on_start: Mutex<Option<TestHook>>,
@@ -6257,6 +6552,7 @@ impl ScriptedControl {
       started: AtomicUsize::new(0),
       released: AtomicUsize::new(0),
       reply_dropped: AtomicUsize::new(0),
+      withdrawn: AtomicUsize::new(0),
       sent: Mutex::new(Vec::new()),
       answer: Mutex::new(None),
       on_start: Mutex::new(None),
@@ -6303,6 +6599,10 @@ impl crate::requests::ReplyImpl<TestSvc> for ScriptedReply {
       Some(answer) => Poll::Ready(answer),
       None => Poll::Pending,
     }
+  }
+
+  fn withdraw(&mut self, _caught: &mut Vec<Caught>) {
+    self.ctrl.withdrawn.fetch_add(1, Ordering::SeqCst);
   }
 }
 
@@ -6985,6 +7285,34 @@ fn a_let_go_request_cleans_up_under_requesting_without_door_bit() {
     assert_eq!(reading.activity, Activity::Working);
     assert!(!reading.door);
   }
+}
+
+#[test]
+fn a_request_is_withdrawn_where_its_door_goes() {
+  use crate::requests::Request;
+
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  let mut turn = by_hand(&[7], &log);
+  let ctrl = ScriptedControl::new();
+  ctrl.ready.store(true, Ordering::SeqCst);
+  turn.doors.services = services_with(&ctrl);
+  let cell = filled(&below);
+  {
+    let mut doors = doors_of(&mut turn, &cell, Waker::noop());
+    let cx = &mut Context::from_waker(Waker::noop());
+    let mut req = Request::<TestSvc>::new(Priority::Batch, TrackedReq::plain(1));
+    assert!(Doors::<u64, u64>::poll_request(&mut doors, cx, &mut req).is_pending());
+    assert_eq!(*ctrl.sent.lock().unwrap(), [1]);
+    Doors::<u64, u64>::request_dropped(&doors);
+    drop(req);
+    // The body's poll goes on, and may run for long: its service reads the request withdrawn now.
+    assert_eq!(ctrl.withdrawn.load(Ordering::SeqCst), 1);
+    assert_eq!(ctrl.reply_dropped.load(Ordering::SeqCst), 0);
+    assert!(doors.caught().is_empty());
+  }
+  // What the reply holds of a caller's waits for the member's own cleanup, behind the poll.
+  assert!(turn.doors.request.has_parked());
 }
 
 /// Shared harness for hand-polling the shipped [`task_loop`] future directly with a counting waker.

@@ -1,0 +1,13 @@
+diff --git a/src/supervisor.rs b/src/supervisor.rs
+index 30f1df9..f7430c1 100644
+--- a/src/supervisor.rs
++++ b/src/supervisor.rs
+@@ -324,7 +324,7 @@ impl Supervisor {
+       Input::Fired(timer) => {
+         // A grace whose end the clock cannot read armed no timer. The driver fires it all the same
+         // once the runtime sets none, and it is over then as any other.
+-        if self.take_timer(timer) || timer == Timer::Grace {
++        if self.take_timer(timer) {
+           self.fired(now, timer, &mut actions);
+         }
+       }

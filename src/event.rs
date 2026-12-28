@@ -81,7 +81,8 @@ pub(crate) fn tell_keeping<V: Observer + ?Sized>(
 }
 
 /// One fact of a team.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum Event {
   /// The team's two effective timeouts, each with the tier it came from. It is the first fact a
@@ -94,8 +95,9 @@ pub enum Event {
   Lost(LossReport),
   /// A member will not be built again.
   Retired(Retirement),
-  /// A member has been silent for longer than the stall notice, or its turn has worked for
-  /// longer: [`Stall::is_busy`] says which. A notice changes nothing.
+  /// A member has been silent for longer than the stall notice, or its turn, or its
+  /// [`finish`](crate::Work::finish), has worked for longer: [`Stall::is_busy`] says which. A notice
+  /// changes nothing.
   Slow(Stall),
   /// A member was taken out of service: a thread silent past its stall timeout or its build
   /// timeout, or a task that did not yield once it was cancelled. Nothing is built in its place
@@ -240,7 +242,8 @@ impl LossReport {
 }
 
 /// How a state was lost.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, vitrina::View)]
+#[view(view = none)]
 #[non_exhaustive]
 pub enum LossKind {
   /// The body panicked, and the panic was caught at the turn.
@@ -280,7 +283,8 @@ impl LossKind {
 }
 
 /// Which stop is under way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, vitrina::View)]
+#[view(view = none)]
 #[non_exhaustive]
 pub enum Stopping {
   /// A graceful stop: what is queued is served first, until the stop's deadline.
@@ -358,7 +362,8 @@ impl Built {
   }
 }
 
-/// A member that is silent, or whose turn has worked long: what was read of it at one sample.
+/// A member that is silent, or whose turn, or whose [`finish`](crate::Work::finish), has worked long:
+/// what was read of it at one sample.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stall {
   member: Member,
@@ -368,7 +373,7 @@ pub struct Stall {
   kind: StallKind,
 }
 
-/// What a stall is: one of three silences, or a turn's working time.
+/// What a stall is: one of three silences, or the working time of a turn or of a `finish`.
 #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StallKind {
@@ -378,7 +383,7 @@ enum StallKind {
   Starved,
   /// One poll that does not return.
   InPoll,
-  /// A turn's working time: no silence.
+  /// The working time of a turn, or of a `finish`: no silence.
   Busy,
 }
 
@@ -398,7 +403,8 @@ impl Stall {
     self.silence
   }
 
-  /// How long its turn has worked, its waits left out.
+  /// How long its turn, or its [`finish`](crate::Work::finish), has worked, its waits left out. Each
+  /// counts its own time alone.
   pub const fn busy_duration(&self) -> Duration {
     self.busy_duration
   }
@@ -420,9 +426,10 @@ impl Stall {
     matches!(self.kind, StallKind::InPoll)
   }
 
-  /// Whether this is a turn's working time, and no silence: the turn has worked for longer than
-  /// the stall notice, and [`busy_duration`](Self::busy_duration) is what passed it. Only a
-  /// [`Slow`](Event::Slow) notice reads so.
+  /// Whether this is a working time, and no silence: the member's turn, or its
+  /// [`finish`](crate::Work::finish), has worked for longer than the stall notice, and
+  /// [`busy_duration`](Self::busy_duration) is what passed it. Only a [`Slow`](Event::Slow) notice
+  /// reads so.
   pub const fn is_busy(&self) -> bool {
     matches!(self.kind, StallKind::Busy)
   }
@@ -560,7 +567,8 @@ impl Retirement {
 }
 
 /// Why a member will not be built again.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum RetirementCause {
   /// Its consecutive losses reached the restart limit.
@@ -603,7 +611,8 @@ impl Death {
 
 /// Why the team died: how its last member left, or why the team ended with its members still
 /// standing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum DeathCause {
   /// The last member retired.
@@ -661,7 +670,8 @@ impl CallbackPanic {
 }
 
 /// Which of the caller's own calls panicked: each is named for the call that was caught.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, vitrina::View)]
+#[view(view = none)]
 #[non_exhaustive]
 pub enum CallbackKind {
   /// [`Claim::settle`](crate::Claim::settle).
@@ -674,8 +684,8 @@ pub enum CallbackKind {
   /// [`Downstream::poll_flush`](crate::Downstream::poll_flush).
   PollFlush,
   /// Another party's waker, where the team runs it; or one of the doors of the
-  /// [`runtime`](crate::runtime) that the team runs on: `spawn`, `spawn_blocking`, `abort` or
-  /// `detach`.
+  /// [`runtime`](crate::runtime) that the team runs on: `spawn`, `spawn_blocking`, `abort`,
+  /// `detach`, or one of its timers.
   Waker,
   /// A destructor of a value the team lets go.
   Drop,

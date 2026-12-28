@@ -31,7 +31,7 @@ use crate::{
   entry::{Entry, Queue, Wakes},
   event::tell,
   held::Held,
-  keyed::{Address, Members, Placer, partitioner::Roster},
+  keyed::{Address, Members, Placer, address::HeldAddress, partitioner::Roster},
   lists::Row,
   member::Caught,
   policy::TeamPolicy,
@@ -54,6 +54,9 @@ pub(crate) trait OpenStream: Send + Sync {
 
   /// Notes that a reserve or permit went unsent; where the table must hear of it, tells the table.
   fn unsent(&self, ending: bool, caught: &mut Vec<Caught>);
+
+  /// Whether the table closed this stream: one load, and no lock.
+  fn is_closed(&self) -> bool;
 
   /// The outcome that closed this stream, where it is closed.
   fn refusal(&self) -> Option<Unanswered<Infallible>>;
@@ -85,6 +88,10 @@ where
     {
       team.dropped(self.id(), ending, caught);
     }
+  }
+
+  fn is_closed(&self) -> bool {
+    Entry::is_closed(self)
   }
 
   fn refusal(&self) -> Option<Unanswered<Infallible>> {
@@ -126,7 +133,10 @@ pub(crate) trait Directory<K, C, I, G: Claim>: Roster + MaxStreams + Send + Sync
 
   /// Ends every stream under a scope in `covered` and forgets those scopes; returns how many
   /// streams ended.
-  fn release(&self, covered: &Covered<StdArc<C>>, caught: &mut Vec<Caught>) -> usize;
+  fn release(&self, covered: &Covered<'_, StdArc<C>>, caught: &mut Vec<Caught>) -> usize;
+
+  /// Leaves `scopes`, a snapshot that is done with, to the team, which lets each go.
+  fn let_go(&self, scopes: Scopes<StdArc<C>>, caught: &mut Vec<Caught>);
 
   /// Current stream-table counts under one short hold.
   fn readings(&self) -> StreamReadings;
@@ -294,15 +304,28 @@ impl<I, G: Claim> Joined<I, G> {
     // Drop `self` now with empty slots so nothing runs on an early return or unwind.
     drop(self);
 
-    if let Some(loss) = checks.quarantined(&item) {
-      let mut caught = Vec::new();
-      stream.blamed(loss.clone(), &mut caught);
+    let mut caught = Vec::new();
+    let refused = match checks.quarantined(&item) {
+      Some(loss) => {
+        stream.blamed(loss.clone(), &mut caught);
+        Some(Refused::Quarantined(loss))
+      }
+      // The table closes a stream before anyone closes the stream's queue, and other callers are
+      // refused from then on. The queue would still take this item, behind their refusals.
+      None if stream.is_closed() => Some(
+        stream
+          .refusal()
+          .map_or_else(|| checks.refused(), Refused::of),
+      ),
+      None => None,
+    };
+    if let Some(refused) = refused {
       discard(permit);
       stream.unsent(ends, &mut caught);
       checks.tell_caught(caught);
       drop(token);
       discard(stream);
-      return Err(Returned::new(item, claim, Refused::Quarantined(loss)));
+      return Err(Returned::new(item, claim, refused));
     }
 
     let envelope = match catch_unwind(AssertUnwindSafe(|| {
@@ -387,13 +410,28 @@ impl<I, G: Claim> Drop for Joined<I, G> {
 /// [`pooled::Producer`](crate::pooled::Producer) and the crate's [caller code](crate#caller-code)
 /// contract.
 ///
+/// # Lanes
+///
+/// The lane belongs to the stream, and the item that opens the stream decides it. An item that
+/// comes while its stream is open joins it there, whatever lane its own reserve names. So the
+/// opening item's lane is the one whose [`depth`](crate::keyed::Options::depth) bounds the stream's
+/// queue, in which the stream waits for a member, under which a snapshot counts it, and which
+/// [`Parent::lane_index`](crate::Parent::lane_index) names below. Give items that belong to two
+/// lanes two keys.
+///
 /// # Scopes, releases, and bounds
 ///
 /// Each item names a key and an optional scope through [`Address`], whose scope order governs
 /// which stream takes the item and when an earlier stream is superseded. A caller releases every
 /// scope it has used — including scopes that were superseded by later ones — so the table can
 /// forget them. Once a scope is released, it is over: any item still queued under it reads
-/// [`Displacement::Released`], and any later item under it is refused as released.
+/// [`Displacement::Released`], and any later item under it is refused as released, whatever its
+/// key. An item of a scope earlier than its key's latest is refused as superseded, released or not.
+///
+/// The team remembers for this as many released scopes as
+/// [`with_released_scopes`](crate::keyed::Options::with_released_scopes) says, the newest of them.
+/// A scope that was released before those is forgotten, and an item that comes under it opens a
+/// stream again.
 ///
 /// `max_streams` bounds how many streams hold an open queue at once. Items, keys, scopes, and
 /// stream states taken out by a give-up, a release, or a later scope wait for the team's flusher
@@ -406,7 +444,8 @@ pub struct Producer<K, C, I, G: Claim, L: TeamLane, U> {
   checks: StdArc<Checks<I>>,
   dir: StdArc<dyn Directory<K, C, I, G>>,
   limits: StdArc<dyn MaxStreams>,
-  placer: StdArc<U>,
+  /// Held: whichever producer, or pending reserve, goes last lets it go.
+  placer: StdArc<Held<U>>,
   policy: TeamPolicy<Row<L::N>>,
   token: Counted,
 }
@@ -435,7 +474,7 @@ impl<K, C, I, G: Claim, L: TeamLane, U> Producer<K, C, I, G, L, U> {
       checks,
       dir,
       limits,
-      placer: StdArc::new(placer),
+      placer: StdArc::new(Held::new(placer)),
       policy,
       token,
     }
@@ -451,8 +490,9 @@ where
   L: TeamLane,
   U: Placer<K>,
 {
-  /// Reserves one unit of capacity for `address` in `lane`, waiting until room is available in
-  /// that stream's queue or the team refuses.
+  /// Reserves one unit of capacity for `address`, waiting until room is available in that stream's
+  /// queue or the team refuses. `lane` is the stream's lane where this item opens the stream; an
+  /// open stream keeps the lane that it was opened in, as [`Producer`](Self) says.
   ///
   /// The refusing flag, placer, key hash, and table lookup run on the first poll of the returned
   /// future; nothing is cloned before that poll. A panic of the placer, of a key's `Hash` or `Eq`,
@@ -486,8 +526,9 @@ where
     }
   }
 
-  /// Reserves an owned unit of capacity for `address` in `lane` whose future does not borrow
-  /// `self` or `address`.
+  /// Reserves an owned unit of capacity for `address`, by a future that does not borrow `self` or
+  /// `address`. `lane` is the stream's lane where this item opens the stream, as
+  /// [`reserve`](Self::reserve) says.
   ///
   /// Keeps the team's input open while the reserve is pending and until the returned
   /// [`OwnedPermit`] is sent or dropped.
@@ -509,23 +550,24 @@ where
     let dir = StdArc::clone(&self.dir);
     let placer = StdArc::clone(&self.placer);
     let token = self.token.clone();
-    let address = address.clone();
+    let address = HeldAddress::of(address);
     async move {
-      match reserve_with(&checks, &dir, &placer, &token, &address, lane).await {
+      match reserve_with(&checks, &dir, &placer, &token, address.get(), lane).await {
         ReserveOutcome::Ready(result) => result,
         ReserveOutcome::Panicked(panic) => {
           drop(token);
-          discard(placer);
+          drop(placer);
           discard(dir);
           discard(checks);
-          discard(address);
+          drop(address);
           resume_unwind(panic);
         }
       }
     }
   }
 
-  /// Reserves one unit of capacity for `address` in `lane` without waiting.
+  /// Reserves one unit of capacity for `address` without waiting. `lane` is the stream's lane where
+  /// this item opens the stream, as [`reserve`](Self::reserve) says.
   ///
   /// Polls the reserve once with a no-op waker; if the stream's queue has no room, the reserve is
   /// dropped and any stream opened by this call leaves again.
@@ -552,11 +594,15 @@ where
     }
   }
 
-  /// Ends every open stream under a scope for which `covered` returns `true`, forgets those
-  /// scopes, and returns how many streams it ended.
+  /// Ends every open stream under a scope for which `covered` returns `true`, and returns how many
+  /// it ended. A stream whose address named no scope is under the latest scope that its key had seen
+  /// as it opened, where it had seen one. Each of those scopes is over: [`Producer`] says for how
+  /// long an item that comes under one is refused. A scope that no item has named yet is not among
+  /// them, whatever `covered` would say of it: an item that comes under it later opens a stream.
   ///
   /// The table's scopes are snapshotted first, and `covered` is called for each scope with no lock
-  /// held. A panic in `covered` unwinds out of this call, leaving the table as it was.
+  /// held. A panic in `covered` unwinds out of this call, leaving the table as it was. The closure
+  /// itself is dropped on the calling thread.
   ///
   /// This call never waits and may be made from inside another team's downstream mark: while this
   /// team runs, it settles no claim and drops no caller value on the calling thread, leaving that
@@ -571,11 +617,20 @@ where
   /// `ended` mark.
   pub fn release(&self, mut covered: impl FnMut(&C) -> bool) -> usize {
     let scopes = self.dir.scopes();
-    let covered = scopes.covered(move |scope| covered(&**scope));
     let mut caught = Vec::new();
-    let ended = self.dir.release(&covered, &mut caught);
+    // Another call may have ended these scopes meanwhile, and the snapshot's clones be the last. So
+    // the snapshot outlives a panic of the closure's, or of a comparison's, and goes to the team.
+    let ended = catch_unwind(AssertUnwindSafe(|| {
+      let covered = scopes.covered(|scope| covered(&**scope));
+      self.dir.release(&covered, &mut caught)
+    }));
+    let_go(covered, CallbackKind::Drop, &mut caught);
+    self.dir.let_go(scopes, &mut caught);
     self.checks.tell_caught(caught);
-    ended
+    match ended {
+      Ok(ended) => ended,
+      Err(panic) => resume_unwind(panic),
+    }
   }
 
   /// Gives up the newest open stream of `address`'s key under its scope (or under any scope where
@@ -791,7 +846,7 @@ enum ReserveOutcome<I, G: Claim, L: TeamLane> {
 async fn reserve_with<K, C, I, G, L, U>(
   checks: &StdArc<Checks<I>>,
   dir: &StdArc<dyn Directory<K, C, I, G>>,
-  placer: &StdArc<U>,
+  placer: &Held<U>,
   token: &Counted,
   address: &Address<K, C>,
   lane: L,
@@ -814,7 +869,10 @@ where
      contract",
     L::N::USIZE
   );
-  let placed = placer.place(address.key(), &Members::of(&**dir));
+  let placed = placer
+    .get()
+    .expect("a producer keeps its placer until it goes")
+    .place(address.key(), &Members::of(&**dir));
   let mut caught = Vec::new();
   let mut joining = match dir.join(address, lane_index, placed, &mut caught) {
     Ok(joining) => {

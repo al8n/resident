@@ -1,0 +1,13 @@
+diff --git a/src/table.rs b/src/table.rs
+index 2853737..ff350ad 100644
+--- a/src/table.rs
++++ b/src/table.rs
+@@ -347,7 +347,7 @@ where
+        contract",
+       N::USIZE
+     );
+-    let depth = self.depth[lane];
++    let depth = self.depth[N::USIZE - 1];
+     let hash = self.hasher.hash_one(key);
+     #[cfg(all(test, not(loom)))]
+     let refuse = self

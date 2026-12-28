@@ -289,28 +289,50 @@ impl Item {
   }
 }
 
+std::thread_local! {
+  /// How many fingerprints of items this thread read.
+  static FINGERPRINTS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// How many fingerprints of items this thread read so far, those whose reading panicked among them.
+pub(crate) fn fingerprints_read() -> usize {
+  FINGERPRINTS.get()
+}
+
 /// What a test's hands read an item's fingerprint with.
 pub(crate) fn fingerprint(item: &Item) -> Option<Fingerprint> {
+  FINGERPRINTS.set(FINGERPRINTS.get() + 1);
   if item.fingerprint_panics {
     panic!("a fingerprint that panics");
   }
   item.fingerprint
 }
 
-/// What a law runs inside a ticket's `settle`, once.
+/// What a law runs inside one call of a ticket's, once.
 #[derive(Default)]
-struct InSettle(Mutex<Option<Hook>>);
+struct InCall(Mutex<Option<Hook>>);
 
-impl core::fmt::Debug for InSettle {
+impl InCall {
+  /// Runs it, where there is one: it is taken under the lock, and run once that is let go.
+  fn run(&self) {
+    let hook = lock(&self.0).take();
+    if let Some(hook) = hook {
+      hook();
+    }
+  }
+}
+
+impl core::fmt::Debug for InCall {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-    f.debug_struct("InSettle").finish_non_exhaustive()
+    f.debug_struct("InCall").finish_non_exhaustive()
   }
 }
 
 /// What a ticket's test says of it, and reads of it.
 #[derive(Debug, Default)]
 pub(crate) struct Stub {
-  in_settle: InSettle,
+  in_settle: InCall,
+  in_reading: InCall,
   withdrawn: AtomicBool,
   settle_panics: AtomicBool,
   reading_panics: AtomicBool,
@@ -328,6 +350,11 @@ impl Stub {
   /// Its `settle` runs `hook` first.
   pub(crate) fn in_settle(&self, hook: impl FnOnce() + Send + 'static) {
     *lock(&self.in_settle.0) = Some(Box::new(hook));
+  }
+
+  /// Its `is_withdrawn` runs `hook` first.
+  pub(crate) fn in_reading(&self, hook: impl FnOnce() + Send + 'static) {
+    *lock(&self.in_reading.0) = Some(Box::new(hook));
   }
 
   /// Its `settle` panics, once it has written its outcome.
@@ -402,6 +429,7 @@ impl Claim for Ticket {
 
   fn is_withdrawn(&self) -> bool {
     self.stub.readings.fetch_add(1, Ordering::SeqCst);
+    self.stub.in_reading.run();
     if self.stub.reading_panics.load(Ordering::SeqCst) {
       panic!("an `is_withdrawn` that panics");
     }
@@ -409,11 +437,7 @@ impl Claim for Ticket {
   }
 
   fn settle(self, outcome: Outcome<u64, &'static str>) {
-    // Taken under the lock, and run once it is let go.
-    let hook = lock(&self.stub.in_settle.0).take();
-    if let Some(hook) = hook {
-      hook();
-    }
+    self.stub.in_settle.run();
     self.log.push(Entry::Settled(self.id, outcome.kind()));
     let outcome = match outcome {
       Outcome::Answered(answer) => Ok(answer),
@@ -1324,3 +1348,5 @@ pub(crate) mod listener;
 pub(crate) mod table;
 #[cfg(not(loom))]
 mod tests;
+#[cfg(not(loom))]
+pub(crate) mod timers;

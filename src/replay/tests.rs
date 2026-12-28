@@ -859,3 +859,504 @@ async fn a_tape_read_back_replays_the_same() {
   let back_seq: Tape = serde_json::from_value(seq).expect("tape deserializes from sequence form");
   assert_eq!(back_seq.replay(), original);
 }
+
+#[test]
+fn tape_round_trips_through_fixed_width_binary_serde() {
+  use serde::{de, ser};
+
+  #[derive(Debug)]
+  struct WireErr(String);
+
+  impl fmt::Display for WireErr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str(&self.0)
+    }
+  }
+
+  impl std::error::Error for WireErr {}
+
+  impl ser::Error for WireErr {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+      Self(msg.to_string())
+    }
+  }
+
+  impl de::Error for WireErr {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+      Self(msg.to_string())
+    }
+  }
+
+  /// Minimal fixed-width little-endian positional Serde serializer (matching fixed-int bincode).
+  struct FixedSer(Vec<u8>);
+
+  impl ser::Serializer for &mut FixedSer {
+    type Ok = ();
+    type Error = WireErr;
+    type SerializeSeq = Self;
+    type SerializeTuple = Self;
+    type SerializeTupleStruct = Self;
+    type SerializeTupleVariant = Self;
+    type SerializeMap = ser::Impossible<(), WireErr>;
+    type SerializeStruct = Self;
+    type SerializeStructVariant = Self;
+
+    fn serialize_bool(self, v: bool) -> Result<(), WireErr> {
+      self.0.push(u8::from(v));
+      Ok(())
+    }
+    fn serialize_i8(self, _: i8) -> Result<(), WireErr> {
+      unimplemented!()
+    }
+    fn serialize_i16(self, _: i16) -> Result<(), WireErr> {
+      unimplemented!()
+    }
+    fn serialize_i32(self, _: i32) -> Result<(), WireErr> {
+      unimplemented!()
+    }
+    fn serialize_i64(self, _: i64) -> Result<(), WireErr> {
+      unimplemented!()
+    }
+    fn serialize_u8(self, v: u8) -> Result<(), WireErr> {
+      self.0.push(v);
+      Ok(())
+    }
+    fn serialize_u16(self, v: u16) -> Result<(), WireErr> {
+      self.0.extend_from_slice(&v.to_le_bytes());
+      Ok(())
+    }
+    fn serialize_u32(self, v: u32) -> Result<(), WireErr> {
+      self.0.extend_from_slice(&v.to_le_bytes());
+      Ok(())
+    }
+    fn serialize_u64(self, v: u64) -> Result<(), WireErr> {
+      self.0.extend_from_slice(&v.to_le_bytes());
+      Ok(())
+    }
+    fn serialize_f32(self, _: f32) -> Result<(), WireErr> {
+      unimplemented!()
+    }
+    fn serialize_f64(self, _: f64) -> Result<(), WireErr> {
+      unimplemented!()
+    }
+    fn serialize_char(self, _: char) -> Result<(), WireErr> {
+      unimplemented!()
+    }
+    fn serialize_str(self, v: &str) -> Result<(), WireErr> {
+      self.serialize_u32(u32::try_from(v.len()).map_err(ser::Error::custom)?)?;
+      self.0.extend_from_slice(v.as_bytes());
+      Ok(())
+    }
+    fn serialize_bytes(self, v: &[u8]) -> Result<(), WireErr> {
+      self.serialize_u32(u32::try_from(v.len()).map_err(ser::Error::custom)?)?;
+      self.0.extend_from_slice(v);
+      Ok(())
+    }
+    fn serialize_none(self) -> Result<(), WireErr> {
+      self.0.push(0);
+      Ok(())
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<(), WireErr> {
+      self.0.push(1);
+      v.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<(), WireErr> {
+      Ok(())
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), WireErr> {
+      Ok(())
+    }
+    fn serialize_unit_variant(
+      self,
+      _: &'static str,
+      idx: u32,
+      _: &'static str,
+    ) -> Result<(), WireErr> {
+      self.serialize_u32(idx)
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+      self,
+      _: &'static str,
+      v: &T,
+    ) -> Result<(), WireErr> {
+      v.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+      self,
+      _: &'static str,
+      idx: u32,
+      _: &'static str,
+      v: &T,
+    ) -> Result<(), WireErr> {
+      self.serialize_u32(idx)?;
+      v.serialize(self)
+    }
+    fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, WireErr> {
+      let len = len.ok_or_else(|| ser::Error::custom("unknown seq len"))?;
+      self.serialize_u32(u32::try_from(len).map_err(ser::Error::custom)?)?;
+      Ok(self)
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, WireErr> {
+      Ok(self)
+    }
+    fn serialize_tuple_struct(
+      self,
+      _: &'static str,
+      _: usize,
+    ) -> Result<Self::SerializeTupleStruct, WireErr> {
+      Ok(self)
+    }
+    fn serialize_tuple_variant(
+      self,
+      _: &'static str,
+      idx: u32,
+      _: &'static str,
+      _: usize,
+    ) -> Result<Self::SerializeTupleVariant, WireErr> {
+      self.serialize_u32(idx)?;
+      Ok(self)
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, WireErr> {
+      unimplemented!()
+    }
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, WireErr> {
+      Ok(self)
+    }
+    fn serialize_struct_variant(
+      self,
+      _: &'static str,
+      idx: u32,
+      _: &'static str,
+      _: usize,
+    ) -> Result<Self::SerializeStructVariant, WireErr> {
+      self.serialize_u32(idx)?;
+      Ok(self)
+    }
+  }
+
+  impl ser::SerializeSeq for &mut FixedSer {
+    type Ok = ();
+    type Error = WireErr;
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), WireErr> {
+      v.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), WireErr> {
+      Ok(())
+    }
+  }
+
+  impl ser::SerializeTuple for &mut FixedSer {
+    type Ok = ();
+    type Error = WireErr;
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), WireErr> {
+      v.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), WireErr> {
+      Ok(())
+    }
+  }
+
+  impl ser::SerializeTupleStruct for &mut FixedSer {
+    type Ok = ();
+    type Error = WireErr;
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), WireErr> {
+      v.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), WireErr> {
+      Ok(())
+    }
+  }
+
+  impl ser::SerializeTupleVariant for &mut FixedSer {
+    type Ok = ();
+    type Error = WireErr;
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), WireErr> {
+      v.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), WireErr> {
+      Ok(())
+    }
+  }
+
+  impl ser::SerializeStruct for &mut FixedSer {
+    type Ok = ();
+    type Error = WireErr;
+    fn serialize_field<T: ?Sized + Serialize>(
+      &mut self,
+      _: &'static str,
+      v: &T,
+    ) -> Result<(), WireErr> {
+      v.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), WireErr> {
+      Ok(())
+    }
+  }
+
+  impl ser::SerializeStructVariant for &mut FixedSer {
+    type Ok = ();
+    type Error = WireErr;
+    fn serialize_field<T: ?Sized + Serialize>(
+      &mut self,
+      _: &'static str,
+      v: &T,
+    ) -> Result<(), WireErr> {
+      v.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), WireErr> {
+      Ok(())
+    }
+  }
+
+  struct FixedDe<'de>(&'de [u8]);
+
+  impl<'de> FixedDe<'de> {
+    fn read_bytes(&mut self, n: usize) -> Result<&'de [u8], WireErr> {
+      if self.0.len() < n {
+        return Err(WireErr(format!(
+          "unexpected eof: wanted {n}, left {}",
+          self.0.len()
+        )));
+      }
+      let (head, tail) = self.0.split_at(n);
+      self.0 = tail;
+      Ok(head)
+    }
+    fn read_u32(&mut self) -> Result<u32, WireErr> {
+      Ok(u32::from_le_bytes(
+        self.read_bytes(4)?.try_into().expect("4 bytes"),
+      ))
+    }
+    fn read_u64(&mut self) -> Result<u64, WireErr> {
+      Ok(u64::from_le_bytes(
+        self.read_bytes(8)?.try_into().expect("8 bytes"),
+      ))
+    }
+  }
+
+  struct FixedSeq<'a, 'de> {
+    de: &'a mut FixedDe<'de>,
+    left: usize,
+  }
+
+  impl<'de> de::SeqAccess<'de> for FixedSeq<'_, 'de> {
+    type Error = WireErr;
+    fn next_element_seed<T: de::DeserializeSeed<'de>>(
+      &mut self,
+      seed: T,
+    ) -> Result<Option<T::Value>, WireErr> {
+      if self.left == 0 {
+        return Ok(None);
+      }
+      self.left -= 1;
+      seed.deserialize(&mut *self.de).map(Some)
+    }
+  }
+
+  impl<'de> de::EnumAccess<'de> for &mut FixedDe<'de> {
+    type Error = WireErr;
+    type Variant = Self;
+    fn variant_seed<V: de::DeserializeSeed<'de>>(
+      self,
+      seed: V,
+    ) -> Result<(V::Value, Self::Variant), WireErr> {
+      let idx = self.read_u32()?;
+      let val = seed.deserialize(de::value::U32Deserializer::<WireErr>::new(idx))?;
+      Ok((val, self))
+    }
+  }
+
+  impl<'de> de::VariantAccess<'de> for &mut FixedDe<'de> {
+    type Error = WireErr;
+    fn unit_variant(self) -> Result<(), WireErr> {
+      Ok(())
+    }
+    fn newtype_variant_seed<T: de::DeserializeSeed<'de>>(
+      self,
+      seed: T,
+    ) -> Result<T::Value, WireErr> {
+      seed.deserialize(self)
+    }
+    fn tuple_variant<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, WireErr> {
+      de::Deserializer::deserialize_tuple(self, len, visitor)
+    }
+    fn struct_variant<V: Visitor<'de>>(
+      self,
+      fields: &'static [&'static str],
+      visitor: V,
+    ) -> Result<V::Value, WireErr> {
+      de::Deserializer::deserialize_tuple(self, fields.len(), visitor)
+    }
+  }
+
+  impl<'de> de::Deserializer<'de> for &mut FixedDe<'de> {
+    type Error = WireErr;
+    fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, WireErr> {
+      Err(WireErr("fixed-width format is not self-describing".into()))
+    }
+    fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireErr> {
+      match self.read_bytes(1)?[0] {
+        0 => visitor.visit_bool(false),
+        1 => visitor.visit_bool(true),
+        other => Err(WireErr(format!("invalid bool byte {other}"))),
+      }
+    }
+    fn deserialize_i8<V: Visitor<'de>>(self, _: V) -> Result<V::Value, WireErr> {
+      unimplemented!()
+    }
+    fn deserialize_i16<V: Visitor<'de>>(self, _: V) -> Result<V::Value, WireErr> {
+      unimplemented!()
+    }
+    fn deserialize_i32<V: Visitor<'de>>(self, _: V) -> Result<V::Value, WireErr> {
+      unimplemented!()
+    }
+    fn deserialize_i64<V: Visitor<'de>>(self, _: V) -> Result<V::Value, WireErr> {
+      unimplemented!()
+    }
+    fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireErr> {
+      visitor.visit_u8(self.read_bytes(1)?[0])
+    }
+    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireErr> {
+      let v = u16::from_le_bytes(self.read_bytes(2)?.try_into().expect("2 bytes"));
+      visitor.visit_u16(v)
+    }
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireErr> {
+      visitor.visit_u32(self.read_u32()?)
+    }
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireErr> {
+      visitor.visit_u64(self.read_u64()?)
+    }
+    fn deserialize_f32<V: Visitor<'de>>(self, _: V) -> Result<V::Value, WireErr> {
+      unimplemented!()
+    }
+    fn deserialize_f64<V: Visitor<'de>>(self, _: V) -> Result<V::Value, WireErr> {
+      unimplemented!()
+    }
+    fn deserialize_char<V: Visitor<'de>>(self, _: V) -> Result<V::Value, WireErr> {
+      unimplemented!()
+    }
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireErr> {
+      let len = usize::try_from(self.read_u32()?).map_err(de::Error::custom)?;
+      let bytes = self.read_bytes(len)?;
+      let s = core::str::from_utf8(bytes).map_err(de::Error::custom)?;
+      visitor.visit_borrowed_str(s)
+    }
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireErr> {
+      self.deserialize_str(visitor)
+    }
+    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireErr> {
+      let len = usize::try_from(self.read_u32()?).map_err(de::Error::custom)?;
+      visitor.visit_borrowed_bytes(self.read_bytes(len)?)
+    }
+    fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireErr> {
+      self.deserialize_bytes(visitor)
+    }
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireErr> {
+      match self.read_bytes(1)?[0] {
+        0 => visitor.visit_none(),
+        1 => visitor.visit_some(self),
+        other => Err(WireErr(format!("invalid option tag {other}"))),
+      }
+    }
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireErr> {
+      visitor.visit_unit()
+    }
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+      self,
+      _: &'static str,
+      visitor: V,
+    ) -> Result<V::Value, WireErr> {
+      visitor.visit_unit()
+    }
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+      self,
+      _: &'static str,
+      visitor: V,
+    ) -> Result<V::Value, WireErr> {
+      visitor.visit_newtype_struct(self)
+    }
+    fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireErr> {
+      let left = usize::try_from(self.read_u32()?).map_err(de::Error::custom)?;
+      visitor.visit_seq(FixedSeq { de: self, left })
+    }
+    fn deserialize_tuple<V: Visitor<'de>>(
+      self,
+      len: usize,
+      visitor: V,
+    ) -> Result<V::Value, WireErr> {
+      visitor.visit_seq(FixedSeq {
+        de: self,
+        left: len,
+      })
+    }
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+      self,
+      _: &'static str,
+      len: usize,
+      visitor: V,
+    ) -> Result<V::Value, WireErr> {
+      self.deserialize_tuple(len, visitor)
+    }
+    fn deserialize_map<V: Visitor<'de>>(self, _: V) -> Result<V::Value, WireErr> {
+      unimplemented!()
+    }
+    fn deserialize_struct<V: Visitor<'de>>(
+      self,
+      _: &'static str,
+      fields: &'static [&'static str],
+      visitor: V,
+    ) -> Result<V::Value, WireErr> {
+      self.deserialize_tuple(fields.len(), visitor)
+    }
+    fn deserialize_enum<V: Visitor<'de>>(
+      self,
+      _: &'static str,
+      _: &'static [&'static str],
+      visitor: V,
+    ) -> Result<V::Value, WireErr> {
+      visitor.visit_enum(self)
+    }
+    fn deserialize_identifier<V: Visitor<'de>>(self, _: V) -> Result<V::Value, WireErr> {
+      unimplemented!()
+    }
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, WireErr> {
+      unimplemented!()
+    }
+  }
+
+  let launch = Launch {
+    label: Utf8Bytes::from("demo"),
+    width: NonZeroU32::new(2).expect("non-zero width"),
+    tasks: false,
+    restart_limit: 5,
+    backoff: 100,
+    max_backoff: 1_000,
+    stall_notice: Some(500),
+    stall_timeout: [Some(TapedLimit::Unlimited), None, None, None],
+    build_timeout: [Some(TapedLimit::After(2_000)), None, None, None],
+    sample_period: 50,
+  };
+
+  // Sanity check: Launch itself round-trips cleanly through the fixed-width binary codec.
+  let mut launch_ser = FixedSer(Vec::new());
+  launch
+    .serialize(&mut launch_ser)
+    .expect("launch serializes");
+  let mut launch_de = FixedDe(&launch_ser.0);
+  let launch_back = Launch::deserialize(&mut launch_de).expect("launch deserializes");
+  assert_eq!(launch_back, launch);
+  assert!(launch_de.0.is_empty());
+
+  // Now round-trip a launched Tape through the exact same fixed-width binary format.
+  let tape = Tape::new();
+  tape.launched(launch);
+  let original = tape.replay();
+
+  let mut ser = FixedSer(Vec::new());
+  tape.serialize(&mut ser).expect("tape serializes");
+  let mut de = FixedDe(&ser.0);
+  let back = Tape::deserialize(&mut de)
+    .expect("fixed-width binary serde must deserialize a tape this build wrote");
+  assert!(de.0.is_empty());
+  assert_eq!(back.replay(), original);
+}

@@ -1,0 +1,17 @@
+diff --git a/src/keyed/producer.rs b/src/keyed/producer.rs
+index 08cf53d..394d2f4 100644
+--- a/src/keyed/producer.rs
++++ b/src/keyed/producer.rs
+@@ -620,10 +620,10 @@ where
+     let mut caught = Vec::new();
+     // Another call may have ended these scopes meanwhile, and the snapshot's clones be the last. So
+     // the snapshot outlives a panic of the closure's, or of a comparison's, and goes to the team.
+-    let ended = catch_unwind(AssertUnwindSafe(|| {
++    let ended: Result<usize, Box<dyn Any + Send>> = Ok({
+       let covered = scopes.covered(|scope| covered(&**scope));
+       self.dir.release(&covered, &mut caught)
+-    }));
++    });
+     let_go(covered, CallbackKind::Drop, &mut caught);
+     self.dir.let_go(scopes, &mut caught);
+     self.checks.tell_caught(caught);

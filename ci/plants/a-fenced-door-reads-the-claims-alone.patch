@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index bd74476..1bf1982 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1968,7 +1968,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+   /// Past the fence each item that the body did not answer is the team's: it reads as settled from
+   /// then on, as every other door says of it, whether the team has taken its claim by now or not.
+   fn is_answered(&self, at: usize) -> bool {
+-    self.heartbeat.is_fenced() || !self.claims.holds(at)
++    !self.claims.holds(at)
+   }
+ 
+   fn is_given_up(&self, at: usize) -> bool {

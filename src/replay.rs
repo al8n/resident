@@ -254,8 +254,8 @@ fn record_actions(actions: &[Action], events: &mut Vec<Event>, text: &mut String
 }
 
 /// Verifies that a tape document's version matches [`VERSION`].
-fn check_version<E: de::Error>(version: u64) -> Result<(), E> {
-  if version == u64::from(VERSION) {
+fn check_version<E: de::Error>(version: u32) -> Result<(), E> {
+  if version == VERSION {
     Ok(())
   } else {
     Err(E::custom(format_args!(
@@ -300,7 +300,7 @@ impl<'de> Visitor<'de> for TapeVisitor {
       }
       None => return Err(de::Error::missing_field("version")),
     }
-    let version: u64 = map.next_value()?;
+    let version: u32 = map.next_value()?;
     check_version(version)?;
     let mut launch: Option<Option<Launch>> = None;
     let mut inputs: Option<Vec<(u64, Taped)>> = None;
@@ -329,7 +329,7 @@ impl<'de> Visitor<'de> for TapeVisitor {
   }
 
   fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Tape, A::Error> {
-    let version: u64 = seq
+    let version: u32 = seq
       .next_element()?
       .ok_or_else(|| de::Error::invalid_length(0, &self))?;
     check_version(version)?;

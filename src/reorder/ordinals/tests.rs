@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use proptest::prelude::*;
 
@@ -513,15 +513,31 @@ fn an_unsent_output_leaves_before_a_tail_that_came_since() {
   assert!(step_done(&mut ord).is_none());
 }
 
+/// A hold with no origin makes no entry, but the window counts from it: until the member lets the
+/// ordinal go, or an entry is made, which has the word from then on.
 #[test]
-fn a_hold_with_no_origin_names_nothing() {
+fn a_hold_with_no_origin_keeps_its_holder_alone() {
   let mut ord: Ordinals<Tag, Out> = Ordinals::new(window(1));
   assert!(ord.hold(0, Some(M_A), None).is_none());
   assert!(ord.wants_origin(0, false));
-  assert_eq!(ord.gate(1, Some(M_B), false), Gate::Open);
+  assert_eq!(ord.gate(1, Some(M_B), false), Gate::Wait);
+  assert_eq!(ord.gate(1, Some(M_A), false), Gate::Open);
   let (sent, unused) = ord.output(0, false, Out(7), None);
   assert_eq!(sent.err().map(|out| out.0), Some(7));
   assert!(unused.is_none());
+
+  assert!(ord.hold(0, None, None).is_none());
+  assert_eq!(ord.gate(1, Some(M_B), false), Gate::Open);
+
+  assert!(ord.hold(0, Some(M_A), None).is_none());
+  assert!(ord.hold(0, Some(M_A), Some(Tag(10))).is_none());
+  assert!(ord.held.is_empty(), "the entry says who has it");
+  assert_eq!(ord.gate(1, Some(M_B), false), Gate::Wait);
+  assert!(ord.settle(0, Fate::Whole, None).is_none());
+
+  assert!(ord.hold(1, Some(M_A), None).is_none());
+  assert!(ord.settle(1, Fate::Whole, None).is_none());
+  assert!(ord.held.is_empty(), "a settled item is in nobody's hands");
 }
 
 #[derive(Clone, Copy)]
@@ -557,6 +573,45 @@ const fn origin_tag(lane: usize, ordinal: u64) -> u64 {
   ((lane as u64) << 32) | ordinal
 }
 
+/// The items whose origin cannot be cloned in one step of the team: a bit for each ordinal, by its
+/// last three bits.
+#[derive(Clone, Copy)]
+struct Fails(u8);
+
+impl Fails {
+  const NONE: Self = Self(0);
+
+  const fn of(self, item: Queued) -> bool {
+    self.0 >> (item.ordinal % 8) & 1 == 1
+  }
+
+  /// What a door has of `item`'s origin once it asked its lane: none, where the lane wants none, or
+  /// where the clone fails.
+  fn cloned(self, lanes: &[Ordinals<Tag, Out>], item: Queued) -> Option<Tag> {
+    let wants = lanes[item.lane].wants_origin(item.ordinal, false);
+    (wants && !self.of(item)).then_some(Tag(origin_tag(item.lane, item.ordinal)))
+  }
+
+  /// Settles `item`. One that has no entry, and whose origin cannot be cloned now, is told no mark.
+  fn settle(
+    self,
+    lanes: &mut [Ordinals<Tag, Out>],
+    untold: &mut [BTreeSet<u64>],
+    item: Queued,
+    fate: Fate,
+  ) {
+    if self.of(item) && lanes[item.lane].wants_origin(item.ordinal, false) {
+      untold[item.lane].insert(item.ordinal);
+    }
+    let origin = self.cloned(lanes, item);
+    assert!(
+      lanes[item.lane]
+        .settle(item.ordinal, fate, origin)
+        .is_none()
+    );
+  }
+}
+
 fn shuffle<T>(items: &mut [T], mut seed: u64) {
   for end in (1..items.len()).rev() {
     seed = seed
@@ -567,7 +622,13 @@ fn shuffle<T>(items: &mut [T], mut seed: u64) {
   }
 }
 
-fn advance_worker(worker: &mut Worker, lanes: &mut [Ordinals<Tag, Out>], next_out: &mut u64) {
+fn advance_worker(
+  worker: &mut Worker,
+  lanes: &mut [Ordinals<Tag, Out>],
+  untold: &mut [BTreeSet<u64>],
+  next_out: &mut u64,
+  fails: Fails,
+) {
   let me = worker.id();
   let Some(turn) = &mut worker.turn else {
     return;
@@ -577,15 +638,28 @@ fn advance_worker(worker: &mut Worker, lanes: &mut [Ordinals<Tag, Out>], next_ou
     return;
   };
   if front.sent < front.item.outputs {
-    match lanes[front.item.lane].gate(front.item.ordinal, Some(me), false) {
+    let item = front.item;
+    if lanes[item.lane].wants_origin(item.ordinal, false) {
+      let Some(origin) = fails.cloned(lanes, item) else {
+        // The door's panic gives the item up.
+        turn.items.pop_front();
+        fails.settle(lanes, untold, item, Fate::GivenUp(OutcomeKind::Displaced));
+        if turn.items.is_empty() {
+          worker.turn = None;
+        }
+        return;
+      };
+      assert!(
+        lanes[item.lane]
+          .hold(item.ordinal, Some(me), Some(origin))
+          .is_none()
+      );
+    }
+    match lanes[item.lane].gate(item.ordinal, Some(me), false) {
       Gate::Open => {
         let value = *next_out;
         *next_out += 1;
-        let origin = lanes[front.item.lane]
-          .wants_origin(front.item.ordinal, false)
-          .then_some(Tag(origin_tag(front.item.lane, front.item.ordinal)));
-        let (sent, unused) =
-          lanes[front.item.lane].output(front.item.ordinal, false, Out(value), origin);
+        let (sent, unused) = lanes[item.lane].output(item.ordinal, false, Out(value), None);
         assert!(sent.is_ok() && unused.is_none());
         front.sent += 1;
       }
@@ -594,14 +668,7 @@ fn advance_worker(worker: &mut Worker, lanes: &mut [Ordinals<Tag, Out>], next_ou
     }
   } else {
     let done = turn.items.pop_front().expect("front item stands");
-    let origin = lanes[done.item.lane]
-      .wants_origin(done.item.ordinal, false)
-      .then_some(Tag(origin_tag(done.item.lane, done.item.ordinal)));
-    assert!(
-      lanes[done.item.lane]
-        .settle(done.item.ordinal, Fate::Whole, origin)
-        .is_none()
-    );
+    fails.settle(lanes, untold, done.item, Fate::Whole);
     if turn.items.is_empty() {
       worker.turn = None;
     }
@@ -637,6 +704,7 @@ fn run_team(lane_counts: &[Vec<u8>], win: NonZeroUsize, width: usize, draws: &[S
     })
     .collect();
   let mut seen: Vec<Vec<Seen>> = (0..lane_counts.len()).map(|_| Vec::new()).collect();
+  let mut untold: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); lane_counts.len()];
   let mut next_out: u64 = 0;
 
   let drain_all = |lanes: &mut [Ordinals<Tag, Out>], seen: &mut [Vec<Seen>]| {
@@ -679,6 +747,11 @@ fn run_team(lane_counts: &[Vec<u8>], win: NonZeroUsize, width: usize, draws: &[S
   };
 
   for &(who, choice, loss, seed) in draws {
+    let fails = if loss & 0x30 == 0 {
+      Fails(seed.to_le_bytes()[7])
+    } else {
+      Fails::NONE
+    };
     let idx = usize::from(who) % width;
     let me = workers[idx].id();
     if workers[idx].turn.is_none() {
@@ -693,9 +766,7 @@ fn run_team(lane_counts: &[Vec<u8>], win: NonZeroUsize, width: usize, draws: &[S
       let take_again = has_again && (!has_fresh || (choice & 1) == 0);
       if take_again {
         let item = again.pop_front().expect("an item waits to be asked again");
-        let origin = lanes[item.lane]
-          .wants_origin(item.ordinal, false)
-          .then_some(Tag(origin_tag(item.lane, item.ordinal)));
+        let origin = fails.cloned(&lanes, item);
         assert!(
           lanes[item.lane]
             .hold(item.ordinal, Some(me), origin)
@@ -713,9 +784,7 @@ fn run_team(lane_counts: &[Vec<u8>], win: NonZeroUsize, width: usize, draws: &[S
             let Some(item) = queue.pop_front() else {
               break;
             };
-            let origin = lanes[item.lane]
-              .wants_origin(item.ordinal, false)
-              .then_some(Tag(origin_tag(item.lane, item.ordinal)));
+            let origin = fails.cloned(&lanes, item);
             assert!(
               lanes[item.lane]
                 .hold(item.ordinal, Some(me), origin)
@@ -736,30 +805,27 @@ fn run_team(lane_counts: &[Vec<u8>], win: NonZeroUsize, width: usize, draws: &[S
       let turn = workers[idx].turn.take().expect("worker has a turn");
       for held in turn.items {
         if turn.fresh && held.sent == 0 {
+          let origin = fails.cloned(&lanes, held.item);
           assert!(
             lanes[held.item.lane]
-              .hold(held.item.ordinal, None, None)
+              .hold(held.item.ordinal, None, origin)
               .is_none()
           );
           again.push_back(held.item);
         } else {
-          let origin = lanes[held.item.lane]
-            .wants_origin(held.item.ordinal, false)
-            .then_some(Tag(origin_tag(held.item.lane, held.item.ordinal)));
-          assert!(
-            lanes[held.item.lane]
-              .settle(
-                held.item.ordinal,
-                Fate::GivenUp(OutcomeKind::Displaced),
-                origin,
-              )
-              .is_none()
-          );
+          let fate = Fate::GivenUp(OutcomeKind::Displaced);
+          fails.settle(&mut lanes, &mut untold, held.item, fate);
         }
       }
       workers[idx].generation += 1;
     } else {
-      advance_worker(&mut workers[idx], &mut lanes, &mut next_out);
+      advance_worker(
+        &mut workers[idx],
+        &mut lanes,
+        &mut untold,
+        &mut next_out,
+        fails,
+      );
     }
     drain_all(&mut lanes, &mut seen);
     check_progress(&workers, &lanes, &fresh, &again);
@@ -780,9 +846,7 @@ fn run_team(lane_counts: &[Vec<u8>], win: NonZeroUsize, width: usize, draws: &[S
               let Some(item) = queue.pop_front() else {
                 break;
               };
-              let origin = lanes[item.lane]
-                .wants_origin(item.ordinal, false)
-                .then_some(Tag(origin_tag(item.lane, item.ordinal)));
+              let origin = Fails::NONE.cloned(&lanes, item);
               assert!(
                 lanes[item.lane]
                   .hold(item.ordinal, Some(me), origin)
@@ -798,9 +862,7 @@ fn run_team(lane_counts: &[Vec<u8>], win: NonZeroUsize, width: usize, draws: &[S
           step_moved = true;
         } else if has_again {
           let item = again.pop_front().expect("an item waits to be asked again");
-          let origin = lanes[item.lane]
-            .wants_origin(item.ordinal, false)
-            .then_some(Tag(origin_tag(item.lane, item.ordinal)));
+          let origin = Fails::NONE.cloned(&lanes, item);
           assert!(
             lanes[item.lane]
               .hold(item.ordinal, Some(me), origin)
@@ -813,7 +875,13 @@ fn run_team(lane_counts: &[Vec<u8>], win: NonZeroUsize, width: usize, draws: &[S
           step_moved = true;
         }
       } else if !is_waiting(&workers[idx], &lanes) {
-        advance_worker(&mut workers[idx], &mut lanes, &mut next_out);
+        advance_worker(
+          &mut workers[idx],
+          &mut lanes,
+          &mut untold,
+          &mut next_out,
+          Fails::NONE,
+        );
         step_moved = true;
       }
       if step_moved {
@@ -833,7 +901,13 @@ fn run_team(lane_counts: &[Vec<u8>], win: NonZeroUsize, width: usize, draws: &[S
   assert!(workers.iter().all(|worker| worker.turn.is_none()));
 
   for (lane_idx, (lane, log)) in lanes.iter_mut().zip(seen.iter()).enumerate() {
-    let mut expected_next = 0_u64;
+    let told = |mut next: u64| {
+      while untold[lane_idx].contains(&next) {
+        next += 1;
+      }
+      next
+    };
+    let mut expected_next = told(0);
     for entry in log {
       match *entry {
         Seen::Output {
@@ -853,7 +927,7 @@ fn run_team(lane_counts: &[Vec<u8>], win: NonZeroUsize, width: usize, draws: &[S
         } => {
           assert_eq!(ordinal, expected_next);
           assert_eq!(origin, origin_tag(lane_idx, ordinal));
-          expected_next += 1;
+          expected_next = told(expected_next + 1);
         }
       }
     }
@@ -861,6 +935,7 @@ fn run_team(lane_counts: &[Vec<u8>], win: NonZeroUsize, width: usize, draws: &[S
     assert!(!lane.may_leave());
     assert!(lane.leave().is_none());
     assert!(lane.items.is_empty() && lane.tails.is_empty() && !lane.out);
+    assert!(lane.held.is_empty());
     let mut spent = Vec::new();
     lane.empty(&mut spent);
     assert!(spent.is_empty());
@@ -879,7 +954,8 @@ proptest! {
   #![proptest_config(properties())]
 
   /// One or two lanes over a small pooled team never stand still, and pass every settled mark and
-  /// output on in each lane's order.
+  /// output on in each lane's order, also where the origin of an item cannot be cloned at some of
+  /// its doors.
   #[test]
   #[cfg_attr(miri, ignore)]
   fn an_ordered_team_never_stands_still(

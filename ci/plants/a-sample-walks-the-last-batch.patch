@@ -1,14 +1,14 @@
 diff --git a/src/claim.rs b/src/claim.rs
-index 7f4dbc9..369c286 100644
+index 8c1d70d..770728e 100644
 --- a/src/claim.rs
 +++ b/src/claim.rs
-@@ -714,7 +714,9 @@ impl<G: Claim> Claims<G> {
+@@ -864,7 +864,9 @@ impl<G: Claim> Claims<G> {
    pub(crate) fn in_hand(&self) -> usize {
      let book = lock(&self.book);
      match &*book {
 -      Book::Open { unsettled, .. } => *unsettled,
 +      Book::Open { spots, .. } => walk(spots)
-+        .filter(|spot| matches!(spot, Spot::Resting(_) | Spot::Out))
++        .filter(|spot| matches!(spot, Spot::Resting(_) | Spot::Out(_)))
 +        .count(),
        Book::Closed(_) => 0,
      }

@@ -60,7 +60,7 @@ use crate::{
   member::Caught,
   pooled::{Band, Banded, Resolved},
   quarantine::Quarantine,
-  reorder::{Reorder, lane::Shared},
+  reorder::{Reorder, lane::Lanes},
   requests::{ServiceCell, ServiceCellBuilder},
   streams::StreamId,
   supervisor::{Action, Input, Supervisor, Timer},
@@ -123,7 +123,7 @@ struct Sim<F: Field = PoolField> {
   log: Log,
   below: Below<Out>,
   /// Before an order: what its clones share, and what the node below was told.
-  ordered: Option<Weak<Shared<Edge<Out>, u64, Out>>>,
+  ordered: Option<Weak<Lanes<Edge<Out>, u64, Out>>>,
   below_log: Log,
   /// How far the audit has read `below_log`, and the lowest ordinal of each lane that may still
   /// speak there.
@@ -1240,7 +1240,7 @@ impl<F: Field> Sim<F> {
     };
     let mut members = Vec::with_capacity(live.len());
     for g in live {
-      let turns = self.gens[g].turns();
+      let turns = self.gens[g].reach.words().works();
       let Some(way) = self.way.as_ref() else {
         continue;
       };

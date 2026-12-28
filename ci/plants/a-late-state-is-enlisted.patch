@@ -1,0 +1,18 @@
+diff --git a/src/member.rs b/src/member.rs
+index 139581c..ef9679a 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -4239,11 +4239,8 @@ where
+           .is_err();
+         // A build that failed has no state to let go of, and its answer decides whether its member
+         // is built again: it is stated, however late it comes.
+-        self.phase = if fenced && matches!(built, BuildEnd::Built) {
+-          Phase::LetGo
+-        } else {
+-          Phase::BuildFact(built)
+-        };
++        let _ = fenced;
++        self.phase = Phase::BuildFact(built);
+         Ask::Go
+       }
+       Phase::BuildFact(built) => match built {

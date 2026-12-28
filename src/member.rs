@@ -1341,6 +1341,42 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
     }
   }
 
+  /// A request's door is let go while its reply rests in the member's cell: the request was sent,
+  /// and nobody waits for its answer now. Its service reads it withdrawn from here on. This comes as
+  /// the door goes, and not with the poll's cleanup, since a poll may go on for long. What the reply
+  /// holds of a caller's still waits for that cleanup.
+  ///
+  /// A withdrawal may run a waker of the service's: it is made under `Requesting`, with the door bit
+  /// clear, so that one that hangs blames no item. A write that meets the fence is ignored: whoever
+  /// takes the generation back withdraws the reply that it finds here, and one that is out goes
+  /// here.
+  fn withdraw_the_request(&self) {
+    let stage = self.ledger.stage();
+    let _ = self
+      .heartbeat
+      .set(self.beat, Activity::Requesting, stage, true, false);
+    let Some((mut reply, waker)) = self.request.take_reply() else {
+      return;
+    };
+    // Empty, and so with nothing allocated, unless a waker panicked. The doors are not borrowed
+    // while it runs.
+    let mut caught = Vec::new();
+    reply.withdraw(&mut caught);
+    match self.request.park(ParkedRequest::Reply(reply), waker) {
+      Ok(()) => {}
+      Err(ParkError::Closed(thing, waker) | ParkError::Occupied(thing, waker)) => {
+        let_go(waker, CallbackKind::Waker, &mut caught);
+        match thing {
+          ParkedRequest::Reply(reply) => reply.drop_catching(&mut caught),
+          ParkedRequest::Reserve(reserve) => reserve.release(&mut caught),
+        }
+      }
+    }
+    if !caught.is_empty() {
+      self.caught.borrow_mut().append(&mut caught);
+    }
+  }
+
   /// The write of a door that its body let go of: `Working`, with the call bit, and with the door
   /// bit clear. What the body does in the rest of that poll is the body's own time, and no longer
   /// a wait of that door's. A write that meets the fence is ignored: the poll's end meets it again.
@@ -1929,19 +1965,21 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
 }
 
 impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoors<'_, G, D> {
+  /// Past the fence each item that the body did not answer is the team's: it reads as settled from
+  /// then on, as every other door says of it, whether the team has taken its claim by now or not.
   fn is_answered(&self, at: usize) -> bool {
-    !self.claims.holds(at)
+    self.heartbeat.is_fenced() || !self.claims.holds(at)
   }
 
   fn is_given_up(&self, at: usize) -> bool {
-    !self.claims.holds(at) && !self.ledger.is_answered(at)
+    <Self as Doors<O, G::Answer>>::is_answered(self, at) && !self.ledger.is_answered(at)
   }
 
   /// A caller's `is_withdrawn` that panics reads `false`, and its payload is kept under that
   /// call's name: no code of a claim's unwinds a body. A withdrawal reads `true` only where the
   /// claim is still unsettled after the reading: a settlement by the supervisor during the reading
-  /// comes first, and a `settle` that the reading made, where its claim came back to a closed cell,
-  /// is kept under its own name.
+  /// comes first, as does the fence, past which the item reads as settled; and a `settle` that the
+  /// reading made, where its claim came back to a closed cell, is kept under its own name.
   ///
   /// What the reading caught is kept apart, and joins the doors' own once the claim has answered:
   /// the doors are not borrowed while the claim's code runs, so a claim that reads a sibling's
@@ -1954,7 +1992,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
     if !caught.is_empty() {
       self.caught.borrow_mut().append(&mut caught);
     }
-    answer
+    answer && !self.heartbeat.is_fenced()
   }
 
   fn is_stopping(&self) -> bool {
@@ -1971,6 +2009,9 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
 
   fn request_dropped(&self) {
     self.request_dropped.store(true, Ordering::Relaxed);
+    if self.request.has_parked() {
+      self.withdraw_the_request();
+    }
     self.write_let_go();
   }
 
@@ -2539,7 +2580,10 @@ pub(crate) struct Hands<I, G: Claim, D, O> {
   /// in the order of those places. The ledger refuses the entries in that order, so each refusal
   /// takes the front once, and settling a batch costs one step for each entry refused.
   quarantined: VecDeque<(usize, Loss)>,
-  /// The blamed item's place, and its fingerprint, read with its claim at rest: the settle that
+  /// The fingerprints that this turn read, each with its item's place in the batch, on their way to
+  /// the items' claims.
+  prints: Vec<(usize, Box<Fingerprint>)>,
+  /// The blamed item's place, and its fingerprint, read from its claim at rest: the settle that
   /// blames it quarantines the fingerprint, once it has taken the claim and before it answers.
   blame: Option<(usize, Fingerprint)>,
   /// Whether the settle that blames the turn's item took its claim: whether this member blamed it.
@@ -2735,8 +2779,10 @@ impl<I, G: Claim, D: Downstream<G::Origin, O>, O> Hands<I, G, D, O>
 where
   G::Fault: fmt::Display,
 {
-  /// The hands of `member`'s state, of the team `label`, over `shares`.
+  /// The hands of `member`'s state, of the team `label`, over `shares`: from here on a blame that
+  /// closes the member's claims has the team's quarantine.
   pub(crate) fn new(member: Member, label: Utf8Bytes, shares: Shares<I, G, D>) -> Self {
+    shares.claims.blame_into(Arc::clone(&shares.quarantine));
     Self {
       member,
       label,
@@ -2752,6 +2798,7 @@ where
       items: Vec::new(),
       filed: Vec::new(),
       quarantined: VecDeque::new(),
+      prints: Vec::new(),
       blame: None,
       blamed: false,
       marked: false,
@@ -2810,14 +2857,19 @@ where
     Lent::Closed
   }
 
-  /// Reads what stands against each entry: whether its caller let go; then, only where the
-  /// quarantine is not empty, its fingerprint, and the loss that blamed it, kept in the order of
-  /// the entries' places. Then the ledger is told that the turn began.
+  /// Reads what stands against each entry: whether its caller let go; and then the loss that the
+  /// quarantine holds against its fingerprint, kept in the order of the entries' places. Then the
+  /// ledger is told that the turn began.
+  ///
+  /// The item's first turn reads its fingerprint, whether the quarantine holds anything or not, and
+  /// puts it with the item's claim. From then on it is the claim's: in a suspect's turn, and where
+  /// the item is blamed, be it by a team whose member never comes back from this turn's call.
   ///
   /// Nothing is read against an item that a `prepare` began on already: from then on the team works
   /// it to its end, and its body asks by itself whether its caller let go.
   pub(crate) fn begin(&mut self) {
     let reads = self.kind != TurnKind::Advance && !self.second;
+    let first = self.kind != TurnKind::Suspect && self.shares.quarantine.remembers();
     let watched = !self.shares.quarantine.is_empty();
     let mut entries = Vec::with_capacity(self.places.len());
     for at in 0..self.places.len() {
@@ -2831,13 +2883,16 @@ where
         &mut self.caught,
       ) {
         Some(OutcomeKind::Withdrawn)
-      } else if watched && let Some(loss) = self.blamed(at) {
+      } else if let Some(loss) = self.blamed(at, first, watched) {
         self.quarantined.push_back((at, loss));
         Some(OutcomeKind::Quarantined)
       } else {
         None
       };
       entries.push(against);
+    }
+    if !self.prints.is_empty() {
+      self.shares.claims.keep_prints(&mut self.prints);
     }
     self.handle(Input::Began {
       kind: self.kind,
@@ -3185,12 +3240,25 @@ where
     self.actions.reverse();
   }
 
-  /// The loss that the quarantine holds against the fingerprint of the payload at `at`, where it
-  /// has one.
-  fn blamed(&mut self, at: usize) -> Option<Loss> {
-    let place = self.places.get(at)?.as_ref()?;
-    let fingerprint = read_fingerprint(self.shares.fingerprint, &place.item, &mut self.caught)?;
-    self.shares.quarantine.blamed(&fingerprint)
+  /// The loss that the quarantine holds against the fingerprint of the item at `at`, where it has
+  /// one. `first`: it is the item's first turn, which reads that fingerprint, and keeps it. Else the
+  /// item's claim has it, where one was read. `watched`: the quarantine holds something.
+  fn blamed(&mut self, at: usize, first: bool, watched: bool) -> Option<Loss> {
+    let fingerprint = if first {
+      let place = self.places.get(at)?.as_ref()?;
+      let read = read_fingerprint(self.shares.fingerprint, &place.item, &mut self.caught)?;
+      self.prints.push((at, Box::new(read)));
+      read
+    } else if watched {
+      self.shares.claims.fingerprint(at)?
+    } else {
+      return None;
+    };
+    if watched {
+      self.shares.quarantine.blamed(&fingerprint)
+    } else {
+      None
+    }
   }
 
   /// A refusal: the claim at `at`, where it is still there, is settled so, and then its `settled`
@@ -3376,14 +3444,10 @@ where
     }
   }
 
-  /// The blamed item's fingerprint, read under a catch with its claim at rest, and kept for the
-  /// settle that blames it.
+  /// The blamed item's fingerprint, as its claim at rest has it, kept for the settle that blames it.
   fn quarantine(&mut self, at: usize) {
-    let Some(Some(place)) = self.places.get(at) else {
-      return;
-    };
-    self.blame = read_fingerprint(self.shares.fingerprint, &place.item, &mut self.caught)
-      .map(|fingerprint| (at, fingerprint));
+    let fingerprint = self.shares.claims.fingerprint(at);
+    self.blame = fingerprint.map(|fingerprint| (at, fingerprint));
   }
 
   /// The item at `at` is asked again, alone, and only where its `requeued` mark was told. The mark
@@ -3676,7 +3740,8 @@ impl<G: Claim, D: Downstream<G::Origin, O>, O> Acts<G> for OnMember<'_, G, D, O>
   }
 }
 
-/// How many takes a task member makes in one poll before yielding its worker back.
+/// How many takes a task member makes in one poll before yielding its worker back; and how many
+/// listings one take of a keyed member's may find worth nothing before it does.
 #[allow(
   dead_code,
   reason = "driven from the member's thread and the supervisor's driver"
@@ -4209,7 +4274,19 @@ where
         Ask::Build
       }
       Phase::BuildWrite(built) => {
-        self.write(Activity::Idle, None, false, false, Phase::BuildFact(built))
+        let fenced = self
+          .words
+          .heartbeat()
+          .set(&self.beat, Activity::Idle, None, false, false)
+          .is_err();
+        // A build that failed has no state to let go of, and its answer decides whether its member
+        // is built again: it is stated, however late it comes.
+        self.phase = if fenced && matches!(built, BuildEnd::Built) {
+          Phase::LetGo
+        } else {
+          Phase::BuildFact(built)
+        };
+        Ask::Go
       }
       Phase::BuildFact(built) => match built {
         BuildEnd::Built => {
@@ -4300,13 +4377,25 @@ where
           Poll::Ready(Took::Finish) => {
             self.takes_this_poll = self.takes_this_poll.saturating_add(1);
             // An aborting stop gives no hook: the state goes as a closed stream's does, and the next
-            // take reads the stop.
-            self.phase = if self.words.stop().is_raised() {
+            // take reads the stop. Such a stop ends the input before it signals the members, so the
+            // take may have found the end while this member's own word is still to come: the team's
+            // record says so by then.
+            let ends_early = self.words.stop().is_raised()
+              || self
+                .hands
+                .as_ref()
+                .is_some_and(|hands| hands.shares.record.is_ended_early());
+            self.phase = if ends_early {
               Phase::StateWrite
             } else {
               Phase::FinishBegin
             };
             Ask::Go
+          }
+          Poll::Ready(Took::Yield) => {
+            self.takes_this_poll = 0;
+            self.phase = Phase::TakeWrite;
+            Ask::Yield
           }
           Poll::Ready(Took::Ended) => {
             self.aborting = false;
@@ -4492,6 +4581,7 @@ where
           self.phase = Phase::LetGo;
           Ask::Go
         } else {
+          self.words.count_hook();
           self.phase = Phase::Finishing;
           Ask::Finish
         }
@@ -5192,6 +5282,7 @@ impl<G: Claim, D: Downstream<G::Origin, O>, O> Doors<O, G::Answer> for ObservedD
 
   fn request_dropped(&self) {
     <MemberDoors<'_, G, D> as Doors<O, G::Answer>>::request_dropped(self.doors);
+    self.flush_caught_shared();
   }
 
   fn give_up_stream(&mut self) {

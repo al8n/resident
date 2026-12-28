@@ -1,0 +1,13 @@
+diff --git a/src/claim.rs b/src/claim.rs
+index 8c1d70d..f3b0690 100644
+--- a/src/claim.rs
++++ b/src/claim.rs
+@@ -703,7 +703,7 @@ impl<G: Claim> Claims<G> {
+         for spot in walk(spots) {
+           let print = match spot {
+             Spot::Resting(claim) => claim.fingerprint(),
+-            Spot::Out(print) => *print,
++            Spot::Out(_) => None,
+             Spot::Taken | Spot::Owed(_) => None,
+           };
+           if let Some(print) = print {

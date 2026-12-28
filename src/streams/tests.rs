@@ -5,6 +5,7 @@ use core::{
 };
 use std::{
   collections::{BTreeSet, VecDeque},
+  panic::{AssertUnwindSafe, catch_unwind},
   rc::Rc,
 };
 
@@ -32,6 +33,9 @@ const V: u64 = 5;
 const B1: u64 = 1;
 const B2: u64 = 2;
 const B3: u64 = 3;
+
+/// A scope later than the others, which a table of `Fussy` ones remembers as released.
+const GONE: u64 = 9;
 
 const S0: StreamId = StreamId(0);
 const S1: StreamId = StreamId(1);
@@ -203,7 +207,7 @@ impl Cells for Probe {
     self.0.started.get()
   }
 
-  fn close(&self, _: &Locked) {
+  fn close(&self, _: &Locked, _: &Unanswered<Infallible>) {
     self.record(Call::Close);
     self.0.closed.set(true);
   }
@@ -274,6 +278,14 @@ impl Table {
   /// state rests in their entries.
   fn new() -> Self {
     Self::with(MobilityKind::Movable, None, &[M0, M1])
+  }
+
+  /// The same table, which remembers the newest `most` scopes that its releases cover.
+  fn remembering(self, most: usize) -> Self {
+    Self {
+      streams: self.streams.remembering(most),
+      ..self
+    }
   }
 
   /// A lookup of `key` under `scope`, of an item that ends its stream where `ends` says, with
@@ -372,10 +384,8 @@ impl Table {
 
   /// A release of those of `scopes` that the table knows.
   fn release(&mut self, scopes: &[u64]) -> (usize, Deferred<u64, u64, Probe>) {
-    let covered = self
-      .streams
-      .scopes()
-      .covered(|scope| scopes.contains(scope));
+    let known = self.streams.scopes();
+    let covered = known.covered(|scope| scopes.contains(scope));
     let answer = self.streams.release(&covered);
     self.streams.audit();
     answer
@@ -674,14 +684,20 @@ struct Armed {
 
 impl Armed {
   /// K's stream under B2, worked by m0, on a line that has seen B1 too; Q's stream of no scope; and
-  /// R's stream under B2. Both switches are disarmed.
+  /// R's stream under B2. The table remembers the release of `GONE`, which no line has seen since.
+  /// Both switches are disarmed.
   fn new() -> Self {
     let mut table = Self {
-      streams: Streams::new(MobilityKind::Movable, width(2), None),
+      streams: Streams::new(MobilityKind::Movable, width(2), None).remembering(4),
       keys: Rc::new(Cell::new(None)),
       scopes: Rc::new(Cell::new(None)),
     };
     table.streams.enlisted(M0);
+    let gone = ReleasedScopes {
+      most: 4,
+      held: vec![(table.scope(GONE), 0)],
+    };
+    table.streams.released = gone;
     for (key, scope) in [(K, Some(B2)), (K, Some(B1)), (Q, None), (R, Some(B2))] {
       table.lookup(key, scope, false);
     }
@@ -723,7 +739,8 @@ impl Armed {
   /// A release of B2, whose comparisons panic against `against` from the door on: what a release
   /// asks of `scopes` is asked before.
   fn release(&mut self, against: Option<u64>) -> String {
-    let covered = self.streams.scopes().covered(|scope| scope.number == B2);
+    let known = self.streams.scopes();
+    let covered = known.covered(|scope| scope.number == B2);
     self.scopes.set(against);
     let (ended, step) = self.streams.release(&covered);
     as_text(ended, step)
@@ -921,25 +938,15 @@ fn a_later_scope_leaves_a_stream_whose_last_item_is_on_its_way() {
 
 #[test]
 fn a_later_scope_interrupts_a_stream_that_cannot_end_whole() {
-  let mut table = Table::new();
-  // K's line remembers B1 after B1's stream has left, and a stream of no scope opens on it.
-  assert_eq!(table.look(K, Some(B1), false), opened(S0));
-  assert_eq!(table.dropped(S0, false).actions, [close(S0, Ended, Nobody)]);
-  assert_eq!(table.look(K, None, false), opened(S1));
-  table.commit(S1);
-  assert!(table.assign(S1, M0));
-  // B1 is released, so S1's ending item is refused: S1 is sealed `Closing`, with one item pending.
-  let (ended, step) = table.release(&[B1]);
-  assert_eq!(ended, 0);
-  quiet(step);
-  assert_eq!(table.look(K, None, true), refused(Released));
-  assert_eq!(table.probe(S1).told_seal(), Some(Seal::Closing));
-  assert_eq!(table.probe(S1).pending(), 1);
-  let (lookup, step) = table.lookup(K, Some(B2), false, None);
+  let mut table = closing_with_one_pending();
+  table.commit(S0);
+  // B2's stream leaves, so S0 is its key's newest again.
+  assert_eq!(table.dropped(S1, false).actions, [close(S1, Ended, Nobody)]);
+  let (lookup, step) = table.lookup(K, Some(B3), false, None);
   assert_eq!(lookup, opened(S2));
-  assert_eq!(step.actions, [close(S1, Superseded, Anyone)]);
+  assert_eq!(step.actions, [close(S0, Superseded, Anyone)]);
   assert!(table.probe(S2).opening().waits);
-  assert_eq!(table.ended(S1, M1).actions, [promote(S2)]);
+  assert_eq!(table.ended(S0, M1).actions, [promote(S2)]);
 }
 
 #[test]
@@ -1217,18 +1224,18 @@ fn a_give_up_changes_nothing_where_the_newest_entry_is_no_stream() {
   assert_eq!(table.streams.tombstones(), 1);
 }
 
-/// A table of one line, K's, which refuses an item of its latest scope, B1, or of none: B1 was
-/// released once its stream had left. The line holds S1, a stream of no scope, which m0 took and of
-/// which one reserve is pending; an ending item of K, refused as it is, seals it `Closing`.
-fn on_a_released_line() -> Table {
+/// A table of one line, K's. Its first stream, S0, is B1's: m0 took it, one reserve of it is
+/// pending, and its ending reserve is dropped once B2's stream, S1, waits behind it. So S0 is
+/// sealed `Closing`, and waits for its reserve.
+fn closing_with_one_pending() -> Table {
   let mut table = Table::new();
   assert_eq!(table.look(K, Some(B1), false), opened(S0));
-  assert_eq!(table.dropped(S0, false).actions, [close(S0, Ended, Nobody)]);
-  assert_eq!(table.look(K, None, false), opened(S1));
-  assert!(table.assign(S1, M0));
-  let (ended, step) = table.release(&[B1]);
-  assert_eq!(ended, 0);
-  quiet(step);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, Some(B1), true), existing(S0));
+  assert_eq!(table.look(K, Some(B2), false), opened(S1));
+  quiet(table.dropped(S0, true));
+  assert_eq!(table.probe(S0).told_seal(), Some(Seal::Closing));
+  assert_eq!(table.probe(S0).pending(), 1);
   table
 }
 
@@ -1248,11 +1255,12 @@ fn k14_nobody_drops_the_state_of_a_stream_that_no_member_has_had() {
 
 #[test]
 fn k14_nobody_drops_the_state_of_a_stream_that_never_started() {
-  let mut table = on_a_released_line();
-  assert_eq!(table.look(K, None, true), refused(Released));
-  assert_eq!(table.probe(S1).told_seal(), Some(Seal::Closing));
-  assert_eq!(table.dropped(S1, false).actions, [close(S1, Ended, Nobody)]);
-  assert_eq!(table.streams.tracked_keys(), 0);
+  let mut table = closing_with_one_pending();
+  assert_eq!(
+    table.dropped(S0, false).actions,
+    [close(S0, Ended, Nobody), promote(S1)]
+  );
+  assert_eq!(table.streams.open_streams(), 1);
 }
 
 #[test]
@@ -1466,15 +1474,18 @@ fn p15_a_dropped_ending_reserve_of_the_newest_stream_withdraws_its_seal() {
 
 #[test]
 fn p15_a_seal_ends_a_stream_that_holds_nothing() {
-  let mut table = on_a_released_line();
-  table.commit(S1);
-  table.settle(S1);
-  assert_eq!(table.probe(S1).pending(), 0);
-  table.probe(S1).calls();
-  let (lookup, step) = table.lookup(K, None, true, None);
-  assert_eq!(lookup, refused(Released));
-  assert_eq!(step.actions, [close(S1, Ended, Anyone)]);
-  let calls = table.probe(S1).calls();
+  let mut table = Table::new();
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  table.commit(S0);
+  assert!(table.assign(S0, M0));
+  assert_eq!(table.look(K, Some(B1), true), existing(S0));
+  table.settle(S0);
+  assert_eq!(table.look(K, Some(B2), false), opened(S1));
+  table.probe(S0).calls();
+  // Its ending item will not come, and nothing else of it is pending.
+  let step = table.dropped(S0, true);
+  assert_eq!(step.actions, [close(S0, Ended, Anyone)]);
+  let calls = table.probe(S0).calls();
   let sealed = calls
     .iter()
     .position(|call| *call == Call::Seal(Some(Seal::Closing)));
@@ -1483,9 +1494,7 @@ fn p15_a_seal_ends_a_stream_that_holds_nothing() {
     matches!((sealed, read), (Some(sealed), Some(read)) if sealed < read),
     "{calls:?}"
   );
-  // Another ending item leaves the ended entry as it is.
-  assert_eq!(table.look(K, None, true), refused(Released));
-  assert_eq!(table.streams.entries[&S1].awaits(), Some(Awaits::Anyone));
+  assert_eq!(table.streams.entries[&S0].awaits(), Some(Awaits::Anyone));
 }
 
 #[test]
@@ -1838,7 +1847,7 @@ type Door = fn(&mut Armed);
 #[test]
 fn a_comparison_that_panics_leaves_the_table_as_it_was() {
   // Each door, armed against one number for its own call alone.
-  let doors: [(&str, Door); 9] = [
+  let doors: [(&str, Door); 12] = [
     ("a lookup of a new key", |table| {
       table.keys.set(Some(K));
       table.lookup(U, None, false);
@@ -1870,6 +1879,21 @@ fn a_comparison_that_panics_leaves_the_table_as_it_was() {
     }),
     ("a release, at a scope it covers", |table| {
       table.release(Some(B2));
+    }),
+    // No line, and no stream, knows this scope: only the released ones compare with it.
+    (
+      "a lookup of a key with no line, at a released scope",
+      |table| {
+        table.scopes.set(Some(GONE));
+        table.lookup(U, Some(B3), false);
+      },
+    ),
+    ("a lookup of a later scope, at a released scope", |table| {
+      table.scopes.set(Some(GONE));
+      table.lookup(K, Some(B3), false);
+    }),
+    ("a release, at a released scope", |table| {
+      table.release(Some(GONE));
     }),
     ("a reading of the scopes", |table| {
       table.scopes.set(Some(B1));
@@ -1938,7 +1962,9 @@ fn a_lookup_hashes_nothing() {
     queue.lower();
     drop(streams.dropped(*id, false));
   }
-  drop(streams.release(&streams.scopes().covered(|_| true)));
+  let known = streams.scopes();
+  drop(streams.release(&known.covered(|_| true)));
+  drop(known);
   read("a door that takes lines out");
   drop(streams.closing(Unanswered::Stopped(Stopping::Graceful)));
   drop(streams.swept(Unanswered::Stopped(Stopping::Aborting)));
@@ -1946,80 +1972,36 @@ fn a_lookup_hashes_nothing() {
 }
 
 #[test]
-fn covered_lets_every_clone_go_outside_its_predicates_unwind() {
-  let (scope_drops, held_drops) = (Rc::new(Drops::default()), Rc::new(Drops::default()));
-  let brittle = |number| Brittle {
-    number,
-    drops: Rc::clone(&scope_drops),
-  };
-  let scopes = Scopes(vec![brittle(1), brittle(2), brittle(3)]);
-  // The predicate owns a value whose drop panics too. It covers 1, passes 2 by, and panics at 3.
-  let held = Brittle {
-    number: 0,
-    drops: Rc::clone(&held_drops),
-  };
-  let covered = catch_unwind(AssertUnwindSafe(move || {
-    scopes.covered(move |scope: &Brittle| {
-      // Name the whole value, so the closure captures it and not only its `number` field.
-      let held = &held;
-      assert_eq!(held.number, 0);
-      match scope.number {
-        1 => true,
-        2 => false,
-        _ => panic!("a predicate that panics"),
-      }
-    })
+fn a_predicate_that_panics_leaves_the_snapshot_whole() {
+  let drops = Rc::new(Drops::default());
+  let scopes = Scopes((1..=3).map(|number| brittle(number, &drops)).collect());
+  // It covers 1, passes 2 by, and panics at 3.
+  let covered = catch_unwind(AssertUnwindSafe(|| {
+    let covered = scopes.covered(|scope| match scope.number {
+      1 => true,
+      2 => false,
+      _ => panic!("a predicate that panics"),
+    });
+    covered.0.len()
   }));
   let Err(payload) = covered else {
     panic!("the predicate's panic goes on");
   };
-  // The panic that goes on is the predicate's. Each clone, and the predicate's value, was let go
-  // once, and none inside an unwind.
   assert_eq!(message(&*payload).as_str(), "a predicate that panics");
-  assert_eq!(scope_drops.dropped.get(), 3);
-  assert_eq!(held_drops.dropped.get(), 1);
-  assert_eq!(
-    (scope_drops.unwinding.get(), held_drops.unwinding.get()),
-    (0, 0)
-  );
+  assert_eq!(drops.dropped.get(), 0);
+  dropped_whole(scopes, &drops, 3);
 }
 
 #[test]
-fn covered_lets_each_clone_it_does_not_cover_go_under_a_catch() {
-  let (scope_drops, held_drops) = (Rc::new(Drops::default()), Rc::new(Drops::default()));
-  let brittle = |number| Brittle {
-    number,
-    drops: Rc::clone(&scope_drops),
-  };
-  let scopes = Scopes(vec![brittle(1), brittle(2), brittle(3)]);
-  // The predicate owns a value whose drop panics too. It covers 1 and 3, and passes 2 by.
-  let held = Brittle {
-    number: 0,
-    drops: Rc::clone(&held_drops),
-  };
-  let covered = catch_unwind(AssertUnwindSafe(move || {
-    scopes.covered(move |scope: &Brittle| {
-      // Name the whole value, so the closure captures it and not only its `number` field.
-      let held = &held;
-      assert_eq!(held.number, 0);
-      scope.number != 2
-    })
-  }));
-  let Ok(covered) = covered else {
-    panic!("a drop's panic left `covered`");
-  };
+fn covered_borrows_its_scopes_and_lets_none_go() {
+  let drops = Rc::new(Drops::default());
+  let scopes = Scopes((1..=3).map(|number| brittle(number, &drops)).collect());
+  let covered = scopes.covered(|scope| scope.number != 2);
   let numbers: Vec<u64> = covered.0.iter().map(|scope| scope.number).collect();
   assert_eq!(numbers, [1, 3]);
-  // The clone it passed by, and the predicate's value, were let go once, outside any unwind.
-  assert_eq!(scope_drops.dropped.get(), 1);
-  assert_eq!(held_drops.dropped.get(), 1);
-  assert_eq!(
-    (scope_drops.unwinding.get(), held_drops.unwinding.get()),
-    (0, 0)
-  );
-  // The covered clones are the caller's to let go.
   drop(covered);
-  assert_eq!(scope_drops.dropped.get(), 3);
+  assert_eq!(drops.dropped.get(), 0);
+  dropped_whole(scopes, &drops, 3);
 }
 
 #[test]
@@ -2027,13 +2009,6 @@ fn scopes_lets_each_scope_go_under_a_catch_of_its_own() {
   let drops = Rc::new(Drops::default());
   let scopes = Scopes((1..=3).map(|number| brittle(number, &drops)).collect());
   dropped_whole(scopes, &drops, 3);
-}
-
-#[test]
-fn covered_lets_each_scope_go_under_a_catch_of_its_own() {
-  let drops = Rc::new(Drops::default());
-  let covered = Covered((1..=3).map(|number| brittle(number, &drops)).collect());
-  dropped_whole(covered, &drops, 3);
 }
 
 #[test]
@@ -2116,7 +2091,12 @@ fn a_table_lets_each_key_and_scope_go_under_a_catch_of_its_own() {
   };
   streams.entries.insert(S0, record);
   streams.open = 1;
-  dropped_whole(streams, &drops, 4);
+  // And one scope that was released.
+  streams.released = ReleasedScopes {
+    most: 1,
+    held: vec![(brittle(B2, &drops), 0)],
+  };
+  dropped_whole(streams, &drops, 5);
 }
 
 #[test]
@@ -2180,7 +2160,7 @@ fn k7_the_released_latest_scope_is_refused_and_changes_nothing() {
 }
 
 #[test]
-fn k7_an_ending_item_refused_on_a_released_line_ends_its_stream() {
+fn k7_a_release_ends_a_stream_whose_address_named_no_scope() {
   // One stream at most. K's line remembers B1 after B1's stream has left.
   let mut table = Table::with(MobilityKind::Movable, NonZeroUsize::new(1), &[M0, M1]);
   assert_eq!(table.look(K, Some(B1), false), opened(S0));
@@ -2190,60 +2170,44 @@ fn k7_an_ending_item_refused_on_a_released_line_ends_its_stream() {
   table.commit(S1);
   assert!(table.assign(S1, M0));
   quiet(table.settled(S1, false, Some(M0)));
-  // B1 is released: the release passes S1 by, which was opened under no scope.
+  // It is B1's, the latest scope that K has seen: B1's release ends it.
   let (ended, step) = table.release(&[B1]);
-  assert_eq!(ended, 0);
-  quiet(step);
-  // An item that does not end its stream is refused, and changes nothing; so is an ending item of
-  // B1, which is no scope of S1's.
-  assert_eq!(table.look(K, None, false), refused(Released));
-  assert_eq!(table.probe(S1).told_seal(), None);
-  assert_eq!(table.look(K, Some(B1), true), refused(Released));
-  assert_eq!(table.probe(S1).told_seal(), None);
-  // S1's own ending item is refused too, and is still its stream's own end: S1 is sealed
-  // `Closing` before its count is read, and nothing of it is pending, so it ends at once.
-  table.probe(S1).calls();
-  let (lookup, step) = table.lookup(K, None, true, None);
-  assert_eq!(lookup, refused(Released));
-  assert_eq!(table.probe(S1).told_seal(), Some(Seal::Closing));
-  let calls = table.probe(S1).calls();
-  assert!(
-    calls.starts_with(&[Call::Seal(Some(Seal::Closing)), Call::IsDrained]),
-    "{calls:?}"
-  );
-  assert_eq!(step.actions, [close(S1, Ended, Anyone)]);
+  assert_eq!(ended, 1);
+  assert_eq!(step.actions, [close(S1, Released, Anyone)]);
   assert_eq!(table.streams.open_streams(), 0);
+  // A later item is refused, and changes nothing, whether it ends its stream or not.
+  for (scope, ends) in [
+    (None, false),
+    (Some(B1), false),
+    (Some(B1), true),
+    (None, true),
+  ] {
+    assert_eq!(table.look(K, scope, ends), refused(Released));
+  }
+  assert_eq!(table.streams.entries[&S1].awaits(), Some(Awaits::Anyone));
   // Its slot is let go: another key opens a stream.
   assert_eq!(table.look(Q, None, false), opened(S2));
 }
 
 #[test]
-fn k7_an_ending_item_refused_on_a_released_line_ends_its_tombstone() {
+fn k7_a_release_takes_out_a_tombstone_whose_address_named_no_scope() {
   // One stream at most. B1's stream is sealed `Last`, and an item of no scope behind it finds the
-  // cap: it leaves a tombstone of no scope.
+  // cap: it leaves a tombstone, of B1 too.
   let mut table = Table::with(MobilityKind::Movable, NonZeroUsize::new(1), &[M0, M1]);
   assert_eq!(table.look(K, Some(B1), true), opened(S0));
   assert_eq!(table.look(K, None, false), refused(Capped));
-  // The release ends B1's stream, and passes the tombstone by.
+  // The release ends B1's stream, and takes the tombstone out, and their line with them.
   let (ended, step) = table.release(&[B1]);
   assert_eq!(ended, 1);
   assert_eq!(step.actions, [close(S0, Released, Nobody)]);
-  assert_eq!(table.streams.tombstones(), 1);
-  // An item that does not end its stream is refused, and changes nothing.
-  assert_eq!(table.look(K, None, false), refused(Released));
-  assert_eq!(table.streams.tombstones(), 1);
-  // The tombstone's own ending item is refused too, and is its stream's own end: the tombstone
-  // waits for nothing, so it leaves, and its line with it.
-  let (lookup, step) = table.lookup(K, None, true, None);
-  assert_eq!(lookup, refused(Released));
   assert_eq!(table.streams.tombstones(), 0);
   assert_eq!(table.streams.tracked_keys(), 0);
   assert_eq!(step.removed.keys(), 1);
-  quiet(step);
   assert_eq!(table.look(K, None, false), opened(S2));
 
-  // Its twin: a stream of no scope that holds one item is interrupted in its member's turn, on a
-  // line that remembers B1, and its tombstone waits for that member to drop its state.
+  // Its twin: a stream whose address named no scope holds one item, and is interrupted in its
+  // member's turn, on a line that remembers B1: its tombstone waits for that member to drop its
+  // state.
   let mut table = Table::with(MobilityKind::Movable, NonZeroUsize::new(1), &[M0, M1]);
   assert_eq!(table.look(K, Some(B1), false), opened(S0));
   assert_eq!(table.dropped(S0, false).actions, [close(S0, Ended, Nobody)]);
@@ -2254,15 +2218,14 @@ fn k7_an_ending_item_refused_on_a_released_line_ends_its_tombstone() {
     table.interrupt(S1, Withdrawn, Some(M0)).actions,
     [close(S1, Withdrawn, Dropper::Member(M0))]
   );
+  // The release ends it, and counts no stream: it is a tombstone no more, and waits for its state's
+  // drop as an ended entry, in its line.
   let (ended, step) = table.release(&[B1]);
   assert_eq!(ended, 0);
   quiet(step);
-  assert_eq!(table.streams.tombstones(), 1);
-  // Its own ending item ends it: it is a tombstone no more, and waits for its state's drop as an
-  // ended entry, in its line.
-  assert_eq!(table.look(K, None, true), refused(Released));
   assert_eq!(table.streams.tombstones(), 0);
   assert_eq!(table.streams.tracked_keys(), 1);
+  assert_eq!(table.look(K, None, true), refused(Released));
   // Once that drop is told, the entry leaves, and the line with it.
   quiet(table.ended(S1, M0));
   assert_eq!(table.streams.tracked_keys(), 0);
@@ -2515,12 +2478,12 @@ fn a_release_behind_a_long_line_closes_each_covered_stream_in_order() {
 #[test]
 fn a_release_takes_each_covered_entry_out_where_it_stands() {
   let mut table = Table::new();
-  // One key's line of single-item streams: S0, S2 and S4 under B1, and S1 and S3 of no scope, which
-  // no release covers.
-  for (id, scope) in (0..).zip([Some(B1), None, Some(B1), None, Some(B1)]) {
-    assert_eq!(table.look(K, scope, true), opened(StreamId(id)));
+  // One key's line of single-item streams, each under a scope of its own. The release covers those of
+  // S0, S2 and S4.
+  for (id, scope) in (0..).zip(1..=5) {
+    assert_eq!(table.look(K, Some(scope), true), opened(StreamId(id)));
   }
-  let (ended, step) = table.release(&[B1]);
+  let (ended, step) = table.release(&[1, 3, 5]);
   assert_eq!(ended, 3);
   // S0 is first, and leaves from the front, so S1 is promoted. S2 and S4 waited behind S1 when the
   // door began, and leave from where they stand: nothing else is promoted.
@@ -2966,6 +2929,134 @@ proptest! {
   ) {
     p23_drive(&draws);
   }
+}
+
+/// Uses `scope` under `key`, whose stream leaves unsent, and releases it: the line leaves with the
+/// last scope that it has seen.
+fn used_and_released(table: &mut Table, key: u64, scope: u64) {
+  let Lookup::Opened { id, .. } = table.look(key, Some(scope), false) else {
+    panic!("{scope} opens no stream of {key}");
+  };
+  assert_eq!(table.dropped(id, false).actions, [close(id, Ended, Nobody)]);
+  let (ended, step) = table.release(&[scope]);
+  assert_eq!(ended, 0);
+  quiet(step);
+}
+
+#[test]
+fn a_released_scope_is_refused_where_its_key_has_no_line() {
+  let mut table = Table::new().remembering(2);
+  used_and_released(&mut table, K, B1);
+  assert_eq!(table.streams.tracked_keys(), 0);
+  // For its own key, and for one that never used it; an item that ends its stream too.
+  for (key, ends) in [(K, false), (K, true), (Q, false), (Q, true)] {
+    assert_eq!(table.look(key, Some(B1), ends), refused(Released));
+  }
+  assert_eq!(table.opener, 1);
+  assert_eq!(table.streams.tracked_keys(), 0);
+  // Another scope, and none, open a stream as before.
+  assert_eq!(table.look(K, Some(B2), false), opened(S1));
+  assert_eq!(table.look(Q, None, false), opened(S2));
+}
+
+#[test]
+fn a_released_scope_is_refused_where_its_keys_latest_is_earlier() {
+  let mut table = Table::new().remembering(2);
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  used_and_released(&mut table, Q, B2);
+  // K's line cannot tell that B2 is over. K's stream under B1 is not superseded by it.
+  assert_eq!(table.look(K, Some(B2), false), refused(Released));
+  assert_eq!(table.look(K, Some(B2), true), refused(Released));
+  assert!(!table.probe(S0).is_closed());
+  assert_eq!(table.look(K, Some(B1), false), existing(S0));
+  // An earlier scope reads superseded, released or not.
+  let (lookup, step) = table.lookup(K, Some(B3), false, None);
+  assert_eq!(lookup, opened(S2));
+  assert_eq!(step.actions, [close(S0, Superseded, Nobody)]);
+  drop(step);
+  assert_eq!(table.look(K, Some(B2), false), refused(Superseded));
+}
+
+#[test]
+fn the_scope_that_was_released_first_is_forgotten_first() {
+  // Released in three releases, in an order that is not the scopes' own.
+  let mut table = Table::new().remembering(2);
+  for scope in [B2, B3, B1] {
+    used_and_released(&mut table, K, scope);
+  }
+  assert_eq!(table.look(Q, Some(B3), false), refused(Released));
+  assert_eq!(table.look(Q, Some(B1), false), refused(Released));
+  assert!(matches!(
+    table.look(Q, Some(B2), false),
+    Lookup::Opened { .. }
+  ));
+
+  // Released in one release, which counts them in the scopes' order.
+  let mut table = Table::new().remembering(2);
+  for scope in [B1, B2, B3] {
+    quiet(table.lookup(K, Some(scope), true, None).1);
+  }
+  let (ended, step) = table.release(&[B1, B2, B3]);
+  assert_eq!(ended, 3);
+  drop(step);
+  assert_eq!(table.look(Q, Some(B2), false), refused(Released));
+  assert_eq!(table.look(Q, Some(B3), false), refused(Released));
+  assert!(matches!(
+    table.look(Q, Some(B1), false),
+    Lookup::Opened { .. }
+  ));
+}
+
+#[test]
+fn a_scope_released_again_keeps_its_place() {
+  let mut table = Table::new().remembering(2);
+  assert_eq!(table.look(K, Some(B1), false), opened(S0));
+  assert_eq!(table.dropped(S0, false).actions, [close(S0, Ended, Nobody)]);
+  // Two callers release B1: the second read the table's scopes before the first released it.
+  let scopes = table.streams.scopes();
+  let again = scopes.covered(|scope| *scope == B1);
+  let (_, step) = table.release(&[B1]);
+  quiet(step);
+  used_and_released(&mut table, Q, B2);
+  let (ended, step) = table.streams.release(&again);
+  assert_eq!(ended, 0);
+  quiet(step);
+  table.streams.audit();
+  assert_eq!(table.look(K, Some(B1), false), refused(Released));
+  // B1 is still the oldest: the next scope takes its place.
+  used_and_released(&mut table, R, B3);
+  assert_eq!(table.look(K, Some(B2), false), refused(Released));
+  assert!(matches!(
+    table.look(K, Some(B1), false),
+    Lookup::Opened { .. }
+  ));
+}
+
+#[test]
+fn a_late_item_of_a_released_scope_keeps_no_line() {
+  let mut table = Table::new().remembering(2);
+  assert_eq!(table.look(K, Some(B1), true), opened(S0));
+  assert_eq!(table.look(K, Some(B2), false), opened(S1));
+  // Each scope is released once, and an item of the first comes between the two.
+  let (ended, step) = table.release(&[B1]);
+  assert_eq!(ended, 1);
+  drop(step);
+  assert_eq!(table.look(K, Some(B1), false), refused(Superseded));
+  assert_eq!(table.streams.scopes().as_slice(), [B2]);
+  let (ended, step) = table.release(&[B2]);
+  assert_eq!(ended, 1);
+  drop(step);
+  assert_eq!(table.streams.tracked_keys(), 0);
+}
+
+#[test]
+fn a_sweep_hands_back_the_released_scopes_it_remembers() {
+  let mut table = Table::new().remembering(2);
+  used_and_released(&mut table, K, B1);
+  used_and_released(&mut table, K, B2);
+  let step = table.swept(Unanswered::Stopped(Stopping::Aborting));
+  assert_eq!(step.removed.scopes(), 2);
+  assert!(step.actions.is_empty());
 }
 
 #[test]
@@ -3526,22 +3617,28 @@ struct Drive {
   collected: BTreeSet<StreamId>,
   /// The ended streams listed for whoever is free to drop their state.
   listed_ended: BTreeSet<StreamId>,
+  /// The scopes whose release the table remembers, the oldest first: [`REMEMBERED`] at most.
+  released: VecDeque<u64>,
   /// The first closing's outcome, once the table is closing.
   closing: Option<Unanswered<Infallible>>,
   /// The sweep's outcome, once the table is swept.
   swept: Option<Unanswered<Infallible>>,
 }
 
+/// How many released scopes the property's tables remember: fewer than the three it draws.
+const REMEMBERED: usize = 2;
+
 impl Drive {
   fn new(mobility: MobilityKind) -> Self {
     Self {
-      table: Table::with(mobility, None, &[M0, M1]),
-      twin: Table::with(mobility, None, &[M0, M1]),
+      table: Table::with(mobility, None, &[M0, M1]).remembering(REMEMBERED),
+      twin: Table::with(mobility, None, &[M0, M1]).remembering(REMEMBERED),
       held: BTreeMap::new(),
       generations: [0; 2],
       announced: BTreeSet::new(),
       collected: BTreeSet::new(),
       listed_ended: BTreeSet::new(),
+      released: VecDeque::new(),
       closing: None,
       swept: None,
     }
@@ -3692,6 +3789,12 @@ impl Drive {
     assert_eq!(self.table.streams.next, spent, "the next id");
     if let Some(outcome) = self.swept.as_ref().or(self.closing.as_ref()) {
       assert_eq!(lookup, Lookup::Refused(outcome.clone()));
+    } else if scope.is_some_and(|scope| self.released.contains(&scope)) {
+      // Whatever the key: superseded where the key has seen a later scope, and released otherwise.
+      assert!(
+        lookup == refused(Released) || lookup == refused(Superseded),
+        "{scope:?} is released, and an item of it is {lookup:?}"
+      );
     }
     // The queues that the door collected before its opening: a later scope interrupts its key's
     // newest stream first, unless that stream is sealed `Last`. Each is one stream fewer that holds
@@ -3815,6 +3918,20 @@ impl Drive {
     let scopes: Vec<u64> = (1..=3)
       .filter(|&scope| (selector >> (scope - 1)) & 1 == 1)
       .collect();
+    // A release covers what the table knows; a scope that is released again keeps its place.
+    let known = self.table.streams.scopes();
+    for scope in known
+      .as_slice()
+      .iter()
+      .filter(|&scope| scopes.contains(scope))
+    {
+      if !self.released.contains(scope) {
+        self.released.push_back(*scope);
+      }
+    }
+    while self.released.len() > REMEMBERED {
+      self.released.pop_front();
+    }
     let (ended, step) = self.table.release(&scopes);
     let (twin_ended, twin) = self.twin.release(&scopes);
     assert_eq!(ended, twin_ended);
@@ -4074,7 +4191,7 @@ fn k9_a_dropped_ending_reserve_never_reopens_an_overtaken_scope() {
 }
 
 #[test]
-fn k9_a_dropped_ending_reserve_on_a_released_line_ends_its_stream() {
+fn k9_a_dropped_ending_reserve_changes_nothing_once_its_scope_is_released() {
   // One stream at most. K's line remembers B1 after B1's stream has left.
   let mut table = Table::with(MobilityKind::Movable, NonZeroUsize::new(1), &[M0, M1]);
   assert_eq!(table.look(K, Some(B1), false), opened(S0));
@@ -4087,17 +4204,15 @@ fn k9_a_dropped_ending_reserve_on_a_released_line_ends_its_stream() {
   quiet(table.settled(S1, false, Some(M0)));
   // Its last item is reserved, and seals it `Last`.
   assert_eq!(table.look(K, None, true), existing(S1));
-  // B1 is released: the release passes S1 by, which was opened under no scope, and K's line
-  // refuses an item of B1, or of no scope, from then on.
+  // B1 is released: S1 is B1's, the latest scope that K had seen, and ends with its last item still
+  // on its way.
   let (ended, step) = table.release(&[B1]);
-  assert_eq!(ended, 0);
-  quiet(step);
-  // The reserve is dropped. The item sent again would be refused, so S1 is sealed `Closing`; and
-  // nothing of it is pending, so its queue is collected at once.
-  let step = table.dropped(S1, true);
-  assert_eq!(table.probe(S1).told_seal(), Some(Seal::Closing));
-  assert_eq!(step.actions, [close(S1, Ended, Anyone)]);
+  assert_eq!(ended, 1);
+  assert_eq!(step.actions, [close(S1, Released, Anyone)]);
   assert_eq!(table.streams.open_streams(), 0);
+  // The reserve is dropped: the stream has ended already, and its seal is not withdrawn.
+  quiet(table.dropped(S1, true));
+  assert_eq!(table.probe(S1).told_seal(), Some(Seal::Last));
   // The item sent again is refused, and an unrelated key opens its stream.
   assert_eq!(table.look(K, None, true), refused(Released));
   assert_eq!(table.look(Q, None, false), opened(S2));

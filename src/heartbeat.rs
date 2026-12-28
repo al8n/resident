@@ -354,7 +354,7 @@ pub(crate) struct Sample {
   /// Whether a door's wait, or a wait for a flush, is parked in one of its cells: the downstream
   /// cell's word, or a reserve in its request cell, also one that a let-go door left there.
   pub(crate) parked: bool,
-  /// Its count of turns.
+  /// Its count of turns and `finish`es: each has a working time of its own.
   pub(crate) turns: u64,
   /// What its claims held.
   pub(crate) in_hand: usize,
