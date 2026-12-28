@@ -236,30 +236,31 @@ fn asleep(answer: Poll<()>, signal: &Signal) -> bool {
 fn r21_a_pending_output_is_taken_over() {
   model(|| {
     let node = Node::new(0);
-    let shared = StdArc::new(Shared::<Edge, u64, u64>::new(NonZeroUsize::MIN));
-    shared.begun(0, 0, None, &10);
-    assert!(shared.send(0, 0, false, None, 42, &10).is_ok());
+    // Each poller is a clone, and hands itself back: it goes once the race is over.
+    let shared_a = Shared::<Edge, u64, u64>::new(NonZeroUsize::MIN);
+    let shared_b = shared_a.clone();
+    shared_a.begun(0, 0, None, &10);
+    assert!(shared_a.send(0, 0, false, None, 42, &10).is_ok());
 
     let waker_a = Signal::new();
     let waker_b = Signal::new();
 
     let a = {
-      let shared = StdArc::clone(&shared);
       let mut own = node.edge();
       let waker_a = StdArc::clone(&waker_a);
       thread::spawn(move || {
         waker_a.clear();
-        let _ = shared.poll_flush(&mut Context::from_waker(&waker_a.waker()), &mut own);
+        let _ = shared_a.poll_flush(&mut Context::from_waker(&waker_a.waker()), &mut own);
+        shared_a
       })
     };
     let b = {
-      let shared = StdArc::clone(&shared);
       let mut own = node.edge();
       let waker_b = StdArc::clone(&waker_b);
       thread::spawn(move || {
         waker_b.clear();
-        let ans = shared.poll_flush(&mut Context::from_waker(&waker_b.waker()), &mut own);
-        (ans, own)
+        let ans = shared_b.poll_flush(&mut Context::from_waker(&waker_b.waker()), &mut own);
+        (ans, own, shared_b)
       })
     };
     let c = {
@@ -267,8 +268,8 @@ fn r21_a_pending_output_is_taken_over() {
       thread::spawn(move || node.give())
     };
 
-    a.join().unwrap();
-    let (ans_b, mut own_b) = b.join().unwrap();
+    let _shared_a = a.join().unwrap();
+    let (ans_b, mut own_b, shared_b) = b.join().unwrap();
     c.join().unwrap();
 
     if node.log().is_empty() {
@@ -277,7 +278,7 @@ fn r21_a_pending_output_is_taken_over() {
         "B sleeps while the output is still buffered beside room"
       );
     }
-    let _ = shared.poll_flush(&mut Context::from_waker(&waker_b.waker()), &mut own_b);
+    let _ = shared_b.poll_flush(&mut Context::from_waker(&waker_b.waker()), &mut own_b);
     assert_eq!(node.log(), vec![Event::Output(0, 42)]);
   });
 }
@@ -289,30 +290,29 @@ fn r21_a_pending_output_is_taken_over() {
 fn two_polls_with_one_waker_are_both_told() {
   model(|| {
     let node = Node::new(1);
-    let shared = StdArc::new(Shared::<Edge, u64, u64>::new(NonZeroUsize::MIN));
+    let shared = Shared::<Edge, u64, u64>::new(NonZeroUsize::MIN);
     shared.begun(0, 0, None, &10);
     assert!(shared.send(0, 0, false, None, 42, &10).is_ok());
 
     let calls = StdArc::new(Calls(AtomicUsize::new(0)));
     let waker = Waker::from(StdArc::clone(&calls));
-    let poll = || {
-      let shared = StdArc::clone(&shared);
+    let clones = [shared.clone(), shared];
+    let polls = clones.map(|shared| {
       let calls = StdArc::clone(&calls);
       let waker = waker.clone();
       let mut own = node.edge();
       thread::spawn(move || {
         let before = calls.made();
         let answer = shared.poll_flush(&mut Context::from_waker(&waker), &mut own);
-        (answer, before)
+        (answer, before, shared)
       })
-    };
-    let polls = [poll(), poll()];
+    });
 
     let answers = polls.map(|poll| poll.join().unwrap());
     assert_eq!(node.log(), vec![Event::Output(0, 42)]);
-    for (answer, before) in answers {
+    for (answer, before, _) in &answers {
       assert!(
-        answer.is_ready() || calls.made() > before,
+        answer.is_ready() || calls.made() > *before,
         "a poll that found the inner out sleeps after it came back"
       );
     }
@@ -324,40 +324,39 @@ fn r4_two_marks_beside_two_polls() {
   model(|| {
     let node = Node::new(2);
     let window = NonZeroUsize::new(2).expect("two is non-zero");
-    let shared = StdArc::new(Shared::<Edge, u64, u64>::new(window));
-    shared.begun(0, 0, None, &10);
-    assert!(shared.send(0, 0, false, None, 100, &10).is_ok());
-    shared.begun(0, 1, None, &11);
-    assert!(shared.send(0, 1, false, None, 101, &11).is_ok());
+    let shared_a = Shared::<Edge, u64, u64>::new(window);
+    let shared_b = shared_a.clone();
+    shared_a.begun(0, 0, None, &10);
+    assert!(shared_a.send(0, 0, false, None, 100, &10).is_ok());
+    shared_a.begun(0, 1, None, &11);
+    assert!(shared_a.send(0, 1, false, None, 101, &11).is_ok());
 
     let waker_a = Signal::new();
     let waker_b = Signal::new();
 
     let a = {
-      let shared = StdArc::clone(&shared);
       let mut own = node.edge();
       let waker_a = StdArc::clone(&waker_a);
       thread::spawn(move || {
-        shared.settled(0, 0, Fate::Whole, &10);
+        shared_a.settled(0, 0, Fate::Whole, &10);
         waker_a.clear();
-        let ans = shared.poll_flush(&mut Context::from_waker(&waker_a.waker()), &mut own);
-        (ans, own)
+        let ans = shared_a.poll_flush(&mut Context::from_waker(&waker_a.waker()), &mut own);
+        (ans, own, shared_a)
       })
     };
     let b = {
-      let shared = StdArc::clone(&shared);
       let mut own = node.edge();
       let waker_b = StdArc::clone(&waker_b);
       thread::spawn(move || {
-        shared.settled(0, 1, Fate::Whole, &11);
+        shared_b.settled(0, 1, Fate::Whole, &11);
         waker_b.clear();
-        let ans = shared.poll_flush(&mut Context::from_waker(&waker_b.waker()), &mut own);
-        (ans, own)
+        let ans = shared_b.poll_flush(&mut Context::from_waker(&waker_b.waker()), &mut own);
+        (ans, own, shared_b)
       })
     };
 
-    let (ans_a, mut own_a) = a.join().unwrap();
-    let (ans_b, mut own_b) = b.join().unwrap();
+    let (ans_a, mut own_a, shared_a) = a.join().unwrap();
+    let (ans_b, mut own_b, shared_b) = b.join().unwrap();
 
     let want = vec![
       Event::Output(0, 100),
@@ -371,10 +370,10 @@ fn r4_two_marks_beside_two_polls() {
       assert_eq!(node.log(), want);
     } else {
       if ans_a.is_pending() {
-        let _ = shared.poll_flush(&mut Context::from_waker(&waker_a.waker()), &mut own_a);
+        let _ = shared_a.poll_flush(&mut Context::from_waker(&waker_a.waker()), &mut own_a);
       }
       if ans_b.is_pending() {
-        let _ = shared.poll_flush(&mut Context::from_waker(&waker_b.waker()), &mut own_b);
+        let _ = shared_b.poll_flush(&mut Context::from_waker(&waker_b.waker()), &mut own_b);
       }
       assert_eq!(node.log(), want);
     }

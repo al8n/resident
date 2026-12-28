@@ -3928,6 +3928,61 @@ fn p32_c_a_unit_granted_to_a_lane_is_used_while_its_body_waits_at_another_window
   end(&mut sim);
 }
 
+/// And where the member's clone goes, and the flush's place with it. The flush behind an answer is
+/// polled on the member's own clone, with the flusher's waker, and finds no room for a later item's
+/// output. In the same poll the body lets go of a door that waited at another lane's window: so the
+/// member's clone is changed for a fresh one.
+#[test]
+fn p32_c_a_unit_granted_behind_a_changed_clone_is_used() {
+  let (slow, next, first, waits, second) = (1, 2, 3, 4, 5);
+  let (gate, answers, rests) = (Gate(1), Gate(2), Gate(3));
+  let plan = Plan::standing(MemberKind::Task, 3)
+    .batch(2)
+    .room(0)
+    .ordered(2)
+    .acts(slow, &[Act::Await(gate)])
+    .acts(first, &[Act::Await(answers)])
+    .acts(waits, &[Act::PollEmit, Act::LetGo, Act::Await(rests)])
+    .acts(second, &[Act::Emit]);
+  let mut sim = Sim::new(plan);
+  sim.launch();
+  // A send wakes the member that has waited longest. Member 0 takes the batch lane's oldest item,
+  // and keeps it; member 1 answers the next.
+  let (b, a) = (MemberIndex::new(1), MemberIndex::new(2));
+  sim.send(Priority::Batch, slow);
+  sim.settle();
+  sim.send(Priority::Batch, next);
+  sim.settle();
+  assert_eq!(sim.outcome(next), Some(Ok(next)));
+  // One turn of member 2's has the interactive lane's oldest item, and the batch lane's third.
+  sim.hold(a);
+  sim.hold(b);
+  sim.send(Priority::Interactive, first);
+  sim.send(Priority::Batch, waits);
+  sim.release(a);
+  sim.settle();
+  // Member 1's output for `second` rests in the order, behind `first`.
+  sim.send(Priority::Interactive, second);
+  sim.release(b);
+  sim.settle();
+  assert_eq!(sim.outcome(second), Some(Ok(second)));
+  assert!(told_below(&sim).is_empty());
+  sim.open(answers);
+  sim.settle();
+  assert_eq!(sim.outcome(first), Some(Ok(first)));
+  assert_eq!(told_below(&sim), [(first, Fate::Whole)]);
+  assert!(sent_ids(&sim).is_empty());
+  sim.below().widen(1);
+  sim.settle();
+  assert!(sim.below().idle_grants().is_empty());
+  assert_eq!(sent_ids(&sim), [second]);
+  assert_eq!(sim.outcome(waits), None, "its body waits on");
+  sim.open(rests);
+  sim.open(gate);
+  sim.settle();
+  end(&mut sim);
+}
+
 #[test]
 fn ordered_p32_one_member_frozen_at_each_instant_of_a_short_run() {
   let item = |acts| DrawnItem {

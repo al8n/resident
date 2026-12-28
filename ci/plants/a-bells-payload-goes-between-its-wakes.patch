@@ -1,0 +1,21 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 2a8f17f..c2d223e 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -285,10 +285,12 @@ impl<S: Send + 'static, Origin: Send + 'static, O: Send + 'static> Wake for Lane
+   fn wake_by_ref(self: &Arc<Self>) {
+     let mut wakers = Vec::new();
+     lock(&self.state).take(&[For::Room, For::Turn], &mut wakers);
+-    let mut thrown = Thrown::new();
+-    thrown.wake_all(wakers);
+-    if let Some(payload) = thrown.take() {
+-      dispose(payload);
++    for waker in wakers {
++      let mut thrown = Thrown::new();
++      thrown.wake_all(vec![waker]);
++      if let Some(payload) = thrown.take() {
++        dispose(payload);
++      }
+     }
+   }
+ }

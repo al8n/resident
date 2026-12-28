@@ -1,0 +1,13 @@
+diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
+index 2a8f17f..cbcfa04 100644
+--- a/src/reorder/lane.rs
++++ b/src/reorder/lane.rs
+@@ -149,7 +149,7 @@ impl Thrown {
+     if self.first.get().is_none() {
+       let _ = self.first.replace(payload);
+     } else {
+-      self.later.push(Held::new(payload));
++      dispose(payload);
+     }
+   }
+ 

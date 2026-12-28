@@ -614,6 +614,7 @@ fn two_waits_for_room_wake_nobody() {
   let (b_count, b_waker) = Counter::waker();
   let mut own_a = below.edge();
   let mut own_b = below.edge();
+  let other = shared.clone();
 
   assert_eq!(
     shared.poll_flush(&mut Context::from_waker(&a_waker), &mut own_a),
@@ -623,7 +624,7 @@ fn two_waits_for_room_wake_nobody() {
   assert_eq!(b_count.wakes(), 0);
 
   assert_eq!(
-    shared.poll_flush(&mut Context::from_waker(&b_waker), &mut own_b),
+    other.poll_flush(&mut Context::from_waker(&b_waker), &mut own_b),
     Poll::Pending
   );
   assert_eq!(a_count.wakes(), 0);
@@ -1275,20 +1276,21 @@ fn a_payload_that_nobody_takes_goes_with_the_last_clone() {
 fn an_unwind_wakes_who_found_the_inner_out() {
   let log = Log::default();
   let below = Below::new(4, &log);
-  let shared = Arc::new(Shared::new(window(2)));
+  let shared = Shared::new(window(2));
 
   shared.begun(0, 0, Some(M_A), &10);
   assert!(shared.send(0, 0, false, Some(M_A), 7_u64, &10).is_ok());
   below.panic_next_send();
 
   let (other_wakes, other_waker) = Counter::waker();
+  let other = Arc::new(shared.clone());
   {
-    let shared = Arc::clone(&shared);
+    let other = Arc::clone(&other);
     let mut other_own = below.edge();
     let other_waker = other_waker.clone();
     below.on_send(move || {
       assert_eq!(
-        shared.poll_flush(&mut Context::from_waker(&other_waker), &mut other_own),
+        other.poll_flush(&mut Context::from_waker(&other_waker), &mut other_own),
         Poll::Pending
       );
     });
@@ -1500,6 +1502,100 @@ fn a_mark_whose_origin_cannot_be_cloned_stops_no_lane() {
   assert_eq!(*lock_std(&own.0), vec![(11, 1, Fate::Whole)]);
 }
 
+/// An origin whose clone panics, but where it holds `true`.
+struct Clones(bool);
+
+impl Clone for Clones {
+  fn clone(&self) -> Self {
+    assert!(self.0, "this origin cannot be cloned");
+    Self(true)
+  }
+}
+
+#[test]
+fn failed_origin_clone_in_begun_still_enforces_reorder_window_bound() {
+  let shared = Shared::<(), Clones, u64>::new(window(1));
+  assert!(
+    catch_unwind(AssertUnwindSafe(|| shared.begun(
+      0,
+      0,
+      Some(M_A),
+      &Clones(false)
+    )))
+    .is_err(),
+    "the clone's panic goes on out of begun"
+  );
+
+  let (_, waker) = Counter::waker();
+  assert_eq!(
+    shared.gate(
+      0,
+      1,
+      false,
+      Some(M_B),
+      &Clones(true),
+      &mut Context::from_waker(&waker)
+    ),
+    Gate::Wait,
+    "member B waits behind ordinal 0, which member A has in hand"
+  );
+}
+
+/// Whoever waits behind an item whose origin could not be cloned as it was begun is woken once that
+/// item is let go, by a requeue or a settle, whether or not its origin is cloned by then; and the
+/// member that has the item in hand never waits on it.
+#[test]
+fn a_wait_behind_an_item_with_no_origin_ends_as_the_item_is_let_go() {
+  type Order = Shared<(), Clones, u64>;
+  type Call = (&'static str, fn(&Order));
+  fn its_own_door(order: &Order, origin: Clones) {
+    let mut cx = Context::from_waker(Waker::noop());
+    let _ = order.gate(0, 0, false, Some(M_A), &origin, &mut cx);
+  }
+  let meanwhile: [Call; 3] = [
+    ("no door", |_| {}),
+    ("a door with no origin", |order| {
+      its_own_door(order, Clones(false))
+    }),
+    ("a door with its origin", |order| {
+      its_own_door(order, Clones(true))
+    }),
+  ];
+  let ends: [Call; 4] = [
+    ("requeued", |order| order.requeued(0, 0, &Clones(true))),
+    ("requeued with no origin", |order| {
+      order.requeued(0, 0, &Clones(false));
+    }),
+    ("settled", |order| {
+      order.settled(0, 0, Fate::Whole, &Clones(true));
+    }),
+    ("settled with no origin", |order| {
+      order.settled(0, 0, Fate::Whole, &Clones(false));
+    }),
+  ];
+  for (door, asks) in meanwhile {
+    for (end, lets_go) in ends {
+      let case = format!("{door}, then {end}");
+      let order = Order::new(window(1));
+      let call = |call: &dyn Fn(&Order)| catch_unwind(AssertUnwindSafe(|| call(&order)));
+      let (wakes, waker) = Counter::waker();
+      let behind = |by| {
+        let mut cx = Context::from_waker(&waker);
+        order.gate(0, 1, false, Some(by), &Clones(true), &mut cx)
+      };
+
+      assert!(call(&|order| order.begun(0, 0, Some(M_A), &Clones(false))).is_err());
+      let _ = call(&asks);
+      assert_eq!(behind(M_A), Gate::Open, "{case}");
+      assert_eq!(behind(M_B), Gate::Wait, "{case}");
+      assert_eq!(wakes.wakes(), 0, "{case}");
+      let _ = call(&lets_go);
+      assert_eq!(wakes.wakes(), 1, "{case}");
+      assert_eq!(behind(M_B), Gate::Open, "{case}");
+    }
+  }
+}
+
 #[test]
 fn a_waker_that_panics_keeps_no_other_from_being_woken() {
   let shared = Shared::<(), u64, core::convert::Infallible>::new(window(1));
@@ -1518,8 +1614,9 @@ fn a_waker_that_panics_keeps_no_other_from_being_woken() {
     Gate::Wait
   );
   let (second_count, second_waker) = Counter::waker();
+  let other = shared.clone();
   assert_eq!(
-    shared.gate(
+    other.gate(
       0,
       2,
       false,
@@ -1833,8 +1930,9 @@ fn two_flushes_with_one_waker_are_both_told() {
   let (wakes, waker) = Counter::waker();
   let mut waits = below.edge();
   let mut finishes = below.edge();
+  let other = shared.clone();
   assert_eq!(
-    shared.poll_flush(&mut Context::from_waker(&waker), &mut waits),
+    other.poll_flush(&mut Context::from_waker(&waker), &mut waits),
     Poll::Pending
   );
   assert_eq!(wakes.wakes(), 0);
@@ -1844,9 +1942,7 @@ fn two_flushes_with_one_waker_are_both_told() {
     Poll::Ready(())
   );
   assert_eq!(below.sent(), vec![(0, 0, 1)]);
-  // Under Miri `will_wake` may say no of a waker and its clone, letting the second poll join a
-  // waiter of its own and then wake both.
-  assert!((1..=1 + usize::from(cfg!(miri))).contains(&wakes.wakes()));
+  assert_eq!(wakes.wakes(), 1);
 }
 
 /// The same, where the one that waits found the inner out, inside its own `send`.
@@ -1854,17 +1950,18 @@ fn two_flushes_with_one_waker_are_both_told() {
 fn a_flush_that_found_the_inner_out_is_told_by_its_like() {
   let log = Log::default();
   let below = Below::new(4, &log);
-  let shared = Arc::new(Shared::new(window(2)));
+  let shared = Shared::new(window(2));
   shared.begun(0, 0, Some(M_A), &10);
   assert!(shared.send(0, 0, false, Some(M_A), 7_u64, &10).is_ok());
   let (wakes, waker) = Counter::waker();
+  let other = Arc::new(shared.clone());
   {
-    let shared = Arc::clone(&shared);
+    let other = Arc::clone(&other);
     let mut waits = below.edge();
     let waker = waker.clone();
     below.on_send(move || {
       assert_eq!(
-        shared.poll_flush(&mut Context::from_waker(&waker), &mut waits),
+        other.poll_flush(&mut Context::from_waker(&waker), &mut waits),
         Poll::Pending
       );
     });
@@ -1874,9 +1971,7 @@ fn a_flush_that_found_the_inner_out_is_told_by_its_like() {
     shared.poll_flush(&mut Context::from_waker(&waker), &mut finishes),
     Poll::Ready(())
   );
-  // Under Miri `will_wake` may say no of a waker and its clone, waking this poll's own waiter
-  // beside the other's.
-  assert!((1..=1 + usize::from(cfg!(miri))).contains(&wakes.wakes()));
+  assert_eq!(wakes.wakes(), 1);
 }
 
 /// A flush that finishes a lane nobody waits at wakes nobody, itself least of all.
@@ -1899,6 +1994,122 @@ fn a_flush_that_finishes_alone_wakes_nobody() {
   );
   assert_eq!(below.sent(), vec![(0, 0, 1)]);
   assert_eq!(below.marks().len(), 1);
-  // Under Miri `will_wake` may say no of a waker and its clone, waking this poll's own waiter.
-  assert!(wakes.wakes() <= usize::from(cfg!(miri)));
+  assert_eq!(wakes.wakes(), 0);
+}
+
+#[test]
+fn second_panic_payload_drops_after_owed_window_wake() {
+  struct LoggingWake {
+    tag: &'static str,
+    log: Arc<StdMutex<Vec<&'static str>>>,
+  }
+
+  impl Wake for LoggingWake {
+    fn wake(self: Arc<Self>) {
+      self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+      lock_std(&self.log).push(self.tag);
+    }
+  }
+
+  let events = Arc::new(StdMutex::new(Vec::<&'static str>::new()));
+  let below = ScriptedBelow::new(1);
+  {
+    let mut node = lock_std(&below.0);
+    // Lane 0's settled mark panics first (payload 0, kept in Thrown); lane 1's poll_ready panics
+    // second (payload 1, disposed by Thrown).
+    node.panic_next_settled = true;
+    node.ready_plan.push_back(ReadyPlan::Panic);
+    node.payload_drop_log = Some(("payload_dropped", Arc::clone(&events)));
+  }
+
+  let shared = Shared::new(window(1));
+  shared.set_panic_limit(limit(1));
+
+  // Lane 0: one settled mark ready to leave.
+  shared.settled(0, 0, Fate::Whole, &0);
+
+  // Lane 1: member A buffers ordinal 0; member B waits on the window at ordinal 1.
+  let (out0, _drops0) = TrackedOut::new(1);
+  shared.begun(1, 0, Some(M_A), &10);
+  assert!(shared.send(1, 0, false, Some(M_A), out0, &10).is_ok());
+  let waiter_b = Waker::from(Arc::new(LoggingWake {
+    tag: "window_woken",
+    log: Arc::clone(&events),
+  }));
+  assert_eq!(
+    shared.gate(
+      1,
+      1,
+      false,
+      Some(M_B),
+      &11,
+      &mut Context::from_waker(&waiter_b)
+    ),
+    Gate::Wait
+  );
+
+  let mut own = below.edge();
+  let (_, flush_waker) = Counter::waker();
+  let unwound = catch_unwind(AssertUnwindSafe(|| {
+    shared.poll_flush(&mut Context::from_waker(&flush_waker), &mut own)
+  }));
+  assert!(
+    unwound.is_err(),
+    "first panic must unwind out of poll_flush"
+  );
+  // Drop the caught first payload after recording the flush's ordering.
+  let recorded = lock_std(&events).clone();
+  drop(unwound);
+  assert_eq!(
+    recorded,
+    vec!["window_woken", "payload_dropped"],
+    "owed Window wake must precede dropping the second panic payload"
+  );
+}
+
+/// The lane's own waker, which the node below wakes, makes every wake that it owes before what one
+/// of them panicked with goes.
+#[test]
+fn a_bell_lets_a_payload_go_behind_its_wakes() {
+  /// A waker that panics, with a payload that notes, as it goes, how often another was woken.
+  struct Throws {
+    other: Arc<Counter>,
+    found: Arc<StdMutex<Vec<usize>>>,
+  }
+
+  impl Wake for Throws {
+    fn wake(self: Arc<Self>) {
+      self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+      let (other, found) = (Arc::clone(&self.other), Arc::clone(&self.found));
+      panic_any(DropsWith::new(move || {
+        lock_std(&found).push(other.wakes());
+      }));
+    }
+  }
+
+  let below = ScriptedBelow::new(0);
+  let shared = Shared::new(window(1));
+  shared.begun(0, 0, Some(M_A), &10);
+  let (out, _) = TrackedOut::new(1);
+  assert!(shared.send(0, 0, false, Some(M_A), out, &10).is_ok());
+  let (second, second_waker) = Counter::waker();
+  let found = Arc::new(StdMutex::new(Vec::new()));
+  let first_waker = Waker::from(Arc::new(Throws {
+    other: Arc::clone(&second),
+    found: Arc::clone(&found),
+  }));
+  let other = shared.clone();
+  for (clone, waker) in [(&shared, &first_waker), (&other, &second_waker)] {
+    let polled = clone.poll_flush(&mut Context::from_waker(waker), &mut below.edge());
+    assert_eq!(polled, Poll::Pending);
+  }
+  below.widen(1);
+  assert_eq!(second.wakes(), 1);
+  assert_eq!(*lock_std(&found), [1]);
 }

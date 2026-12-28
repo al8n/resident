@@ -1,13 +1,13 @@
 diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
-index 7849bb6..4ae49f8 100644
+index 2a8f17f..ef9fffc 100644
 --- a/src/reorder/lane.rs
 +++ b/src/reorder/lane.rs
-@@ -567,7 +567,7 @@ where
+@@ -719,7 +719,7 @@ where
      loop {
        match self.lane_at(at) {
          Entry::Past => break,
 -        Entry::Empty => {}
 +        Entry::Empty => break,
          Entry::Lane(lane, panic_limit) => {
-           if drive(&lane, panic_limit, cx, own, &mut thrown).is_pending() {
+           if drive(&lane, self.of, panic_limit, cx, own, &mut thrown).is_pending() {
              pending = true;

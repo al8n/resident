@@ -1,0 +1,12 @@
+diff --git a/src/reorder/ordinals.rs b/src/reorder/ordinals.rs
+index d91516a..323d266 100644
+--- a/src/reorder/ordinals.rs
++++ b/src/reorder/ordinals.rs
+@@ -164,7 +164,6 @@ impl<Origin, O> Ordinals<Origin, O> {
+       }
+       return origin;
+     }
+-    self.held.remove(&ordinal);
+     let Some(origin) = origin else {
+       if let Some(holder) = holder {
+         self.held.insert(ordinal, holder);

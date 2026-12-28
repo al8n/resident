@@ -6,11 +6,12 @@ use core::{
   num::{NonZeroU32, NonZeroUsize},
   task::{Context, Poll},
 };
-use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Weak;
 
 use crate::{Downstream, DownstreamClosed, Fate, Parent};
+#[cfg(test)]
+use lane::Lanes;
 use lane::{Gate, Shared, Thrown};
 
 pub(crate) mod lane;
@@ -43,6 +44,10 @@ pub struct Arrival;
 /// `settled` marks of items behind it rest here, each with a clone of its origin, bounded only by
 /// the slow item's stall timeout.
 ///
+/// The order clones an item's origin as the first call names the item. Where that clone panics, the
+/// others wait on the item as on any other, and its next call clones again. An item that is settled
+/// before a clone came is told no [`settled`](Downstream::settled) below, and holds nothing back.
+///
 /// # Inner failures, stops, and doors
 ///
 /// - The lanes of an order share one flush. So an inner call that never returns stops the team:
@@ -67,6 +72,9 @@ pub struct Arrival;
 ///   in the line below unattended until its next door, its answer, or its turn's end, and for two
 ///   sample periods at most while the body's task rests. A body that is polled for another reason
 ///   more often than that keeps it unattended until its next door.
+/// - A clone that is dropped while its flush waits wakes whoever polled that flush last. Code that
+///   polls a flush itself does so on a clone that it keeps: through a new one at each poll, it
+///   would wake itself each time.
 /// - An item that is told no `settled` ([`Downstream`] names the kinds) holds back what stands
 ///   behind it until the end, where it is let go. [`begun`](Downstream::begun) and
 ///   [`requeued`](Downstream::requeued) go below at once, so they may arrive before an earlier
@@ -80,7 +88,7 @@ pub struct Arrival;
 /// The inner downstream and its values are [caller code](crate#caller-code).
 pub struct Reorder<S, Origin, O, Q = Arrival> {
   inner: S,
-  shared: Arc<Shared<S, Origin, O>>,
+  shared: Shared<S, Origin, O>,
   order: PhantomData<fn() -> Q>,
 }
 
@@ -253,7 +261,7 @@ where
   pub fn new(window: NonZeroUsize, inner: S) -> Self {
     Self {
       inner,
-      shared: Arc::new(Shared::new(window)),
+      shared: Shared::new(window),
       order: PhantomData,
     }
   }
@@ -262,8 +270,13 @@ where
 #[cfg(test)]
 impl<S, Origin, O, Q> Reorder<S, Origin, O, Q> {
   /// What the clones share, held weakly: a strong handle would keep the lanes' inners alive.
-  pub(crate) fn lanes(&self) -> Weak<Shared<S, Origin, O>> {
-    Arc::downgrade(&self.shared)
+  pub(crate) fn lanes(&self) -> Weak<Lanes<S, Origin, O>> {
+    self.shared.downgrade()
+  }
+
+  /// How many places of waits the lanes hold now, for every clone.
+  pub(crate) fn waiters(&self) -> usize {
+    self.shared.waiters()
   }
 }
 
@@ -286,7 +299,7 @@ impl<S: Clone, Origin, O, Q> Clone for Reorder<S, Origin, O, Q> {
   fn clone(&self) -> Self {
     Self {
       inner: self.inner.clone(),
-      shared: Arc::clone(&self.shared),
+      shared: self.shared.clone(),
       order: PhantomData,
     }
   }

@@ -29,6 +29,9 @@ pub(crate) struct Ordinals<Origin, O> {
   open: u64,
   /// What is known of each ordinal from `next` on. An ordinal that nobody named has no entry.
   items: BTreeMap<u64, Item<Origin, O>>,
+  /// Who has an ordinal in hand that has no entry, since its origin could not be cloned: the
+  /// window counts from it all the same.
+  held: BTreeMap<u64, Member>,
   /// Outputs that a member's end made after its last item, under that item's ordinal.
   tails: BTreeMap<u64, Tail<Origin, O>>,
   /// The output that came back unsent: its ordinal, and whether it is a tail's. The inner's wait
@@ -126,6 +129,7 @@ impl<Origin, O> Ordinals<Origin, O> {
       next: 0,
       open: 0,
       items: BTreeMap::new(),
+      held: BTreeMap::new(),
       tails: BTreeMap::new(),
       again: None,
       out: false,
@@ -143,7 +147,8 @@ impl<Origin, O> Ordinals<Origin, O> {
   }
 
   /// Records who holds `ordinal` in hand, making its entry when `origin` came and none stood;
-  /// hands back the origin it did not use.
+  /// hands back the origin it did not use. Where no entry stands and no origin came, it keeps the
+  /// holder alone.
   pub(crate) fn hold(
     &mut self,
     ordinal: u64,
@@ -159,7 +164,13 @@ impl<Origin, O> Ordinals<Origin, O> {
       }
       return origin;
     }
-    let origin = origin?;
+    self.held.remove(&ordinal);
+    let Some(origin) = origin else {
+      if let Some(holder) = holder {
+        self.held.insert(ordinal, holder);
+      }
+      return None;
+    };
     self.items.insert(
       ordinal,
       Item {
@@ -191,7 +202,11 @@ impl<Origin, O> Ordinals<Origin, O> {
     if ordinal.saturating_sub(self.open) < u64::try_from(self.window.get()).unwrap_or(u64::MAX) {
       return Gate::Open;
     }
-    if let Some(holder) = self.items.get(&self.open).and_then(|item| item.holder)
+    let holder = match self.items.get(&self.open) {
+      Some(item) => item.holder,
+      None => self.held.get(&self.open).copied(),
+    };
+    if let Some(holder) = holder
       && me != Some(holder)
     {
       return Gate::Wait;
@@ -256,6 +271,7 @@ impl<Origin, O> Ordinals<Origin, O> {
       item.holder = None;
       origin
     } else {
+      self.held.remove(&ordinal);
       self.items.insert(
         ordinal,
         Item {

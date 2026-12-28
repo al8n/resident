@@ -1,8 +1,8 @@
 diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
-index 9c0c869..5c764d8 100644
+index 2a8f17f..9e21cdd 100644
 --- a/src/reorder/lane.rs
 +++ b/src/reorder/lane.rs
-@@ -781,7 +781,6 @@ where
+@@ -946,7 +946,6 @@ where
              Some(inner) => Inner::In(inner),
              None => Inner::Missing,
            };
@@ -10,10 +10,10 @@ index 9c0c869..5c764d8 100644
            After::Pending(wakes)
          }
          StepOutcome::Done(finished) => {
-@@ -848,7 +847,7 @@ where
-             } else {
-               None
-             };
+@@ -1008,7 +1007,7 @@ where
+             // This poll's own place first, unwoken. Whoever else waits, with a waker like it too,
+             // waits for a poll of its own.
+             let mine = state.leave(of);
 -            state.take(&[For::Room, For::Turn], &mut wakes);
 +            state.take(&[For::Room], &mut wakes);
              After::Done(wakes, mine, old_inner)

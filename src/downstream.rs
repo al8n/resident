@@ -123,8 +123,10 @@ pub trait Downstream<Origin, O>: Clone + Send + 'static {
 
   /// Moves on whatever is ready to go.
   ///
-  /// `Pending`: it has taken nothing out that it did not send. What it waits on is the
-  /// downstream's, and not one clone's: any clone's next poll goes on from it.
+  /// `Pending`: it has taken nothing out that it did not send, and the waker of this clone's last
+  /// poll is woken when it can go on. What it waits on is the downstream's, and not one clone's:
+  /// any clone's next poll goes on from it. So that wake is owed also where this clone is dropped
+  /// first, at its drop or when the wait ends.
   fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
     let _ = cx;
     Poll::Ready(())

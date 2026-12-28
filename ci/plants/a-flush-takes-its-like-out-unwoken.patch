@@ -1,14 +1,14 @@
 diff --git a/src/reorder/lane.rs b/src/reorder/lane.rs
-index 9c0c869..50b0030 100644
+index 2a8f17f..2c87b24 100644
 --- a/src/reorder/lane.rs
 +++ b/src/reorder/lane.rs
-@@ -848,6 +848,9 @@ where
-             } else {
-               None
-             };
+@@ -1008,6 +1008,9 @@ where
+             // This poll's own place first, unwoken. Whoever else waits, with a waker like it too,
+             // waits for a poll of its own.
+             let mine = state.leave(of);
 +            state
 +              .waiters
-+              .retain(|(kept, wait)| *wait == For::Window || !kept.will_wake(cx.waker()));
++              .retain(|kept| kept.wait == For::Window || !kept.waker.will_wake(cx.waker()));
              state.take(&[For::Room, For::Turn], &mut wakes);
              After::Done(wakes, mine, old_inner)
            }
