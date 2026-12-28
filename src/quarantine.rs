@@ -8,7 +8,7 @@ use crate::{
 };
 
 /// The team's set of blamed fingerprints, each with the loss that blamed it, the oldest out first:
-/// its members share it, and so will its producers.
+/// its members and its producers share it.
 ///
 /// No code of a caller's runs under its lock: a fingerprint and a loss are the crate's own values,
 /// and a loss that leaves is dropped there. Nothing answers in the order of its hashed map.

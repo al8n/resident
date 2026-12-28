@@ -49,7 +49,7 @@ pub(crate) fn observed<Obs: Observer>(observer: Obs, _label: &str) -> std::sync:
 
 /// Hands `event` to `observer`, under a catch. An `observe` that panics is told once, as
 /// `CallbackPanicked`, to that same observer; what that second call panics with is let go.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops and the driver")]
 pub(crate) fn tell<V: Observer + ?Sized>(observer: &V, event: &Event) {
   // Each catch wraps the observer's own call alone: the crate keeps nothing that an unwind out of
   // it could leave half written.
@@ -64,7 +64,7 @@ pub(crate) fn tell<V: Observer + ?Sized>(observer: &V, event: &Event) {
 /// Hands `event` to `observer`, under a catch, as [`tell`] does, on a driver's path, where the drop
 /// of a caller's value must not run. What an `observe` panicked with, and what its one follow-up
 /// panicked with, go into `payloads`, for the guard, once the first one's message is read.
-#[allow(dead_code, reason = "driven from step 2")]
+#[allow(dead_code, reason = "used by member loops and the driver")]
 pub(crate) fn tell_keeping<V: Observer + ?Sized>(
   observer: &V,
   event: &Event,
@@ -159,7 +159,7 @@ impl Loss {
   }
 
   /// The state of `member`, of the team `label`, lost.
-  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
+  #[allow(dead_code, reason = "called from the supervisor")]
   pub(crate) const fn new(
     label: Utf8Bytes,
     member: Member,
@@ -231,7 +231,7 @@ impl LossReport {
 
   /// The account of `loss`, after which the member's consecutive losses read `consecutive_losses`,
   /// told at `at`.
-  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
+  #[allow(dead_code, reason = "called from the supervisor")]
   pub(crate) const fn new(loss: Loss, consecutive_losses: u32, at: fairlane::Moment) -> Self {
     Self {
       loss,
@@ -315,7 +315,7 @@ impl Watch {
   }
 
   /// The two timeouts in force.
-  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
+  #[allow(dead_code, reason = "called from the supervisor")]
   pub(crate) const fn new(
     stall_timeout: Effective<Limit>,
     build_timeout: Effective<Limit>,
@@ -356,7 +356,7 @@ impl Built {
   }
 
   /// The state of `member`, built in `took`.
-  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
+  #[allow(dead_code, reason = "called from the supervisor")]
   pub(crate) const fn new(member: Member, took: Duration) -> Self {
     Self { member, took }
   }
@@ -374,7 +374,7 @@ pub struct Stall {
 }
 
 /// What a stall is: one of three silences, or the working time of a turn or of a `finish`.
-#[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
+#[allow(dead_code, reason = "called from the supervisor")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StallKind {
   /// A call's own: the code that stands is its body's.
@@ -435,7 +435,7 @@ impl Stall {
   }
 
   /// A silence of `member`'s in a call of its own, as one sample read it.
-  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
+  #[allow(dead_code, reason = "called from the supervisor")]
   pub(crate) const fn in_call(
     member: Member,
     silence: Duration,
@@ -452,7 +452,7 @@ impl Stall {
   }
 
   /// A silence of `member`'s in a wait that was woken and not run, as one sample read it.
-  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
+  #[allow(dead_code, reason = "called from the supervisor")]
   pub(crate) const fn starved(
     member: Member,
     silence: Duration,
@@ -469,7 +469,7 @@ impl Stall {
   }
 
   /// A silence of `member`'s inside one poll that does not return, as one sample read it.
-  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
+  #[allow(dead_code, reason = "called from the supervisor")]
   pub(crate) const fn in_poll(
     member: Member,
     silence: Duration,
@@ -486,7 +486,7 @@ impl Stall {
   }
 
   /// A turn of `member`'s that has worked for longer than the stall notice, as one sample read it.
-  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
+  #[allow(dead_code, reason = "called from the supervisor")]
   pub(crate) const fn busy(
     member: Member,
     silence: Duration,
@@ -530,7 +530,7 @@ impl Reassignment {
   /// `member`'s streams, dealt with.
   #[allow(
     dead_code,
-    reason = "called from the stream table, which step 3 drives"
+    reason = "called from the stream table on member departure and pass-over"
   )]
   pub(crate) const fn new(member: Member, handed_off: usize, displaced: usize) -> Self {
     Self {
@@ -560,7 +560,7 @@ impl Retirement {
   }
 
   /// `member`, retired for `cause`.
-  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
+  #[allow(dead_code, reason = "called from the supervisor")]
   pub(crate) const fn new(member: Member, cause: RetirementCause) -> Self {
     Self { member, cause }
   }
@@ -603,7 +603,7 @@ impl Death {
   }
 
   /// The team, dead with `member` and `cause`.
-  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
+  #[allow(dead_code, reason = "called from the supervisor")]
   pub(crate) const fn new(member: Member, cause: DeathCause) -> Self {
     Self { member, cause }
   }
@@ -645,13 +645,13 @@ impl CallbackPanic {
   }
 
   /// A caught panic of `call`, which said `reason`.
-  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
+  #[allow(dead_code, reason = "called from the supervisor")]
   pub(crate) const fn new(call: CallbackKind, reason: Utf8Bytes) -> Self {
     Self { call, reason }
   }
 
   /// A caught panic of `call`: its message as text, and its payload let go here, under a catch.
-  #[allow(dead_code, reason = "driven from step 2")]
+  #[allow(dead_code, reason = "used by member loops, driver, and producers")]
   pub(crate) fn caught(call: CallbackKind, payload: Box<dyn Any + Send>) -> Self {
     let reason = message(&*payload);
     dispose(payload);
@@ -660,7 +660,7 @@ impl CallbackPanic {
 
   /// A caught panic of `call`, read: its message as text. The payload stays its caller's, to let go
   /// where its drop may block.
-  #[allow(dead_code, reason = "driven from step 2")]
+  #[allow(dead_code, reason = "used by member loops, driver, and producers")]
   pub(crate) fn read(call: CallbackKind, payload: &(dyn Any + Send)) -> Self {
     Self {
       call,
@@ -724,7 +724,7 @@ impl Defect {
   }
 
   /// The defect `what`.
-  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
+  #[allow(dead_code, reason = "called from the supervisor")]
   pub(crate) const fn new(what: &'static str) -> Self {
     Self { what }
   }
@@ -769,7 +769,7 @@ impl ShutdownReport {
 
   /// A stop that finished `finished` streams, left `detached` threads behind, and settled the
   /// team's items as `counts` says, each kind at its index.
-  #[allow(dead_code, reason = "called from the supervisor, which step 2 drives")]
+  #[allow(dead_code, reason = "called from the supervisor")]
   pub(crate) const fn new(
     finished: usize,
     detached: usize,
