@@ -1,5 +1,6 @@
 //! The runtime a team runs its tasks and its timers on: `agnostic-lite`'s traits, and tokio's
-//! runtime behind the `tokio` feature. A team has no executor of its own.
+//! runtime behind the `tokio` feature. A team has no executor of its own. Whoever writes a runtime
+//! of their own implements [`LocalRuntimeLite`] beside [`RuntimeLite`].
 //!
 //! Every team needs its runtime's timers: by them its supervisor samples the members' heartbeats,
 //! and times a rebuild, a build's limit, a stop's deadline and its grace. A timer that panics is

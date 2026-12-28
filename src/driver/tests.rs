@@ -2523,6 +2523,12 @@ impl<G: Claim, D> Shared<G, D> {
   }
 }
 
+/// A thread-mode framed driver over `way` paired with its shutdown receiver.
+type FramedWithShutdown<B, W, D> = (
+  FramedDriver<agnostic_lite::tokio::TokioRuntime, ThreadMode<B, Works<<B as Build>::State>>, W, D>,
+  oneshot::Receiver<ShutdownReport>,
+);
+
 /// The driver of a team of one member that was never started, over `way`, in its frame; and where
 /// it answers `shutdown`.
 fn framed<B, W, D>(
@@ -2530,10 +2536,7 @@ fn framed<B, W, D>(
   shared: &Shared<W::Claim, D>,
   driver_clone: D,
   build: B,
-) -> (
-  FramedDriver<agnostic_lite::tokio::TokioRuntime, ThreadMode<B, Works<B::State>>, W, D>,
-  oneshot::Receiver<ShutdownReport>,
-)
+) -> FramedWithShutdown<B, W, D>
 where
   B: Build,
   W: Ways,
@@ -2590,15 +2593,18 @@ where
   (FramedDriver { frame, driver }, shutdown)
 }
 
+/// A pooled thread-mode framed driver over the idle test fixtures.
+type IdleFramedDriver = FramedDriver<
+  agnostic_lite::tokio::TokioRuntime,
+  ThreadMode<IdleBuild, Works<Idle>>,
+  crate::ways::Pool<crate::fixtures::Item, Ticket, crate::Priority, IdlePolicy>,
+  crate::fixtures::Edge<u64>,
+>;
+
 /// A pooled team's driver and its frame, of one member that was never started: a law calls the
 /// driver's acts itself.
 struct Rig {
-  framed: FramedDriver<
-    agnostic_lite::tokio::TokioRuntime,
-    ThreadMode<IdleBuild, Works<Idle>>,
-    crate::ways::Pool<crate::fixtures::Item, Ticket, crate::Priority, IdlePolicy>,
-    crate::fixtures::Edge<u64>,
-  >,
+  framed: IdleFramedDriver,
   below: crate::fixtures::Below<u64>,
   log: crate::fixtures::Log,
   hears: std::sync::Arc<Hears>,

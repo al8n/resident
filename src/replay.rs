@@ -73,17 +73,17 @@ const TAPE_FIELDS: &[&str] = &["version", "launch", "inputs"];
 /// Hand a clone to a team through [`Parts::with_tape`](crate::Parts::with_tape) and keep the other
 /// handle so the tape outlives a team that stops or dies. A tape belongs to one team alone:
 /// handing the same tape to a second team, or handing a tape read through
-/// [`Deserialize`](serde::Deserialize) to a team, panics in
+/// [`Deserialize`] to a team, panics in
 /// [`Parts::with_tape`](crate::Parts::with_tape).
 ///
 /// # Serialization
 ///
-/// [`Serialize`](serde::Serialize) clones the tape's contents under its lock and writes them once
+/// [`Serialize`] clones the tape's contents under its lock and writes them once
 /// the lock is released, so no serializer code runs under the lock. Write a tape out after its
 /// team finishes, since that clone keeps the supervisor waiting while it runs.
 ///
 /// A tape is written as a map of three keys in order: `version`, `launch`, and `inputs`.
-/// [`Deserialize`](serde::Deserialize) reads from a map whose first key is `version`, or from a
+/// [`Deserialize`] reads from a map whose first key is `version`, or from a
 /// sequence whose first element is the version, refusing another version before reading any other
 /// key and refusing a map whose first key is not `version`. A launch whose width is `0`, or whose
 /// default timeout tier is absent, is refused as it is read.

@@ -25,6 +25,9 @@ use crate::{
   ways::{Doing, Ends, Ways},
 };
 
+/// Shared stream table held by keyed team ways.
+type SharedKeyedTable<K, C, I, G, S, M, N, B = Straight> = StdArc<Table<K, C, I, G, S, M, N, B>>;
+
 /// A keyed team's ways: its stream table. `S` is a stream's state, and `M` whether it moves; `B`
 /// stands between a stream's queue and its turns, and `J` is how its members take their turns.
 pub(crate) struct Keyed<
@@ -38,7 +41,7 @@ pub(crate) struct Keyed<
   B: Between = Straight,
   J = KeyedIntake<K, C, I, G, S, M, N>,
 > {
-  table: StdArc<Table<K, C, I, G, S, M, N, B>>,
+  table: SharedKeyedTable<K, C, I, G, S, M, N, B>,
   /// The team's record, which holds the outcome that its producers are refused with.
   record: Arc<Record>,
   intake: PhantomData<fn() -> J>,
@@ -49,7 +52,7 @@ impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize, B: Between, J>
 {
   /// The ways of the team whose streams are `table`'s, and whose refusals `record` keeps.
   pub(crate) const fn new(
-    table: StdArc<Table<K, C, I, G, S, M, N, B>>,
+    table: SharedKeyedTable<K, C, I, G, S, M, N, B>,
     record: Arc<Record>,
   ) -> Self {
     Self {

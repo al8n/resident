@@ -36,6 +36,9 @@ pub(crate) type Ready<I, G, P> = (Kept<I, G>, Made<G, P>);
 /// it was prepared.
 pub(crate) type Left<I, G, P> = (Kept<I, G>, Option<Made<G, P>>);
 
+/// Window action carrying a kept item or a prepared front entry.
+type WindowAction<I, G, P> = Action<Kept<I, G>, Ready<I, G, P>>;
+
 /// One stream's window, as its entry's words hold it.
 ///
 /// The guard of an item that rests here has a handle on that very stream: a ring, while it rests.
@@ -44,7 +47,7 @@ pub(crate) type Left<I, G, P> = (Kept<I, G>, Option<Made<G, P>>);
 pub(crate) struct Ahead<I, G: Claim, P> {
   window: Window<Kept<I, G>, Ready<I, G, P>>,
   /// What the window answers to one input: read, and emptied, in the same hold.
-  actions: Vec<Action<Kept<I, G>, Ready<I, G, P>>>,
+  actions: Vec<WindowAction<I, G, P>>,
 }
 
 /// What one input brought out of the window, for its caller to take out of the hold.

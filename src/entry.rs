@@ -390,6 +390,9 @@ impl<I, G: Claim> Queue<I, G> {
 /// is a count. It is std's `Arc` under loom too, since the erased ports need it.
 pub(crate) type Handle<Q, O, S, N, B = Straight> = Arc<Entry<Q, O, S, N, B>>;
 
+/// Shared ready lists holding handles to entries of this shape.
+type SharedLists<Q, O, S, N, B> = Arc<Lists<Handle<Q, O, S, N, B>, N>>;
+
 /// One open stream: its queue, and its words. `Q` is its queue; `O`, what its items are filed under;
 /// `S`, what it keeps of its state between two items; `B`, what stands between its queue and its
 /// turns.
@@ -402,7 +405,7 @@ pub(crate) struct Entry<Q, O, S, N: ArraySize, B = Straight> {
   /// Its lane's index.
   lane: usize,
   queue: Q,
-  lists: Arc<Lists<Handle<Q, O, S, N, B>, N>>,
+  lists: SharedLists<Q, O, S, N, B>,
   team: Weak<dyn Hears<O>>,
   /// Whether the table closed it, for a send, which takes no lock to read it. It is written in the
   /// hold that writes the words' own `closed`, and their cause.
@@ -640,7 +643,7 @@ impl<Q, O, S, N: ArraySize, B: Between> Entry<Q, O, S, N, B> {
     lane: usize,
     queue: Q,
     plan: B::Plan,
-    lists: Arc<Lists<Handle<Q, O, S, N, B>, N>>,
+    lists: SharedLists<Q, O, S, N, B>,
     team: Weak<dyn Hears<O>>,
   ) -> Handle<Q, O, S, N, B> {
     debug_assert!(lane < N::USIZE, "a stream's lane is one of the lists' rows");

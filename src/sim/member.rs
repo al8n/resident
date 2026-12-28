@@ -170,10 +170,6 @@ impl OpenRequest {
     }
   }
 
-  #[expect(
-    clippy::result_large_err,
-    reason = "test simulator returns RequestError directly"
-  )]
   fn take_answer(mut self) -> super::SimRequestReply {
     match &mut self {
       Self::Declared(request) => request.take_answer(),

@@ -37,6 +37,17 @@ struct Preparing<I, G: Claim, R, N: ArraySize, P> {
   again: bool,
 }
 
+/// Keyed intake layer wrapped by a pipelined member's intake.
+type PipelinedKeyedIntake<K, C, I, G, S, M, N, P> =
+  KeyedIntake<K, C, I, G, S, M, N, Ahead<I, G, P>>;
+
+/// In-flight prepare state held by a pipelined intake.
+type PreparingItem<I, G, S, M, N, P> = Preparing<I, G, RestedAs<G, S, M>, N, P>;
+
+/// One pipelined stream handle held by a member intake.
+#[cfg(all(test, not(loom)))]
+type PipedHandle<I, G, S, M, N, P> = Piped<I, G, RestedAs<G, S, M>, N, P>;
+
 /// A pipelined member's intake.
 pub(crate) struct PipelinedIntake<K, C, I, G, S, M, N, P>
 where
@@ -47,9 +58,9 @@ where
   P: Send,
 {
   /// The stream that is out with this member, as a keyed member holds it.
-  own: KeyedIntake<K, C, I, G, S, M, N, Ahead<I, G, P>>,
+  own: PipelinedKeyedIntake<K, C, I, G, S, M, N, P>,
   /// The item that this member prepares: none in an `advance`.
-  preparing: Option<Preparing<I, G, RestedAs<G, S, M>, N, P>>,
+  preparing: Option<PreparingItem<I, G, S, M, N, P>>,
   /// What a take brought, until it is lent.
   hand: Option<Kept<I, G>>,
   /// What a `prepare` made: the front's, until its `advance` is called; or this member's own, from
@@ -421,7 +432,7 @@ where
   }
 
   /// Clones every stream handle currently held by this member (advance or prepare).
-  pub(crate) fn current_handles(&self) -> Vec<Piped<I, G, RestedAs<G, S, M>, N, P>> {
+  pub(crate) fn current_handles(&self) -> Vec<PipedHandle<I, G, S, M, N, P>> {
     let mut handles = Vec::new();
     if let Some(stream) = self.own.current_handle() {
       handles.push(stream);
@@ -445,9 +456,7 @@ where
 
   /// The stream id of a prepared result (`Ok` or `Err`) currently resting in this intake, if any.
   pub(crate) fn prepared_stream_id(&self) -> Option<crate::streams::StreamId> {
-    if self.made.is_none() {
-      return None;
-    }
+    self.made.as_ref()?;
     self
       .preparing
       .as_ref()

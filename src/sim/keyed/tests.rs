@@ -2130,18 +2130,15 @@ fn a_keyed_team_bounds_what_it_queues() {
   sim.launch();
 
   let mut draw = Draw::new(0x5EED_CAFE);
-  let mut next_id = 1_u64;
   let mut saw_capped = 0_usize;
 
-  for step in 0..80 {
+  for (step, id) in (0..80).zip(1_u64..) {
     let key = u64::try_from(draw.below(16)).unwrap() + 1;
     let scope = match draw.below(4) {
       0 => None,
       s => Some(u64::try_from(s).unwrap()),
     };
     let ends = draw.below(3) == 0;
-    let id = next_id;
-    next_id += 1;
     sim.plan.set_address(id, key, scope, ends);
 
     let before_calls = sim.table().opener_calls();

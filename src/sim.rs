@@ -383,10 +383,6 @@ where
     >,
 {
   /// Reserves capacity for item `id` on `lane` without sending it yet.
-  #[expect(
-    clippy::result_large_err,
-    reason = "simulator returns the public TryRefused type directly"
-  )]
   fn reserve(&mut self, lane: Priority, id: u64) -> Result<(), TryRefused> {
     assert!(
       self.staffed,

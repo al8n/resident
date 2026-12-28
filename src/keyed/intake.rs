@@ -54,6 +54,13 @@ pub(crate) type Table<K, C, I, G, S, M, N, B = Straight> =
 /// The stream that a member has in hand, with its state.
 type InHand<I, G, S, M, N, B> = (Stream<I, G, RestedAs<G, S, M>, N, B>, Option<S>);
 
+/// Shared stream table backing a keyed member's intake.
+type SharedTable<K, C, I, G, S, M, N, B = Straight> = Arc<Table<K, C, I, G, S, M, N, B>>;
+
+/// One stream handle held by a keyed intake.
+#[cfg(test)]
+type KeyedStream<I, G, S, M, N, B = Straight> = Stream<I, G, RestedAs<G, S, M>, N, B>;
+
 /// What a keyed member's intake is made from.
 pub(crate) struct KeyedSeed<
   K,
@@ -68,7 +75,7 @@ pub(crate) struct KeyedSeed<
   /// The member.
   pub(crate) me: Member,
   /// Its team's table.
-  pub(crate) table: Arc<Table<K, C, I, G, S, M, N, B>>,
+  pub(crate) table: SharedTable<K, C, I, G, S, M, N, B>,
 }
 
 /// A keyed member's intake: it looks for its next stream, checks it out, pops one item, and checks
@@ -87,7 +94,7 @@ pub(crate) struct KeyedIntake<
   B: Between = Straight,
 > {
   pub(crate) me: Member,
-  pub(crate) table: Arc<Table<K, C, I, G, S, M, N, B>>,
+  pub(crate) table: SharedTable<K, C, I, G, S, M, N, B>,
   /// The states of the member's pinned streams, by their streams' ids.
   shelf: BTreeMap<u64, S>,
   /// The item that the last take popped, until it is opened.
@@ -439,7 +446,7 @@ impl<K, C, I, G: Claim, S, M: Mobility<S>, N: ArraySize, B: Between>
   }
 
   /// Clones the currently checked-out stream handle, if any.
-  pub(crate) fn current_handle(&self) -> Option<Stream<I, G, RestedAs<G, S, M>, N, B>> {
+  pub(crate) fn current_handle(&self) -> Option<KeyedStream<I, G, S, M, N, B>> {
     self.current.as_ref().map(|(stream, _)| Arc::clone(stream))
   }
 

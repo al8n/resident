@@ -488,6 +488,10 @@ struct Notes {
   free: Arc<Mutex<Vec<bool>>>,
 }
 
+#[expect(
+  clippy::manual_noop_waker,
+  reason = "waker observes lock state in its Drop impl"
+)]
 impl Wake for Notes {
   fn wake(self: Arc<Self>) {}
 }

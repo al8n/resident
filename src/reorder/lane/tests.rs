@@ -316,8 +316,7 @@ impl ScriptedBelow {
 
   fn payload_drops(&self) -> Vec<usize> {
     let drops = Arc::clone(&lock_std(&self.0).payload_drops);
-    let out = lock_std(&drops).clone();
-    out
+    lock_std(&drops).clone()
   }
 }
 

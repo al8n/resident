@@ -494,8 +494,7 @@ fn a_span_is_never_left_in_an_unwind() {
         &Event::Defect(Defect::new("a defect")),
       )
     });
-    let lines = std::mem::take(&mut *lines.lock().unwrap());
-    lines
+    std::mem::take(&mut *lines.lock().unwrap())
   };
 
   let unwinds = Arc::new(AtomicUsize::new(0));

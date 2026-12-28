@@ -365,18 +365,13 @@ impl<Origin, O> Ordinals<Origin, O> {
           Step::Output(output),
         ));
       }
-      let Some(end) = self
+      let end = self
         .items
         .get(&next)
         .filter(|item| item.outputs.is_empty())
-        .and_then(|item| item.end)
-      else {
-        return None;
-      };
+        .and_then(|item| item.end)?;
       self.next += 1;
-      let Some(mut item) = self.items.remove(&next) else {
-        return None;
-      };
+      let mut item = self.items.remove(&next)?;
       let Some(origin) = item.origin.take() else {
         continue;
       };

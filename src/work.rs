@@ -578,10 +578,6 @@ impl<'t, I, O, A> TurnDoors<'t, I, O, A> {
   }
 
   /// The `request` of a turn on a thread, which parks on `member`, and polls with `waker`.
-  #[expect(
-    clippy::result_large_err,
-    reason = "the error variant carries the public RequestError type"
-  )]
   pub(crate) fn request<K: Service>(
     &mut self,
     lane: K::Lane,
@@ -601,10 +597,6 @@ impl<'t, I, O, A> TurnDoors<'t, I, O, A> {
   }
 
   /// The `request` of an awaited turn.
-  #[expect(
-    clippy::result_large_err,
-    reason = "the error variant carries the public RequestError type"
-  )]
   pub(crate) fn request_awaited<K: Service>(
     &mut self,
     lane: K::Lane,
@@ -812,10 +804,6 @@ impl<'t, W: Work + ?Sized> Turn<'t, W> {
   /// [`RequestError::Unanswered`] where the request was refused, withdrawn on a stop, or left
   /// unanswered by the service; or [`RequestError::Undeclared`] where this team was not handed
   /// `service` through [`Parts::with_service`](crate::Parts::with_service).
-  #[expect(
-    clippy::result_large_err,
-    reason = "the error variant carries the public RequestError type"
-  )]
   pub fn request<K: Service>(
     &mut self,
     service: K,
@@ -1103,10 +1091,6 @@ impl<'t, W: AsyncWork + ?Sized> AsyncTurn<'t, W> {
   /// # Panics
   ///
   /// Where the returned future is polled again after it has answered.
-  #[expect(
-    clippy::result_large_err,
-    reason = "the error variant carries the public RequestError type"
-  )]
   pub fn request<K: Service>(
     &mut self,
     service: K,

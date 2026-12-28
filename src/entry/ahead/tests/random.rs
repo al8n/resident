@@ -43,6 +43,9 @@ struct Sent {
   stub: Arc<Stub>,
 }
 
+/// One standing member slot holding its identity and place cell.
+type StandingSlot = RefCell<Option<(Member, Arc<Place>)>>;
+
 /// A pipelined team, and what the law itself knows of it. Its bodies' calls let other parties act
 /// inside them, so each word of it is a cell.
 struct World {
@@ -51,7 +54,7 @@ struct World {
   rig: RefCell<PipelinedRig<Movable>>,
   log: Log,
   /// Who stands at each place.
-  standing: [RefCell<Option<(Member, Arc<Place>)>>; 2],
+  standing: [StandingSlot; 2],
   generation: [Cell<u64>; 2],
   /// Every generation whose loop has not ended, but for those inside a call.
   runners: RefCell<BTreeMap<(u32, u64), Run>>,

@@ -221,10 +221,8 @@ impl<T, R> Window<T, R> {
         | Input::Claimed(_)
         | Input::Dry(_)
         | Input::Advanced
-        | Input::Interrupted(_) => {}
-        Input::Advancing(member) => {
-          let _ = member;
-        }
+        | Input::Interrupted(_)
+        | Input::Advancing(_) => {}
       }
     } else {
       match input {

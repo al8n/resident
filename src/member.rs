@@ -4003,6 +4003,12 @@ pub(crate) struct Lending<'a, N: Intake, D> {
   cause: &'a mut Option<Displacement>,
 }
 
+/// One lent call and its mutable turn doors.
+type LentCall<'call, 'doors, N, D> = (
+  Call<'call, <N as Intake>::Item, <N as Intake>::Stream, <N as Intake>::Made>,
+  &'call mut MemberDoors<'doors, <N as Intake>::Claim, D>,
+);
+
 #[allow(
   dead_code,
   reason = "driven from member threads, tasks, and the supervisor's driver"
@@ -4033,12 +4039,7 @@ impl<'a, N: Intake, D> Lending<'a, N, D> {
 
   /// The call that this turn makes, and its doors. None, where what its stage is given is not
   /// there: no intake opens such a turn. What a `prepare` made leaves the intake here, once.
-  pub(crate) fn call(
-    &mut self,
-  ) -> Option<(
-    Call<'_, N::Item, N::Stream, N::Made>,
-    &mut MemberDoors<'a, N::Claim, D>,
-  )> {
+  pub(crate) fn call(&mut self) -> Option<LentCall<'_, 'a, N, D>> {
     let given = match self.stage {
       Stage::Prepare => Given::Prepare,
       Stage::Work => Given::Work(self.intake.stream(self.caught)?),

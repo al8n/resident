@@ -336,31 +336,29 @@ where
   type Fault = W::Fault;
   type Stream = W::Stream;
 
-  fn work(
+  async fn work(
     &mut self,
     stream: &mut Self::Stream,
     turn: &mut AsyncTurn<'_, Self>,
-  ) -> impl Future<Output = Result<(), Fault<Self::Fault>>> + Send {
-    async move {
-      let planned = self.script.collect(turn.items());
-      let mut forgotten = Vec::new();
-      for (at, acts) in planned.into_iter().enumerate() {
-        for act in acts {
-          match act {
-            Act::Signal(gate) => gate.open(),
-            Act::Stall(gate) => gate.opened().await,
-            Act::Forget => forgotten.push(at),
-            Act::Panic => panic!("the script panicked"),
-            Act::Lose => return Err(Fault::Fatal("the script lost its state".into())),
-            Act::Fail => return Err(Fault::Recoverable("the script failed".into())),
-          }
+  ) -> Result<(), Fault<Self::Fault>> {
+    let planned = self.script.collect(turn.items());
+    let mut forgotten = Vec::new();
+    for (at, acts) in planned.into_iter().enumerate() {
+      for act in acts {
+        match act {
+          Act::Signal(gate) => gate.open(),
+          Act::Stall(gate) => gate.opened().await,
+          Act::Forget => forgotten.push(at),
+          Act::Panic => panic!("the script panicked"),
+          Act::Lose => return Err(Fault::Fatal("the script lost its state".into())),
+          Act::Fail => return Err(Fault::Recoverable("the script failed".into())),
         }
       }
-      let (items, last, doors, ends) = turn.split();
-      let mut forgetting = Forgetting { doors, forgotten };
-      let mut inner = AsyncTurn::new(items, last, &mut forgetting, ends);
-      self.work.work(stream, &mut inner).await
     }
+    let (items, last, doors, ends) = turn.split();
+    let mut forgetting = Forgetting { doors, forgotten };
+    let mut inner = AsyncTurn::new(items, last, &mut forgetting, ends);
+    self.work.work(stream, &mut inner).await
   }
 
   fn fingerprint(item: &Self::Item) -> Option<Fingerprint> {
@@ -397,6 +395,9 @@ impl<E> From<Unbuilt<E>> for BuildAct<E> {
   }
 }
 
+/// Per-member scripted build actions keyed by member index and generation.
+type BuildScript<E> = BTreeMap<(MemberIndex, Generation), Vec<BuildAct<E>>>;
+
 /// A [`Build`] or [`AsyncBuild`] wrapped with per-member scripted actions.
 ///
 /// Each member generation is built at most once: its actions are taken out when that member
@@ -404,7 +405,7 @@ impl<E> From<Unbuilt<E>> for BuildAct<E> {
 /// unless an action panicked or refused the build.
 pub struct ScriptedBuild<B, E> {
   build: B,
-  script: Mutex<BTreeMap<(MemberIndex, Generation), Vec<BuildAct<E>>>>,
+  script: Mutex<BuildScript<E>>,
 }
 
 impl<B: fmt::Debug, E> fmt::Debug for ScriptedBuild<B, E> {
@@ -472,20 +473,15 @@ where
   type State = B::State;
   type Error = B::Error;
 
-  fn build(
-    &self,
-    member: Member,
-  ) -> impl Future<Output = Result<Self::State, Unbuilt<Self::Error>>> + Send {
-    async move {
-      for act in self.take(member) {
-        match act {
-          BuildAct::Signal(gate) => gate.open(),
-          BuildAct::Stall(gate) => gate.opened().await,
-          BuildAct::Panic => panic!("the script panicked"),
-          BuildAct::Refuse(unbuilt) => return Err(unbuilt),
-        }
+  async fn build(&self, member: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+    for act in self.take(member) {
+      match act {
+        BuildAct::Signal(gate) => gate.open(),
+        BuildAct::Stall(gate) => gate.opened().await,
+        BuildAct::Panic => panic!("the script panicked"),
+        BuildAct::Refuse(unbuilt) => return Err(unbuilt),
       }
-      self.build.build(member).await
     }
+    self.build.build(member).await
   }
 }

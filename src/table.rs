@@ -96,6 +96,16 @@ pub(crate) struct Shape<N: ArraySize, P = ()> {
   pub(crate) plan: P,
 }
 
+/// Shared ready lists holding stream handles for the table.
+type TableLists<I, G, S, N, B = Straight> = StdArc<Lists<Stream<I, G, S, N, B>, N>>;
+
+/// Test predicate deciding whether opening a stream for a key is refused.
+#[cfg(all(test, not(loom)))]
+type RefuseOpenHook<K> = Box<dyn Fn(&K) -> bool + Send + Sync>;
+
+/// Snapshot counts paired with handles to every open stream in the table.
+type SnapshotHandles<I, G, S, N, B> = (StreamReadings, Vec<Stream<I, G, S, N, B>>);
+
 /// A keyed team's stream table, its lists, and what a run of the table's answers reaches of the
 /// team: the late marks, the late lends, and the flusher's waker.
 ///
@@ -111,7 +121,7 @@ pub(crate) struct StreamTable<K, C, I, G: Claim, S, N: ArraySize, B: Between = S
   /// The machine, under the first of the team's locks.
   pub(crate) streams: Mutex<Machine<K, C, I, G, S, N, B>>,
   /// Which streams are ready, for whom, and which member is woken for them.
-  pub(crate) lists: StdArc<Lists<Stream<I, G, S, N, B>, N>>,
+  pub(crate) lists: TableLists<I, G, S, N, B>,
   /// How many items a stream of each lane holds.
   depth: Array<NonZeroUsize, N>,
   /// What each stream is given as it opens.
@@ -123,7 +133,7 @@ pub(crate) struct StreamTable<K, C, I, G: Claim, S, N: ArraySize, B: Between = S
   me: Weak<Self>,
   /// Optional test hook that makes the opener return `None` for matching keys.
   #[cfg(all(test, not(loom)))]
-  refuse_open: std::sync::Mutex<Option<Box<dyn Fn(&K) -> bool + Send + Sync>>>,
+  refuse_open: std::sync::Mutex<Option<RefuseOpenHook<K>>>,
   /// Count of calls into the stream opener, for verifying the cap skips opening.
   #[cfg(all(test, not(loom)))]
   opener_calls: std::sync::Mutex<usize>,
@@ -447,7 +457,7 @@ where
 
   /// Reads the lists' preparable count, then the stream-table counts and open stream handles under
   /// one short lock hold. `prepared` is summed by the caller while walking the returned handles.
-  pub(crate) fn snapshot_handles(&self) -> (StreamReadings, Vec<Stream<I, G, S, N, B>>) {
+  pub(crate) fn snapshot_handles(&self) -> SnapshotHandles<I, G, S, N, B> {
     let preparable = self.lists.preparable();
     let streams = lock(&self.streams);
     let readings = StreamReadings {

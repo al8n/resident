@@ -285,10 +285,6 @@ impl<I, G: Claim> Joined<I, G> {
   }
 
   /// Commits `item` and `claim` into the stream's queue, or hands them back with the refusal.
-  #[expect(
-    clippy::result_large_err,
-    reason = "a send handed back is the cold path, and its type is the public one"
-  )]
   pub(crate) fn send(mut self, item: I, claim: G) -> Result<(), Returned<I, G>> {
     let permit = self
       .permit
@@ -450,12 +446,15 @@ pub struct Producer<K, C, I, G: Claim, L: TeamLane, U> {
   token: Counted,
 }
 
+/// Shared stream table backing a keyed or pipelined producer and its channel view.
+type SharedStreamTable<K, C, I, G, S, N, B = Straight> = StdArc<StreamTable<K, C, I, G, S, N, B>>;
+
 impl<K, C, I, G: Claim, L: TeamLane, U> Producer<K, C, I, G, L, U> {
   /// Builds a keyed producer over `table`, `checks`, `placer`, `policy`, and the team's input
   /// `token`.
   pub(crate) fn new<S, B>(
     checks: StdArc<Checks<I>>,
-    table: StdArc<StreamTable<K, C, I, G, S, L::N, B>>,
+    table: SharedStreamTable<K, C, I, G, S, L::N, B>,
     placer: U,
     policy: TeamPolicy<Row<L::N>>,
     token: Counted,
@@ -502,10 +501,6 @@ where
   ///
   /// [`Refused`], where the team is stopping or has died, or the stream's opening or address was
   /// refused by the table.
-  #[expect(
-    clippy::result_large_err,
-    reason = "the refusal is the cold path, and its type is the public refusal"
-  )]
   pub async fn reserve(
     &self,
     address: &Address<K, C>,
@@ -537,10 +532,6 @@ where
   ///
   /// [`Refused`], where the team is stopping or has died, or the stream's opening or address was
   /// refused by the table.
-  #[expect(
-    clippy::result_large_err,
-    reason = "the refusal is the cold path, and its type is the public refusal"
-  )]
   pub fn reserve_owned(
     &self,
     address: &Address<K, C>,
@@ -576,10 +567,6 @@ where
   ///
   /// [`TryRefused::Full`] where the stream's queue has no room now, or [`TryRefused::Refused`]
   /// where the team or stream table refused the address.
-  #[expect(
-    clippy::result_large_err,
-    reason = "the refusal is the cold path, and its type is the public refusal"
-  )]
   pub fn try_reserve(
     &self,
     address: &Address<K, C>,
@@ -774,13 +761,13 @@ impl<L: TeamLane> fmt::Debug for LiveOptions<L> {
 
 /// Type-erased read-only snapshot view over a keyed team's stream table.
 pub(crate) struct KeyedChannelView<K, C, I, G: Claim, S, L: TeamLane, B: Between = Straight> {
-  table: StdArc<StreamTable<K, C, I, G, S, L::N, B>>,
+  table: SharedStreamTable<K, C, I, G, S, L::N, B>,
   lanes: PhantomData<fn() -> L>,
 }
 
 impl<K, C, I, G: Claim, S, L: TeamLane, B: Between> KeyedChannelView<K, C, I, G, S, L, B> {
   /// Wraps `table` for [`Team::snapshot`](crate::Team::snapshot).
-  pub(crate) const fn new(table: StdArc<StreamTable<K, C, I, G, S, L::N, B>>) -> Self {
+  pub(crate) const fn new(table: SharedStreamTable<K, C, I, G, S, L::N, B>) -> Self {
     Self {
       table,
       lanes: PhantomData,
