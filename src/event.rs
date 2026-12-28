@@ -81,7 +81,8 @@ pub(crate) fn tell_keeping<V: Observer + ?Sized>(
 }
 
 /// One fact of a team.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum Event {
   /// The team's two effective timeouts, each with the tier it came from. It is the first fact a
@@ -241,7 +242,8 @@ impl LossReport {
 }
 
 /// How a state was lost.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, vitrina::View)]
+#[view(view = none)]
 #[non_exhaustive]
 pub enum LossKind {
   /// The body panicked, and the panic was caught at the turn.
@@ -281,7 +283,8 @@ impl LossKind {
 }
 
 /// Which stop is under way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, vitrina::View)]
+#[view(view = none)]
 #[non_exhaustive]
 pub enum Stopping {
   /// A graceful stop: what is queued is served first, until the stop's deadline.
@@ -564,7 +567,8 @@ impl Retirement {
 }
 
 /// Why a member will not be built again.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum RetirementCause {
   /// Its consecutive losses reached the restart limit.
@@ -607,7 +611,8 @@ impl Death {
 
 /// Why the team died: how its last member left, or why the team ended with its members still
 /// standing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum DeathCause {
   /// The last member retired.
@@ -665,7 +670,8 @@ impl CallbackPanic {
 }
 
 /// Which of the caller's own calls panicked: each is named for the call that was caught.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, vitrina::View)]
+#[view(view = none)]
 #[non_exhaustive]
 pub enum CallbackKind {
   /// [`Claim::settle`](crate::Claim::settle).

@@ -45,7 +45,8 @@ pub trait AsyncBuild: Send + Sync + 'static {
 }
 
 /// A state that was not built.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum Unbuilt<E> {
   /// Not now: it counts as a loss, and is tried again under the restart policy.

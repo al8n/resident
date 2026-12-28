@@ -361,14 +361,15 @@ One team can ask another through `Service`, `Calls`, `Reply`, `Requests`, `Parts
 and `Turn::request` (or `AsyncTurn::request` for task members). Wrap a service team's producer
 with `Requests::over` and move it into the caller team's `Parts::with_service` with no spare
 clone kept outside so the service team sees end of input when its callers stop. Teams must not
-form a request cycle.
+form a request cycle. `ServiceRequests<S>` and `ServiceReply<S>` name a service's `Requests` and
+`Reply` by the service.
 
 ```rust
 use core::{convert::Infallible, num::NonZeroUsize, time::Duration};
 
 use resident::{
   Build, Calls, Deadline, Fault, Limit, Machine, Member, Parts, Priority, Reply, Requests,
-  Service, Shutdown, TeamOptions, Turn, Unbuilt, Width, Work,
+  Service, ServiceReply, Shutdown, TeamOptions, Turn, Unbuilt, Width, Work,
   fairlane::{self, LaneOptions},
   pooled,
   runtime::RuntimeLite,
@@ -472,15 +473,14 @@ async fn run_requests<R: RuntimeLite + Clone>(runtime: R) {
   )
   .resolve(&machine)
   .unwrap();
-  let (svc_team, svc_producer) =
-    pooled::threads::<_, _, Reply<u64, &'static str, &'static str>, _, _, _>(
-      runtime.clone(),
-      svc_opts,
-      Parts::new(AddOneBuild, (), ()),
-    )
-    .await
-    .unwrap()
-    .into_parts();
+  let (svc_team, svc_producer) = pooled::threads::<_, _, ServiceReply<AddOne>, _, _, _>(
+    runtime.clone(),
+    svc_opts,
+    Parts::new(AddOneBuild, (), ()),
+  )
+  .await
+  .unwrap()
+  .into_parts();
 
   let caller_opts = pooled::Options::new(
     TeamOptions::new(

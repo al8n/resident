@@ -76,6 +76,8 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   `AsyncTurn::request`, and `RequestError::Undeclared`: send requests between teams. A request is
   withdrawn on a stop, or once its member is given up; its wait counts as the service's time; and a
   service sees its end of input when its caller teams finish.
+- `ServiceRequests` and `ServiceReply`: a service's `Requests` and `Reply`, named by its `Service`
+  alone.
 - A cancelled task's `abort`, and the drop of a downstream's clone that rested with a member, run on
   the team's supervisor's task: a clone's drop must not block, as `Downstream` says.
 - The crate's documentation states the contract for caller code: what a team guarantees it, which
@@ -96,3 +98,5 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   replay them through the supervisor to reproduce its events and a trace of its actions.
 - The feature `tracing`: each of a team's events is told to the process's `tracing` subscriber too,
   before the observer hears it, under a span `team` with the team's label.
+- Every public enum answers `is_<variant>`, and gives the value inside a variant by
+  `unwrap_<variant>` and `try_unwrap_<variant>`.

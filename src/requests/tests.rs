@@ -230,6 +230,31 @@ fn cancelling_pending_reply_with_panicking_waker_does_not_unwind() {
   assert!(reply.is_withdrawn());
 }
 
+/// Each of a service's two names stands for the type with that service's own types, each in its
+/// place.
+#[test]
+fn a_service_names_its_handle_and_its_claims() {
+  #[derive(Clone, Copy)]
+  struct Named;
+
+  impl Service for Named {
+    type Request = u8;
+    type Response = u16;
+    type Error = u32;
+    type Fault = u64;
+    type Lane = Priority;
+  }
+
+  assert_eq!(
+    TypeId::of::<ServiceRequests<Named>>(),
+    TypeId::of::<Requests<u8, u16, u32, u64, Priority>>()
+  );
+  assert_eq!(
+    TypeId::of::<ServiceReply<Named>>(),
+    TypeId::of::<Reply<u16, u32, u64>>()
+  );
+}
+
 #[test]
 fn requests_call_future_is_send() {
   fn assert_send<T: Send>(_: &T) {}
@@ -332,10 +357,19 @@ mod live {
     }
   }
 
-  async fn launch_echo() -> (
-    crate::Team,
-    Requests<EchoReq, u32, &'static str, &'static str, Priority>,
-  ) {
+  /// The echo team, as a service.
+  #[derive(Clone, Copy)]
+  struct Echo;
+
+  impl Service for Echo {
+    type Request = EchoReq;
+    type Response = u32;
+    type Error = &'static str;
+    type Fault = &'static str;
+    type Lane = Priority;
+  }
+
+  async fn launch_echo() -> (crate::Team, ServiceRequests<Echo>) {
     let lanes = fairlane::Options::<Priority>::from_fn(|_| {
       LaneOptions::new(NonZeroUsize::new(8).expect("non-zero"))
     });
@@ -349,10 +383,14 @@ mod live {
     let resolved = pooled::Options::new(team, lanes)
       .resolve(&Machine::with_cores(NonZeroUsize::MIN))
       .expect("options resolve");
-    let (team, producer) = pooled::threads(TokioRuntime, resolved, Parts::new(EchoBuild, (), ()))
-      .await
-      .expect("echo service launches")
-      .into_parts();
+    let (team, producer) = pooled::threads::<_, _, ServiceReply<Echo>, _, _, _>(
+      TokioRuntime,
+      resolved,
+      Parts::new(EchoBuild, (), ()),
+    )
+    .await
+    .expect("echo service launches")
+    .into_parts();
     (team, Requests::over(producer))
   }
 

@@ -53,7 +53,8 @@ pub trait Service: Copy + Send + Sync + 'static {
 pub trait Calls<K: Service> {}
 
 /// A request that got no answer.
-#[derive(Debug)]
+#[derive(Debug, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum RequestError<E, F> {
   /// The service's body answered with its own error.
@@ -558,6 +559,53 @@ where
     f.debug_struct("Requests").finish_non_exhaustive()
   }
 }
+
+/// The handle of the service `S`: [`Requests`], with the types that `S` names as a [`Service`].
+///
+/// It is that very type under a shorter name, so either is taken where the other is. An alias
+/// carries no bound: code that is generic over `S` writes those of [`Requests`] itself.
+///
+/// # Examples
+///
+/// ```
+/// use core::any::TypeId;
+///
+/// use resident::{Priority, Requests, Service, ServiceRequests};
+///
+/// /// The team that measures a text.
+/// #[derive(Clone, Copy)]
+/// struct Length;
+///
+/// impl Service for Length {
+///   type Request = String;
+///   type Response = usize;
+///   type Error = &'static str;
+///   type Fault = String;
+///   type Lane = Priority;
+/// }
+///
+/// /// Whoever asks that team keeps its handle.
+/// struct Caller {
+///   lengths: ServiceRequests<Length>,
+/// }
+///
+/// type Spelled = Requests<String, usize, &'static str, String, Priority>;
+/// assert_eq!(TypeId::of::<ServiceRequests<Length>>(), TypeId::of::<Spelled>());
+/// ```
+pub type ServiceRequests<S> = Requests<
+  <S as Service>::Request,
+  <S as Service>::Response,
+  <S as Service>::Error,
+  <S as Service>::Fault,
+  <S as Service>::Lane,
+>;
+
+/// The claim type of the team that answers for the service `S`: [`Reply`], with the types that `S`
+/// names as a [`Service`].
+///
+/// That team's launch names it: `pooled::threads::<_, _, ServiceReply<S>, _, _, _>(..)`.
+pub type ServiceReply<S> =
+  Reply<<S as Service>::Response, <S as Service>::Error, <S as Service>::Fault>;
 
 /// Parked reply receiver for a request sent through [`Requests`].
 ///

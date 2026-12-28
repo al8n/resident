@@ -6,7 +6,21 @@ use std::sync::Arc;
 use crate::{Death, Loss, Stopping};
 
 /// What happened to one item: its claim is settled with exactly one.
-#[derive(Debug)]
+///
+/// Like every public enum of the crate, it answers `is_<variant>`, and gives the value inside a
+/// variant by `unwrap_<variant>`, which panics on any other variant, and by
+/// `try_unwrap_<variant>`, which hands the enum back instead.
+///
+/// ```
+/// use resident::{Outcome, Unanswered};
+///
+/// let outcome: Outcome<u32, &str> = Outcome::Unanswered(Unanswered::Forgotten);
+/// assert!(outcome.is_unanswered());
+/// let outcome = outcome.try_unwrap_answered().unwrap_err();
+/// assert!(outcome.unwrap_unanswered().is_forgotten());
+/// ```
+#[derive(Debug, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum Outcome<A, F> {
   /// The body answered it.
@@ -16,7 +30,8 @@ pub enum Outcome<A, F> {
 }
 
 /// Why the body did not answer an item. Each way is named for what happened to the item.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum Unanswered<F> {
   /// It was the one item in hand when its member's state was lost, in a turn.
@@ -46,7 +61,8 @@ pub enum Unanswered<F> {
 }
 
 /// Why an item was displaced.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum Displacement {
   /// A state was lost: its member's, or the one that held another item of its stream: an earlier
@@ -76,7 +92,8 @@ pub enum Displacement {
 }
 
 /// One outcome's name: [`Outcome::Answered`], and each way of [`Unanswered`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, vitrina::View)]
+#[view(view = none)]
 #[non_exhaustive]
 pub enum OutcomeKind {
   /// [`Outcome::Answered`]: the body answered the item.

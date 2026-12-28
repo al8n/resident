@@ -166,7 +166,8 @@ impl<I, G> fmt::Display for Returned<I, G> {
 impl<I, G> std::error::Error for Returned<I, G> {}
 
 /// Why a team refused an item: the same words as the outcomes the item would have read.
-#[derive(Debug)]
+#[derive(Debug, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum Refused {
   /// The item was displaced: its [`Displacement`] says why.
@@ -212,7 +213,8 @@ impl fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 /// Why a door that never waits took no room.
-#[derive(Debug)]
+#[derive(Debug, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum TryRefused {
   /// The lane has no room now.

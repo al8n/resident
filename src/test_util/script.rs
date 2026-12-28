@@ -22,7 +22,8 @@ use crate::{
 };
 
 /// One action a [`Script`] runs when a [`Scripted`] body meets a matching item coordinate.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum Act {
   /// Panics with the script's message, losing the member's state.
@@ -376,7 +377,8 @@ where
 }
 
 /// What a scripted build does before it builds, or in the place of building.
-#[derive(Debug)]
+#[derive(Debug, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum BuildAct<E> {
   /// The build panics, with the script's text.

@@ -154,7 +154,8 @@ impl<Origin> Downstream<Origin, Infallible> for () {
 
 /// What became of an item, as the node below is told it with the item's
 /// [`settled`](Downstream::settled) mark; or of a stream, with its [`ended`](Downstream::ended).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, vitrina::View)]
+#[view(view = none, skip(is), unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum Fate {
   /// The body answered the item, and every output it made of the item went below.

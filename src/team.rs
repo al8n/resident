@@ -7,8 +7,8 @@ use futures_channel::oneshot;
 use packvec::Utf8Bytes;
 
 use crate::{
-  Effective, Generation, Limit, Loss, MemberIndex, OutcomeKind, Requests, Service, ShutdownReport,
-  Stopping,
+  Effective, Generation, Limit, Loss, MemberIndex, OutcomeKind, Service, ServiceRequests,
+  ShutdownReport, Stopping,
   driver::{PublishedMember, Raised, Record},
   held::Held,
   quarantine::Quarantine,
@@ -48,7 +48,8 @@ impl<E: fmt::Display> fmt::Display for Unstaffed<E> {
 impl<E: fmt::Debug + fmt::Display> std::error::Error for Unstaffed<E> {}
 
 /// Why a launch was refused: one member's build, or the team's own queue.
-#[derive(Debug)]
+#[derive(Debug, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum LaunchFailure<E> {
   /// The lowest member whose first state did not stand, and why.
@@ -111,7 +112,8 @@ impl<E: fmt::Display> fmt::Display for MemberFailure<E> {
 impl<E: fmt::Debug + fmt::Display> std::error::Error for MemberFailure<E> {}
 
 /// Why one build of one member failed.
-#[derive(Debug)]
+#[derive(Debug, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum BuildFailure<E> {
   /// The build said no.
@@ -142,7 +144,8 @@ impl<E: fmt::Display> fmt::Display for BuildFailure<E> {
 impl<E: fmt::Debug + fmt::Display> std::error::Error for BuildFailure<E> {}
 
 /// Where one member stands in its lifecycle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, vitrina::View)]
+#[view(view = none)]
 #[non_exhaustive]
 pub enum MemberState {
   /// A thread or a task is building its state.
@@ -172,7 +175,8 @@ pub enum MemberState {
 /// A team whose downstream panicked as many times in a row as the restart limit dies with its
 /// members still standing: it moves through [`Phase::Aborting`] to [`Phase::Stopped`] without
 /// passing through [`Phase::Dead`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, vitrina::View)]
+#[view(view = none)]
 #[non_exhaustive]
 pub enum Phase {
   /// Its first states are being built: nothing is believed yet.
@@ -190,7 +194,8 @@ pub enum Phase {
 }
 
 /// What a member is doing, as its last sample read it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, vitrina::View)]
+#[view(view = none)]
 #[non_exhaustive]
 pub enum Activity {
   /// It waits for work.
@@ -347,15 +352,7 @@ impl<B, D, Obs> Parts<B, D, Obs> {
   /// Keep no spare clone of `requests` outside the caller teams that use this service: every live
   /// clone keeps the service team from seeing end of input when its callers stop.
   #[must_use]
-  #[expect(
-    clippy::type_complexity,
-    reason = "public signature spells out the Service associated types directly"
-  )]
-  pub fn with_service<K: Service>(
-    mut self,
-    service: K,
-    requests: Requests<K::Request, K::Response, K::Error, K::Fault, K::Lane>,
-  ) -> Self
+  pub fn with_service<K: Service>(mut self, service: K, requests: ServiceRequests<K>) -> Self
   where
     K::Request: Send + 'static,
     K::Response: Send + 'static,
@@ -512,7 +509,8 @@ impl Grace {
 }
 
 /// How to stop a team through [`Team::shutdown`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, vitrina::View)]
+#[view(view = none, unwrap, try_unwrap)]
 #[non_exhaustive]
 pub enum Shutdown {
   /// Serve what is queued first, refusing new items, up to the given [`Deadline`]. There it
