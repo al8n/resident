@@ -1,6 +1,6 @@
 #![allow(
   dead_code,
-  reason = "public in step 6; driven from the stepper's task and wiring tests"
+  reason = "re-exported under test-util; driven from the stepper's task and wiring tests"
 )]
 //! The `Stepper`'s scheduling core, under `test-util`: one lock, one condition variable, and no
 //! atomics.

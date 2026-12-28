@@ -1,11 +1,11 @@
 #![allow(
   dead_code,
-  reason = "the tests' own team: a door that only a later law calls is still theirs"
+  reason = "the tests' own team: not every test configuration calls every helper"
 )]
-//! One pooled team, whole, on one thread: the supervisor, the real member loop machine and door
-//! steps, the real channel, words, cells, flusher, driver acts and hands, scripted bodies and
-//! builds, and an order of who moves next. It starts no thread, parks nothing, and reads no clock:
-//! time is a number that its law moves.
+//! One team (pooled, keyed, or pipelined), whole, on one thread: the supervisor, the real member
+//! loop machine and door steps, the real channel, words, cells, flusher, driver acts and hands,
+//! scripted bodies and builds, and an order of who moves next. It starts no thread, parks nothing,
+//! and reads no clock: time is a number that its law moves.
 //!
 //! Every actor moves one step at a time, and a step is never interrupted. One round of
 //! [`settle`](Sim::settle) moves the driver until it has nothing left; then each member, by its
@@ -551,7 +551,7 @@ where
 impl<F: Field> Sim<F> {
   #[allow(
     clippy::too_many_arguments,
-    reason = "internal constructor shared by PoolField and KeyedField"
+    reason = "internal constructor shared by PoolField, KeyedField, and WindowField"
   )]
   fn with_field(
     plan: Plan,

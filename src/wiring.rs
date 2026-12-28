@@ -1,5 +1,5 @@
-//! Deterministic wiring tests for the pooled team on resident threads, over [`Stepper`] and a
-//! current-thread paused-clock tokio runtime.
+//! Deterministic wiring tests for pooled, keyed, and pipelined teams on resident threads and
+//! async tasks, over [`Stepper`] and a current-thread paused-clock tokio runtime.
 
 use core::{
   fmt,

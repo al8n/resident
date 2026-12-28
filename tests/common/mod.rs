@@ -1979,7 +1979,6 @@ pub async fn keyed_four_threads_eight_producers_64_keys<R: RuntimeLite>(runtime:
     "stress run must commit items across 64 keys"
   );
 
-  // Release any remaining older scopes and shut down cleanly.
   drop(producer);
   let report = team
     .shutdown(Shutdown::Graceful(Deadline::unlimited()))
