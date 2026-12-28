@@ -322,7 +322,9 @@ impl Supervisor {
       }
       Input::Fenced(member) => self.fenced(now, member, proofs, &mut actions),
       Input::Fired(timer) => {
-        if self.take_timer(timer) {
+        // A grace whose end the clock cannot read armed no timer. The driver fires it all the same
+        // once the runtime sets none, and it is over then as any other.
+        if self.take_timer(timer) || timer == Timer::Grace {
           self.fired(now, timer, &mut actions);
         }
       }
@@ -735,7 +737,7 @@ impl Supervisor {
     actions.push(Action::Tell(Event::Died(death)));
   }
 
-  /// A timer that was armed went off.
+  /// A timer that was armed went off, or the grace is ended with none armed.
   fn fired(&mut self, now: Moment, timer: Timer, actions: &mut Vec<Action>) {
     match timer {
       // Where the clock cannot read the next sample's moment, the team samples no more.
@@ -1390,7 +1392,8 @@ impl Supervisor {
   /// An aborting stop. What is queued is let go, every member is signalled, and the grace begins;
   /// where there is none, it is over at once. It waits for no fenced member: where nobody leaves or
   /// builds, the grace ends once this input is taken. A grace whose end the clock cannot read arms
-  /// no timer, and is not over at once: `after_stop` ends it, once nobody leaves or builds.
+  /// no timer, and is not over at once: `after_stop` ends it, once nobody leaves or builds, or its
+  /// driver does, which fires it where the runtime sets no timer.
   ///
   /// It asks for no last flush, and its `Finish` waits for no flusher: a `settled` mark that has
   /// not been told when the finish closes the flusher's cell stays untold.

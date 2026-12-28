@@ -106,7 +106,7 @@ fn calls(caught: &[Caught]) -> Vec<CallbackKind> {
 
 /// Per-generation door plumbing for tests.
 struct DoorPlumbing {
-  heartbeat: Heartbeat,
+  heartbeat: Arc<Heartbeat>,
   beat: Beat,
   stop: StopSignal,
   closed: [bool; 2],
@@ -120,7 +120,7 @@ struct DoorPlumbing {
 impl DoorPlumbing {
   fn new() -> Self {
     Self {
-      heartbeat: Heartbeat::new(),
+      heartbeat: Arc::new(Heartbeat::new()),
       beat: Beat::new(),
       stop: StopSignal::new(Waker::noop().clone()),
       closed: [false; 2],
@@ -4163,6 +4163,40 @@ fn a_fenced_members_doors_agree_on_what_became_of_an_item() {
     assert!(!Doors::<u64, u64>::is_given_up(&doors, 0));
     drop(doors);
     assert!(turn.claims.holds(1));
+  }
+}
+
+/// An item that reads as settled reads as withdrawn no more, whatever its caller said: that holds
+/// from the fence on, while the claim still rests with the member.
+#[test]
+fn a_fenced_members_door_reads_no_withdrawal() {
+  let log = Log::default();
+  let below = Below::new(8, &log);
+  // The fence stands as the claim is read, or comes while it answers.
+  for in_reading in [false, true] {
+    let mut turn = by_hand(&[7], &log);
+    let cell = filled(&below);
+    let stub = Arc::clone(&turn.stubs[0]);
+    let heartbeat = Arc::clone(&turn.doors.heartbeat);
+    let doors = doors_of(&mut turn, &cell, Waker::noop());
+    stub.let_go();
+    assert!(Doors::<u64, u64>::is_withdrawn(&doors, 0));
+    // What the fence answers is read below: a panic inside the reading would be caught.
+    let fence = move || {
+      let _ = heartbeat.fence(heartbeat.read());
+    };
+    if in_reading {
+      stub.in_reading(fence);
+    } else {
+      fence();
+    }
+    assert!(
+      !Doors::<u64, u64>::is_withdrawn(&doors, 0),
+      "in_reading: {in_reading}"
+    );
+    assert!(Doors::<u64, u64>::is_answered(&doors, 0));
+    drop(doors);
+    assert!(turn.claims.holds(0));
   }
 }
 

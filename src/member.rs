@@ -1978,8 +1978,8 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
   /// A caller's `is_withdrawn` that panics reads `false`, and its payload is kept under that
   /// call's name: no code of a claim's unwinds a body. A withdrawal reads `true` only where the
   /// claim is still unsettled after the reading: a settlement by the supervisor during the reading
-  /// comes first, and a `settle` that the reading made, where its claim came back to a closed cell,
-  /// is kept under its own name.
+  /// comes first, as does the fence, past which the item reads as settled; and a `settle` that the
+  /// reading made, where its claim came back to a closed cell, is kept under its own name.
   ///
   /// What the reading caught is kept apart, and joins the doors' own once the claim has answered:
   /// the doors are not borrowed while the claim's code runs, so a claim that reads a sibling's
@@ -1992,7 +1992,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
     if !caught.is_empty() {
       self.caught.borrow_mut().append(&mut caught);
     }
-    answer
+    answer && !self.heartbeat.is_fenced()
   }
 
   fn is_stopping(&self) -> bool {

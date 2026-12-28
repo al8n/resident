@@ -1,0 +1,19 @@
+diff --git a/src/member.rs b/src/member.rs
+index c2e7faa..111dbde 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1987,12 +1987,13 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+   fn is_withdrawn(&self, at: usize) -> bool {
+     // Empty, and so with nothing allocated, unless a call of the caller's panicked.
+     let mut caught = Vec::new();
++    let is_fenced = self.heartbeat.is_fenced();
+     let owes = |after| self.after.borrow_mut().join(after);
+     let answer = withdrawn::<G, O, D>(self.claims, self.way, at, owes, &mut caught);
+     if !caught.is_empty() {
+       self.caught.borrow_mut().append(&mut caught);
+     }
+-    answer && !self.heartbeat.is_fenced()
++    answer && !is_fenced
+   }
+ 
+   fn is_stopping(&self) -> bool {

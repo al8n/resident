@@ -1968,6 +1968,41 @@ fn no_timer_is_armed_for_a_moment_the_clock_cannot_read() {
   );
 }
 
+/// A grace whose end the clock cannot read has no timer to go off. Fired all the same, as its
+/// driver does once the runtime sets no timer, it is over as any other. In service there is none.
+#[test]
+fn a_grace_that_armed_no_timer_is_over_once_it_is_fired() {
+  let mut supervisor = running(&team(), 2, MemberKind::Task);
+  assert!(supervisor.handle(secs(4), fired(Timer::Grace)).is_empty());
+  let endless = Input::Stop {
+    stopping: Stopping::Aborting,
+    limit: Some(Duration::MAX),
+    grace: None,
+  };
+  let aborted = Unanswered::Stopped(Stopping::Aborting);
+  assert_eq!(
+    supervisor.handle(secs(5), endless),
+    [
+      Action::Refuse(aborted.clone()),
+      Action::Close,
+      Action::Sweep(aborted),
+      Action::Signal(member(0, 0)),
+      Action::Signal(member(1, 0)),
+    ]
+  );
+  assert_eq!(
+    supervisor.handle(secs(6), fired(Timer::Grace)),
+    [
+      stopped(member(0, 0), Stopping::Aborting),
+      Action::Cancel(member(0, 0)),
+      stopped(member(1, 0), Stopping::Aborting),
+      Action::Cancel(member(1, 0)),
+      Action::Disarm(Timer::Sample),
+      finish(0),
+    ]
+  );
+}
+
 #[test]
 fn o3_the_first_event_is_watched() {
   let team = team();

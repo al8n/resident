@@ -1,0 +1,13 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 0fc729e..2861681 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -2427,7 +2427,7 @@ where
+           }
+           // The timer may be what panicked: it is not polled again, and the next race has another.
+           self.let_timer_go(&mut timer);
+-          if panicked_before && !yielded {
++          if panicked_before {
+             // This race had that other one, and ended at its first poll: nothing can be waited for.
+             is_timed = false;
+             self.stop_untimed(frame);

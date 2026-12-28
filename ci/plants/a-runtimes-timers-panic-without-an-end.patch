@@ -1,0 +1,13 @@
+diff --git a/src/driver.rs b/src/driver.rs
+index 0fc729e..333444c 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -2400,7 +2400,7 @@ where
+         }
+       }
+ 
+-      let panicked_before = mem::replace(&mut panicked, raced.raced.is_err());
++      let panicked_before = mem::replace(&mut panicked, false);
+       let now = self.now();
+       match raced.raced {
+         Ok(Raced::First(Ok(fact))) => {

@@ -2251,11 +2251,7 @@ where
         return true;
       };
       self.tell_runtime(payload);
-      let mut left = Vec::new();
-      timer.let_go_into(&mut left);
-      for payload in left.into_iter().filter_map(Held::into_inner) {
-        self.tell_runtime(payload);
-      }
+      self.let_timer_go(timer);
     }
     // The closure makes a timer, and touches nothing of the crate's.
     match catch_unwind(AssertUnwindSafe(|| R::sleep_until(instant))) {
@@ -2270,9 +2266,19 @@ where
     }
   }
 
+  /// Lets the runtime's timer go, where one stands, under a catch; what its drop panicked with is
+  /// told.
+  fn let_timer_go(&mut self, timer: &mut Pinned<'_, R::Sleep>) {
+    let mut left = Vec::new();
+    timer.let_go_into(&mut left);
+    for payload in left.into_iter().filter_map(Held::into_inner) {
+      self.tell_runtime(payload);
+    }
+  }
+
   /// The runtime sets no timer: nobody is left to time a stall, a rebuild, a deadline or a grace.
   /// The team stops as at an aborting stop that gives no grace, and one that aborts already ends its
-  /// grace.
+  /// grace, whether a timer was armed for it or not. So the team is finished, whatever its phase.
   fn stop_untimed(&mut self, frame: &mut DriverFrame<M, W, R>) {
     let now = self.now();
     let stop = Input::Stop {
@@ -2350,6 +2356,8 @@ where
     let mut timer_at: Option<R::Instant> = None;
     // Whether the runtime sets a timer when it is asked: once it does not, facts alone end the team.
     let mut is_timed = true;
+    // Whether a poll that panicked ended the last race.
+    let mut panicked = false;
 
     while !self.finished {
       if self.flusher_spawn_deferred && self.timers.deadline(self.launch).is_none() {
@@ -2392,6 +2400,7 @@ where
         }
       }
 
+      let panicked_before = mem::replace(&mut panicked, raced.raced.is_err());
       let now = self.now();
       match raced.raced {
         Ok(Raced::First(Ok(fact))) => {
@@ -2416,8 +2425,16 @@ where
           if let Some(payload) = payload.into_inner() {
             self.tell_runtime(payload);
           }
-          self.drain_facts(now, frame);
-          self.fire_due(now, frame);
+          // The timer may be what panicked: it is not polled again, and the next race has another.
+          self.let_timer_go(&mut timer);
+          if panicked_before && !yielded {
+            // This race had that other one, and ended at its first poll: nothing can be waited for.
+            is_timed = false;
+            self.stop_untimed(frame);
+          } else {
+            self.drain_facts(now, frame);
+            self.fire_due(now, frame);
+          }
         }
       }
 

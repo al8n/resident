@@ -18,6 +18,8 @@ use tokio::time::Instant;
 std::thread_local! {
   /// How many of this thread's next resets of a timer panic, and of its next calls that make one.
   static FAULTS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+  /// How many of this thread's next polls of a timer panic.
+  static POLLS: Cell<u32> = const { Cell::new(0) };
   /// How many timers this thread asked for, one that panicked among them.
   static ASKED: Cell<u32> = const { Cell::new(0) };
 }
@@ -28,18 +30,27 @@ pub(crate) fn fail(resets: u32, makes: u32) {
   FAULTS.set((resets, makes));
 }
 
+/// From now on, on this thread, the next `polls` polls of a timer panic.
+pub(crate) fn fail_polls(polls: u32) {
+  POLLS.set(polls);
+}
+
 /// How many timers this thread asked for so far.
 pub(crate) fn asked() -> u32 {
   ASKED.get()
 }
 
-/// tokio's timer, whose calls panic where [`fail`] says so.
+/// tokio's timer, whose calls panic where [`fail`] or [`fail_polls`] says so.
 pub(crate) struct FaultySleep(Pin<Box<tokio::time::Sleep>>);
 
 impl Future for FaultySleep {
   type Output = Instant;
 
   fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    if let Some(left) = POLLS.get().checked_sub(1) {
+      POLLS.set(left);
+      panic!("a timer whose poll panics");
+    }
     let deadline = self.0.deadline();
     self.0.as_mut().poll(cx).map(|()| deadline)
   }

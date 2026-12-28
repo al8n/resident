@@ -14191,10 +14191,34 @@ impl AsyncWork for NeverEnds {
   }
 }
 
-/// What a team does whose runtime cannot set its timer.
-///
-/// `in_stop`: the timer fails as an aborting stop's grace is armed; else in service.
-async fn runs_out_of_timers(in_stop: bool) {
+/// How every timer of a runtime fails, from one moment on.
+#[derive(Debug, Clone, Copy)]
+enum TimerFault {
+  /// None is reset, and none is made.
+  Unset,
+  /// One that is polled panics. The next 64 polls do, and none after them: so a driver that polls
+  /// one timer after another without an end goes on, and its law reads that it did.
+  Unpolled,
+}
+
+impl TimerFault {
+  fn begin(self) {
+    match self {
+      Self::Unset => timers::fail(u32::MAX, u32::MAX),
+      Self::Unpolled => timers::fail_polls(64),
+    }
+  }
+
+  fn end() {
+    timers::fail(0, 0);
+    timers::fail_polls(0);
+  }
+}
+
+/// What a team does whose runtime's timers fail it as `fault` says: as an aborting stop that gives
+/// `grace` begins, or, with none, in service.
+async fn runs_out_of_timers(fault: TimerFault, grace: Option<Duration>) {
+  let case = format!("{fault:?}, {grace:?}");
   let log = Log::default();
   let below = Below::<(u64, u64)>::new(8, &log);
   let observer = EventLog::new();
@@ -14212,31 +14236,37 @@ async fn runs_out_of_timers(in_stop: bool) {
   let queued = send_item(&producer, Priority::Batch, 2, &log).await;
 
   let asked = timers::asked();
-  if in_stop {
+  if let Some(grace) = grace {
     // The stop settles what is queued before it arms its grace.
-    queued.in_settle(|| timers::fail(u32::MAX, u32::MAX));
-    let how = Shutdown::Abort(Grace::after(Duration::from_secs(600)));
-    let report = shutdown_after(team, how, 2).await;
+    queued.in_settle(move || fault.begin());
+    let stop = shutdown_after(team, Shutdown::Abort(Grace::after(grace)), 2);
+    // This timer is tokio's own, and does not fail.
+    let report = tokio::time::timeout(Duration::from_secs(30), stop)
+      .await
+      .unwrap_or_else(|_| panic!("{case}: the stop waits for a grace that nothing ends"));
     assert_eq!(report.detached(), 0);
   } else {
-    timers::fail(u32::MAX, u32::MAX);
+    fault.begin();
     advance_secs(2).await;
-    assert!(observer.has_stopped(), "the team waits for no timer");
+    assert!(
+      observer.has_stopped(),
+      "{case}: the team waits for no timer"
+    );
     let _ = team
       .shutdown(Shutdown::Graceful(Deadline::unlimited()))
       .await;
   }
-  timers::fail(0, 0);
-  assert!(observer.has_stopped(), "in_stop: {in_stop}");
-  // The reset, and then the one timer that is made in its place: neither is tried over and over.
+  TimerFault::end();
+  assert!(observer.has_stopped(), "{case}");
+  // The timer that failed, and the one that is made in its place: neither is tried over and over.
   let told = [CallbackKind::Waker, CallbackKind::Waker];
-  assert_eq!(observer.callback_panics(), told, "in_stop: {in_stop}");
-  assert_eq!(timers::asked() - asked, 1);
+  assert_eq!(observer.callback_panics(), told, "{case}");
+  assert_eq!(timers::asked() - asked, 1, "{case}");
   for stub in [in_hand, queued] {
     assert_eq!(
       stub.outcome(),
       Some(Err(Unanswered::Stopped(Stopping::Aborting))),
-      "in_stop: {in_stop}"
+      "{case}"
     );
   }
   assert!(matches!(
@@ -14276,8 +14306,8 @@ async fn a_timer_that_panics_is_told_and_made_again() {
   assert!(observer.has_stopped());
   assert_eq!(observer.callback_panics(), [CallbackKind::Waker]);
 
-  runs_out_of_timers(false).await;
-  runs_out_of_timers(true).await;
+  runs_out_of_timers(TimerFault::Unset, None).await;
+  runs_out_of_timers(TimerFault::Unset, Some(Duration::from_secs(600))).await;
 
   // Refused as where its supervisor is dropped, whether or not it must time its builds.
   for builds in [Limit::Unlimited, Limit::After(Duration::from_secs(60))] {
@@ -14292,6 +14322,65 @@ async fn a_timer_that_panics_is_told_and_made_again() {
     let refused = launched.err().expect("the launch is refused");
     assert!(matches!(refused.cause(), LaunchFailure::Member(_)));
   }
+}
+
+/// A timer whose poll panicked is not polled again: another is made. Where each panics as its time
+/// comes, it has timed that much, and the team serves on. Where the one that is made in its place
+/// panics at once too, the runtime times nothing, and the team stops as where it makes none.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn a_timer_whose_poll_panics_is_told_and_made_again() {
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let observer = EventLog::new();
+  let (team, producer) = pooled::tasks::<_, _, Ticket, _, _, _>(
+    FaultyTimers,
+    resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8),
+    Parts::new(async_answer_build(), below.edge(), observer.clone()),
+  )
+  .await
+  .expect("the team is launched")
+  .into_parts();
+  let asked = timers::asked();
+  for periods in 1..=3 {
+    timers::fail_polls(1);
+    advance_secs(1).await;
+    let told = vec![CallbackKind::Waker; periods];
+    assert_eq!(observer.callback_panics(), told);
+    assert_eq!((timers::asked() - asked) as usize, periods);
+  }
+  let stub = send_item(&producer, Priority::Batch, 1, &log).await;
+  advance_secs(2).await;
+  assert_eq!(stub.outcome(), Some(Ok(1)));
+  let how = Shutdown::Graceful(Deadline::unlimited());
+  let report = shutdown_after(team, how, 4).await;
+  assert_eq!(report.detached(), 0);
+  assert_eq!(observer.callback_panics(), [CallbackKind::Waker; 3]);
+
+  runs_out_of_timers(TimerFault::Unpolled, None).await;
+  runs_out_of_timers(TimerFault::Unpolled, Some(Duration::from_secs(600))).await;
+
+  // No team is launched on such a runtime.
+  let observer = EventLog::new();
+  TimerFault::Unpolled.begin();
+  let launched = pooled::tasks::<_, _, Ticket, _, _, _>(
+    FaultyTimers,
+    resolve_opts(team_opts(1, Limit::Unlimited, Limit::Unlimited), 1, 1, 8),
+    Parts::new(NeverEnds, below.edge(), observer.clone()),
+  )
+  .await;
+  TimerFault::end();
+  let refused = launched.err().expect("the launch is refused");
+  assert!(matches!(refused.cause(), LaunchFailure::Member(_)));
+  assert_eq!(observer.callback_panics(), [CallbackKind::Waker; 2]);
+}
+
+/// A grace whose end no clock can read is a grace all the same: a stop that nothing times any more
+/// waits for it no longer than for one of ten minutes.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn a_grace_with_no_end_is_over_where_nothing_times_it() {
+  runs_out_of_timers(TimerFault::Unset, Some(Duration::MAX)).await;
 }
 
 /// An item of a scope that was released is refused, on every key, for as long as the team remembers

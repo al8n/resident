@@ -35,7 +35,9 @@ use crate::claim::discard;
 ///   [`Producer`](super::Producer).
 ///
 /// So a caller that feeds one key from two places, or that sends an ending item again, gives each
-/// stream a scope of its own.
+/// stream a scope of its own. And one that releases scopes names a scope on every item: a release
+/// is remembered by its scope and not by its key, and an item that names none is not refused once
+/// its key's last stream has ended and each scope that the key has seen is released.
 #[derive(Debug)]
 pub struct Address<K, C> {
   key: Arc<K>,

@@ -187,6 +187,9 @@ impl<L: TeamLane> Options<L> {
   /// number is as many scopes as may be released while an item of the first of them can still be on
   /// its way. Each scope that is remembered stays allocated.
   ///
+  /// They are remembered by scope and not by key: an item that names no scope is not refused once
+  /// its key's last stream has ended and each scope that the key has seen is released.
+  ///
   /// `0` remembers none. An item of a released scope is then refused as released only where the
   /// scope is the latest of its key, and only until the key's last stream has ended and each scope
   /// that the key has seen is released.

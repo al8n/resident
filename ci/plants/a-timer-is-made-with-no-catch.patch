@@ -1,9 +1,9 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index adea359..4020915 100644
+index 0fc729e..2f753ac 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -2258,7 +2258,7 @@ where
-       }
+@@ -2254,7 +2254,7 @@ where
+       self.let_timer_go(timer);
      }
      // The closure makes a timer, and touches nothing of the crate's.
 -    match catch_unwind(AssertUnwindSafe(|| R::sleep_until(instant))) {

@@ -1,0 +1,13 @@
+diff --git a/src/member.rs b/src/member.rs
+index c2e7faa..840e122 100644
+--- a/src/member.rs
++++ b/src/member.rs
+@@ -1992,7 +1992,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+     if !caught.is_empty() {
+       self.caught.borrow_mut().append(&mut caught);
+     }
+-    answer && !self.heartbeat.is_fenced()
++    answer
+   }
+ 
+   fn is_stopping(&self) -> bool {
