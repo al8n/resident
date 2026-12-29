@@ -1715,9 +1715,11 @@ fn a_cancelled_keyed_task_dropped_inside_its_abort_leaves_nothing() {
     key: u64,
   }
 
+  type DropLog = Arc<Mutex<Vec<DropEvent>>>;
+
   #[derive(Default)]
   struct TrackedStream {
-    record: Option<(u64, u64, Arc<Mutex<Vec<DropEvent>>>)>,
+    record: Option<(u64, u64, DropLog)>,
   }
 
   impl Drop for TrackedStream {
@@ -2142,9 +2144,11 @@ fn cancelled_pipelined_task_leaves_nothing(name: &'static str, inline: bool) {
     }
   }
 
+  type DropLog = Arc<Mutex<Vec<u64>>>;
+
   #[derive(Default)]
   struct StrictStream {
-    record: Option<(u64, bool, Arc<Mutex<Vec<u64>>>)>,
+    record: Option<(u64, bool, DropLog)>,
   }
 
   impl Drop for StrictStream {
