@@ -102,6 +102,50 @@ mod run {
     }
   }
 
+  /// Allocations made by `std::sync` primitives on their first use on this system.
+  ///
+  /// Futex-backed systems allocate nothing; systems with heap-backed OS locks allocate once per
+  /// `Mutex` on first lock and once per `Condvar` on first use.
+  #[derive(Clone, Copy, Debug)]
+  struct SystemLockAllocs {
+    mutex_allocs: u64,
+    mutex_bytes: u64,
+    condvar_allocs: u64,
+    condvar_bytes: u64,
+  }
+
+  impl SystemLockAllocs {
+    fn measure() -> Self {
+      let (mutex_allocs, mutex_bytes) = {
+        let lock = Mutex::new(());
+        let before = AllocMark::now();
+        drop(lock.lock());
+        AllocMark::now().since(before)
+      };
+      let (condvar_allocs, condvar_bytes) = {
+        let cvar = Condvar::new();
+        let before = AllocMark::now();
+        cvar.notify_one();
+        AllocMark::now().since(before)
+      };
+      Self {
+        mutex_allocs,
+        mutex_bytes,
+        condvar_allocs,
+        condvar_bytes,
+      }
+    }
+
+    /// Extra allocations and bytes paid by `mutexes` freshly locked `std::sync::Mutex`es and
+    /// `condvars` freshly used `std::sync::Condvar`s.
+    const fn overhead(self, mutexes: u64, condvars: u64) -> (u64, u64) {
+      (
+        mutexes * self.mutex_allocs + condvars * self.condvar_allocs,
+        mutexes * self.mutex_bytes + condvars * self.condvar_bytes,
+      )
+    }
+  }
+
   fn nz(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).expect("non-zero count")
   }
@@ -747,113 +791,128 @@ mod run {
   }
 
   fn law_pooled_send_and_turn_allocations() {
+    let mut failures = Vec::new();
     let fp = Fingerprint::new([0x55; 32]);
     for with_fp in [false, true] {
       let item_fp = with_fp.then_some(fp);
       for batch in [1usize, 8, 32] {
-        let gate = Gate::new();
-        let total = 1 + 4 * batch;
-        gate.reset_round(total);
-        runtime(2).block_on(async {
-          let team = TeamOptions::new(
-            "cost",
-            Width::Fixed(nz(1)),
-            Limit::Unlimited,
-            Limit::Unlimited,
-          )
-          .with_sample_period(Duration::from_millis(50));
-          let lanes = fairlane::Options::<Priority>::from_fn(|_| LaneOptions::new(nz(256)));
-          let options = pooled::Options::new(team, lanes)
-            .with_batch(Priority::Batch, nz(batch))
-            .with_batch_ceiling(Priority::Batch, nz(batch))
-            .resolve(&Machine::with_cores(NonZeroUsize::MIN))
-            .expect("options resolve");
-          let parts = Parts::new(
-            CostBuild {
-              gate: Arc::clone(&gate),
-              record_marks: true,
-            },
-            (),
-            NoopObserver,
-          );
-          let (team, producer) =
-            pooled::threads::<_, _, CostClaim, _, _, _>(TokioRuntime, options, parts)
-              .await
-              .expect("pooled team")
-              .into_parts();
+        if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+          let gate = Gate::new();
+          let total = 1 + 4 * batch;
+          gate.reset_round(total);
+          runtime(2).block_on(async {
+            let team = TeamOptions::new(
+              "cost",
+              Width::Fixed(nz(1)),
+              Limit::Unlimited,
+              Limit::Unlimited,
+            )
+            .with_sample_period(Duration::from_millis(50));
+            let lanes = fairlane::Options::<Priority>::from_fn(|_| LaneOptions::new(nz(256)));
+            let options = pooled::Options::new(team, lanes)
+              .with_batch(Priority::Batch, nz(batch))
+              .with_batch_ceiling(Priority::Batch, nz(batch))
+              .resolve(&Machine::with_cores(NonZeroUsize::MIN))
+              .expect("options resolve");
+            let parts = Parts::new(
+              CostBuild {
+                gate: Arc::clone(&gate),
+                record_marks: true,
+              },
+              (),
+              NoopObserver,
+            );
+            let (team, producer) =
+              pooled::threads::<_, _, CostClaim, _, _, _>(TokioRuntime, options, parts)
+                .await
+                .expect("pooled team")
+                .into_parts();
 
-          for item in 0..total as u64 {
-            let before = AllocMark::now();
-            let permit = producer.reserve(Priority::Batch).await.expect("room");
-            permit
-              .send(
-                CostItem::plain(item)
-                  .with_hold(item == 0)
-                  .with_fingerprint(item_fp),
-                CostClaim {
-                  id: item,
-                  gate: Arc::clone(&gate),
-                },
-              )
-              .map_err(|_| ())
-              .expect("sent");
-            let (allocs, bytes) = AllocMark::now().since(before);
-            if item == 0 {
-              gate.wait_entered();
-            } else {
-              assert_eq!(allocs, 0, "pooled send allocates nothing (batch={batch})");
-              assert_eq!(bytes, 0, "pooled send allocates zero bytes (batch={batch})");
+            for item in 0..total as u64 {
+              let before = AllocMark::now();
+              let permit = producer.reserve(Priority::Batch).await.expect("room");
+              permit
+                .send(
+                  CostItem::plain(item)
+                    .with_hold(item == 0)
+                    .with_fingerprint(item_fp),
+                  CostClaim {
+                    id: item,
+                    gate: Arc::clone(&gate),
+                  },
+                )
+                .map_err(|_| ())
+                .expect("sent");
+              let (allocs, bytes) = AllocMark::now().since(before);
+              if item == 0 {
+                gate.wait_entered();
+              } else {
+                assert_eq!(allocs, 0, "pooled send allocates nothing (batch={batch})");
+                assert_eq!(bytes, 0, "pooled send allocates zero bytes (batch={batch})");
+              }
             }
+
+            gate.open();
+            gate.wait_done();
+            drop(producer);
+            let _ = team
+              .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+              .await;
+          });
+
+          let marks = gate.marks.lock().unwrap_or_else(|e| e.into_inner());
+          let steady: Vec<(u64, u64)> = marks
+            .windows(2)
+            .skip(1)
+            .filter(|pair| pair[0].2 == batch && pair[1].2 == batch)
+            .map(|pair| {
+              let (whole, _) = pair[1].0.since(pair[0].0);
+              let (inside, _) = pair[0].1.since(pair[0].0);
+              (whole, inside)
+            })
+            .collect();
+          assert!(
+            !steady.is_empty(),
+            "pooled with_fp={with_fp} batch={batch}: expected steady-state turns"
+          );
+          // Steady-state turn: 3 allocations per turn, plus 1 boxed fingerprint per item when set.
+          let expected_whole = if with_fp { 3 + batch as u64 } else { 3 };
+          // Skip the first full batch when `with_fp` is set, since `prints` grows on its first push.
+          let check_slice = if with_fp && steady.len() > 1 {
+            &steady[1..]
+          } else {
+            &steady[..]
+          };
+          for &(whole, inside) in check_slice {
+            assert_eq!(
+              inside, 0,
+              "pooled with_fp={with_fp} batch={batch}: work body allocates nothing"
+            );
+            assert_eq!(
+              whole, expected_whole,
+              "pooled with_fp={with_fp} batch={batch}: turn allocations (all: {steady:?})"
+            );
           }
-
-          gate.open();
-          gate.wait_done();
-          drop(producer);
-          let _ = team
-            .shutdown(Shutdown::Graceful(Deadline::unlimited()))
-            .await;
-        });
-
-        let marks = gate.marks.lock().unwrap_or_else(|e| e.into_inner());
-        let steady: Vec<(u64, u64)> = marks
-          .windows(2)
-          .skip(1)
-          .filter(|pair| pair[0].2 == batch && pair[1].2 == batch)
-          .map(|pair| {
-            let (whole, _) = pair[1].0.since(pair[0].0);
-            let (inside, _) = pair[0].1.since(pair[0].0);
-            (whole, inside)
-          })
-          .collect();
-        assert!(
-          !steady.is_empty(),
-          "pooled with_fp={with_fp} batch={batch}: expected steady-state turns"
-        );
-        // Steady-state turn: 3 allocations per turn, plus 1 boxed fingerprint per item when set.
-        let expected_whole = if with_fp { 3 + batch as u64 } else { 3 };
-        // Skip the first full batch when `with_fp` is set, since `prints` grows on its first push.
-        let check_slice = if with_fp && steady.len() > 1 {
-          &steady[1..]
-        } else {
-          &steady[..]
-        };
-        for &(whole, inside) in check_slice {
-          assert_eq!(
-            inside, 0,
-            "pooled with_fp={with_fp} batch={batch}: work body allocates nothing"
-          );
-          assert_eq!(
-            whole, expected_whole,
-            "pooled with_fp={with_fp} batch={batch}: turn allocations (all: {steady:?})"
-          );
+        })) {
+          failures.push(format!(
+            "with_fp={with_fp} batch={batch}: {}",
+            panic_text(err)
+          ));
         }
       }
     }
+    assert!(
+      failures.is_empty(),
+      "pooled allocation failures:\n  {}",
+      failures.join("\n  ")
+    );
   }
 
-  fn law_keyed_send_allocations() {
+  fn law_keyed_send_allocations(system_locks: SystemLockAllocs) {
+    let mut failures = Vec::new();
+
     // Existing stream (listed, active, idle busy, idle waiting): 0 allocations.
-    {
+    if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
       let gate = Gate::new();
       gate.reset_round(1);
       runtime(2).block_on(async {
@@ -1057,10 +1116,22 @@ mod run {
           .shutdown(Shutdown::Graceful(Deadline::unlimited()))
           .await;
       });
+    })) {
+      failures.push(format!("existing stream: {}", panic_text(err)));
     }
 
-    // Opening a stream (8-byte item): 6 allocations at steady state (~3 KB at depth 8, ~18 KB at
-    // 128, ~133 KB at 1,024).
+    // Opening a stream (8-byte item) makes 4 steady-state allocations of resident's own:
+    //   1. the single-lane channel's `Box<[LaneState]>` (`fairlane::bounded`),
+    //   2. its ring buffer `Box<[Cell<Envelope>]>`,
+    //   3. the channel's shared `Arc<Shared>`,
+    //   4. the stream entry's `Arc<Entry>`.
+    // On systems whose `std::sync::Mutex` allocates on first lock, opening a stream pays for two
+    // `std::sync::Mutex`es on top: `MaxWait`'s setting lock inside the channel's default policy
+    // (locked at construction) and `Entry`'s words lock (locked on first admit). `fairlane`'s own
+    // channel locks use `parking_lot`, and a new stream creates no `std::sync::Condvar`.
+    // Resident's own steady-state bytes are ~3 KB at depth 8, ~18 KB at 128, and ~133 KB at 1,024.
+    let (extra_allocs, extra_bytes) = system_locks.overhead(2, 0);
+    let expected_allocs = 4 + extra_allocs;
     for (depth, min_bytes, max_bytes) in [
       (8usize, 2_500u64, 5_000u64),
       (128, 17_000, 22_000),
@@ -1126,104 +1197,125 @@ mod run {
 
       let min_allocs = samples.iter().map(|&(a, _)| a).min().unwrap();
       let min_seen_bytes = samples.iter().map(|&(_, b)| b).min().unwrap();
-      assert_eq!(
-        min_allocs, 6,
-        "depth={depth}: opening a stream took {min_allocs} allocations, expected 6 (samples: \
-         {samples:?})"
-      );
-      assert!(
-        (min_bytes..=max_bytes).contains(&min_seen_bytes),
-        "depth={depth}: opening a stream allocated {min_seen_bytes} bytes, expected \
-         {min_bytes}..={max_bytes} (samples: {samples:?})"
-      );
+      let resident_bytes = min_seen_bytes.saturating_sub(extra_bytes);
+      if min_allocs != expected_allocs {
+        failures.push(format!(
+          "depth={depth}: opening a stream took {min_allocs} allocations, expected \
+           {expected_allocs} (4 own + {extra_allocs} system lock; samples: {samples:?})"
+        ));
+      }
+      if min_seen_bytes < extra_bytes || !(min_bytes..=max_bytes).contains(&resident_bytes) {
+        failures.push(format!(
+          "depth={depth}: opening a stream allocated {min_seen_bytes} bytes ({resident_bytes} \
+           own + {extra_bytes} system lock), expected own bytes in {min_bytes}..={max_bytes} \
+           (samples: {samples:?})"
+        ));
+      }
     }
+
+    assert!(
+      failures.is_empty(),
+      "keyed send allocation failures:\n  {}",
+      failures.join("\n  ")
+    );
   }
 
   fn law_keyed_turn_allocations() {
+    let mut failures = Vec::new();
     let fp = Fingerprint::new([0x55; 32]);
     for with_fp in [false, true] {
       let item_fp = with_fp.then_some(fp);
-      let gate = Gate::new();
-      let items = 12usize;
-      gate.reset_round(items);
-      runtime(2).block_on(async {
-        let team = TeamOptions::new(
-          "cost",
-          Width::Fixed(nz(1)),
-          Limit::Unlimited,
-          Limit::Unlimited,
-        )
-        .with_sample_period(Duration::from_millis(50));
-        let options =
-          keyed::Options::new(team, PerLane::<NonZeroUsize, Priority>::from_fn(|_| nz(64)))
-            .resolve(&Machine::with_cores(NonZeroUsize::MIN))
-            .expect("options resolve");
-        let parts = Parts::new(
-          CostBuild {
-            gate: Arc::clone(&gate),
-            record_marks: true,
-          },
-          (),
-          NoopObserver,
-        );
-        let (team, producer) = keyed::threads::<_, _, CostClaim, _, _, _, u64, u64, Movable, Pull>(
-          TokioRuntime,
-          options,
-          Partitioner::new(),
-          parts,
-        )
-        .await
-        .expect("keyed team")
-        .into_parts();
-
-        for id in 0..items as u64 {
-          let permit = producer
-            .reserve(&Address::new(0), Priority::Batch)
-            .await
-            .expect("room");
-          permit
-            .send(
-              CostItem::plain(id)
-                .with_hold(id == 0)
-                .with_fingerprint(item_fp),
-              CostClaim {
-                id,
-                gate: Arc::clone(&gate),
-              },
+      if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let gate = Gate::new();
+        let items = 12usize;
+        gate.reset_round(items);
+        runtime(2).block_on(async {
+          let team = TeamOptions::new(
+            "cost",
+            Width::Fixed(nz(1)),
+            Limit::Unlimited,
+            Limit::Unlimited,
+          )
+          .with_sample_period(Duration::from_millis(50));
+          let options =
+            keyed::Options::new(team, PerLane::<NonZeroUsize, Priority>::from_fn(|_| nz(64)))
+              .resolve(&Machine::with_cores(NonZeroUsize::MIN))
+              .expect("options resolve");
+          let parts = Parts::new(
+            CostBuild {
+              gate: Arc::clone(&gate),
+              record_marks: true,
+            },
+            (),
+            NoopObserver,
+          );
+          let (team, producer) =
+            keyed::threads::<_, _, CostClaim, _, _, _, u64, u64, Movable, Pull>(
+              TokioRuntime,
+              options,
+              Partitioner::new(),
+              parts,
             )
-            .map_err(|_| ())
-            .expect("sent");
-          if id == 0 {
-            gate.wait_entered();
+            .await
+            .expect("keyed team")
+            .into_parts();
+
+          for id in 0..items as u64 {
+            let permit = producer
+              .reserve(&Address::new(0), Priority::Batch)
+              .await
+              .expect("room");
+            permit
+              .send(
+                CostItem::plain(id)
+                  .with_hold(id == 0)
+                  .with_fingerprint(item_fp),
+                CostClaim {
+                  id,
+                  gate: Arc::clone(&gate),
+                },
+              )
+              .map_err(|_| ())
+              .expect("sent");
+            if id == 0 {
+              gate.wait_entered();
+            }
           }
+
+          gate.open();
+          gate.wait_done();
+          drop(producer);
+          let _ = team
+            .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+            .await;
+        });
+
+        let marks = gate.marks.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(marks.len(), items);
+        let expected_whole = if with_fp { 4 } else { 3 };
+        // Skip turn 0 (stream checkout) and turn 1 (first `prints` buffer growth when `with_fp`).
+        let skip = if with_fp { 2 } else { 1 };
+        for (at, pair) in marks.windows(2).skip(skip).enumerate() {
+          let (whole, _) = pair[1].0.since(pair[0].0);
+          let (inside, _) = pair[0].1.since(pair[0].0);
+          assert_eq!(
+            inside, 0,
+            "keyed with_fp={with_fp} turn[{at}]: work body allocates nothing"
+          );
+          assert_eq!(
+            whole, expected_whole,
+            "keyed with_fp={with_fp} turn[{at}]: turn allocations"
+          );
         }
-
-        gate.open();
-        gate.wait_done();
-        drop(producer);
-        let _ = team
-          .shutdown(Shutdown::Graceful(Deadline::unlimited()))
-          .await;
-      });
-
-      let marks = gate.marks.lock().unwrap_or_else(|e| e.into_inner());
-      assert_eq!(marks.len(), items);
-      let expected_whole = if with_fp { 4 } else { 3 };
-      // Skip turn 0 (stream checkout) and turn 1 (first `prints` buffer growth when `with_fp`).
-      let skip = if with_fp { 2 } else { 1 };
-      for (at, pair) in marks.windows(2).skip(skip).enumerate() {
-        let (whole, _) = pair[1].0.since(pair[0].0);
-        let (inside, _) = pair[0].1.since(pair[0].0);
-        assert_eq!(
-          inside, 0,
-          "keyed with_fp={with_fp} turn[{at}]: work body allocates nothing"
-        );
-        assert_eq!(
-          whole, expected_whole,
-          "keyed with_fp={with_fp} turn[{at}]: turn allocations"
-        );
+      })) {
+        failures.push(format!("with_fp={with_fp}: {}", panic_text(err)));
       }
     }
+    assert!(
+      failures.is_empty(),
+      "keyed turn allocation failures:\n  {}",
+      failures.join("\n  ")
+    );
   }
 
   fn law_pipelined_turn_allocations() {
@@ -1309,28 +1401,79 @@ mod run {
         other => panic!("unexpected stage tag {other}"),
       }
     }
-    assert_eq!(prepares.len(), items - 1);
-    assert_eq!(advances.len(), items - 2);
+    let mut failures = Vec::new();
+    if prepares.len() != items - 1 {
+      failures.push(format!(
+        "expected {} prepare turns, saw {} ({prepares:?})",
+        items - 1,
+        prepares.len()
+      ));
+    }
+    if advances.len() != items - 2 {
+      failures.push(format!(
+        "expected {} advance turns, saw {} ({advances:?})",
+        items - 2,
+        advances.len()
+      ));
+    }
     for (at, &allocs) in prepares.iter().enumerate() {
-      assert!(
-        (3..=4).contains(&allocs),
-        "prepare[{at}] allocated {allocs}, expected 3..=4 (all: {prepares:?})"
-      );
+      if !(3..=4).contains(&allocs) {
+        failures.push(format!(
+          "prepare[{at}] allocated {allocs}, expected 3..=4 (all: {prepares:?})"
+        ));
+      }
     }
     for (at, &allocs) in advances.iter().enumerate() {
-      assert_eq!(
-        allocs, 3,
-        "advance[{at}] allocated {allocs}, expected 3 (all: {advances:?})"
-      );
+      if allocs != 3 {
+        failures.push(format!(
+          "advance[{at}] allocated {allocs}, expected 3 (all: {advances:?})"
+        ));
+      }
     }
+    assert!(
+      failures.is_empty(),
+      "pipelined turn allocation failures:\n  {}",
+      failures.join("\n  ")
+    );
+  }
+
+  fn panic_text(payload: Box<dyn core::any::Any + Send>) -> String {
+    payload
+      .downcast_ref::<&str>()
+      .map(|text| (*text).to_owned())
+      .or_else(|| payload.downcast_ref::<String>().cloned())
+      .unwrap_or_else(|| String::from("panicked without a string message"))
   }
 
   fn run_allocation_laws() {
-    law_open_streams_allocates_nothing();
-    law_pooled_send_and_turn_allocations();
-    law_keyed_send_allocations();
-    law_keyed_turn_allocations();
-    law_pipelined_turn_allocations();
+    let system_locks = SystemLockAllocs::measure();
+    let laws: [(&str, fn(SystemLockAllocs)); 5] = [
+      ("open_streams_allocates_nothing", |_| {
+        law_open_streams_allocates_nothing();
+      }),
+      ("pooled_send_and_turn_allocations", |_| {
+        law_pooled_send_and_turn_allocations();
+      }),
+      ("keyed_send_allocations", law_keyed_send_allocations),
+      ("keyed_turn_allocations", |_| law_keyed_turn_allocations()),
+      ("pipelined_turn_allocations", |_| {
+        law_pipelined_turn_allocations();
+      }),
+    ];
+    let mut failures = Vec::new();
+    for (name, law) in laws {
+      if let Err(payload) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| law(system_locks)))
+      {
+        failures.push(format!("{name}: {}", panic_text(payload)));
+      }
+    }
+    assert!(
+      failures.is_empty(),
+      "{} allocation law(s) failed (system_locks={system_locks:?}):\n  {}",
+      failures.len(),
+      failures.join("\n  ")
+    );
   }
 
   // ── GATED RELEASE TIMING ROWS (MEDIAN OF NINE ROUNDS, PRINT ONLY) ─────────────────────────
