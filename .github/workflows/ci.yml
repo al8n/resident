@@ -12,6 +12,7 @@ name: CI
 #   miri-tb.yml, miri-sb.yml  Miri under Tree Borrows and under Stacked Borrows
 #   loom.yml                  the loom models of a team's shared cells
 #   plants.yml                each named law's plant, applied alone: on a label or by hand
+#   cost.yml                  the release cost timings: on the label `cost` or by hand
 #   coverage.yml              cargo-llvm-cov, uploaded to codecov; never a required check
 #
 # Each can be paused alone (Actions > the workflow > ... > Disable workflow) while you work, and
