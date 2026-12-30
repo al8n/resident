@@ -1,7 +1,7 @@
-diff --git a/src/driver.rs b/src/driver.rs
+diff --git a/src/record.rs b/src/record.rs
 index fa7c7be..0529b80 100644
---- a/src/driver.rs
-+++ b/src/driver.rs
+--- a/src/record.rs
++++ b/src/record.rs
 @@ -130,7 +130,7 @@
    /// for an output. A panic counted between the two is cleared with the row: a `send` that returned
    /// stands beside it; and one counted after the write is kept.

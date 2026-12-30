@@ -51,8 +51,7 @@ use hashbrown::HashTable;
 
 use crate::{
   CallbackKind, Displacement, Generation, Member, MemberIndex, Reassignment, Unanswered,
-  claim::{discard, let_go},
-  member::Caught,
+  catch::{Caught, discard, let_go},
 };
 
 /// One stream's name: a count, never used again.

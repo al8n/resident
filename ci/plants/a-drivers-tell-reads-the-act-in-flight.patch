@@ -11,7 +11,7 @@ index 8ff10b6..1ae23f0 100644
 +struct Withholds<'a, G: Claim, D> {
 +  acts: &'a mut dyn Acts<G>,
 +  cell: &'a DownstreamCell<D, G::Origin>,
-+  in_flight: Option<crate::entry::Position>,
++  in_flight: Option<crate::after::Position>,
 +  lends: &'a LateLends<G>,
 +  record: &'a Record,
 +}

@@ -1,7 +1,7 @@
-diff --git a/src/entry.rs b/src/entry.rs
+diff --git a/src/after.rs b/src/after.rs
 index 71e0926..fa10a52 100644
---- a/src/entry.rs
-+++ b/src/entry.rs
+--- a/src/after.rs
++++ b/src/after.rs
 @@ -114,7 +114,7 @@ impl Wakes {
    /// drop, panicked with goes into `caught`, as a `Waker`. It is called with no lock held.
    pub(crate) fn wake(self, caught: &mut Vec<Caught>) {

@@ -7,7 +7,7 @@ use std::panic::{catch_unwind, resume_unwind};
 use tracing::{Level, Span};
 
 use crate::{
-  claim::{discard, dispose},
+  catch::{Payloads, discard, dispose},
   event::{Event, Observer},
   held::Held,
   sync::{Mutex, lock},
@@ -94,31 +94,6 @@ impl<Obs> Drop for Traced<Obs> {
     if let Some(payload) = unmade {
       dispose(payload);
     }
-  }
-}
-
-/// What the panics of one event left, as one payload: the subscriber's, as it heard the event and
-/// as the span was made, entered or left, and then the observer's.
-///
-/// Its drop lets each go by itself, under a catch. So whoever lets the payload go need not know
-/// that it is several: the drop of one never runs inside the unwind of another's, where a second
-/// panic would abort the process.
-pub(crate) struct Payloads([Option<Box<dyn Any + Send>>; 3]);
-
-impl Payloads {
-  /// The first of them: the subscriber's.
-  pub(crate) fn first(&self) -> Option<&(dyn Any + Send)> {
-    self.0.iter().flatten().map(|payload| &**payload).next()
-  }
-}
-
-impl Drop for Payloads {
-  /// Never unwinds.
-  fn drop(&mut self) {
-    mem::take(&mut self.0)
-      .into_iter()
-      .flatten()
-      .for_each(dispose);
   }
 }
 

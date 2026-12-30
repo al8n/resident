@@ -7,16 +7,13 @@ use std::{
 use super::*;
 use crate::{
   Fate, Fault, LossKind, Outcome, OutcomeKind, Stopping, Unanswered,
-  driver::Fact,
+  fact::{Fact, Stage},
   fixtures::{
-    Crash, DropsWith, Entry as Logged, Log,
-    keyed::{
-      Call, PipelinedRig, Place, Prepared, answers, filed, of, story, the_next_default_panics,
-    },
-    table::{A, B, lost},
+    Crash, DropsWith, Entry as Logged, Log, keyed::Call, keyed::PipelinedRig, keyed::Place,
+    keyed::Prepared, keyed::answers, keyed::filed, keyed::of, keyed::story,
+    keyed::the_next_default_panics, table::A, table::B, table::lost,
   },
   keyed::Movable,
-  ledger::Stage,
   member::{End, Mark},
   team::Tally,
   work::Emit,

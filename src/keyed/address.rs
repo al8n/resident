@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::claim::discard;
+use crate::catch::discard;
 
 /// Where an item goes: its key, whose items are worked one at a time and in order; the scope that
 /// its stream belongs to, where it has one; and whether it ends that stream.

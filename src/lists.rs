@@ -33,7 +33,7 @@ use hybrid_array::{Array, ArraySize};
 
 use crate::{
   Member, MemberIndex,
-  entry::Wakes,
+  after::Wakes,
   policy::TeamPolicy,
   sync::{Mutex, lock},
 };

@@ -20,14 +20,11 @@ use std::{
 
 use crate::{
   Activity,
+  catch::{discard, dispose},
   cell::clone_waker,
-  claim::{discard, dispose},
   heartbeat::{Beat, Fenced, Heartbeat, RunWord},
   held::Held,
-  sync::{
-    AtomicBool, Mutex, Ordering, lock,
-    thread::{self, Thread},
-  },
+  sync::{AtomicBool, Mutex, Ordering, lock, thread, thread::Thread},
 };
 
 /// What runs a member: one generation's waker, with which every poll of that member is made.

@@ -10,9 +10,8 @@ use crate::{
   Activity, Built, Death, DeathCause, Defect, Displacement, Event, Generation, Limit, Loss,
   LossKind, LossReport, Member, MemberIndex, MemberState, Phase, Retirement, RetirementCause,
   Stall, Stopping, TeamOptions, Tier, Tiered, Unanswered, Unbuilt, Watch,
-  driver::Fact,
+  fact::{Fact, Stage},
   heartbeat::{Reading, Run, Sample, Seen, Standing},
-  ledger::Stage,
 };
 
 use record::{Departed, Record};

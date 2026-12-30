@@ -183,15 +183,19 @@ pub use event::{
 };
 
 mod acts;
+mod after;
 mod between;
 mod body;
 mod build;
+mod catch;
 mod cell;
 mod claim;
 mod downstream;
 mod driver;
 mod entry;
+mod envelope;
 mod event;
+mod fact;
 mod flusher;
 mod heartbeat;
 mod held;
@@ -206,6 +210,7 @@ mod park;
 mod permit;
 mod policy;
 mod quarantine;
+mod record;
 mod reorder;
 mod requests;
 #[cfg(all(feature = "test-util", not(loom)))]

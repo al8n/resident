@@ -30,13 +30,11 @@ use crate::{
   Pipelined, Priority, Refused, Reply, RequestError, Requests, RetirementCause, Service, Shutdown,
   ShutdownReport, Stopping, Tail, Team, TeamOptions, Tier, TryRefused, Turn, Unanswered, Unbuilt,
   Width, Work,
+  after::{One, Spent},
   driver::{Guard, Letting},
-  entry::{One, Spent},
-  fixtures::{
-    Below, Edge, Entry, Item, KINDS, LABEL, Log, Ticket,
-    timers::{self, FaultyTimers},
-  },
-  keyed::{self, Address, Members, Movable, Partitioner, Pinned, Placer, Pull},
+  fixtures::{Below, Edge, Entry, Item, KINDS, LABEL, Log, Ticket, timers, timers::FaultyTimers},
+  keyed,
+  keyed::{Address, Members, Movable, Partitioner, Pinned, Placer, Pull},
   member::Mark,
   pipelined, pooled,
   stepper::Stepper,
@@ -2595,7 +2593,7 @@ async fn unpolled_driver_future_drops_clones_before_observer_without_unwinding()
   let policy =
     crate::policy::TeamPolicy::new(crate::policy::TeamClock::monotonic(), |_| None, |_| None);
   let (tx, rx) = fairlane::channel_with(resolved.bands().clone(), policy).expect("channel");
-  let (record, _token) = crate::driver::Record::new();
+  let (record, _token) = crate::record::Record::new();
   let quarantine = Arc::new(crate::quarantine::Quarantine::new(0));
   let late = Arc::new(crate::cell::LateMarks::new());
   let lends = Arc::new(crate::claim::LateLends::new());
@@ -3146,7 +3144,10 @@ fn stepper_releases_when_runtime_drops_and_yields_on_busy_resident() {
 
 #[test]
 fn ledger_returned_recoverable_settles_batch_without_reordering() {
-  use crate::ledger::{Action, Input, Ledger, TurnKind};
+  use crate::{
+    fact::TurnKind,
+    ledger::{Action, Input, Ledger},
+  };
 
   let mut ledger = Ledger::new(member(0, 0));
   let mut actions = Vec::new();
@@ -3374,7 +3375,7 @@ async fn flusher_sync_drop_does_not_trap_driver_in_one_poll() {
   let policy =
     crate::policy::TeamPolicy::new(crate::policy::TeamClock::monotonic(), |_| None, |_| None);
   let (tx, rx) = fairlane::channel_with(resolved.bands().clone(), policy).expect("channel");
-  let (record, _token) = crate::driver::Record::new();
+  let (record, _token) = crate::record::Record::new();
   let quarantine = Arc::new(crate::quarantine::Quarantine::new(0));
   let late = Arc::new(crate::cell::LateMarks::new());
   let lends = Arc::new(crate::claim::LateLends::new());
@@ -3390,7 +3391,7 @@ async fn flusher_sync_drop_does_not_trap_driver_in_one_poll() {
   );
   let actions = supervisor.handle(
     fairlane::Moment::from_nanos(0),
-    crate::supervisor::Input::Fact(crate::driver::Fact::Built(member(0, 0))),
+    crate::supervisor::Input::Fact(crate::fact::Fact::Built(member(0, 0))),
   );
   assert!(
     actions

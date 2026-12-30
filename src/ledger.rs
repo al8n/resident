@@ -7,63 +7,9 @@ use packvec::Utf8Bytes;
 
 use crate::{
   Fault, LossKind, Member, OutcomeKind,
-  driver::Fact,
+  fact::{Fact, Stage, TurnKind},
   sync::{AtomicBool, Ordering},
 };
-
-/// The kind of a turn: which of the body's calls it is, and whose item it works.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum TurnKind {
-  /// A pooled team's batch, fresh from its queue.
-  Fresh,
-  /// One suspect of a lost batch, asked again alone.
-  Suspect,
-  /// One item of a keyed team's stream.
-  Stream,
-  /// A pipelined team's `prepare` of one item.
-  Prepare,
-  /// A pipelined team's `advance` of one item.
-  Advance,
-}
-
-impl TurnKind {
-  /// The stage the turn calls: `Prepare` and `Advance` are their own; the other three are `Work`.
-  pub(crate) const fn stage(self) -> Stage {
-    match self {
-      Self::Fresh | Self::Suspect | Self::Stream => Stage::Work,
-      Self::Prepare => Stage::Prepare,
-      Self::Advance => Stage::Advance,
-    }
-  }
-
-  /// Whether the turn works an item of a stream, a keyed team's or a pipelined team's: a refusal
-  /// of it interrupts the stream.
-  pub(crate) const fn in_a_stream(self) -> bool {
-    matches!(self, Self::Stream | Self::Prepare | Self::Advance)
-  }
-}
-
-/// A stage of the body: what a loss is counted on, and what a recovery names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Stage {
-  /// `work`: a pooled team's, a suspect's, or a keyed team's.
-  Work,
-  /// A pipelined team's `prepare`.
-  Prepare,
-  /// A pipelined team's `advance`.
-  Advance,
-}
-
-impl Stage {
-  /// The stage's place among the three.
-  pub(crate) const fn slot(self) -> usize {
-    match self {
-      Self::Work => 0,
-      Self::Prepare => 1,
-      Self::Advance => 2,
-    }
-  }
-}
 
 /// What a ledger is told: a fact, in the past tense.
 #[derive(Debug)]

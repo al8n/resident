@@ -14,7 +14,7 @@ use std::panic::catch_unwind;
 use crate::{
   AsyncPipelined, AsyncTail, AsyncTurn, AsyncWork, Fault, Fingerprint, Observer, Pipelined, Tail,
   Turn, Work,
-  claim::discard,
+  catch::discard,
   held::Held,
   member::{CallEnd, Cleanup, Ended, FinishEnd, catch_once, tell_caught},
   park::{Called, MemberWaker, in_call},

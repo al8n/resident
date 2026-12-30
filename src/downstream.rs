@@ -6,7 +6,7 @@ use core::{
   task::{Context, Poll},
 };
 
-use crate::{Member, OutcomeKind, entry::Position};
+use crate::{Member, OutcomeKind, after::Position};
 
 /// Where a member's outputs go: one clone for each generation that serves.
 ///

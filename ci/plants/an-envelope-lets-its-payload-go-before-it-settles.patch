@@ -1,7 +1,7 @@
-diff --git a/src/pooled.rs b/src/pooled.rs
+diff --git a/src/envelope.rs b/src/envelope.rs
 index aca9052..681b8ec 100644
---- a/src/pooled.rs
-+++ b/src/pooled.rs
+--- a/src/envelope.rs
++++ b/src/envelope.rs
 @@ -565,11 +565,10 @@ impl<I, G: Claim> Envelope<I, G> {
  
  impl<I, G: Claim> Drop for Envelope<I, G> {

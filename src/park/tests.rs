@@ -6,9 +6,9 @@ use std::{
 
 use super::*;
 use crate::{
+  fact::Stage,
   fixtures::Counter,
   heartbeat::{Reading, Run},
-  ledger::Stage,
 };
 
 /// How long a law waits for a park that must return, or for a thread that must stand in its
@@ -205,7 +205,7 @@ fn a_call_that_panics_is_answered_with_its_payload() {
     Poll::Ready(Called::Panicked(payload)) => {
       let payload = payload.payload();
       assert_eq!(
-        crate::claim::message(&*payload).as_str(),
+        crate::catch::message(&*payload).as_str(),
         "a body that panics"
       );
     }
@@ -523,7 +523,7 @@ fn a_race_whose_poll_panics_answers_the_panic_and_lets_both_go_after_the_catch()
       Some(Poll::Ready(Err(payload))) => {
         let payload = payload.payload();
         assert_eq!(
-          crate::claim::message(&*payload),
+          crate::catch::message(&*payload),
           "a waker's clone that panics"
         );
       }
@@ -608,7 +608,7 @@ fn park_on_lets_a_future_whose_poll_panics_go_before_the_panic_goes_on() {
   let future = Breaks(Arc::clone(&poles));
   let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || park_on(future)));
   let payload = unwound.expect_err("the poll's panic goes on, once the future is let go");
-  assert_eq!(crate::claim::message(&*payload), "a poll that panics");
+  assert_eq!(crate::catch::message(&*payload), "a poll that panics");
   // The future was let go once the catch was left, with no unwind in progress.
   assert_eq!(poles.dropped.load(std::sync::atomic::Ordering::SeqCst), 1);
   assert_eq!(
@@ -685,7 +685,7 @@ fn a_race_hands_back_its_polls_panic_and_its_futures_drop_panics_together() {
     panic!("the race answers the panic of its poll");
   };
   let payload = payload.payload();
-  assert_eq!(crate::claim::message(&*payload), "a poll that panics");
+  assert_eq!(crate::catch::message(&*payload), "a poll that panics");
   // The race dropped neither payload: the gated one is handed back whole, its gate still shut.
   assert_eq!(left.len(), 1);
   assert_eq!(

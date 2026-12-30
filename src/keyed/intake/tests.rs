@@ -7,16 +7,13 @@ use std::{hash::BuildHasher as _, rc::Rc};
 use super::*;
 use crate::{
   OutcomeKind, Stopping,
+  after::{After, Wakes},
   between::Straight,
-  driver::Fact,
-  entry::{After, Wakes},
+  fact::Fact,
   fixtures::{
-    DropsWith,
-    keyed::{
-      KeyedStream, PipelinedRig, Rig, Runner, Takes, TakesOf, Window, answers, behind_a_look,
-      lookup, of, send,
-    },
-    table::{A, B, at},
+    DropsWith, keyed::KeyedStream, keyed::PipelinedRig, keyed::Rig, keyed::Runner, keyed::Takes,
+    keyed::TakesOf, keyed::Window, keyed::answers, keyed::behind_a_look, keyed::lookup, keyed::of,
+    keyed::send, table::A, table::B, table::at,
   },
   keyed::Movable,
   member::{End, TAKES_PER_POLL},

@@ -1,7 +1,7 @@
-diff --git a/src/claim.rs b/src/claim.rs
+diff --git a/src/catch.rs b/src/catch.rs
 index 86fd8fd..29f6fbc 100644
---- a/src/claim.rs
-+++ b/src/claim.rs
+--- a/src/catch.rs
++++ b/src/catch.rs
 @@ -82,10 +82,8 @@ pub(crate) fn let_go<T>(value: T, call: CallbackKind, caught: &mut Vec<Caught>)
  /// Wakes `waker`, which is not the crate's own code, or which wakes a runtime's, under a catch:
  /// what the wake panicked with goes into `caught`, as a `Waker`.

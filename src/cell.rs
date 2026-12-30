@@ -27,10 +27,9 @@ use fairlane::{Lane, Policy, Quota, Received, Receiver, RecvManyError};
 
 use crate::{
   CallbackKind, Fate,
-  claim::{discard, dispose, let_go, wake_caught},
-  entry::{Ending, One, Position, Spent, Streamed},
+  after::{Ending, Goes, One, Position, Spent, Streamed},
+  catch::{Caught, discard, dispose, let_go, wake_caught},
   held::Held,
-  member::Caught,
   sync::{Arc, AtomicU64, Mutex, Ordering, lock},
 };
 
@@ -379,6 +378,14 @@ impl<Origin> Owed<Origin> {
   /// Lets the mark go, untold, with nobody to tell. It never unwinds.
   pub(crate) fn discard(self) {
     self.goes().discard();
+  }
+}
+
+/// A mark that nobody tells: what it holds goes, each under a catch of its own.
+impl<O: Send> Goes for Owed<O> {
+  fn go(self: Box<Self>, caught: &mut Vec<Caught>) {
+    let owed = *self;
+    owed.let_go(caught);
   }
 }
 

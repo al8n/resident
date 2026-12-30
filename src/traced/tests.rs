@@ -13,18 +13,15 @@ use std::{
 use packvec::Utf8Bytes;
 use tracing::subscriber::with_default;
 
-use super::{Payloads, Traced};
+use super::Traced;
 use crate::{
-  claim::{dispose, message},
+  catch::{Payloads, dispose, message},
   event::{
     Built, CallbackKind, CallbackPanic, Death, DeathCause, Defect, Event, Loss, LossKind,
     LossReport, Observer, Reassignment, Retirement, RetirementCause, ShutdownReport, Stall, Watch,
     tell, tell_keeping,
   },
-  fixtures::{
-    DropsWith, LABEL,
-    listener::{Act, Heard, Listener},
-  },
+  fixtures::{DropsWith, LABEL, listener::Act, listener::Heard, listener::Listener},
   member::{Generation, Member, MemberIndex},
   options::{Limit, TeamOptions, Width},
   outcome::OutcomeKind,

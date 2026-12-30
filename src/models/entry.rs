@@ -14,9 +14,11 @@ use typenum::U1;
 use super::model;
 use crate::{
   Member, OutcomeKind,
-  entry::{Checked, Wakes},
-  fixtures::table::{
-    A, B, Marble, Stream, Team, at, checked_in, counted_in, settle_and_tell, wake,
+  after::Wakes,
+  entry::Checked,
+  fixtures::{
+    table::A, table::B, table::Marble, table::Stream, table::Team, table::at, table::checked_in,
+    table::counted_in, table::settle_and_tell, table::wake,
   },
   lists::{Lists, Look, Ticket},
   park::MemberWaker,

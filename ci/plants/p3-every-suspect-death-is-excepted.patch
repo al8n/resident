@@ -6,7 +6,7 @@ index a67b8b4..b8ba7f7 100644
          }
          let loss = Loss::new(self.label.clone(), member, kind, left, reason);
          let departed = self.reclaim(at, Some(displaced(&loss)), actions);
-+        if turn == crate::ledger::TurnKind::Suspect {
++        if turn == crate::fact::TurnKind::Suspect {
 +          self.members[at].losses.forgive(member.generation());
 +        }
          self.lose(now, departed, loss, Some(turn.stage()), explains, actions);
