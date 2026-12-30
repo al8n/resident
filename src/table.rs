@@ -446,6 +446,7 @@ where
 
   /// Current stream-table readings: the lists' count, then the table's counts and open handles
   /// under one short lock hold, then each open stream's prepared count one hold at a time.
+  #[cfg(test)]
   pub(crate) fn readings(&self) -> StreamReadings {
     let (mut readings, handles) = self.snapshot_handles();
     for stream in handles {
@@ -453,6 +454,11 @@ where
       discard(stream);
     }
     readings
+  }
+
+  /// How many streams currently hold an open queue in this table, under one lock hold.
+  pub(crate) fn open_streams(&self) -> usize {
+    lock(&self.streams).open_streams()
   }
 
   /// Reads the lists' preparable count, then the stream-table counts and open stream handles under
@@ -562,8 +568,8 @@ where
     StreamTable::let_go(self, scopes, caught);
   }
 
-  fn readings(&self) -> StreamReadings {
-    StreamTable::readings(self)
+  fn open_streams(&self) -> usize {
+    StreamTable::open_streams(self)
   }
 }
 
