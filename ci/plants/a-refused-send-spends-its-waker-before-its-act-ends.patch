@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 90ca8fd..85b3a43 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1631,7 +1631,8 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -536,7 +536,8 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
        Ok(Err(closed)) => {
          self.way.record.sent();
          close_lane(self.closed, parent.lane_index());

@@ -1,8 +1,7 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 7b94b9c..63cbc0a 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -1730,7 +1730,7 @@ where
+@@ -817,7 +817,7 @@ where
      if filled {
        self.enlist_pending();
      }

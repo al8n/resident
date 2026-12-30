@@ -1,8 +1,7 @@
-diff --git a/src/driver.rs b/src/driver.rs
-index 56b6395..5fa3118 100644
---- a/src/driver.rs
-+++ b/src/driver.rs
-@@ -1031,11 +1031,15 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+diff --git a/src/driver/reach.rs b/src/driver/reach.rs
+--- a/src/driver/reach.rs
++++ b/src/driver/reach.rs
+@@ -446,11 +446,15 @@ impl<C, G: Claim, D> Reach<C, G, D> {
        None
      };
      let mut passed = None;

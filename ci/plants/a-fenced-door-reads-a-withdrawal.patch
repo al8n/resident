@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index c2e7faa..840e122 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1992,7 +1992,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -861,7 +861,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
      if !caught.is_empty() {
        self.caught.borrow_mut().append(&mut caught);
      }

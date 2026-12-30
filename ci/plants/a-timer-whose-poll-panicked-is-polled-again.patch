@@ -1,8 +1,7 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 0fc729e..d51aa29 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -2426,7 +2426,6 @@ where
+@@ -660,7 +660,6 @@ where
              self.tell_runtime(payload);
            }
            // The timer may be what panicked: it is not polled again, and the next race has another.

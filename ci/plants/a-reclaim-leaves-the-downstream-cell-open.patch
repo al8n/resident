@@ -1,8 +1,7 @@
-diff --git a/src/driver.rs b/src/driver.rs
-index 56b6395..f4a5c7a 100644
---- a/src/driver.rs
-+++ b/src/driver.rs
-@@ -1083,7 +1083,10 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+diff --git a/src/driver/reach.rs b/src/driver/reach.rs
+--- a/src/driver/reach.rs
++++ b/src/driver/reach.rs
+@@ -498,7 +498,10 @@ impl<C, G: Claim, D> Reach<C, G, D> {
      W: Ways<Cells = C, Claim = G>,
      D: Downstream<G::Origin, O>,
    {

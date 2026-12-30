@@ -1,8 +1,7 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index c537f56..d120392 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -2538,7 +2538,7 @@ where
+@@ -903,7 +903,7 @@ where
    fn drain_owed_and_immediate(&mut self, now: Moment, frame: &mut DriverFrame<M, W, R>) {
      while !self.finished {
        if let Some(member) = self.owed_fences.pop_front() {

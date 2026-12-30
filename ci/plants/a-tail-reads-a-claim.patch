@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 3ae843c..6293c3e 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -2016,8 +2016,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -955,8 +955,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
      let stage = self.ledger.stage();
      match emit.step {
        EmitStep::Begin => {

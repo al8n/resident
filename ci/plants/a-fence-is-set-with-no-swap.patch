@@ -1,8 +1,7 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index aacff44..986359f 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -2856,10 +2856,10 @@ where
+@@ -1488,10 +1488,10 @@ where
        Action::Arm(timer, at) => self.timers.arm(timer, at),
        Action::Disarm(timer) => self.timers.disarm(timer),
        Action::Fence { member, from } => {

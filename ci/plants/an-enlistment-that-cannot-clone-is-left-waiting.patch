@@ -1,8 +1,7 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 56b6395..8cd9566 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -2712,7 +2712,6 @@ where
+@@ -1102,7 +1102,6 @@ where
        }
        Err(payload) => {
          caught.push(Caught::new(CallbackKind::Clone, payload));

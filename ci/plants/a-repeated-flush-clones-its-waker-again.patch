@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 0f22669..571687b 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1061,10 +1061,10 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
+diff --git a/src/member/way.rs b/src/member/way.rs
+--- a/src/member/way.rs
++++ b/src/member/way.rs
+@@ -838,10 +838,10 @@ fn flush<Origin, O, D: Downstream<Origin, O>>(
    };
    let back = match (parks, polled) {
      // Nobody parks on this flush, or its waiter rests in the cell already: the put keeps it.

@@ -1,8 +1,7 @@
-diff --git a/src/driver.rs b/src/driver.rs
-index 56b6395..244275f 100644
---- a/src/driver.rs
-+++ b/src/driver.rs
-@@ -1123,9 +1123,7 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+diff --git a/src/driver/reach.rs b/src/driver/reach.rs
+--- a/src/driver/reach.rs
++++ b/src/driver/reach.rs
+@@ -539,9 +539,7 @@ impl<C, G: Claim, D> Reach<C, G, D> {
      self.close_request(acts.letting, acts.caught);
      way.shut(&self.cells, acts.caught);
      wake_caught(acts.team.flusher, acts.caught);

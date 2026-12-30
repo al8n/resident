@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index cb0d3ef..f6023f6 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -4484,7 +4484,7 @@ where
+diff --git a/src/member/steps.rs b/src/member/steps.rs
+--- a/src/member/steps.rs
++++ b/src/member/steps.rs
+@@ -805,7 +805,7 @@ where
  
    /// The stage of the turn in hand, as its heartbeat names it.
    fn stage(&self) -> Option<Stage> {

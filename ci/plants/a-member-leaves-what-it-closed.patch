@@ -1,7 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -3518,10 +3518,7 @@ impl<G: Claim, D: Downstream<G::Origin, O>, O> Acts<G> for OnMember<'_, G, D, O>
+diff --git a/src/member/hands.rs b/src/member/hands.rs
+--- a/src/member/hands.rs
++++ b/src/member/hands.rs
+@@ -1339,10 +1339,7 @@ impl<G: Claim, D: Downstream<G::Origin, O>, O> Acts<G> for OnMember<'_, G, D, O>
      held_mark::<G::Origin, O, D>(self.way, owed, self.caught);
    }
  

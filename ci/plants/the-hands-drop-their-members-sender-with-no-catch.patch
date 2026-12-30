@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 1dfbc08..7a0a949 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1023,7 +1023,7 @@
+diff --git a/src/member/hands.rs b/src/member/hands.rs
+--- a/src/member/hands.rs
++++ b/src/member/hands.rs
+@@ -81,7 +81,7 @@
    /// their hands or before they reach them. What they share besides lets go of what it holds
    /// under catches of its own.
    fn drop(&mut self) {

@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 41b64f3..8d104fc 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1158,12 +1158,13 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -332,12 +332,13 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
      &mut self,
      cx: &mut Context<'_>,
      emit: &mut Emit<O>,

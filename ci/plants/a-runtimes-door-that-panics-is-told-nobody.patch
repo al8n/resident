@@ -1,8 +1,7 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index adea359..a8a39bd 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -2236,7 +2236,7 @@ where
+@@ -470,7 +470,7 @@ where
    /// Tells a panic of one of the runtime's doors, or of a wake that a reply made, as a `Waker`'s,
    /// and keeps its payload for the guard.
    fn tell_runtime(&mut self, payload: Box<dyn Any + Send>) {

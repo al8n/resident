@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index f0b0b31..f7cedd0 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -4623,7 +4623,7 @@ where
+diff --git a/src/member/runners.rs b/src/member/runners.rs
+--- a/src/member/runners.rs
++++ b/src/member/runners.rs
+@@ -456,7 +456,7 @@ where
        flush_outbox(&mut outbox, &facts, &observer);
        match ask {
          Ask::Go => {}

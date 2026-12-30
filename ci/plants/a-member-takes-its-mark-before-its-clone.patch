@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 1aa5051..3bcad09 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -773,20 +773,19 @@ pub(crate) fn settled_mark<G: Claim, O, D: Downstream<G::Origin, O>>(
+diff --git a/src/member/way.rs b/src/member/way.rs
+--- a/src/member/way.rs
++++ b/src/member/way.rs
+@@ -528,20 +528,19 @@ pub(crate) fn settled_mark<G: Claim, O, D: Downstream<G::Origin, O>>(
    tests::hook(tests::Hook::AfterTheSettlement);
    // At most twice round: only the driver refills the cell, between this member's look and its
    // owe, and only this member could vacate it again.

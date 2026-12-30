@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 479fc47..a6a92b1 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1188,7 +1188,7 @@
+diff --git a/src/member/hands.rs b/src/member/hands.rs
+--- a/src/member/hands.rs
++++ b/src/member/hands.rs
+@@ -367,7 +367,7 @@
      )
    }));
    match read {

@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 1a27ee9..e133afe 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1321,11 +1321,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -492,11 +492,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
          let had_dropped = self.dropped.swap(false, Ordering::Relaxed);
          // A clone that came back to a closed cell was let go with the wait its `poll_ready`
          // parked, and nothing would wake this door: it enters the closed-cell path.

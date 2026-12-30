@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 41b64f3..33d2e1e 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1369,8 +1369,8 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -572,8 +572,8 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
        emit.step = EmitStep::ClosedCellWrite;
        return Stepped::Go;
      }

@@ -1,8 +1,7 @@
-diff --git a/src/driver.rs b/src/driver.rs
-index 082bd5f..b4eba9f 100644
---- a/src/driver.rs
-+++ b/src/driver.rs
-@@ -1070,7 +1070,7 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+diff --git a/src/driver/reach.rs b/src/driver/reach.rs
+--- a/src/driver/reach.rs
++++ b/src/driver/reach.rs
+@@ -462,7 +462,7 @@ impl<C, G: Claim, D> Reach<C, G, D> {
        }
      }
      self.request.pass_on(acts.caught);

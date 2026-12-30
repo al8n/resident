@@ -1,8 +1,7 @@
-diff --git a/src/driver.rs b/src/driver.rs
-index 56b6395..d2d9028 100644
---- a/src/driver.rs
-+++ b/src/driver.rs
-@@ -951,11 +951,11 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+diff --git a/src/driver/reach.rs b/src/driver/reach.rs
+--- a/src/driver/reach.rs
++++ b/src/driver/reach.rs
+@@ -363,11 +363,11 @@ impl<C, G: Claim, D> Reach<C, G, D> {
        acts.letting.clones.push(clone);
        return Enlisted::NotYet;
      }

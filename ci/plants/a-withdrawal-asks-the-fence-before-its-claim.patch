@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index c2e7faa..111dbde 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1987,12 +1987,13 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -856,12 +856,13 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
    fn is_withdrawn(&self, at: usize) -> bool {
      // Empty, and so with nothing allocated, unless a call of the caller's panicked.
      let mut caught = Vec::new();

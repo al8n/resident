@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 41b64f3..482957f 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1324,12 +1324,6 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -523,12 +523,6 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
      // `poll_ready` is a caller's code: a reclaim that landed inside it closed the cell. The door
      // calls the downstream no more: the clone goes back to the closed cell, which lets it go with
      // the room it took, and the output is handed back.

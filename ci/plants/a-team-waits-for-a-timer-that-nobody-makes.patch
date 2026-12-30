@@ -1,8 +1,7 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index adea359..84f6aae 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -2367,7 +2367,6 @@ where
+@@ -609,7 +609,6 @@ where
        {
          is_timed = self.set_timer(&mut timer, instant);
          if !is_timed {

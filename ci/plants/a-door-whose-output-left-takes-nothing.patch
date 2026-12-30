@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 41b64f3..d7cc837 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1600,7 +1600,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -1088,7 +1088,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
              Stepped::Done(Err(EmitError::GivenUp(output)))
            }
            None => {

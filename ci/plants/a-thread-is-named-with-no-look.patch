@@ -1,7 +1,7 @@
-diff --git a/src/driver.rs b/src/driver.rs
---- a/src/driver.rs
-+++ b/src/driver.rs
-@@ -1631,13 +1631,7 @@ where
+diff --git a/src/driver/mode.rs b/src/driver/mode.rs
+--- a/src/driver/mode.rs
++++ b/src/driver/mode.rs
+@@ -134,13 +134,7 @@ where
      #[cfg(not(all(feature = "test-util", not(loom))))]
      let member_waker = MemberWaker::thread();
  

@@ -1,7 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -3338,34 +3338,7 @@ where
+diff --git a/src/member/hands.rs b/src/member/hands.rs
+--- a/src/member/hands.rs
++++ b/src/member/hands.rs
+@@ -1130,34 +1130,7 @@ where
          return;
        }
      };

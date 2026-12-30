@@ -1,8 +1,7 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 56b6395..78a132a 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -1854,7 +1854,6 @@ impl<R: RuntimeLite, M: DriverMode<W>, W: Ways, D> Drop for FramedDriver<R, M, W
+@@ -150,7 +150,6 @@ impl<R: RuntimeLite, M: DriverMode<W>, W: Ways, D> Drop for FramedDriver<R, M, W
      self.driver.close_way(&mut caught);
      self.frame.raise_stops(&mut caught);
      self.driver.close_places(&mut caught);

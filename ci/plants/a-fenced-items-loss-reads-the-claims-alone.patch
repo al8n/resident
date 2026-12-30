@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index bd74476..7001bb5 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1972,7 +1972,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -841,7 +841,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
    }
  
    fn is_given_up(&self, at: usize) -> bool {

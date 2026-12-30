@@ -1,8 +1,7 @@
-diff --git a/src/driver.rs b/src/driver.rs
-index 3abbe32..90260a5 100644
---- a/src/driver.rs
-+++ b/src/driver.rs
-@@ -542,11 +542,11 @@ pub(crate) fn sample<D, Origin, G: Claim, Res, Rep>(
+diff --git a/src/driver/reach.rs b/src/driver/reach.rs
+--- a/src/driver/reach.rs
++++ b/src/driver/reach.rs
+@@ -56,11 +56,11 @@ pub(crate) fn sample<D, Origin, G: Claim, Res, Rep>(
  ) -> Sampled {
    let before = heartbeat.read();
    let run = run.read();

@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 41b64f3..ced9297 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1285,8 +1285,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -478,8 +478,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
        Err(payload) => {
          self.way.record.faulted();
          caught.push(Caught::new(CallbackKind::PollReady, payload));

@@ -1,8 +1,7 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index adea359..076416f 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -2247,7 +2247,7 @@ where
+@@ -481,7 +481,7 @@ where
    fn set_timer(&mut self, timer: &mut Pinned<'_, R::Sleep>, instant: R::Instant) -> bool {
      if let Some(standing) = timer.future() {
        // The closure resets the pinned timer alone: one that unwinds is let go below, whole or not.

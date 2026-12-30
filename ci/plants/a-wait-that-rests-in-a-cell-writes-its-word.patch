@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 6d365ca..8920b5b 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -3326,6 +3326,19 @@ impl<'a, D, Origin> Cleanup<'a, D, Origin> {
+diff --git a/src/member/asking.rs b/src/member/asking.rs
+--- a/src/member/asking.rs
++++ b/src/member/asking.rs
+@@ -193,6 +193,19 @@ impl<'a, D, Origin> Cleanup<'a, D, Origin> {
      let emit_dropped = self.dropped.load(Ordering::Relaxed);
      let request_dropped = self.request_dropped.load(Ordering::Relaxed);
      if !emit_dropped && !request_dropped {

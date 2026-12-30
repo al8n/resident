@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 1aa5051..ea6c478 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -777,10 +777,8 @@ pub(crate) fn settled_mark<G: Claim, O, D: Downstream<G::Origin, O>>(
+diff --git a/src/member/way.rs b/src/member/way.rs
+--- a/src/member/way.rs
++++ b/src/member/way.rs
+@@ -532,10 +532,8 @@ pub(crate) fn settled_mark<G: Claim, O, D: Downstream<G::Origin, O>>(
      match Out::of(way, Some(first)) {
        Taken::Held(out) => break out,
        Taken::Nothing | Taken::Closed => {

@@ -1,17 +1,16 @@
-diff --git a/src/driver.rs b/src/driver.rs
-index 56b6395..9e995a6 100644
---- a/src/driver.rs
-+++ b/src/driver.rs
-@@ -860,7 +860,7 @@ pub(crate) enum Enlisted {
+diff --git a/src/driver/reach.rs b/src/driver/reach.rs
+--- a/src/driver/reach.rs
++++ b/src/driver/reach.rs
+@@ -269,7 +269,7 @@ pub(crate) enum Enlisted {
    Done,
    /// Not yet: the flusher's cell holds no clone yet. Nothing of the generation changed: the clone
    /// went to the lists, for the guard to let go.
 -  NotYet,
-+  NotYet(Box<dyn Any>),
++  NotYet(Box<dyn core::any::Any>),
  }
  
  /// What a reclaim answers.
-@@ -948,8 +948,7 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+@@ -360,8 +360,7 @@ impl<C, G: Claim, D> Reach<C, G, D> {
      D: Downstream<G::Origin, O>,
    {
      if flusher.is_never_filled() {

@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index d245d1e..ac747ad 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -661,13 +661,9 @@
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -929,13 +929,9 @@
      // Empty, and so with nothing allocated: an answer, and an item given up, call for nothing.
      let mut recorded = Vec::new();
      let reply = match own {

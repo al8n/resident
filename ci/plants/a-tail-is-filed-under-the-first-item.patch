@@ -1,7 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -3513,7 +3513,7 @@ where
+diff --git a/src/member/hands.rs b/src/member/hands.rs
+--- a/src/member/hands.rs
++++ b/src/member/hands.rs
+@@ -1227,7 +1227,7 @@ where
    /// has left its place, and each one that is left was lent to a call that returned. Where no
    /// place holds an item, `worked` is left as it is.
    fn let_go_keeping_last(&mut self) {

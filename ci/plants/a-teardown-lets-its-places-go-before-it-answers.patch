@@ -1,8 +1,7 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 56b6395..0ce03e4 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -1979,10 +1979,9 @@ impl<R: RuntimeLite, M: DriverMode<W>, W: Ways, D> Driver<R, M, W, D> {
+@@ -279,10 +279,9 @@ impl<R: RuntimeLite, M: DriverMode<W>, W: Ways, D> Driver<R, M, W, D> {
      let Some(way) = self.way.as_ref() else {
        return;
      };
