@@ -6,19 +6,22 @@ use std::{
 
 use fairlane::{Lane, Moment};
 use packvec::Utf8Bytes;
-use proptest::{prelude::*, test_runner::RngSeed};
+use proptest::{
+  prelude::*,
+  test_runner::{RngSeed, TestRunner},
+};
 
 use super::{
   Out, Sim,
   freeze::landings,
   member::{At, Gen},
-  plan::{Act, DropAct, FAIL, Gate, HookAct, PANIC, Plan},
+  plan::{Act, BuildAct, DropAct, FAIL, Gate, HookAct, PANIC, Plan},
   run::{Script, Timed},
 };
 use crate::{
   Activity, CallbackKind, DeathCause, Displacement, EmitError, Event, Fate, Fingerprint,
-  Generation, Loss, LossKind, LossReport, Member, MemberIndex, MemberState, OutcomeKind, Priority,
-  RequestError, RetirementCause, ShutdownReport, Stall, Stopping, Unanswered,
+  Generation, Limit, Loss, LossKind, LossReport, Member, MemberIndex, MemberState, OutcomeKind,
+  Priority, RequestError, RetirementCause, ShutdownReport, Stall, Stopping, Unanswered,
   cell::Taken,
   fixtures::{Entry, LABEL},
   member::Mark,
@@ -1579,10 +1582,8 @@ fn drawn(stall: bool, abort: bool) -> impl Strategy<Value = Drawn> {
     )
 }
 
-/// A seeded run of `drawn`'s plan: each lane's capacity 4; a stall timeout of 5 s, a sample period
-/// of 1 s, a restart limit of 3 and a backoff of 1 s; one output taken below at each period. It
-/// freezes as `freeze` says, and answers the run.
-fn drawn_run(drawn: &Drawn, freeze: Option<(MemberIndex, u64)>) -> Sim {
+/// Builds `plan` and `script` for `drawn`, freezing as `freeze` says.
+fn build_drawn(drawn: &Drawn, freeze: Option<(MemberIndex, u64)>) -> (Plan, Script) {
   let mut plan = Plan::standing(drawn.kind, drawn.width)
     .batch(drawn.batch)
     .capacity(4)
@@ -1616,13 +1617,37 @@ fn drawn_run(drawn: &Drawn, freeze: Option<(MemberIndex, u64)>) -> Sim {
   }
   // Of one moment: the drain, then the sends, then the end.
   acts.sort_by_key(|&(moment, _)| moment);
-  let label = format!("{drawn:?}, frozen {freeze:?}");
   let script = Script {
     acts,
     steps: 20_000,
     freeze,
   };
+  (plan, script)
+}
+
+/// A seeded run of `drawn`'s plan: each lane's capacity 4; a stall timeout of 5 s, a sample period
+/// of 1 s, a restart limit of 3 and a backoff of 1 s; one output taken below at each period. It
+/// freezes as `freeze` says, and answers the run.
+fn drawn_run(drawn: &Drawn, freeze: Option<(MemberIndex, u64)>) -> Sim {
+  let (plan, script) = build_drawn(drawn, freeze);
+  let label = format!("{drawn:?}, frozen {freeze:?}");
   Sim::run(plan, script, drawn.seed, &label)
+}
+
+/// Draws a freeze landing from an unfrozen traced run of `drawn`.
+fn drawn_freeze_point(drawn: &Drawn, member: u32, pick: usize) -> (MemberIndex, u64) {
+  let width = u32::try_from(drawn.width).expect("a width of three at most");
+  let (plan, script) = build_drawn(drawn, None);
+  let label = format!("{drawn:?}, traced");
+  let traced = Sim::run_traced(plan, script, drawn.seed, &label);
+  for offset in 0..width {
+    let target = MemberIndex::new((member + offset) % width);
+    let counts = landings(traced.places(target));
+    if !counts.is_empty() {
+      return (target, counts[pick % counts.len()]);
+    }
+  }
+  (MemberIndex::new(member % width), 1)
 }
 
 /// The properties' configuration: 64 cases, each a whole team's run. Under Miri, two cases from
@@ -1647,16 +1672,34 @@ proptest! {
   fn every_schedule_ends_on_its_oracles(drawn in drawn(true, true)) {
     drawn_run(&drawn, None);
   }
+}
 
-  #[test]
-  fn p32_holds_over_random_schedules(
-    drawn in drawn(false, false),
-    member in 0..3_u32,
-    count in 1..400_u64,
-  ) {
-    let width = u32::try_from(drawn.width).expect("a width of three at most");
-    drawn_run(&drawn, Some((MemberIndex::new(member % width), count)));
-  }
+#[test]
+fn p32_holds_over_random_schedules() {
+  let mut runner = TestRunner::new(properties());
+  let froze = core::cell::Cell::new(0_usize);
+  let total = core::cell::Cell::new(0_usize);
+  let strategy = (drawn(false, false), 0..3_u32, any::<usize>());
+  runner
+    .run(&strategy, |(drawn, member, pick)| {
+      total.set(total.get() + 1);
+      let target = drawn_freeze_point(&drawn, member, pick);
+      let sim = drawn_run(&drawn, Some(target));
+      if !sim.frozen_moments().is_empty() {
+        froze.set(froze.get() + 1);
+      }
+      Ok(())
+    })
+    .expect("random freeze schedule holds");
+  let (froze, total) = (froze.get(), total.get());
+  assert!(
+    froze > 0,
+    "at least one random-freeze run must freeze (0 of {total} froze)"
+  );
+  assert!(
+    froze * 2 >= total,
+    "most random-freeze runs must freeze ({froze} of {total} froze)"
+  );
 }
 
 /// A member frozen between the read of its blamed item's fingerprint and the settle that blames
@@ -4054,4 +4097,145 @@ fn ordered_p32_one_member_frozen_at_each_instant_of_a_run() {
     }
   }
   assert!(red.is_empty(), "{} runs are red: {red:?}", red.len());
+}
+
+#[test]
+fn build_timeout_rebuilds_and_reports_loss() {
+  both(|kind| {
+    let stall_gate = Gate(1);
+    let mut plan = Plan::standing(kind, 2)
+      .batch(1)
+      .acts(1, &[Act::Lose])
+      .build(0, 1, BuildAct::Stall(stall_gate));
+    plan.build_timeout = Limit::After(secs(3));
+    plan.backoff = secs(1);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+
+    let m0 = MemberIndex::new(0);
+    let m1 = MemberIndex::new(1);
+    sim.hold(m1);
+    sim.send(Priority::Batch, 1);
+    sim.advance(Duration::ZERO);
+
+    // Gen 0 declared a fatal loss; gen 1 spawned at Moment(0) and is stalled inside build.
+    assert!(losses(&sim).iter().any(|(_, r)| {
+      r.loss().member() == Member::new(m0, Generation::new(0))
+        && r.loss().kind() == LossKind::Declared
+    }));
+
+    // Advance past build_timeout (3s) so gen 1 is fenced as BuildTimedOut.
+    sim.advance(secs(4));
+    assert!(
+      losses(&sim).iter().any(|(_, r)| {
+        r.loss().member() == Member::new(m0, Generation::new(1))
+          && r.loss().kind() == LossKind::BuildTimedOut
+      }),
+      "{kind:?}: expected BuildTimedOut loss, got {:?}",
+      losses(&sim)
+    );
+    if kind == MemberKind::Thread {
+      assert!(sim.events().iter().any(|(_, e)| {
+        matches!(e, Event::OutOfService(s) if s.member() == Member::new(m0, Generation::new(1)))
+      }));
+    }
+    sim.open(stall_gate);
+    sim.settle();
+
+    // Let backoff expire so m0 rebuilds gen 2 and serves a fresh item.
+    sim.advance(secs(8));
+    assert!(sim.events().iter().any(|(_, e)| {
+      matches!(e, Event::Built(b) if b.member() == Member::new(m0, Generation::new(2)))
+    }));
+    sim.send(Priority::Batch, 2);
+    sim.settle();
+    assert_eq!(sim.outcome(2), Some(Ok(2)));
+    sim.release(m1);
+    end(&mut sim);
+  });
+}
+
+#[test]
+fn build_panic_on_rebuild_retires_and_poisons_the_team() {
+  both(|kind| {
+    let mut plan = Plan::standing(kind, 2)
+      .batch(1)
+      .acts(1, &[Act::Lose])
+      .acts(2, &[Act::Lose])
+      .build(0, 1, BuildAct::Panic);
+    plan.backoff = secs(5);
+    let mut sim = Sim::new(plan);
+    sim.launch();
+
+    let m0 = MemberIndex::new(0);
+    let m1 = MemberIndex::new(1);
+    sim.hold(m1);
+    sim.send(Priority::Batch, 1);
+    sim.advance(Duration::ZERO);
+
+    // Gen 0 lost state; gen 1 panicked during build, retiring m0 as Panicked and poisoning builds.
+    assert!(sim.events().iter().any(|(_, e)| {
+      matches!(
+        e,
+        Event::Retired(r)
+          if r.member() == Member::new(m0, Generation::new(1))
+            && matches!(r.cause(), RetirementCause::Panicked(_))
+      )
+    }));
+
+    // Release m1: m1 takes suspect item 1, loses state, and retires as Poisoned.
+    sim.release(m1);
+    sim.settle();
+    assert!(sim.events().iter().any(|(_, e)| {
+      matches!(
+        e,
+        Event::Retired(r)
+          if r.member() == Member::new(m1, Generation::new(0))
+            && *r.cause() == RetirementCause::Poisoned
+      )
+    }));
+    assert!(sim.events().iter().any(|(_, e)| {
+      matches!(
+        e,
+        Event::Died(d)
+          if matches!(d.cause(), DeathCause::Retired(r) if *r.cause() == RetirementCause::Poisoned)
+      )
+    }));
+
+    end(&mut sim);
+  });
+}
+
+#[test]
+fn rebuild_with_no_thread_reports_unspawned_loss() {
+  let mut plan = Plan::standing(MemberKind::Thread, 1)
+    .batch(1)
+    .acts(1, &[Act::Lose])
+    .build(0, 1, BuildAct::NoThread);
+  plan.backoff = secs(1);
+  let mut sim = Sim::new(plan);
+  sim.launch();
+
+  let m0 = MemberIndex::new(0);
+  sim.send(Priority::Batch, 1);
+  sim.advance(Duration::ZERO);
+
+  assert!(
+    losses(&sim).iter().any(|(_, r)| {
+      r.loss().member() == Member::new(m0, Generation::new(1))
+        && r.loss().kind() == LossKind::Unspawned
+    }),
+    "expected LossKind::Unspawned on gen 1, got {:?}",
+    losses(&sim)
+  );
+
+  // After backoff, gen 2 spawns, builds, and serves a fresh item.
+  sim.advance(secs(3));
+  assert!(sim.events().iter().any(|(_, e)| {
+    matches!(e, Event::Built(b) if b.member() == Member::new(m0, Generation::new(2)))
+  }));
+  sim.send(Priority::Batch, 2);
+  sim.settle();
+  assert_eq!(sim.outcome(2), Some(Ok(2)));
+  end(&mut sim);
 }

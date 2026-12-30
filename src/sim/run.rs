@@ -649,6 +649,14 @@ impl Sim<PoolField> {
     }
     Self::run_with(sim, script, seed)
   }
+
+  /// A seeded run of `plan` with place tracing enabled, for reading landing counts.
+  pub(super) fn run_traced(plan: Plan, script: Script, seed: u64, label: &str) -> Self {
+    let mut sim = Self::new(plan);
+    sim.trace_places();
+    sim.label = label.to_owned();
+    Self::run_with(sim, script, seed)
+  }
 }
 
 impl<M: Mobility<Trace>> Sim<KeyedField<M>> {
@@ -663,6 +671,14 @@ impl<M: Mobility<Trace>> Sim<KeyedField<M>> {
     }
     Self::run_with(sim, script, seed)
   }
+
+  /// A seeded run of keyed `plan` with place tracing enabled, for reading landing counts.
+  pub(super) fn run_keyed_traced(plan: Plan, script: Script, seed: u64, label: &str) -> Self {
+    let mut sim = Self::keyed(plan);
+    sim.trace_places();
+    sim.label = label.to_owned();
+    Self::run_with(sim, script, seed)
+  }
 }
 
 impl<M: Mobility<Trace>> Sim<WindowField<M>> {
@@ -675,6 +691,14 @@ impl<M: Mobility<Trace>> Sim<WindowField<M>> {
     } else {
       sim.label = label.to_owned();
     }
+    Self::run_with(sim, script, seed)
+  }
+
+  /// A seeded run of pipelined `plan` with place tracing enabled, for reading landing counts.
+  pub(super) fn run_pipelined_traced(plan: Plan, script: Script, seed: u64, label: &str) -> Self {
+    let mut sim = Self::pipelined(plan);
+    sim.trace_places();
+    sim.label = label.to_owned();
     Self::run_with(sim, script, seed)
   }
 }

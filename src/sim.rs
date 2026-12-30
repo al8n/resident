@@ -41,9 +41,9 @@ use self::{
   stand::{Heard, SimClock},
 };
 use crate::{
-  CallbackKind, CallbackPanic, DeathCause, Defect, Downstream, EmitError, Event, Fate, Member,
-  MemberIndex, MemberState, Outcome, OutcomeKind, Parent, Priority, Refused, RequestError,
-  Returned, Stopping, TryRefused, Unanswered,
+  CallbackKind, CallbackPanic, DeathCause, Defect, EmitError, Event, Fate, Member, MemberIndex,
+  MemberState, OutcomeKind, Priority, Refused, RequestError, Returned, Stopping, TryRefused,
+  Unanswered,
   cell::{LateMarks, Owed},
   claim::{Claims, LateLends, Lend, let_go, wake_caught},
   driver::{self, Counted, Enlisted, Fact, OnDriver, Raised, Reclaimed, Record, TeamWords},
@@ -249,8 +249,8 @@ impl Sim<PoolField> {
     )
   }
 
-  /// Arms `below.on_send` to run a reclaim of `index`'s current generation with `outcome` while
-  /// its clone is out inside `send`.
+  /// Arms `below.on_send` to run the production [`Reach::reclaim`] on `index`'s current
+  /// generation with `outcome` while its clone is out inside `send`.
   fn reclaim_during_send(
     &mut self,
     index: MemberIndex,
@@ -258,44 +258,36 @@ impl Sim<PoolField> {
   ) {
     self.reclaimed_by_hook = true;
     let g = self.current(index);
-    let downstream = Arc::clone(self.gens[g].reach.downstream());
-    let claims = Arc::clone(self.gens[g].reach.claims());
-    let receiver = Arc::clone(self.gens[g].reach.cells());
+    let reach = Arc::clone(&self.gens[g].reach);
+    let way = self
+      .field
+      .clone_way()
+      .expect("reclaim_during_send runs before finish");
     let flusher = self.flusher.waker().clone();
     let record = Arc::clone(&self.record);
+    let lends = Arc::clone(&self.lends);
     let below = self.below.clone();
     self.below.on_send(move || {
+      let mut driver = Outlet::Plain(below.edge());
+      let mut letting = SimLetting::default();
       let mut caught = Vec::new();
-      let closing = downstream.close(&mut caught);
-      drop(closing.rested);
-      let mut owed = Vec::new();
-      for claim in claims.close(outcome.clone(), &mut owed) {
-        let (mark, _) = claim.settle_for_mark(
-          Outcome::Unanswered(outcome.cast()),
-          &record.tally,
-          true,
-          &mut caught,
-        );
-        owed.push(mark);
-      }
-      let mut driver = below.edge();
-      for item in owed {
-        let item = if closing.in_flight == Some(item.at()) {
-          match downstream.withhold(item) {
-            Ok(()) => continue,
-            Err(item) => item,
-          }
-        } else {
-          item
-        };
-        let parent = Parent::filed(item.origin(), item.at(), None);
-        if catch_unwind(AssertUnwindSafe(|| driver.settled(parent, item.fate()))).is_err() {
-          record.faulted();
-        }
-      }
+      let team = TeamWords {
+        flusher: &flusher,
+        record: &record,
+        lends: &lends,
+      };
+      let _ = reach.reclaim(
+        &way,
+        Some(outcome),
+        &mut OnDriver::<_, _, Out>::new(Some(&mut driver), team, &mut letting, &mut caught),
+      );
+      assert!(
+        caught.is_empty(),
+        "reclaim_during_send caught {} panic(s)",
+        caught.len()
+      );
       drop(driver);
-      receiver.close(&mut caught);
-      wake_caught(&flusher, &mut caught);
+      drop(letting);
     });
   }
 }
