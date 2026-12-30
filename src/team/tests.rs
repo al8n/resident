@@ -13,7 +13,10 @@ fn finished_counts_each_hook_once() {
 #[cfg(not(loom))]
 #[test]
 fn public_handles_are_send() {
-  use core::task::{Context, Poll};
+  use core::{
+    marker::PhantomData,
+    task::{Context, Poll},
+  };
 
   use crate::{
     Arrival, Build, Claim, Downstream, DownstreamClosed, Event, Fault, Member, Outcome,
@@ -92,8 +95,10 @@ fn public_handles_are_send() {
     type Lane = Priority;
   }
 
-  fn check_permit<'a>() {
-    assert_send::<Permit<'a, u64, SendClaim, Priority>>();
+  fn check_permit(permit: PhantomData<Permit<'_, u64, SendClaim, Priority>>) {
+    fn assert_send_of<T: Send>(_: PhantomData<T>) {}
+
+    assert_send_of(permit);
   }
 
   assert_send::<Team>();
@@ -103,7 +108,7 @@ fn public_handles_are_send() {
   // Pipelined teams also hand back `keyed::Producer`.
   assert_send::<keyed::Producer<u64, u64, u64, SendClaim, Priority, keyed::Pull>>();
   assert_sync::<keyed::Producer<u64, u64, u64, SendClaim, Priority, keyed::Pull>>();
-  check_permit();
+  check_permit(PhantomData);
   assert_send::<OwnedPermit<u64, SendClaim, Priority>>();
   assert_send::<Returned<u64, SendClaim>>();
   assert_send::<Requests<u64, u64, &'static str, &'static str, Priority>>();
