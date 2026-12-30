@@ -14450,3 +14450,498 @@ async fn a_team_remembers_the_released_scopes_that_its_options_say() {
     assert_eq!(report.detached(), 0);
   }
 }
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn pipelined_a_graceful_stop_finishes_each_open_stream_once() {
+  struct FinishPipelinedBuild {
+    finished: Arc<Mutex<Vec<Vec<u64>>>>,
+  }
+
+  struct FinishPipelinedWork {
+    finished: Arc<Mutex<Vec<Vec<u64>>>>,
+  }
+
+  impl Build for FinishPipelinedBuild {
+    type State = FinishPipelinedWork;
+    type Error = core::convert::Infallible;
+
+    fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(FinishPipelinedWork {
+        finished: Arc::clone(&self.finished),
+      })
+    }
+  }
+
+  impl Pipelined for FinishPipelinedWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = Vec<u64>;
+    type Prepared = u64;
+
+    fn prepare(&mut self, item: &Self::Item) -> Result<Self::Prepared, Fault<Self::Fault>> {
+      Ok(item.id * 10)
+    }
+
+    fn advance(
+      &mut self,
+      stream: &mut Self::Stream,
+      prepared: Result<Self::Prepared, Self::Fault>,
+      turn: &mut pipelined::Turn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let id = turn.item().id;
+      stream.push(id);
+      let val = prepared.expect("prepare succeeded");
+      turn.answer(val).expect("answer succeeds");
+      Ok(())
+    }
+
+    fn finish(&mut self, stream: &mut Self::Stream, tail: &mut Tail<'_, Self::Output>) {
+      lock(&self.finished).push(stream.clone());
+      let first = stream[0];
+      tail.emit((first, 1)).expect("tail emit succeeds");
+    }
+  }
+
+  let stepper = Stepper::install(101);
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(16, &log);
+  let finished = Arc::new(Mutex::new(Vec::new()));
+  let opts = resolve_pipelined_opts(
+    team_opts(2, Limit::Unlimited, Limit::Unlimited),
+    8,
+    Some(2),
+    None,
+  );
+  let (team, producer) = pipelined::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(
+      FinishPipelinedBuild {
+        finished: Arc::clone(&finished),
+      },
+      below.edge(),
+      EventLog::new(),
+    )
+    .with_stepper(&stepper),
+  )
+  .await
+  .expect("pipelined launch succeeds")
+  .into_parts();
+
+  // Two open streams that advanced an item, one that ended cleanly, and one given up.
+  let mut stubs = Vec::new();
+  for (key, id, ending) in [
+    (1_u64, 10_u64, false),
+    (2, 20, false),
+    (3, 30, true),
+    (4, 40, false),
+  ] {
+    let mut addr = Address::new(key);
+    if ending {
+      addr = addr.ending();
+    }
+    let (ticket, stub) = Ticket::new(id, &log);
+    producer
+      .reserve(&addr, Priority::Batch)
+      .await
+      .expect("reserve")
+      .send(Item::new(id), ticket)
+      .expect("send");
+    stubs.push((id, stub));
+  }
+  settle().await;
+  for (id, stub) in &stubs {
+    assert_eq!(stub.outcome(), Some(Ok(id * 10)), "item {id} answered");
+  }
+  assert!(producer.give_up(&Address::new(4_u64)));
+
+  drop(producer);
+  let report = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
+  assert_eq!((report.finished(), report.detached()), (2, 0));
+
+  let mut hooks = lock(&finished).clone();
+  hooks.sort_unstable();
+  assert_eq!(hooks, [vec![10], vec![20]]);
+
+  let mut sent: Vec<_> = below.sent().into_iter().map(|(_, out)| out).collect();
+  sent.sort_unstable();
+  assert_eq!(sent, [(10, 1), (20, 1)]);
+
+  let entries = log.entries();
+  let tails: Vec<_> = entries
+    .iter()
+    .filter(|entry| matches!(entry, Entry::Tail(_)))
+    .collect();
+  assert_eq!(tails.len(), 2, "two tails total: {entries:?}");
+  let stopped = Fate::GivenUp(OutcomeKind::Stopped);
+  for origin in [10_u64, 20] {
+    let tail = entries
+      .iter()
+      .position(|entry| matches!(entry, Entry::Tail(f) if f.origin == origin));
+    let ended = entries.iter().position(
+      |entry| matches!(entry, Entry::Ended(fate, f) if *fate == stopped && f.origin == origin),
+    );
+    assert!(
+      matches!((tail, ended), (Some(tail), Some(ended)) if tail < ended),
+      "tail stands before its stream's ended for item {origin}: {entries:?}"
+    );
+  }
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_pipelined_a_graceful_stop_finishes_each_open_stream_once() {
+  struct FinishTaskPipelinedBuild {
+    finished: Arc<Mutex<Vec<Vec<u64>>>>,
+  }
+
+  struct FinishTaskPipelinedWork {
+    finished: Arc<Mutex<Vec<Vec<u64>>>>,
+  }
+
+  impl AsyncBuild for FinishTaskPipelinedBuild {
+    type State = FinishTaskPipelinedWork;
+    type Error = core::convert::Infallible;
+
+    async fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(FinishTaskPipelinedWork {
+        finished: Arc::clone(&self.finished),
+      })
+    }
+  }
+
+  impl AsyncPipelined for FinishTaskPipelinedWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = Vec<u64>;
+    type Prepared = u64;
+
+    async fn prepare(&mut self, item: &Self::Item) -> Result<Self::Prepared, Fault<Self::Fault>> {
+      Ok(item.id * 10)
+    }
+
+    async fn advance(
+      &mut self,
+      stream: &mut Self::Stream,
+      prepared: Result<Self::Prepared, Self::Fault>,
+      turn: &mut pipelined::AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let id = turn.item().id;
+      stream.push(id);
+      let val = prepared.expect("prepare succeeded");
+      turn.answer(val).expect("answer succeeds");
+      Ok(())
+    }
+
+    async fn finish(&mut self, stream: &mut Self::Stream, tail: &mut AsyncTail<'_, Self::Output>) {
+      lock(&self.finished).push(stream.clone());
+      let first = stream[0];
+      tail.emit((first, 1)).await.expect("tail emit succeeds");
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(16, &log);
+  let finished = Arc::new(Mutex::new(Vec::new()));
+  let opts = resolve_pipelined_opts(
+    team_opts(2, Limit::Unlimited, Limit::Unlimited),
+    8,
+    Some(2),
+    None,
+  );
+  let (team, producer) = pipelined::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(
+      FinishTaskPipelinedBuild {
+        finished: Arc::clone(&finished),
+      },
+      below.edge(),
+      EventLog::new(),
+    ),
+  )
+  .await
+  .expect("pipelined tasks launch succeeds")
+  .into_parts();
+
+  let mut stubs = Vec::new();
+  for (key, id, ending) in [
+    (1_u64, 10_u64, false),
+    (2, 20, false),
+    (3, 30, true),
+    (4, 40, false),
+  ] {
+    let mut addr = Address::new(key);
+    if ending {
+      addr = addr.ending();
+    }
+    let (ticket, stub) = Ticket::new(id, &log);
+    producer
+      .reserve(&addr, Priority::Batch)
+      .await
+      .expect("reserve")
+      .send(Item::new(id), ticket)
+      .expect("send");
+    stubs.push((id, stub));
+  }
+  settle().await;
+  for (id, stub) in &stubs {
+    assert_eq!(stub.outcome(), Some(Ok(id * 10)), "item {id} answered");
+  }
+  assert!(producer.give_up(&Address::new(4_u64)));
+
+  drop(producer);
+  let report = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
+  assert_eq!((report.finished(), report.detached()), (2, 0));
+
+  let mut hooks = lock(&finished).clone();
+  hooks.sort_unstable();
+  assert_eq!(hooks, [vec![10], vec![20]]);
+
+  let mut sent: Vec<_> = below.sent().into_iter().map(|(_, out)| out).collect();
+  sent.sort_unstable();
+  assert_eq!(sent, [(10, 1), (20, 1)]);
+
+  let entries = log.entries();
+  let tails: Vec<_> = entries
+    .iter()
+    .filter(|entry| matches!(entry, Entry::Tail(_)))
+    .collect();
+  assert_eq!(tails.len(), 2, "two tails total: {entries:?}");
+  let stopped = Fate::GivenUp(OutcomeKind::Stopped);
+  for origin in [10_u64, 20] {
+    let tail = entries
+      .iter()
+      .position(|entry| matches!(entry, Entry::Tail(f) if f.origin == origin));
+    let ended = entries.iter().position(
+      |entry| matches!(entry, Entry::Ended(fate, f) if *fate == stopped && f.origin == origin),
+    );
+    assert!(
+      matches!((tail, ended), (Some(tail), Some(ended)) if tail < ended),
+      "tail stands before its stream's ended for item {origin}: {entries:?}"
+    );
+  }
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn pipelined_a_blamed_items_fingerprint_quarantines_its_like() {
+  struct FingerprintPipelinedBuild;
+  struct FingerprintPipelinedWork;
+
+  impl Build for FingerprintPipelinedBuild {
+    type State = FingerprintPipelinedWork;
+    type Error = core::convert::Infallible;
+
+    fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(FingerprintPipelinedWork)
+    }
+  }
+
+  impl Pipelined for FingerprintPipelinedWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+    type Prepared = u64;
+
+    fn prepare(&mut self, item: &Self::Item) -> Result<Self::Prepared, Fault<Self::Fault>> {
+      if item.id == 1 {
+        panic!("poisoned pipelined item");
+      }
+      Ok(item.id)
+    }
+
+    fn advance(
+      &mut self,
+      _stream: &mut (),
+      prepared: Result<Self::Prepared, Self::Fault>,
+      turn: &mut pipelined::Turn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let val = prepared.expect("prepare succeeded");
+      turn.answer(val).expect("answer succeeds");
+      Ok(())
+    }
+
+    fn fingerprint(item: &Self::Item) -> Option<crate::Fingerprint> {
+      crate::fixtures::fingerprint(item)
+    }
+  }
+
+  let stepper = Stepper::install(102);
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let opts = resolve_pipelined_opts(
+    team_opts(1, Limit::Unlimited, Limit::Unlimited),
+    8,
+    Some(2),
+    None,
+  );
+  let (team, producer) = pipelined::threads::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(FingerprintPipelinedBuild, below.edge(), EventLog::new()).with_stepper(&stepper),
+  )
+  .await
+  .expect("pipelined launch succeeds")
+  .into_parts();
+
+  // Item 1 panics in prepare and is blamed, quarantining fingerprint 7.
+  let (t1, s1) = Ticket::new(1, &log);
+  producer
+    .reserve(&Address::new(1_u64).ending(), Priority::Batch)
+    .await
+    .expect("reserve 1")
+    .send(Item::new(1).with_fingerprint(7), t1)
+    .expect("send 1");
+  settle().await;
+  advance_secs(1).await;
+  assert!(matches!(
+    s1.outcome(),
+    Some(Err(Unanswered::Blamed(loss))) if loss.kind() == LossKind::Panicked
+  ));
+  assert_eq!(team.snapshot().quarantined(), 1);
+
+  // Item 2 carries the same fingerprint on a fresh stream and is refused as Quarantined.
+  let (t2, _s2) = Ticket::new(2, &log);
+  let returned = producer
+    .reserve(&Address::new(2_u64).ending(), Priority::Batch)
+    .await
+    .expect("reserve 2")
+    .send(Item::new(2).with_fingerprint(7), t2)
+    .expect_err("quarantined fingerprint must be refused");
+  assert!(matches!(
+    returned.refused(),
+    Refused::Quarantined(loss) if loss.kind() == LossKind::Panicked
+  ));
+
+  // Item 3 carries a distinct fingerprint and succeeds on the rebuilt member.
+  let (t3, s3) = Ticket::new(3, &log);
+  producer
+    .reserve(&Address::new(3_u64).ending(), Priority::Batch)
+    .await
+    .expect("reserve 3")
+    .send(Item::new(3).with_fingerprint(8), t3)
+    .expect("send 3");
+  settle().await;
+  assert_eq!(s3.outcome(), Some(Ok(3)));
+
+  drop(producer);
+  let report = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
+  assert_eq!(report.detached(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn task_pipelined_a_blamed_items_fingerprint_quarantines_its_like() {
+  struct FingerprintTaskPipelinedBuild;
+  struct FingerprintTaskPipelinedWork;
+
+  impl AsyncBuild for FingerprintTaskPipelinedBuild {
+    type State = FingerprintTaskPipelinedWork;
+    type Error = core::convert::Infallible;
+
+    async fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(FingerprintTaskPipelinedWork)
+    }
+  }
+
+  impl AsyncPipelined for FingerprintTaskPipelinedWork {
+    type Item = Item;
+    type Output = (u64, u64);
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+    type Prepared = u64;
+
+    async fn prepare(&mut self, item: &Self::Item) -> Result<Self::Prepared, Fault<Self::Fault>> {
+      if item.id == 1 {
+        panic!("poisoned pipelined task item");
+      }
+      Ok(item.id)
+    }
+
+    async fn advance(
+      &mut self,
+      _stream: &mut (),
+      prepared: Result<Self::Prepared, Self::Fault>,
+      turn: &mut pipelined::AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      let val = prepared.expect("prepare succeeded");
+      turn.answer(val).expect("answer succeeds");
+      Ok(())
+    }
+
+    fn fingerprint(item: &Self::Item) -> Option<crate::Fingerprint> {
+      crate::fixtures::fingerprint(item)
+    }
+  }
+
+  let log = Log::default();
+  let below = Below::<(u64, u64)>::new(8, &log);
+  let opts = resolve_pipelined_opts(
+    team_opts(1, Limit::Unlimited, Limit::Unlimited),
+    8,
+    Some(2),
+    None,
+  );
+  let (team, producer) = pipelined::tasks::<_, _, Ticket, _, _, _, u64, u64, Movable, Pull>(
+    TokioRuntime,
+    opts,
+    Partitioner::new(),
+    Parts::new(FingerprintTaskPipelinedBuild, below.edge(), EventLog::new()),
+  )
+  .await
+  .expect("pipelined tasks launch succeeds")
+  .into_parts();
+
+  let (t1, s1) = Ticket::new(1, &log);
+  producer
+    .reserve(&Address::new(1_u64).ending(), Priority::Batch)
+    .await
+    .expect("reserve 1")
+    .send(Item::new(1).with_fingerprint(7), t1)
+    .expect("send 1");
+  settle().await;
+  advance_secs(1).await;
+  assert!(matches!(
+    s1.outcome(),
+    Some(Err(Unanswered::Blamed(loss))) if loss.kind() == LossKind::Panicked
+  ));
+  assert_eq!(team.snapshot().quarantined(), 1);
+
+  let (t2, _s2) = Ticket::new(2, &log);
+  let returned = producer
+    .reserve(&Address::new(2_u64).ending(), Priority::Batch)
+    .await
+    .expect("reserve 2")
+    .send(Item::new(2).with_fingerprint(7), t2)
+    .expect_err("quarantined fingerprint must be refused");
+  assert!(matches!(
+    returned.refused(),
+    Refused::Quarantined(loss) if loss.kind() == LossKind::Panicked
+  ));
+
+  let (t3, s3) = Ticket::new(3, &log);
+  producer
+    .reserve(&Address::new(3_u64).ending(), Priority::Batch)
+    .await
+    .expect("reserve 3")
+    .send(Item::new(3).with_fingerprint(8), t3)
+    .expect("send 3");
+  settle().await;
+  assert_eq!(s3.outcome(), Some(Ok(3)));
+
+  drop(producer);
+  let report = shutdown_after(team, Shutdown::Graceful(Deadline::unlimited()), 2).await;
+  assert_eq!(report.detached(), 0);
+}

@@ -931,6 +931,10 @@ a-requeue-with-no-origin-wakes-nobody.patch reorder::lane::tests::a_wait_behind_
 a-hold-leaves-the-holder-before-it.patch reorder::lane::tests::a_wait_behind_an_item_with_no_origin_ends_as_the_item_is_let_go
 a-hold-leaves-the-holder-before-it.patch reorder::ordinals::tests::a_hold_with_no_origin_keeps_its_holder_alone
 a-settled-item-keeps-its-holder.patch reorder::ordinals::tests::a_hold_with_no_origin_keeps_its_holder_alone
+a-pipelined-finish-is-skipped.patch wiring::tests::pipelined_a_graceful_stop_finishes_each_open_stream_once
+a-pipelined-finish-is-skipped.patch wiring::tests::task_pipelined_a_graceful_stop_finishes_each_open_stream_once
+a-pipelined-fingerprint-reads-none.patch wiring::tests::pipelined_a_blamed_items_fingerprint_quarantines_its_like
+a-pipelined-fingerprint-reads-none.patch wiring::tests::task_pipelined_a_blamed_items_fingerprint_quarantines_its_like
 p30-a-pending-emit-keeps-its-clone.patch a_member_frozen_in_a_door_leaves_no_clone stress
 a-reclaim-leaves-the-downstream-cell-open.patch a_hung_threads_way_to_the_node_below stress
 pass-on-leaves-a-parked-wait-for-work.patch a_woken_task_that_is_not_run_is_passed_over stress

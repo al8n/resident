@@ -1,0 +1,39 @@
+diff --git a/src/body.rs b/src/body.rs
+index 02dc701..441e4b8 100644
+--- a/src/body.rs
++++ b/src/body.rs
+@@ -193,14 +193,12 @@ impl<T: Pipelined<Fault: Send> + 'static> OnThread for Stages<T> {
+     member: &MemberWaker,
+     waker: &Waker,
+   ) -> FinishEnd {
+     let mut tail = Tail::new(doors, member, waker);
+     // The closure runs the body's `finish` alone.
+-    match catch_unwind(AssertUnwindSafe(|| body.finish(stream, &mut tail))) {
+-      Ok(()) => FinishEnd::Returned,
+-      Err(payload) => FinishEnd::Panicked(Held::new(payload)),
+-    }
++    let _ = (body, stream, &mut tail);
++    FinishEnd::Returned
+   }
+ }
+ 
+ /// How a call ended that deals with its turn's items itself: `work`, or `advance`.
+ fn ended<F, M>(ran: Result<Result<(), Fault<F>>, Box<dyn Any + Send>>) -> CallEnd<F, M> {
+@@ -409,15 +407,12 @@ where
+     O: Clone + Send + Sync + 'static,
+   {
+     let mut tail = AsyncTail::new(doors, around.ends);
+     let given = (body, stream, &mut tail);
+     // The closure makes the hook's future alone.
+-    let future = catch_once(move || {
+-      let (body, stream, tail) = given;
+-      body.finish(stream, tail)
+-    });
+-    finished(drive(future, around).await)
++    let _ = (given, around);
++    FinishEnd::Returned
+   }
+ }
+ 
+ /// Drives the future of one call to its end, inside the wrapper of a task's call. `future`: what the
+ /// body's method answered, or what it panicked with.
