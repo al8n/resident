@@ -1,14 +1,15 @@
 diff --git a/src/member/doors.rs b/src/member/doors.rs
 --- a/src/member/doors.rs
 +++ b/src/member/doors.rs
-@@ -923,9 +923,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
-       caught,
-     );
-     self.after.get_mut().join(after);
--    if settled_mark::<G, O, D>(self.way, self.claims, at, mark, caught) {
--      let _ = flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);
+@@ -922,10 +922,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+       Ok(settled) => settled,
+       Err(answer) => return Err(AlreadySettled::new(answer)),
+     };
+-    if marked {
+-      let _ =
+-        flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, self.caught.get_mut());
 -    }
-+    settled_mark::<G, O, D>(self.way, self.claims, at, mark, caught);
++    let _ = marked;
      // Empty, and so with nothing allocated: an answer, and an item given up, call for nothing.
      let mut recorded = Vec::new();
      let reply = match own {

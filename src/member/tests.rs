@@ -1209,6 +1209,25 @@ fn an_isolate_into_a_closed_channel_reads_displaced() {
         ),
       ]
     );
+    assert_eq!(
+      bench.log.entries(),
+      [
+        Entry::Mark(Mark::Begun, filing(1, 0)),
+        Entry::Mark(Mark::Begun, filing(2, 1)),
+        Entry::Mark(Mark::Requeued, filing(1, 0)),
+        Entry::Settled(1, OutcomeKind::Displaced),
+        Entry::Mark(
+          Mark::Settled(Fate::GivenUp(OutcomeKind::Displaced)),
+          filing(1, 0)
+        ),
+        Entry::Mark(Mark::Requeued, filing(2, 1)),
+        Entry::Settled(2, OutcomeKind::Displaced),
+        Entry::Mark(
+          Mark::Settled(Fate::GivenUp(OutcomeKind::Displaced)),
+          filing(2, 1)
+        ),
+      ]
+    );
     let defects = hands.defects();
     if full {
       let defect = Defect::new(SUSPECTS_FULL);

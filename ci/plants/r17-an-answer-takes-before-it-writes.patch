@@ -1,32 +1,21 @@
 diff --git a/src/member/doors.rs b/src/member/doors.rs
 --- a/src/member/doors.rs
 +++ b/src/member/doors.rs
-@@ -904,24 +904,16 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+@@ -910,16 +910,14 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
      if !self.claims.holds(at) {
        return Err(AlreadySettled::new(answer));
      }
 -    if self.heartbeat.progress(self.beat).is_err() {
 -      return Err(AlreadySettled::new(answer));
 -    }
-     let Some(claim) = self.claims.take(at) else {
-       return Err(AlreadySettled::new(answer));
+     let (marked, own) = match self
+       .settling()
+       .settle::<_, O>(at, answer, Outcome::Answered, |_| {})
+     {
+       Ok(settled) => settled,
+       Err(answer) => return Err(AlreadySettled::new(answer)),
      };
-     let caught = self.caught.get_mut();
-     let Settlement {
-       mark, own, after, ..
--    } = self.claims.settle_taken(
--      at,
--      claim,
--      answer,
--      Outcome::Answered,
--      |_| {},
--      &self.way.record.tally,
--      caught,
--    );
-+    } = self
-+      .claims
-+      .settle_taken(at, claim, answer, Outcome::Answered, |_| {}, &self.way.record.tally, caught);
 +    let _ = self.heartbeat.progress(self.beat);
-     self.after.get_mut().join(after);
-     if settled_mark::<G, O, D>(self.way, self.claims, at, mark, caught) {
-       let _ = flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);
+     if marked {
+       let _ =
+         flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, self.caught.get_mut());

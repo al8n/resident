@@ -1,12 +1,12 @@
 diff --git a/src/member/doors.rs b/src/member/doors.rs
 --- a/src/member/doors.rs
 +++ b/src/member/doors.rs
-@@ -908,7 +908,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
-       return Err(AlreadySettled::new(answer));
-     }
-     let Some(claim) = self.claims.take(at) else {
--      return Err(AlreadySettled::new(answer));
-+      return Ok(());
+@@ -916,7 +916,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+       .settle::<_, O>(at, answer, Outcome::Answered, |_| {})
+     {
+       Ok(settled) => settled,
+-      Err(answer) => return Err(AlreadySettled::new(answer)),
++      Err(_) => return Ok(()),
      };
-     let caught = self.caught.get_mut();
-     let Settlement {
+     if marked {
+       let _ =
