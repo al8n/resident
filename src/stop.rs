@@ -10,11 +10,10 @@ use core::{
 
 use crate::{
   CallbackKind,
+  catch::{Caught, let_go, wake_caught},
   cell::clone_waker,
-  claim::{let_go, wake_caught},
   heartbeat::Heartbeat,
   held::Held,
-  member::Caught,
   sync::{AtomicBool, Mutex, Ordering, lock},
 };
 

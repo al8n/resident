@@ -29,28 +29,25 @@ use hybrid_array::{Array, ArraySize};
 use crate::{
   Claim, Displacement, Member, MemberIndex, Unanswered,
   acts::OnCaller,
+  after::{After, Each, Goes, One, Position, Spent, Streamed, Wakes},
   between::{Between, Lifts, Straight},
+  catch::{Caught, discard, dispose, wake_caught},
   cell::LateMarks,
-  claim::{LateLends, Unlent, discard, dispose, wake_caught},
-  entry::{
-    After, Each, Entry, Goes, Handle, Hears, Kept, One, Position, Queue, Spent, Streamed, Wakes,
-  },
+  claim::{LateLends, Unlent},
+  entry::{Entry, Handle, Hears, Kept, Queue},
+  envelope::Envelope,
   held::Held,
   keyed::{
-    Address,
-    partitioner::Roster,
-    producer::{Directory, Joining, MaxStreams, OpenStream},
+    Address, partitioner::Roster, producer::Directory, producer::Joining, producer::MaxStreams,
+    producer::OpenStream,
   },
   lists::{Lists, Row},
-  member::Caught,
   policy::TeamPolicy,
-  pooled::Envelope,
   streams::{
     Action, Covered, Deferred, Lookup, MobilityKind, Opening, Removed, Scopes, StreamId, Streams,
   },
   sync::{Arc, Mutex, lock},
-  team::StreamReadings,
-  team::Tally,
+  team::{StreamReadings, Tally},
 };
 
 /// An open stream of a keyed team: `S` is what its entry keeps of its state between two items, and

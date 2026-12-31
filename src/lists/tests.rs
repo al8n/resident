@@ -14,12 +14,11 @@ use typenum::{U1, U3};
 use super::*;
 use crate::{
   OutcomeKind,
-  entry::{Checked, Position},
+  after::Position,
+  entry::Checked,
   fixtures::{
-    Counter,
-    table::{
-      A, B, Marble, Ran, Stream, Team, at, checked_in, counted_in, member, settle_and_tell, tell,
-    },
+    Counter, table::A, table::B, table::Marble, table::Ran, table::Stream, table::Team, table::at,
+    table::checked_in, table::counted_in, table::member, table::settle_and_tell, table::tell,
   },
   policy::TeamClock,
   streams::{Hold, StreamId},

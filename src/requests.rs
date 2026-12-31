@@ -20,10 +20,9 @@ use futures_channel::oneshot;
 
 use crate::{
   CallbackKind, Claim, Outcome, Refused, Stopping, TeamLane, Unanswered,
+  catch::{Caught, discard, let_go},
   cell::{Taken, wake_parked},
-  claim::{discard, let_go},
   held::Held,
-  member::Caught,
   park::park_on,
   pooled::{Producer, TeamReserve},
   sync::{Arc, Mutex, lock},

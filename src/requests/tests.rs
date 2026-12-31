@@ -168,7 +168,7 @@ fn held_oneshot_poll_waker_panic_releases_receiver_before_unwinding() {
   }));
   let payload = result.expect_err("replaced waker drop panic must propagate");
   assert_eq!(
-    crate::claim::message(&*payload).as_str(),
+    crate::catch::message(&*payload).as_str(),
     "replaced waker drop panicked"
   );
   assert!(
@@ -535,7 +535,7 @@ mod live {
         }));
         let answer = match caught {
           Ok(()) => Err("call_blocking did not panic on member thread"),
-          Err(payload) => Ok(crate::claim::message(&*payload).as_str().to_owned()),
+          Err(payload) => Ok(crate::catch::message(&*payload).as_str().to_owned()),
         };
         let _ = turn.answer(0, answer);
         Ok(())

@@ -1,5 +1,5 @@
 use super::*;
-use crate::entry::Position;
+use crate::after::Position;
 
 /// One poll of `edge`'s `poll_ready`, with `waker`, for the item 7 at the batch lane's ordinal 0.
 fn ready(edge: &mut Edge<u64>, waker: &Waker) -> Poll<Result<(), DownstreamClosed<()>>> {

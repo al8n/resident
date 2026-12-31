@@ -12,11 +12,11 @@ use std::panic::catch_unwind;
 
 use crate::{
   CallbackKind, Claim, Downstream, Member, Parent,
+  after::{After, Ending, Spent},
+  catch::{Caught, let_go, wake_caught},
   cell::{LateMarks, Left, Owed},
-  claim::{LateLends, Lend, let_go, wake_caught},
-  driver::Record,
-  entry::{After, Ending, Spent},
-  member::Caught,
+  claim::{LateLends, Lend},
+  record::Record,
   team::Tally,
 };
 

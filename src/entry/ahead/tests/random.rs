@@ -19,17 +19,15 @@ use super::{Fact, Look, Stream, lost, wake};
 use crate::{
   Displacement, Fate, Fault, Member, OutcomeKind, Stopping, Unanswered,
   entry::{Hears as _, Made, Room},
+  envelope::Envelope,
   fixtures::{
-    Crash, DropsWith, Entry as Logged, Log, Stub, Ticket,
-    keyed::{
-      Call, Parcel, PipelinedRig, Place, Prepared, Runner, Takes, Window, Worked, lookup, of, room,
-      the_next_default_panics,
-    },
+    Crash, DropsWith, Entry as Logged, Log, Stub, Ticket, keyed::Call, keyed::Parcel,
+    keyed::PipelinedRig, keyed::Place, keyed::Prepared, keyed::Runner, keyed::Takes, keyed::Window,
+    keyed::Worked, keyed::lookup, keyed::of, keyed::room, keyed::the_next_default_panics,
     table::member,
   },
   keyed::Movable,
   member::{End, Mark},
-  pooled::Envelope,
   sync::lock,
   ways::Ways as _,
 };

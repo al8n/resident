@@ -1,8 +1,13 @@
-use core::{pin::pin, sync::atomic::Ordering, task::Context};
+use core::{
+  pin::pin,
+  sync::atomic::Ordering,
+  task::{Context, Waker},
+};
 use std::{sync::Mutex, task::Wake};
 
 use super::*;
 use crate::{
+  after::One,
   fixtures::{
     self, Counter, DropsWith, Item, Log,
     table::{

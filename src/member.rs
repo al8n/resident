@@ -28,21 +28,26 @@ use crate::Fate;
 use crate::{
   Activity, AlreadySettled, AsyncBuild, Build, BuildFailure, CallbackKind, CallbackPanic, Claim,
   Defect, Displacement, Downstream, EmitError, Event, Fault, Fingerprint, Loss, LossKind, Observer,
-  Outcome, OutcomeKind, Parent, Stopping, Unanswered, Unbuilt,
-  acts::{self, Acts, work_off},
+  Outcome, OutcomeKind, Parent, Stopping, Unanswered, Unbuilt, acts,
+  acts::{Acts, work_off},
+  after::{After, Ending, Position, Spent},
   body::{Around, Call, Given, OnTask, OnThread},
+  catch::{Caught, discard, dispose, let_go, message},
   cell::{Back, DownstreamCell, LateMarks, Looked, Moved, Owed, Taken, Took, clone_waker, keep},
-  claim::{Claims, Guarded, LateLends, Owing, Settlement, discard, dispose, let_go, message},
-  driver::{Fact, Record, Words, send_end},
-  entry::{After, Ending, Kept, Position, Spent},
+  claim::{Claims, Guarded, LateLends, Owing, Settlement},
+  driver::{Words, send_end},
+  entry::Kept,
+  envelope::Envelope,
   event::tell,
+  fact::{Fact, Stage, TurnKind},
   heartbeat::{Beat, Fenced, Heartbeat},
   held::Held,
   intake::Intake,
-  ledger::{Action, Input, Ledger, LostBatch, Stage, TurnKind},
+  ledger::{Action, Input, Ledger, LostBatch},
   park::{MemberWaker, Pinned, attended, park, rest},
-  pooled::{Envelope, Suspects, Unsent},
+  pooled::{Suspects, Unsent},
   quarantine::Quarantine,
+  record::Record,
   requests::{
     GenRequestCell, ParkError, ParkedRequest, PolledReserve, ReleaseReserve, RequestDrive,
     RequestStep, ServiceCell,
@@ -122,41 +127,6 @@ impl Member {
   /// The state `generation` of the place `index`.
   pub(crate) const fn new(index: MemberIndex, generation: Generation) -> Self {
     Self { index, generation }
-  }
-}
-
-/// One caught panic of a caller's own call, with the call's name.
-pub(crate) struct Caught {
-  /// The call that panicked.
-  pub(crate) call: CallbackKind,
-  /// What it panicked with: held, so that a list of caught panics that goes whole never unwinds.
-  payload: Held<Box<dyn Any + Send>>,
-}
-
-impl Caught {
-  /// A caught panic of `call`, which panicked with `payload`.
-  pub(crate) const fn new(call: CallbackKind, payload: Box<dyn Any + Send>) -> Self {
-    Self {
-      call,
-      payload: Held::new(payload),
-    }
-  }
-
-  /// What it panicked with, as a law reads it.
-  #[cfg(test)]
-  pub(crate) fn payload(&self) -> &(dyn Any + Send) {
-    &**self
-      .payload
-      .get()
-      .expect("a caught panic keeps its payload until it is taken")
-  }
-
-  /// What it panicked with, out of its place: whoever takes it lets it go.
-  pub(crate) fn into_payload(self) -> Box<dyn Any + Send> {
-    self
-      .payload
-      .into_inner()
-      .expect("a caught panic keeps its payload until it is taken")
   }
 }
 

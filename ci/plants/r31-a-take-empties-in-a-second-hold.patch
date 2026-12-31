@@ -1,7 +1,7 @@
-diff --git a/src/driver.rs b/src/driver.rs
+diff --git a/src/record.rs b/src/record.rs
 index fa7c7be..b69caaa 100644
---- a/src/driver.rs
-+++ b/src/driver.rs
+--- a/src/record.rs
++++ b/src/record.rs
 @@ -235,7 +235,9 @@
    /// The stop that was raised since the last take, if any: it is answered, and the flag emptied,
    /// in ONE hold of the lock, so that no raise falls between the two.

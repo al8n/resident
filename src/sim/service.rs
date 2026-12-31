@@ -22,8 +22,7 @@ use futures_channel::oneshot;
 use super::stand::SimClock;
 use crate::{
   CallbackKind, Outcome, Priority, Refused, RequestError, Service, Stopping, Unanswered,
-  claim::{discard, let_go},
-  member::Caught,
+  catch::{Caught, discard, let_go},
   requests::{
     ReleaseReserve, ReplyImpl, RequestOutcome, ReserveImpl, ReservePoll, ServiceHandle,
     StartedReply, StartedReserve,

@@ -3,21 +3,20 @@ use std::sync::Mutex as StdMutex;
 use super::*;
 use crate::{
   Displacement, OutcomeKind, Stopping,
-  driver::Fact,
-  entry::{After, CheckedIn},
+  after::After,
+  entry::CheckedIn,
+  envelope::Envelope,
+  fact::Fact,
   fixtures::{
-    DropsWith, Entry as Logged, Stub, Ticket,
-    keyed::{
-      KeyedStream, Parcel, PipelinedRig, Window, answers, lookup, of, room, send, states_gone,
-      story,
-    },
-    table::{A, B, at, lost, wake},
+    DropsWith, Entry as Logged, Stub, Ticket, keyed::KeyedStream, keyed::Parcel,
+    keyed::PipelinedRig, keyed::Window, keyed::answers, keyed::lookup, keyed::of, keyed::room,
+    keyed::send, keyed::states_gone, keyed::story, table::A, table::B, table::at, table::lost,
+    table::wake,
   },
   heartbeat::Standing,
   keyed::Movable,
   lists::Look,
   member::End,
-  pooled::Envelope,
   table::open_from,
 };
 

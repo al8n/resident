@@ -16,14 +16,12 @@ use super::*;
 use crate::{
   Activity, CallbackKind, Displacement, EmitError, Fate, Fault, LossKind, OutcomeKind,
   cell::Taken,
-  driver::Fact,
+  fact::Fact,
   fixtures::{
-    Crash, DropsWith, Entry as Logged, Filing, Standing as Said,
-    keyed::{
-      Call, DEPTH, Rig, Worked, answers, as_a_state_goes, filed, lookup, of, room, send,
-      states_gone, story, the_next_default_panics, told,
-    },
-    table::{A, B, at, lost},
+    Crash, DropsWith, Entry as Logged, Filing, Standing as Said, keyed::Call, keyed::DEPTH,
+    keyed::Rig, keyed::Worked, keyed::answers, keyed::as_a_state_goes, keyed::filed, keyed::lookup,
+    keyed::of, keyed::room, keyed::send, keyed::states_gone, keyed::story,
+    keyed::the_next_default_panics, keyed::told, table::A, table::B, table::at, table::lost,
   },
   heartbeat::Standing,
   keyed::{Movable, Pinned},

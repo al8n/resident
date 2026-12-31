@@ -27,11 +27,12 @@ use typenum::U1;
 use crate::{
   Claim, Displacement, Downstream, DownstreamClosed, Member, Parent, Reassignment, Unanswered,
   acts::Acts,
+  after::Spent,
+  catch::Caught,
   cell::Took,
-  entry::Spent,
+  fact::TurnKind,
   intake::{Finishing, Intake},
-  ledger::TurnKind,
-  member::{Caught, Filed, Opened},
+  member::{Filed, Opened},
   pooled::Suspects,
   ways::{Doing, Ends, Ways},
 };

@@ -21,7 +21,7 @@ use crate::{
     Capped, Ended, GivenUp, Lost, Quarantined, Released, Superseded, Unopened, Withdrawn,
   },
   Loss, LossKind, Stopping,
-  claim::message,
+  catch::message,
 };
 
 const K: u64 = 1;

@@ -2157,7 +2157,7 @@ fn a_label_that_panics_where_it_is_read_is_let_go_before_its_panic_goes_on() {
     panic!("the label's panic reaches its caller");
   };
   assert_eq!(
-    crate::claim::message(&*payload).as_str(),
+    crate::catch::message(&*payload).as_str(),
     "a label that panics where it is read"
   );
   assert_eq!(owners.dropped.load(Ordering::SeqCst), 1);
@@ -4016,7 +4016,7 @@ fn emit_step_writes_emitting_before_poll_and_working_after() {
   }
   let mid = turn.doors.heartbeat.read();
   assert_eq!(mid.activity, Activity::Emitting);
-  assert_eq!(mid.stage, Some(crate::ledger::Stage::Work));
+  assert_eq!(mid.stage, Some(crate::fact::Stage::Work));
   assert!(mid.call);
   assert!(mid.door);
   assert_eq!(mid.count, start + 1);
@@ -4849,7 +4849,7 @@ fn a_recovery_keeps_what_its_last_item_was_filed_under() {
               fact,
               Fact::Recovered {
                 member: gen1,
-                stage: crate::ledger::Stage::Work,
+                stage: crate::fact::Stage::Work,
               }
             );
             recovered += 1;
@@ -5476,7 +5476,7 @@ fn member_loop_yields_after_recovered_and_at_takes_per_poll() {
             out.facts,
             [Fact::Recovered {
               member: gen1,
-              stage: crate::ledger::Stage::Work,
+              stage: crate::fact::Stage::Work,
             }]
           );
           out.facts.clear();
@@ -7324,7 +7324,7 @@ struct HandTask {
   words: Arc<Words>,
   downstream: Arc<DownstreamCell<Edge<u64>, u64>>,
   request: Arc<crate::requests::GenRequestCell>,
-  _record_token: crate::driver::Counted,
+  _record_token: crate::record::Counted,
 }
 
 fn hand_task<B>(

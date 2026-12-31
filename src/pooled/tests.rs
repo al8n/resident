@@ -5,7 +5,9 @@ use typenum::Unsigned;
 use super::*;
 use crate::{
   Fault, Outcome, OutcomeKind, Priority, Turn, Work,
-  claim::{Claims, message},
+  catch::message,
+  claim::{Claims, Guarded},
+  ledger::LostBatch,
 };
 
 type Bands = Band<Priority>;
@@ -726,7 +728,7 @@ struct Inleted {
   inlet: Tested,
   rx: crate::fixtures::Rx,
   record: Arc<Record>,
-  input: crate::driver::Counted,
+  input: crate::record::Counted,
   quarantine: Arc<Quarantine>,
   hears: std::sync::Arc<Hears>,
 }
@@ -908,7 +910,7 @@ fn an_owned_permit_sends_and_then_lets_its_token_go() {
   // Its send has returned: the token was let go, and the input ended.
   assert_eq!(
     record.stop.take(),
-    Some(crate::driver::Raised {
+    Some(crate::record::Raised {
       stopping: Stopping::Graceful,
       limit: None,
       grace: None,
@@ -1136,7 +1138,7 @@ fn a_granted_owned_reserve_that_is_dropped_passes_its_room_on_under_a_catch() {
     first.set(Inlet::reserve_owned(
       &inlet,
       Priority::Batch,
-      crate::driver::Record::new().1,
+      crate::record::Record::new().1,
     ));
   }));
   assert!(unwound.is_ok(), "a reserve that is let go never unwinds");
@@ -1212,7 +1214,7 @@ impl Drop for ShatteringObserver {
 
 /// An inlet whose observer's drop panics, the team's first token of input, and the channel's
 /// receiver: the inlet holds the observer's one reference.
-fn shattering_inlet() -> (Arc<Tested>, crate::driver::Counted, crate::fixtures::Rx) {
+fn shattering_inlet() -> (Arc<Tested>, crate::record::Counted, crate::fixtures::Rx) {
   let resolved = crate::fixtures::resolved(1, 4);
   let (tx, rx) = crate::fixtures::channel(&resolved);
   let (record, input) = Record::new();

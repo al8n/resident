@@ -9,12 +9,14 @@ use std::{
   thread,
 };
 
+use packvec::Utf8Bytes;
+
 use super::*;
 #[cfg(not(loom))]
 use crate::{Death, DeathCause, fixtures::KINDS};
 use crate::{
   Displacement, Generation, Loss, LossKind, Member, MemberIndex, OutcomeKind, Priority, Stopping,
-  team::Tally,
+  catch::message, team::Tally,
 };
 
 /// The name of each outcome a claim was settled with, in order.

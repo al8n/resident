@@ -20,12 +20,14 @@ use crate::{
   Generation, Member, MemberIndex, Outcome, Priority, Stopping, Unanswered,
   cell::{Looked, Took},
   claim::LateLends,
-  driver::{Enlisted, Letting, OnDriver, Raised, Reach, Record, Stop, TeamWords},
-  fixtures::{self, Item, Log, Ticket},
+  driver::{Enlisted, Letting, OnDriver, Reach, TeamWords},
+  fixtures,
+  fixtures::{Item, Log, Ticket},
   flusher::FlusherCell,
   park::{MemberWaker, park, park_on},
   pooled::{Band, Caps, Inlet, LiveQuota},
   quarantine::Quarantine,
+  record::{Raised, Record, Stop},
   team::Tally,
   ways::Ways as _,
 };
@@ -39,7 +41,7 @@ fn inleted() -> (
   Arc<Inleted>,
   fixtures::Rx,
   Arc<Record>,
-  crate::driver::Counted,
+  crate::record::Counted,
 ) {
   let resolved = fixtures::resolved(1, 1);
   let (tx, rx) = fixtures::channel(&resolved);

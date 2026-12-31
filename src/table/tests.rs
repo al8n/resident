@@ -4,15 +4,14 @@ use std::rc::Rc;
 use super::*;
 use crate::{
   Fate, OutcomeKind,
+  after::Ending,
   cell::Owed,
-  entry::{Ending, tests::at_the_count},
+  entry::tests::at_the_count,
   fixtures::{
-    Entry as Logged, Log, Ticket,
-    keyed::{
-      KeyedStream, KeyedTable, Rig, answers, filed, forget, lookup, of, parcels_gone, send,
-      states_gone, story, table_of, told,
-    },
-    table::{A, lost},
+    Entry as Logged, Log, Ticket, keyed::KeyedStream, keyed::KeyedTable, keyed::Rig,
+    keyed::answers, keyed::filed, keyed::forget, keyed::lookup, keyed::of, keyed::parcels_gone,
+    keyed::send, keyed::states_gone, keyed::story, keyed::table_of, keyed::told, table::A,
+    table::lost,
   },
   keyed::{Movable, Pinned},
   lists::Look,
@@ -243,7 +242,7 @@ type StandaloneTable<K, C> = StdArc<
 type StandaloneProducer<K, C, U> = (
   crate::keyed::Producer<K, C, crate::fixtures::keyed::Parcel, Ticket, crate::Priority, U>,
   StandaloneTable<K, C>,
-  Arc<crate::driver::Record>,
+  Arc<crate::record::Record>,
   Arc<LateLends<Ticket>>,
 );
 
@@ -280,7 +279,7 @@ where
     Arc::clone(&lends),
     Waker::noop().clone(),
   );
-  let (record, token) = crate::driver::Record::new();
+  let (record, token) = crate::record::Record::new();
   let quarantine = Arc::new(crate::quarantine::Quarantine::new(0));
   let checks = StdArc::new(crate::keyed::producer::Checks::new(
     Arc::clone(&record),
@@ -782,7 +781,7 @@ fn a_release_whose_closure_panics_leaves_its_snapshot_to_the_team() {
   in_caller_release.store(false, Ordering::SeqCst);
   let payload = ended.expect_err("the closure's panic goes on");
   assert_eq!(
-    crate::claim::message(&*payload).as_str(),
+    crate::catch::message(&*payload).as_str(),
     "a closure that panics"
   );
   assert!(!dropped_on_caller.load(Ordering::SeqCst));

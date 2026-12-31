@@ -4,16 +4,15 @@ use futures_channel::oneshot;
 
 use crate::{
   Member, Priority, Stopping, Team, Unanswered,
-  driver::Record,
   entry::{Claimed, Kept},
   fixtures::{
-    DropsWith, Ticket,
-    keyed::{KeyedStream, Parcel, PipelinedRig, Rig, Window, of},
-    table::{A, wake},
+    DropsWith, Ticket, keyed::KeyedStream, keyed::Parcel, keyed::PipelinedRig, keyed::Rig,
+    keyed::Window, keyed::of, table::A, table::wake,
   },
   keyed::{Movable, producer::KeyedChannelView},
   pooled::PooledChannelView,
   quarantine::Quarantine,
+  record::Record,
   sync::Arc,
   table::{Fates, open_from},
   team::ChannelSnapshot,

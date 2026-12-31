@@ -3,23 +3,25 @@ use std::sync::mpsc;
 
 use super::*;
 use crate::{
-  Activity, Fate, Generation, Limit, MemberIndex, Stopping, Work,
+  Activity, Fate, Generation, Limit, MemberIndex, Stopping, Unbuilt, Work,
+  after::Position,
   body::Works,
+  catch::let_go,
   cell::{LateMarks, Taken},
-  claim::let_go,
-  entry::{Checked, CheckedIn, Position},
+  entry::{Checked, CheckedIn},
+  envelope::Envelope,
   fixtures::{
-    CountsSettled, Settling, Ticket, Watched,
-    keyed::{
-      self as harness, Kept, KeyedStream, KeyedTable, KeyedWay, Parcel, room, states_gone, table_of,
-    },
-    table::{A, lost, member, wake},
+    CountsSettled, Settling, Ticket, Watched, keyed as harness, keyed::Kept, keyed::KeyedStream,
+    keyed::KeyedTable, keyed::KeyedWay, keyed::Parcel, keyed::room, keyed::states_gone,
+    keyed::table_of, table::A, table::lost, table::member, table::wake,
   },
   heartbeat::{Beat, Reading},
   keyed::{Movable, intake::RestedAs},
   lists::Look,
-  pooled::{Band, Envelope, Inlet},
+  pooled::{Band, Inlet},
+  record::{Changes, Counted, Raised, Stop},
   supervisor::Change,
+  sync::{AtomicBool, AtomicUsize},
   table::{Stream, open_from},
 };
 
@@ -429,7 +431,7 @@ fn an_enlistment_fills_the_receiver_cell_first() {
   let permit = tx
     .try_reserve(crate::pooled::Band::Work(crate::Priority::Batch))
     .expect("the lane has room");
-  let envelope = crate::pooled::Envelope::new(crate::fixtures::Item::new(1), ticket);
+  let envelope = crate::envelope::Envelope::new(crate::fixtures::Item::new(1), ticket);
   assert!(crate::pooled::send(permit, envelope).is_ok());
   let reach = generation();
   // The member waits for its enlistment in its downstream cell; the fill there wakes it, and it
@@ -1921,7 +1923,7 @@ fn framed_driver_drop_releases_parked_reserves_before_flusher_clone_drops() {
   struct TokenReserve(Option<Counted>);
 
   impl ReleaseReserve for TokenReserve {
-    fn release(mut self, _caught: &mut Vec<crate::member::Caught>) {
+    fn release(mut self, _caught: &mut Vec<crate::catch::Caught>) {
       drop(self.0.take());
     }
   }
@@ -3165,7 +3167,7 @@ fn a_member_reclaimed_as_it_joins_the_line_comes_back() {
   assert!(room.send(Envelope::new(parcel, ticket)).is_ok());
 
   // The lists hold the one handle on it from here on, and A is parked: it looks once it is woken.
-  let mut wakes = crate::entry::Wakes::none();
+  let mut wakes = crate::after::Wakes::none();
   let listed = rig.table.lists.push(0, &stray, Some(A), &mut wakes);
   assert!(listed.is_some());
   drop(stray);

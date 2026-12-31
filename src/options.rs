@@ -10,7 +10,7 @@ use jiff::fmt::{
 use packvec::Utf8Bytes;
 use typenum::{Sum, U2};
 
-use crate::claim::discard;
+use crate::catch::discard;
 
 /// A pooled team's batch cap for a lane, where none is written: one item.
 pub const DEFAULT_BATCH: NonZeroUsize = NonZeroUsize::MIN;
