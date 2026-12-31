@@ -11,26 +11,29 @@ mod runners;
 mod steps;
 mod way;
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 pub(crate) use asking::{Ask, BuildEnd, End, Lending, Outbox};
 pub(crate) use asking::{CallEnd, Cleanup, FinishEnd, TAKES_PER_POLL};
 #[cfg(test)]
 pub(crate) use doors::MemberDoors;
 pub(crate) use exit::ExitGuard;
+#[cfg(all(test, not(loom)))]
+pub(crate) use hands::Hands;
+#[cfg(test)]
+pub(crate) use hands::hand_back;
 pub(crate) use hands::{Ended, Nowhere, Opened, Shares};
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 use hands::{FAULT_UNWRITTEN, Lent, Ran, SUSPECTS_FULL};
-#[cfg(test)]
-pub(crate) use hands::{Hands, hand_back};
+#[cfg(all(debug_assertions, not(loom)))]
+pub(crate) use runners::on_member_thread;
 pub(crate) use runners::{
-  LaunchSlot, TaskArgs, ThreadArgs, catch_once, member_loop, on_member_thread, task_loop,
-  tell_caught, thread_name,
+  LaunchSlot, TaskArgs, ThreadArgs, catch_once, member_loop, task_loop, tell_caught, thread_name,
 };
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 pub(crate) use steps::Loop;
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 use steps::Phase;
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 use way::change_parked_clone;
 #[cfg(all(test, loom))]
 pub(crate) use way::settled_mark;
