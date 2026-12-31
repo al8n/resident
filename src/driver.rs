@@ -25,7 +25,7 @@ pub(crate) use letting::{
 pub(crate) use mode::{DriverMode, TaskMode, ThreadMode};
 #[cfg(test)]
 pub(crate) use reach::Reach;
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 use reach::sample;
 pub(crate) use reach::{Enlisted, OnDriver, Reclaimed, TeamWords, Words};
 
