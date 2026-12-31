@@ -1548,3 +1548,221 @@ fn an_envelope_let_go_settles_its_claim_before_its_payload_goes() {
     [("origin", 1), ("payload", 1), ("origin", 1)]
   );
 }
+
+#[cfg(not(loom))]
+mod lock_counts {
+  use core::{convert::Infallible, num::NonZeroUsize, time::Duration};
+  use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicUsize, Ordering},
+  };
+
+  use agnostic_lite::tokio::TokioRuntime;
+  use fairlane::LaneOptions;
+
+  use crate::{
+    Build, Claim, Deadline, Fault, Limit, Machine, Member, Outcome, Parts, Priority, Shutdown,
+    TeamOptions, Turn, Unbuilt, Width, Work, pooled, sync::locks_taken,
+  };
+
+  fn nz(n: usize) -> NonZeroUsize {
+    NonZeroUsize::new(n).expect("non-zero count")
+  }
+
+  fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+      .worker_threads(2)
+      .enable_time()
+      .build()
+      .expect("tokio runtime")
+  }
+
+  struct Gate {
+    state: Mutex<(bool, bool)>,
+    changed: Condvar,
+    settled: AtomicUsize,
+    marks: Mutex<Vec<(u64, u64, usize)>>,
+  }
+
+  impl Gate {
+    fn new() -> Arc<Self> {
+      Arc::new(Self {
+        state: Mutex::new((false, false)),
+        changed: Condvar::new(),
+        settled: AtomicUsize::new(0),
+        marks: Mutex::new(Vec::new()),
+      })
+    }
+
+    fn enter_and_wait(&self) {
+      let mut state = self.state.lock().unwrap();
+      state.0 = true;
+      self.changed.notify_all();
+      while !state.1 {
+        state = self.changed.wait(state).unwrap();
+      }
+    }
+
+    fn wait_entered(&self) {
+      let mut state = self.state.lock().unwrap();
+      while !state.0 {
+        state = self.changed.wait(state).unwrap();
+      }
+    }
+
+    fn open(&self) {
+      let mut state = self.state.lock().unwrap();
+      state.1 = true;
+      self.changed.notify_all();
+    }
+
+    fn wait_settled(&self, want: usize) {
+      while self.settled.load(Ordering::SeqCst) < want {
+        std::thread::sleep(Duration::from_millis(1));
+      }
+    }
+  }
+
+  struct Ticket(Arc<Gate>);
+
+  impl Claim for Ticket {
+    type Answer = ();
+    type Fault = &'static str;
+    type Origin = u64;
+
+    fn origin(&self) -> u64 {
+      7
+    }
+
+    fn is_withdrawn(&self) -> bool {
+      false
+    }
+
+    fn settle(self, _outcome: Outcome<(), &'static str>) {
+      self.0.settled.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  struct Body {
+    gate: Arc<Gate>,
+    marks: Vec<(u64, u64, usize)>,
+  }
+
+  impl Drop for Body {
+    fn drop(&mut self) {
+      self.gate.marks.lock().unwrap().append(&mut self.marks);
+    }
+  }
+
+  impl Work for Body {
+    type Item = u64;
+    type Output = Infallible;
+    type Answer = ();
+    type Fault = &'static str;
+    type Stream = ();
+
+    fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut Turn<'_, Self>,
+    ) -> Result<(), Fault<&'static str>> {
+      let begins = locks_taken();
+      if self.marks.is_empty() {
+        self.gate.enter_and_wait();
+      }
+      let items = turn.items().len();
+      for at in 0..items {
+        let _ = turn.answer(at, ());
+      }
+      self.marks.push((begins, locks_taken(), items));
+      Ok(())
+    }
+  }
+
+  struct Factory(Arc<Gate>);
+
+  impl Build for Factory {
+    type State = Body;
+    type Error = &'static str;
+
+    fn build(&self, _member: Member) -> Result<Body, Unbuilt<&'static str>> {
+      Ok(Body {
+        gate: Arc::clone(&self.0),
+        marks: Vec::with_capacity(512),
+      })
+    }
+  }
+
+  #[test]
+  #[cfg_attr(miri, ignore)]
+  fn pooled_send_takes_no_locks_and_turn_matches_seven_plus_twelve_per_item() {
+    for batch in [1usize, 8, 32] {
+      let gate = Gate::new();
+      runtime().block_on(async {
+        let team = TeamOptions::new(
+          "cost",
+          Width::Fixed(nz(1)),
+          Limit::Unlimited,
+          Limit::Unlimited,
+        )
+        .with_sample_period(Duration::from_millis(50));
+        let lanes = fairlane::Options::<Priority>::from_fn(|_| LaneOptions::new(nz(256)));
+        let options = pooled::Options::new(team, lanes)
+          .with_batch(Priority::Batch, nz(batch))
+          .with_batch_ceiling(Priority::Batch, nz(batch))
+          .resolve(&Machine::with_cores(NonZeroUsize::MIN))
+          .expect("options resolve");
+        let parts = Parts::new(Factory(Arc::clone(&gate)), (), ());
+        let (team, producer) =
+          pooled::threads::<_, _, Ticket, _, _, _>(TokioRuntime, options, parts)
+            .await
+            .expect("pooled team")
+            .into_parts();
+
+        let total = 1 + 4 * batch;
+        for item in 0..total as u64 {
+          let before = locks_taken();
+          let permit = producer.reserve(Priority::Batch).await.expect("room");
+          permit
+            .send(item, Ticket(Arc::clone(&gate)))
+            .map_err(|_| ())
+            .expect("sent");
+          if item == 0 {
+            gate.wait_entered();
+          } else {
+            assert_eq!(
+              locks_taken() - before,
+              0,
+              "pooled send to busy team takes no locks"
+            );
+          }
+        }
+
+        gate.open();
+        gate.wait_settled(total);
+        drop(producer);
+        let _ = team
+          .shutdown(Shutdown::Graceful(Deadline::unlimited()))
+          .await;
+      });
+
+      let marks = gate.marks.lock().unwrap();
+      let full: Vec<(u64, u64)> = marks
+        .windows(2)
+        .skip(1)
+        .filter(|pair| pair[0].2 == batch && pair[1].2 == batch)
+        .map(|pair| (pair[1].0 - pair[0].0, pair[0].1 - pair[0].0))
+        .collect();
+      assert!(
+        !full.is_empty(),
+        "batch={batch}: expected steady-state full-batch turns, got {marks:?}"
+      );
+      let expected_whole = 7 + 12 * batch as u64;
+      let expected_inside = 8 * batch as u64;
+      for (whole, inside) in full {
+        assert_eq!(whole, expected_whole, "batch={batch}: whole turn locks");
+        assert_eq!(inside, expected_inside, "batch={batch}: inside work locks");
+      }
+    }
+  }
+}
