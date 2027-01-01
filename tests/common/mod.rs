@@ -1983,7 +1983,7 @@ pub async fn keyed_four_threads_eight_producers_64_keys<R: RuntimeLite>(runtime:
       // another producer's active exclusive stream behind its back.
       let scope_base = (p + 1) * 1_000;
       let mut exclusive: [(u64, u64, bool); 4] = [(scope_base + 1, 0, false); 4];
-      let mut committed: Vec<(u64, Arc<Stub>, Option<(u64, u64)>)> = Vec::new();
+      let mut committed = Vec::new();
 
       for _ in 0..80 {
         let r = next_u64();
