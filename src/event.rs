@@ -7,7 +7,7 @@ use packvec::Utf8Bytes;
 
 use crate::{
   Effective, Limit, Member, OutcomeKind,
-  claim::{dispose, message},
+  catch::{dispose, message},
 };
 
 /// Who hears a team's own facts, as they happen.

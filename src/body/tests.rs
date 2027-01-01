@@ -9,12 +9,12 @@ use super::*;
 use crate::{
   AlreadySettled, AsyncPipelined, EmitError, Fault, Pipelined,
   cell::{DownstreamCell, LateMarks},
-  driver::Record,
   heartbeat::{Beat, Heartbeat},
   held::Held,
   member::{CallEnd, Cleanup, Downward, Ended, Stepped},
   park::MemberWaker,
   pipelined,
+  record::Record,
   requests::{GenRequestCell, RequestDrive},
   stop::{Ends, StopSignal},
   sync::AtomicBool,

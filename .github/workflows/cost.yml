@@ -1,0 +1,48 @@
+name: cost
+
+# ── THE COST TIMINGS ────────────────────────────────────────────────────────────────────────
+#
+# Runs the nine-round median timing rows of `tests/cost.rs` in the release profile, on `ubuntu-latest`.
+# The rows print their numbers and fail nothing. Allocation-count laws and lock-count laws run in
+# `ci.yml` on every push; this workflow runs only on a pull request labelled `cost`, at the moment
+# the label is added, or by hand from Actions > cost > Run workflow.
+
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event.label.name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings -C debuginfo=0 -C codegen-units=16
+  RUST_BACKTRACE: 1
+
+jobs:
+  cost:
+    name: cost
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'cost'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cost-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cost-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: cargo test --release --all-features --test cost -- --times
+        run: cargo test --release --all-features --test cost -- --times

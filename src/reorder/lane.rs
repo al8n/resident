@@ -23,8 +23,8 @@ pub(crate) use super::ordinals::Gate;
 use super::ordinals::{Leaving, Ordinals, Returned, Spent, Step};
 use crate::{
   Downstream, Fate, Member, Parent,
-  claim::{discard, dispose},
-  entry::Position,
+  after::Position,
+  catch::{discard, dispose},
   held::Held,
   sync::{Mutex, lock},
 };

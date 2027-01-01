@@ -21,10 +21,12 @@ use fairlane::{LaneOptions, Policy, Receiver, Sender};
 use crate::{
   Claim, Downstream, DownstreamClosed, Fate, Fingerprint, Limit, Machine, Member, Outcome,
   OutcomeKind, Parent, Priority, TeamOptions, Unanswered, Width,
-  driver::Record,
+  envelope::Envelope,
   member::Mark,
-  pooled::{self, Band, Banded, Caps, Envelope, Inlet, InletSender, Resolved, Suspects, Unsent},
+  pooled,
+  pooled::{Band, Banded, Caps, Inlet, InletSender, Resolved, Suspects, Unsent},
   quarantine::Quarantine,
+  record::Record,
   reorder::Reorder,
   ways::Pool,
 };

@@ -5,7 +5,7 @@ use fairlane::Moment;
 
 use crate::{
   Activity, Generation, Member,
-  ledger::Stage,
+  fact::Stage,
   sync::{AtomicU64, Ordering},
 };
 

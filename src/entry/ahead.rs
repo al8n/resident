@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use hybrid_array::ArraySize;
 
-use super::{Checked, Entry, One, Position, Spent, Wakes};
+use super::{Checked, Entry};
+use crate::after::{One, Position, Spent, Wakes};
 use crate::{
   Claim, Member, Unanswered,
   between::{Between, Lifts},

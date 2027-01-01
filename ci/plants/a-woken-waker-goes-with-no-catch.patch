@@ -1,7 +1,7 @@
-diff --git a/src/entry.rs b/src/entry.rs
+diff --git a/src/after.rs b/src/after.rs
 index 71e0926..d9fe003 100644
---- a/src/entry.rs
-+++ b/src/entry.rs
+--- a/src/after.rs
++++ b/src/after.rs
 @@ -117,7 +117,7 @@ impl Wakes {
        wake_caught(waker, caught);
      }

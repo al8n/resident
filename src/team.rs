@@ -9,9 +9,9 @@ use packvec::Utf8Bytes;
 use crate::{
   Effective, Generation, Limit, Loss, MemberIndex, OutcomeKind, Service, ServiceRequests,
   ShutdownReport, Stopping,
-  driver::{PublishedMember, Raised, Record},
   held::Held,
   quarantine::Quarantine,
+  record::{PublishedMember, Raised, Record},
   requests::ServiceCellBuilder,
   supervisor::Change,
   sync::{Arc, AtomicUsize, Ordering},

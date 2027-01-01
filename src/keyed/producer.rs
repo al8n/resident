@@ -25,22 +25,23 @@ use typenum::Unsigned as _;
 use crate::{
   CallbackKind, CallbackPanic, Claim, Displacement, Event, Fingerprint, Limit, Loss, MemberIndex,
   Observer, OwnedPermit, Refused, Returned, Stopping, TeamLane, TryRefused, Unanswered,
+  after::Wakes,
   between::{Between, Lifts, Straight},
-  claim::{discard, dispose, let_go},
-  driver::{Counted, Record},
-  entry::{Entry, Queue, Wakes},
+  catch::{Caught, discard, dispose, let_go},
+  entry::{Entry, Queue},
+  envelope::Envelope,
   event::tell,
   held::Held,
   keyed::{Address, Members, Placer, address::HeldAddress, partitioner::Roster},
   lists::Row,
-  member::Caught,
   policy::TeamPolicy,
-  pooled::{Envelope, reserved},
+  pooled::reserved,
   quarantine::Quarantine,
+  record::{Counted, Record},
   streams::{Covered, Scopes},
   sync::Arc,
   table::StreamTable,
-  team::{ChannelReadings, ChannelSnapshot, LaneReading, StreamReadings},
+  team::{ChannelReadings, ChannelSnapshot, LaneReading},
 };
 
 /// The open stream a keyed reserve or permit has joined, with its state and lane count erased.
@@ -138,8 +139,8 @@ pub(crate) trait Directory<K, C, I, G: Claim>: Roster + MaxStreams + Send + Sync
   /// Leaves `scopes`, a snapshot that is done with, to the team, which lets each go.
   fn let_go(&self, scopes: Scopes<StdArc<C>>, caught: &mut Vec<Caught>);
 
-  /// Current stream-table counts under one short hold.
-  fn readings(&self) -> StreamReadings;
+  /// How many streams currently hold an open queue in this table.
+  fn open_streams(&self) -> usize;
 }
 
 /// What every send of a keyed team reads on the sender's thread.
@@ -649,7 +650,7 @@ where
 
   /// How many streams currently hold an open queue in this team's stream table.
   pub fn open_streams(&self) -> usize {
-    self.dir.readings().open
+    self.dir.open_streams()
   }
 
   /// Returns a handle for changing this team's live options, including its starvation policy and
@@ -937,3 +938,6 @@ impl<K, C, I, G: Claim, L: TeamLane, U> fmt::Debug for Producer<K, C, I, G, L, U
     f.debug_struct("Producer").finish_non_exhaustive()
   }
 }
+
+#[cfg(all(test, not(loom)))]
+mod tests;

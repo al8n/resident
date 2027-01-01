@@ -8,7 +8,7 @@ use core::{
 
 use crate::{
   AsyncTail, Calls, RequestError, Service, Tail,
-  claim::discard,
+  catch::discard,
   member::Stepped,
   park::{MemberWaker, park},
   requests::{Request, RequestDrive},

@@ -16,10 +16,9 @@ use super::super::{
 use crate::{
   DeathCause, Displacement, Event, Fate, Generation, LossKind, Member, MemberIndex, MemberState,
   OutcomeKind, Priority, Refused, RetirementCause, Stopping, Unanswered,
-  driver::Fact,
+  fact::{Fact, Stage},
   fixtures::Entry as Logged,
   keyed::{Mobility, Movable, Pinned},
-  ledger::Stage,
   member::Mark,
   supervisor::{Action, MemberKind, Timer},
 };

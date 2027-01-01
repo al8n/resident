@@ -1,7 +1,7 @@
-diff --git a/src/driver.rs b/src/driver.rs
+diff --git a/src/record.rs b/src/record.rs
 index fa7c7be..654e025 100644
---- a/src/driver.rs
-+++ b/src/driver.rs
+--- a/src/record.rs
++++ b/src/record.rs
 @@ -225,11 +225,7 @@
    /// Raises `stop`: it is merged into what was raised, in one hold of the lock.
    pub(crate) fn raise(&self, stop: Raised) {

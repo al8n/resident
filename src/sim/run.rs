@@ -22,10 +22,12 @@ use super::{
 };
 use crate::{
   MemberIndex, OwnedPermit, Priority, Refused, Stopping, TryRefused,
+  envelope::Envelope,
   fixtures::{Item, Ticket},
   keyed::{Address, Mobility},
   park::MemberWaker,
-  pooled::{self, Band, Envelope},
+  pooled,
+  pooled::Band,
   streams::StreamId,
 };
 

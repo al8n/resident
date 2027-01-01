@@ -1,7 +1,7 @@
-diff --git a/src/entry.rs b/src/entry.rs
+diff --git a/src/after.rs b/src/after.rs
 index 71e0926..3720587 100644
---- a/src/entry.rs
-+++ b/src/entry.rs
+--- a/src/after.rs
++++ b/src/after.rs
 @@ -213,7 +213,7 @@ impl<O> Drop for After<O> {
    /// Never unwinds: each origin goes under a catch, with nobody to tell, and then the rest does.
    fn drop(&mut self) {

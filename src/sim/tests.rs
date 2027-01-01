@@ -2762,7 +2762,7 @@ fn a_last_flush_makes_a_fresh_clone_when_flusher_has_none() {
     let generation = flusher
       .advance(&mut Vec::new())
       .expect("first flusher generation");
-    let (record, _input) = crate::driver::Record::new();
+    let (record, _input) = crate::record::Record::new();
     let late = crate::cell::LateMarks::new();
     let lends = crate::claim::LateLends::<crate::fixtures::Ticket>::new();
     let mut lists = crate::flusher::RoundLists::new();
@@ -2783,7 +2783,7 @@ fn a_last_flush_makes_a_fresh_clone_when_flusher_has_none() {
       late
         .push(crate::cell::Owed::settled(
           7,
-          crate::entry::Position::default(),
+          crate::after::Position::default(),
           Fate::GivenUp(OutcomeKind::Displaced)
         ))
         .is_ok()
@@ -2821,7 +2821,7 @@ fn a_last_flush_makes_a_fresh_clone_when_flusher_has_none() {
     let generation = flusher
       .advance(&mut Vec::new())
       .expect("first flusher generation");
-    let (record, _input) = crate::driver::Record::new();
+    let (record, _input) = crate::record::Record::new();
     let late = crate::cell::LateMarks::new();
     let lends = crate::claim::LateLends::<crate::fixtures::Ticket>::new();
     let mut lists = crate::flusher::RoundLists::new();

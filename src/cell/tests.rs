@@ -13,7 +13,7 @@ use fairlane::{DefaultPolicy, LaneOptions, Sender};
 use super::*;
 use crate::{
   OutcomeKind, Priority,
-  claim::message,
+  catch::message,
   fixtures::{Counter, DropsWith},
 };
 

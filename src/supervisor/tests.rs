@@ -3,7 +3,7 @@ use core::num::NonZeroUsize;
 use proptest::prelude::*;
 
 use super::*;
-use crate::{DEFAULT_BACKOFF, DEFAULT_MAX_BACKOFF, Override, Width, ledger::TurnKind};
+use crate::{DEFAULT_BACKOFF, DEFAULT_MAX_BACKOFF, Override, Width, fact::TurnKind};
 
 const LABEL: &str = "decode";
 

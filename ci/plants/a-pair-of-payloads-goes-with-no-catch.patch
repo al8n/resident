@@ -1,7 +1,7 @@
-diff --git a/src/traced.rs b/src/traced.rs
+diff --git a/src/catch.rs b/src/catch.rs
 index e1c6cb5..ff08c1c 100644
---- a/src/traced.rs
-+++ b/src/traced.rs
+--- a/src/catch.rs
++++ b/src/catch.rs
 @@ -92,7 +92,7 @@ impl Drop for Payloads {
      mem::take(&mut self.0)
        .into_iter()

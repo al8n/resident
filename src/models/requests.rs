@@ -20,12 +20,13 @@ use super::{Bare, model};
 use crate::{
   CallbackKind, Claim, Downstream, DownstreamClosed, Generation, Member, MemberIndex, Outcome,
   Parent, Priority, Refused, Service,
+  catch::{Caught, discard, let_go},
   cell::Taken,
-  claim::{LateLends, discard, let_go},
-  driver::{Counted, Letting, OnDriver, Reach, Record, TeamWords},
+  claim::LateLends,
+  driver::{Letting, OnDriver, Reach, TeamWords},
   heartbeat::Standing,
-  member::Caught,
   park::{MemberWaker, park},
+  record::{Counted, Record},
   requests::{
     ErasedReserve, GenRequestCell, ParkError, ParkedRequest, ReleaseReserve, RequestCell,
     ReserveImpl, ReservePoll, ServiceCellBuilder, ServiceHandle, ServiceRefusal, StartedReserve,

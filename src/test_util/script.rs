@@ -15,7 +15,7 @@ use super::{Gate, lock};
 use crate::{
   AlreadySettled, AsyncBuild, AsyncTail, AsyncTurn, AsyncWork, Build, EmitError, Fault,
   Fingerprint, Generation, Member, MemberIndex, Tail, Turn, Unbuilt, Work,
-  claim::discard,
+  catch::discard,
   member::Stepped,
   requests::RequestDrive,
   work::{Doors, Emit},

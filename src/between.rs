@@ -9,7 +9,8 @@ use core::convert::Infallible;
 
 use crate::{
   Claim, Member, Unanswered,
-  entry::{Kept, Position, Spent},
+  after::{Position, Spent},
+  entry::Kept,
 };
 
 /// What stands between a stream's queue and its turns.

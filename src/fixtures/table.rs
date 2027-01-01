@@ -14,9 +14,10 @@ use typenum::U1;
 
 use crate::{
   Displacement, Generation, Loss, LossKind, Member, MemberIndex, OutcomeKind, Stopping, Unanswered,
-  entry::{After, CheckedIn, Ending, Entry, Handle, Hears, Position, Wakes},
+  after::{After, Ending, Position, Wakes},
+  catch::Caught,
+  entry::{CheckedIn, Entry, Handle, Hears},
   lists::{Lists, Look, Ticket},
-  member::Caught,
   policy::{TeamClock, TeamPolicy},
   streams::{Action, Cells, Deferred, Lookup, MobilityKind, Opening, StreamId, Streams},
   sync::{Arc, AtomicUsize, Mutex, Ordering, lock},
@@ -435,7 +436,7 @@ pub(crate) fn tell<Q: Send + Sync>(
   place: Position,
   counts: bool,
 ) -> Option<Ending<u8>> {
-  use crate::entry::Streamed;
+  use crate::after::Streamed;
 
   let origin = u8::try_from(place.ordinal).expect("a law's stream is short");
   let (_, ending) = stream.told(origin, place, counts);

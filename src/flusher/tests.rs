@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::*;
 use crate::{
   Fate, OutcomeKind, Parent,
-  entry::Position,
+  after::Position,
   fixtures::{Below, Counter, DropsWith, Edge, Filing, Log, Ticket},
   member::Mark,
 };

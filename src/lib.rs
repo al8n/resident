@@ -87,6 +87,13 @@
 //! `abort` drops a parked future at once runs that member's destructors, a body's locals among
 //! them, on the team's supervisor's task: they hold every decision of the team until they return.
 //!
+//! **Work that blocks belongs on the blocking pool.** The supervisor measures the stall timeout by
+//! the runtime's timers (see [`runtime`]). On Tokio's multi-thread runtime, a task that blocks its
+//! thread can stop those timers even while other threads are free, until anything else wakes the
+//! runtime: if the blocked worker last held the shared time driver and the other workers parked
+//! without it, no timer fires until another wake arrives. Tokio has `enable_eager_driver_handoff`,
+//! behind `tokio_unstable`.
+//!
 //! # A team's events in `tracing`
 //!
 //! With the feature `tracing`, each event of a team is told to the process's `tracing` subscriber,
@@ -183,15 +190,19 @@ pub use event::{
 };
 
 mod acts;
+mod after;
 mod between;
 mod body;
 mod build;
+mod catch;
 mod cell;
 mod claim;
 mod downstream;
 mod driver;
 mod entry;
+mod envelope;
 mod event;
+mod fact;
 mod flusher;
 mod heartbeat;
 mod held;
@@ -206,6 +217,7 @@ mod park;
 mod permit;
 mod policy;
 mod quarantine;
+mod record;
 mod reorder;
 mod requests;
 #[cfg(all(feature = "test-util", not(loom)))]

@@ -1,11 +1,11 @@
-diff --git a/src/driver.rs b/src/driver.rs
---- a/src/driver.rs
-+++ b/src/driver.rs
+diff --git a/src/record.rs b/src/record.rs
+--- a/src/record.rs
++++ b/src/record.rs
 @@ -388,6 +388,7 @@ impl Raised {
  /// The stop's flag: one lock around the stop that was raised since the driver last took it.
  pub(crate) struct Stop {
    raised: Mutex<Option<Raised>>,
-+  facts: Mutex<Option<UnboundedSender<Fact>>>,
++  facts: Mutex<Option<futures_channel::mpsc::UnboundedSender<crate::fact::Fact>>>,
  }
  
  impl Stop {
@@ -17,7 +17,7 @@ diff --git a/src/driver.rs b/src/driver.rs
      }
    }
  
-+  pub(crate) fn attach(&self, facts: UnboundedSender<Fact>) {
++  pub(crate) fn attach(&self, facts: futures_channel::mpsc::UnboundedSender<crate::fact::Fact>) {
 +    *lock(&self.facts) = Some(facts);
 +  }
 +
@@ -30,7 +30,7 @@ diff --git a/src/driver.rs b/src/driver.rs
      *raised = Some(merged);
 +    drop(raised);
 +    if let Some(facts) = lock(&self.facts).as_ref() {
-+      let _ = facts.unbounded_send(Fact::FlusherEnded(u64::MAX));
++      let _ = facts.unbounded_send(crate::fact::Fact::FlusherEnded(u64::MAX));
 +    }
    }
  

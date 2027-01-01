@@ -116,7 +116,7 @@ fn it_is_send_and_clone_as_its_inner_is() {
 /// Item `origin`, at `ordinal` of lane `lane`, in the turn of member 0; in a stream where
 /// `streamed`.
 fn told(origin: &u64, lane: usize, ordinal: u64, streamed: bool) -> Parent<'_, u64> {
-  let at = crate::entry::Position {
+  let at = crate::after::Position {
     lane,
     ordinal,
     last: false,
@@ -127,7 +127,7 @@ fn told(origin: &u64, lane: usize, ordinal: u64, streamed: bool) -> Parent<'_, u
 
 /// Item `origin`, at `ordinal` of lane `lane`, in the turn of the member `by`, and in no stream.
 fn told_by(by: u32, origin: &u64, lane: usize, ordinal: u64) -> Parent<'_, u64> {
-  let at = crate::entry::Position {
+  let at = crate::after::Position {
     lane,
     ordinal,
     last: false,

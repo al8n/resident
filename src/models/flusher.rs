@@ -16,13 +16,13 @@ use loom::{
 use super::model;
 use crate::{
   Claim, Downstream, DownstreamClosed, Fate, Outcome, OutcomeKind, Parent, Stopping, Unanswered,
+  after::Position,
   cell::{DownstreamCell, LateMarks, Owed},
   claim::{Claims, Guarded, LateLends},
-  driver::Record,
-  entry::Position,
   flusher::{Flusher, Round, RoundLists, attended, round},
   member::{Downward, hand_back},
   park::park_on,
+  record::Record,
 };
 
 /// What the node below was told: each `settled` mark, and each flush, with the thread that made it.

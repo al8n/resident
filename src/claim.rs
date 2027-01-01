@@ -1,18 +1,16 @@
 //! One item's obligation, and how the crate holds the claims it keeps.
 
-use core::{any::Any, convert::Infallible, fmt, mem, panic::AssertUnwindSafe};
+use core::{convert::Infallible, fmt, mem, panic::AssertUnwindSafe};
 use std::{
   collections::VecDeque,
   panic::{catch_unwind, resume_unwind},
 };
 
-use packvec::Utf8Bytes;
-
 use crate::{
   CallbackKind, Displacement, Fate, Fingerprint, Outcome, Unanswered,
+  after::{After, One, Position, Spent, Streamed},
+  catch::{Caught, discard, dispose, let_go},
   cell::{DownstreamCell, LateMarks, Moved, Owed},
-  entry::{After, One, Position, Spent, Streamed},
-  member::Caught,
   quarantine::Quarantine,
   sync::{Arc, AtomicBool, AtomicUsize, Mutex, Ordering, lock},
   team::Tally,
@@ -56,61 +54,6 @@ pub trait Claim: Send + 'static {
   /// its item. At a loss or a stop it may be settled while an output of its item is still on its
   /// way below: what the item sent is complete only at its `settled`.
   fn settle(self, outcome: Outcome<Self::Answer, Self::Fault>);
-}
-
-/// Drops a caught panic's payload, and each payload that its drop panics with in turn, each under
-/// a catch of its own, until one drop ends without a panic.
-///
-/// A payload whose drop panics hands over a payload of its own, which may own something that only
-/// its drop gives back: so none is forgotten, however long the chain.
-pub(crate) fn dispose(payload: Box<dyn Any + Send>) {
-  let mut payload = payload;
-  while let Err(again) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
-    payload = again;
-  }
-}
-
-/// Drops `value`, a value of the caller's, under a catch: its destructor is the caller's code. What
-/// that drop panicked with goes into `caught`, under the name of `call`.
-pub(crate) fn let_go<T>(value: T, call: CallbackKind, caught: &mut Vec<Caught>) {
-  // The closure owns `value` alone: an unwind out of its drop leaves nothing half written.
-  if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
-    caught.push(Caught::new(call, payload));
-  }
-}
-
-/// Wakes `waker`, which is not the crate's own code, or which wakes a runtime's, under a catch:
-/// what the wake panicked with goes into `caught`, as a `Waker`.
-pub(crate) fn wake_caught(waker: &core::task::Waker, caught: &mut Vec<Caught>) {
-  // The closure wakes the waker alone, and touches nothing of the crate's.
-  if let Err(payload) = catch_unwind(AssertUnwindSafe(|| waker.wake_by_ref())) {
-    caught.push(Caught::new(CallbackKind::Waker, payload));
-  }
-}
-
-/// Drops `value` under a catch, where nobody is there to be told: what its drop panicked with is
-/// disposed of.
-pub(crate) fn discard<T>(value: T) {
-  // The closure owns `value` alone: an unwind out of its drop leaves nothing half written.
-  if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
-    dispose(payload);
-  }
-}
-
-/// A caught panic's message, as text: a payload that is a `&'static str` or a `String`. Any other
-/// payload reads the empty text.
-pub(crate) fn message(payload: &(dyn Any + Send)) -> Utf8Bytes {
-  #[cfg(feature = "tracing")]
-  if let Some(several) = payload.downcast_ref::<crate::traced::Payloads>() {
-    return several.first().map_or_else(Utf8Bytes::new, message);
-  }
-  if let Some(message) = payload.downcast_ref::<&'static str>() {
-    Utf8Bytes::from_static(message)
-  } else if let Some(message) = payload.downcast_ref::<String>() {
-    Utf8Bytes::copy_from_str(message)
-  } else {
-    Utf8Bytes::new()
-  }
 }
 
 /// `claim`, and what its `origin` answered, read once.

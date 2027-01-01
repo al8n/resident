@@ -14,14 +14,15 @@ use super::{
 };
 use crate::{
   OutcomeKind,
-  driver::{Letting, OnDriver, Reach, Record, TeamWords},
+  driver::{Letting, OnDriver, Reach, TeamWords},
   entry::Ahead,
-  fixtures::table::{A, Marble, lost},
+  fixtures::{table::A, table::Marble, table::lost},
   intake::Intake as _,
   keyed::{Movable, intake::KeyedSeed, ways::Keyed},
   lists::{Look, Ticket},
   park::MemberWaker,
   pipelined::intake::PipelinedIntake,
+  record::Record,
   sync::{AtomicUsize, Ordering},
 };
 

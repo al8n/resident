@@ -1128,11 +1128,31 @@ pub async fn woken_task_that_is_not_run_is_passed_over<R: RuntimeLite>(runtime: 
 /// supervisor escapes that worker's LIFO slot, fences gen 1, and names it `OutOfService` one
 /// stall timeout later.
 pub async fn task_that_holds_the_supervisors_wake<R: RuntimeLite>(runtime: R) {
+  struct TrafficGuard {
+    state: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    join: Option<std::thread::JoinHandle<()>>,
+  }
+
+  impl Drop for TrafficGuard {
+    fn drop(&mut self) {
+      let (lock_state, cvar) = &*self.state;
+      {
+        let mut s = lock(lock_state);
+        s.1 = true;
+        cvar.notify_all();
+      }
+      if let Some(join) = self.join.take() {
+        let _ = join.join();
+      }
+    }
+  }
+
   struct HoldWakeWork {
     generation: u64,
     in_item2_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
     item2_gate: AsyncGate,
     hang_gate: Gate,
+    traffic: Arc<(Mutex<(bool, bool)>, Condvar)>,
   }
 
   impl AsyncWork for HoldWakeWork {
@@ -1151,6 +1171,7 @@ pub async fn task_that_holds_the_supervisors_wake<R: RuntimeLite>(runtime: R) {
       let in_item2_tx = Arc::clone(&self.in_item2_tx);
       let item2_gate = self.item2_gate.clone();
       let hang_gate = self.hang_gate.clone();
+      let traffic = Arc::clone(&self.traffic);
       async move {
         let id = turn.items()[0];
         if generation == 0 {
@@ -1167,6 +1188,11 @@ pub async fn task_that_holds_the_supervisors_wake<R: RuntimeLite>(runtime: R) {
         }
         assert_eq!(id, 3, "unexpected item {id} on gen {generation}");
         // Item 3 runs right after `Recovered` on gen 1 and blocks the worker synchronously.
+        {
+          let (lock_state, cvar) = &*traffic;
+          lock(lock_state).0 = true;
+          cvar.notify_all();
+        }
         hang_gate.wait();
         let _ = turn.answer(0, id);
         Ok(())
@@ -1178,6 +1204,7 @@ pub async fn task_that_holds_the_supervisors_wake<R: RuntimeLite>(runtime: R) {
     in_item2_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
     item2_gate: AsyncGate,
     hang_gate: Gate,
+    traffic: Arc<(Mutex<(bool, bool)>, Condvar)>,
   }
 
   impl AsyncBuild for HoldWakeBuild {
@@ -1192,16 +1219,55 @@ pub async fn task_that_holds_the_supervisors_wake<R: RuntimeLite>(runtime: R) {
       let in_item2_tx = Arc::clone(&self.in_item2_tx);
       let item2_gate = self.item2_gate.clone();
       let hang_gate = self.hang_gate.clone();
+      let traffic = Arc::clone(&self.traffic);
       async move {
         Ok(HoldWakeWork {
           generation,
           in_item2_tx,
           item2_gate,
           hang_gate,
+          traffic,
         })
       }
     }
   }
+
+  // On Tokio's multi-thread runtime, if the worker that blocks on item 3 last held the shared
+  // time driver and the other worker parked without it, no timer fires until something wakes the
+  // runtime. From item 3 on, this plain thread spawns an empty task every 100 ms, as a service
+  // with other traffic does, so the second worker wakes to poll the supervisor's sample timer.
+  // If the yield after `Fact::Recovered` is absent, the supervisor remains stuck in the blocked
+  // worker's unstealable LIFO slot and this thread cannot rescue it.
+  let traffic = Arc::new((Mutex::new((false, false)), Condvar::new()));
+  let traffic_handle = tokio::runtime::Handle::current();
+  let traffic_state = Arc::clone(&traffic);
+  let _traffic_guard = TrafficGuard {
+    state: Arc::clone(&traffic),
+    join: Some(
+      std::thread::Builder::new()
+        .name("stress-wake-traffic".to_owned())
+        .spawn(move || {
+          let (lock_state, cvar) = &*traffic_state;
+          let mut s = lock(lock_state);
+          while !s.0 && !s.1 {
+            s = cvar.wait(s).unwrap_or_else(PoisonError::into_inner);
+          }
+          while !s.1 {
+            let (guard, _) = cvar
+              .wait_timeout(s, Duration::from_millis(100))
+              .unwrap_or_else(PoisonError::into_inner);
+            s = guard;
+            if s.1 {
+              break;
+            }
+            drop(s);
+            drop(traffic_handle.spawn(async {}));
+            s = lock(lock_state);
+          }
+        })
+        .expect("spawn stress-wake traffic thread"),
+    ),
+  };
 
   let (observer, events_rx) = ChannelObserver::new();
   let (in_item2_tx, in_item2_rx) = mpsc::channel();
@@ -1213,6 +1279,7 @@ pub async fn task_that_holds_the_supervisors_wake<R: RuntimeLite>(runtime: R) {
     in_item2_tx: Arc::new(Mutex::new(Some(in_item2_tx))),
     item2_gate: item2_gate.clone(),
     hang_gate,
+    traffic: Arc::clone(&traffic),
   };
 
   let team = TeamOptions::new(

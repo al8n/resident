@@ -21,16 +21,18 @@ use std::{panic::catch_unwind, sync::PoisonError, task::Wake};
 use futures_channel::mpsc::UnboundedSender;
 
 use crate::{
-  CallbackKind, Claim, Downstream,
-  acts::{self, Acts},
+  CallbackKind, Claim, Downstream, acts,
+  acts::Acts,
+  after::Spent,
+  catch::{Caught, discard, let_go},
   cell::{LateMarks, Owed, clone_waker},
-  claim::{LateLends, Lend, discard, let_go},
-  driver::{Fact, Record, send_end},
-  entry::Spent,
+  claim::{LateLends, Lend},
+  driver::send_end,
+  fact::Fact,
   heartbeat::{Run, RunWord},
   held::Held,
-  member::Caught,
   park::Pinned,
+  record::Record,
   sync::{AtomicBool, Mutex, Ordering, lock},
 };
 
