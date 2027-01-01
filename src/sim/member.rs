@@ -274,7 +274,7 @@ impl Drop for Brittle {
 pub(super) struct Gen<F: Field = PoolField> {
   pub(super) member: Member,
   kind: MemberKind,
-  pub(super) reach: Reach<<F::Way as Ways>::Cells, Ticket, Outlet<Out>>,
+  pub(super) reach: Arc<Reach<<F::Way as Ways>::Cells, Ticket, Outlet<Out>>>,
   waker: Waker,
   wakes: Arc<Counter>,
   counting_waker: Waker,
@@ -335,11 +335,11 @@ impl<F: Field> Gen<F> {
   ) -> Self {
     let member_waker = MemberWaker::task();
     let (wakes, counting_waker) = Counter::waker();
-    let reach = Reach::new(
+    let reach = Arc::new(Reach::new(
       member,
       std::sync::Arc::clone(&member_waker),
       Arc::new(way.cells()),
-    );
+    ));
     let _ = reach.waker().attend(&counting_waker);
     let waker = Waker::from(std::sync::Arc::clone(reach.waker()));
     let shares = Shares {
@@ -641,6 +641,12 @@ impl<F: Field> Gen<F> {
         }
         BuildAct::Stall(gate) => Script::BuildStall(gate),
         BuildAct::NoThread => unreachable!("a build that has no thread is never spawned"),
+        BuildAct::Panic => {
+          self
+            .machine
+            .built(BuildEnd::Panicked(Utf8Bytes::from_static(UNBUILT)));
+          Script::Machine
+        }
       },
       Script::BuildStall(_) => {
         self.has_state = true;

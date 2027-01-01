@@ -400,6 +400,8 @@ pub(super) struct PoolField {
   way: Option<SimWay>,
   pub(super) tx: Option<Sender<Message, Band<Priority>, Policy>>,
   pub(super) rx: Option<Receiver<Message, Band<Priority>, Policy>>,
+  caps: Arc<Caps<Priority>>,
+  inlet: Option<Arc<Inlet<Item, Ticket, Priority, Policy>>>,
   record: Arc<Record>,
   commits: Option<[Vec<Moment>; 3]>,
 }
@@ -418,27 +420,39 @@ impl PoolField {
     );
     let (tx, rx) = fairlane::channel_with(resolved.bands().clone(), policy)
       .expect("a resolved team's channel is made");
-    let inlet = Inlet::new(
+    let inlet = Arc::new(Inlet::new(
       tx.clone(),
       Arc::clone(&record),
       quarantine,
       |_| None,
       Arc::new(()),
-    );
+    ));
     let way = Pool::new(
       tx.clone(),
       rx.clone(),
-      caps,
-      Arc::new(inlet),
+      Arc::clone(&caps),
+      Arc::clone(&inlet),
       Arc::clone(&record),
     );
     Self {
       way: Some(way),
       tx: Some(tx),
       rx: Some(rx),
+      caps,
+      inlet: Some(inlet),
       record,
       commits: None,
     }
+  }
+
+  pub(super) fn clone_way(&self) -> Option<SimWay> {
+    Some(Pool::new(
+      self.tx.as_ref()?.clone(),
+      self.rx.as_ref()?.clone(),
+      Arc::clone(&self.caps),
+      Arc::clone(self.inlet.as_ref()?),
+      Arc::clone(&self.record),
+    ))
   }
 
   pub(super) fn enable_commit_tracking(&mut self) {
@@ -499,6 +513,7 @@ impl Field for PoolField {
   fn finish(&mut self) {
     self.tx = None;
     self.rx = None;
+    self.inlet = None;
   }
 
   fn taken(intake: &<Self::Way as Ways>::Intake) -> usize {

@@ -170,7 +170,6 @@ struct NodeState {
   made: bool,
   line: VecDeque<(u64, Waker)>,
   permits: BTreeMap<u64, bool>,
-  on_pending_ready: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// Public-surface downstream node that counts live clones and supports room backpressure.
@@ -189,17 +188,12 @@ impl Below {
         made: false,
         line: VecDeque::new(),
         permits: BTreeMap::new(),
-        on_pending_ready: None,
       })),
     }
   }
 
   pub fn edge(&self) -> Edge {
     Edge::new(&self.state)
-  }
-
-  pub fn on_pending_ready(&self, hook: impl FnOnce() + Send + 'static) {
-    lock(&self.state).on_pending_ready = Some(Box::new(hook));
   }
 
   pub fn widen(&self, units: usize) {
@@ -297,26 +291,19 @@ impl Downstream<u64, u64> for Edge {
     cx: &mut Context<'_>,
     _parent: Parent<'_, u64>,
   ) -> Poll<Result<(), DownstreamClosed<()>>> {
-    let (ready, hook) = {
-      let mut state = lock(&self.state);
-      if state.permits.get(&self.id) == Some(&true) {
-        (Poll::Ready(Ok(())), None)
-      } else if state.room > 0 && state.line.is_empty() {
-        state.room -= 1;
-        state.permits.insert(self.id, true);
-        (Poll::Ready(Ok(())), None)
-      } else {
-        state.permits.entry(self.id).or_insert(false);
-        state.line.retain(|&(edge, _)| edge != self.id);
-        state.line.push_back((self.id, cx.waker().clone()));
-        let hook = state.on_pending_ready.take();
-        (Poll::Pending, hook)
-      }
-    };
-    if let Some(hook) = hook {
-      hook();
+    let mut state = lock(&self.state);
+    if state.permits.get(&self.id) == Some(&true) {
+      Poll::Ready(Ok(()))
+    } else if state.room > 0 && state.line.is_empty() {
+      state.room -= 1;
+      state.permits.insert(self.id, true);
+      Poll::Ready(Ok(()))
+    } else {
+      state.permits.entry(self.id).or_insert(false);
+      state.line.retain(|&(edge, _)| edge != self.id);
+      state.line.push_back((self.id, cx.waker().clone()));
+      Poll::Pending
     }
-    ready
   }
 
   fn send(&mut self, _parent: Parent<'_, u64>, _output: u64) -> Result<(), DownstreamClosed<u64>> {
@@ -653,34 +640,87 @@ pub async fn producers_waker_that_blocks_inside_a_take<R: RuntimeLite>(runtime: 
   assert!(below.ended());
 }
 
-/// A downstream whose `poll_ready` has taken a permit and whose member then hangs in its body for
-/// good: every claim is settled within the scenario's limit, and after finish the node below
-/// counts no clone.
+/// A member frozen while its `emit` door is pending on its stack: its downstream clone must rest
+/// in the cell so another member receives the freed room, every claim settles within the limit,
+/// and after finish the node below counts no clone even while the frozen member remains blocked.
 pub async fn member_frozen_in_a_door_leaves_no_clone<R: RuntimeLite>(runtime: R) {
+  struct FreezeDoorWork {
+    hang_gate: Gate,
+    pending_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+  }
+
+  impl AsyncWork for FreezeDoorWork {
+    type Item = u64;
+    type Output = u64;
+    type Answer = u64;
+    type Fault = &'static str;
+    type Stream = ();
+
+    async fn work(
+      &mut self,
+      _stream: &mut (),
+      turn: &mut AsyncTurn<'_, Self>,
+    ) -> Result<(), Fault<Self::Fault>> {
+      for at in 0..turn.items().len() {
+        let id = turn.items()[at];
+        if id == 1 {
+          let mut door = Box::pin(turn.emit(at, id));
+          let gate = self.hang_gate.clone();
+          let pending_tx = Arc::clone(&self.pending_tx);
+          let mut polled = false;
+          poll_fn(|cx| {
+            if !polled {
+              polled = true;
+              assert!(
+                door.as_mut().poll(cx).is_pending(),
+                "emit door must return Pending when room is zero"
+              );
+              if let Some(tx) = lock(&pending_tx).take() {
+                let _ = tx.send(());
+              }
+              // Freeze this member while `door` stays pending on its stack.
+              gate.wait();
+            }
+            Poll::Ready(())
+          })
+          .await;
+          drop(door);
+        } else {
+          let _ = turn.emit(at, id).await;
+          let _ = turn.answer(at, id);
+        }
+      }
+      Ok(())
+    }
+  }
+
+  struct FreezeDoorBuild {
+    hang_gate: Gate,
+    pending_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+  }
+
+  impl AsyncBuild for FreezeDoorBuild {
+    type State = FreezeDoorWork;
+    type Error = &'static str;
+
+    async fn build(&self, _: Member) -> Result<Self::State, Unbuilt<Self::Error>> {
+      Ok(FreezeDoorWork {
+        hang_gate: self.hang_gate.clone(),
+        pending_tx: Arc::clone(&self.pending_tx),
+      })
+    }
+  }
+
   let below = Below::new(0);
   let (observer, _events) = ChannelObserver::new();
   let hang_gate = Gate::new();
   let mut hang_guard = OpenOnDrop::new(hang_gate.clone());
   let (pending_tx, pending_rx) = mpsc::channel::<()>();
 
-  below.on_pending_ready(move || {
-    let _ = pending_tx.send(());
-  });
-
-  let build = StressBuild::new(move |_| {
-    let gate = hang_gate.clone();
-    Ok(StressWork::new(move |turn| {
-      for (at, &id) in turn.items().iter().enumerate() {
-        if id == 1 {
-          let _ = turn.emit(at, id);
-          gate.wait();
-        } else {
-          let _ = turn.answer(at, id);
-        }
-      }
-      Ok(())
-    }))
-  });
+  let build = FreezeDoorBuild {
+    hang_gate,
+    pending_tx: Arc::new(Mutex::new(Some(pending_tx))),
+  };
 
   let team = TeamOptions::new(
     "stress-door",
@@ -695,7 +735,7 @@ pub async fn member_frozen_in_a_door_leaves_no_clone<R: RuntimeLite>(runtime: R)
     .expect("options resolve");
 
   let (team, producer) =
-    pooled::threads(runtime, resolved, Parts::new(build, below.edge(), observer))
+    pooled::tasks(runtime, resolved, Parts::new(build, below.edge(), observer))
       .await
       .expect("launch succeeds")
       .into_parts();
@@ -708,11 +748,14 @@ pub async fn member_frozen_in_a_door_leaves_no_clone<R: RuntimeLite>(runtime: R)
     .send(1, ticket1)
     .expect("send item 1");
 
-  // Wait until `poll_ready` has taken a permit and returned Pending.
+  // Wait until member 0 polled `emit` to `Pending` and is now frozen on `hang_gate` with the door
+  // still pending on its stack.
   pending_rx
     .recv_timeout(LIMIT)
-    .expect("member entered poll_ready and parked");
-  // Widen room below so `emit` finishes and the member then hangs in its body on `hang_gate`.
+    .expect("member entered poll_ready and froze while door is pending");
+
+  // Grant one unit below: it goes to the frozen member's parked clone, so member 1 can emit item 2
+  // only once the supervisor vacates or closes the frozen member's rested clone.
   below.widen(1);
 
   let (done2_tx, done2_rx) = mpsc::channel();
@@ -725,7 +768,7 @@ pub async fn member_frozen_in_a_door_leaves_no_clone<R: RuntimeLite>(runtime: R)
     .expect("send item 2");
   done2_rx
     .recv_timeout(LIMIT)
-    .expect("second member answered item 2");
+    .expect("second member emitted and answered item 2");
 
   drop(producer);
   let _report = team
@@ -736,7 +779,8 @@ pub async fn member_frozen_in_a_door_leaves_no_clone<R: RuntimeLite>(runtime: R)
   stub2.assert_settled_once_not_dropped(2);
   assert_eq!(stub2.outcome(), Some(Ok(2)));
 
-  // While the hung thread is still blocked on `hang_gate`, no clone may remain live.
+  // While the frozen member is still blocked on `hang_gate` holding the pending `door`, no clone
+  // may remain live.
   wait_until_clones_zero(&below);
   assert!(below.ended());
 
@@ -1084,11 +1128,31 @@ pub async fn woken_task_that_is_not_run_is_passed_over<R: RuntimeLite>(runtime: 
 /// supervisor escapes that worker's LIFO slot, fences gen 1, and names it `OutOfService` one
 /// stall timeout later.
 pub async fn task_that_holds_the_supervisors_wake<R: RuntimeLite>(runtime: R) {
+  struct TrafficGuard {
+    state: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    join: Option<std::thread::JoinHandle<()>>,
+  }
+
+  impl Drop for TrafficGuard {
+    fn drop(&mut self) {
+      let (lock_state, cvar) = &*self.state;
+      {
+        let mut s = lock(lock_state);
+        s.1 = true;
+        cvar.notify_all();
+      }
+      if let Some(join) = self.join.take() {
+        let _ = join.join();
+      }
+    }
+  }
+
   struct HoldWakeWork {
     generation: u64,
     in_item2_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
     item2_gate: AsyncGate,
     hang_gate: Gate,
+    traffic: Arc<(Mutex<(bool, bool)>, Condvar)>,
   }
 
   impl AsyncWork for HoldWakeWork {
@@ -1107,6 +1171,7 @@ pub async fn task_that_holds_the_supervisors_wake<R: RuntimeLite>(runtime: R) {
       let in_item2_tx = Arc::clone(&self.in_item2_tx);
       let item2_gate = self.item2_gate.clone();
       let hang_gate = self.hang_gate.clone();
+      let traffic = Arc::clone(&self.traffic);
       async move {
         let id = turn.items()[0];
         if generation == 0 {
@@ -1123,6 +1188,11 @@ pub async fn task_that_holds_the_supervisors_wake<R: RuntimeLite>(runtime: R) {
         }
         assert_eq!(id, 3, "unexpected item {id} on gen {generation}");
         // Item 3 runs right after `Recovered` on gen 1 and blocks the worker synchronously.
+        {
+          let (lock_state, cvar) = &*traffic;
+          lock(lock_state).0 = true;
+          cvar.notify_all();
+        }
         hang_gate.wait();
         let _ = turn.answer(0, id);
         Ok(())
@@ -1134,6 +1204,7 @@ pub async fn task_that_holds_the_supervisors_wake<R: RuntimeLite>(runtime: R) {
     in_item2_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
     item2_gate: AsyncGate,
     hang_gate: Gate,
+    traffic: Arc<(Mutex<(bool, bool)>, Condvar)>,
   }
 
   impl AsyncBuild for HoldWakeBuild {
@@ -1148,16 +1219,55 @@ pub async fn task_that_holds_the_supervisors_wake<R: RuntimeLite>(runtime: R) {
       let in_item2_tx = Arc::clone(&self.in_item2_tx);
       let item2_gate = self.item2_gate.clone();
       let hang_gate = self.hang_gate.clone();
+      let traffic = Arc::clone(&self.traffic);
       async move {
         Ok(HoldWakeWork {
           generation,
           in_item2_tx,
           item2_gate,
           hang_gate,
+          traffic,
         })
       }
     }
   }
+
+  // On Tokio's multi-thread runtime, if the worker that blocks on item 3 last held the shared
+  // time driver and the other worker parked without it, no timer fires until something wakes the
+  // runtime. From item 3 on, this plain thread spawns an empty task every 100 ms, as a service
+  // with other traffic does, so the second worker wakes to poll the supervisor's sample timer.
+  // If the yield after `Fact::Recovered` is absent, the supervisor remains stuck in the blocked
+  // worker's unstealable LIFO slot and this thread cannot rescue it.
+  let traffic = Arc::new((Mutex::new((false, false)), Condvar::new()));
+  let traffic_handle = tokio::runtime::Handle::current();
+  let traffic_state = Arc::clone(&traffic);
+  let _traffic_guard = TrafficGuard {
+    state: Arc::clone(&traffic),
+    join: Some(
+      std::thread::Builder::new()
+        .name("stress-wake-traffic".to_owned())
+        .spawn(move || {
+          let (lock_state, cvar) = &*traffic_state;
+          let mut s = lock(lock_state);
+          while !s.0 && !s.1 {
+            s = cvar.wait(s).unwrap_or_else(PoisonError::into_inner);
+          }
+          while !s.1 {
+            let (guard, _) = cvar
+              .wait_timeout(s, Duration::from_millis(100))
+              .unwrap_or_else(PoisonError::into_inner);
+            s = guard;
+            if s.1 {
+              break;
+            }
+            drop(s);
+            drop(traffic_handle.spawn(async {}));
+            s = lock(lock_state);
+          }
+        })
+        .expect("spawn stress-wake traffic thread"),
+    ),
+  };
 
   let (observer, events_rx) = ChannelObserver::new();
   let (in_item2_tx, in_item2_rx) = mpsc::channel();
@@ -1169,6 +1279,7 @@ pub async fn task_that_holds_the_supervisors_wake<R: RuntimeLite>(runtime: R) {
     in_item2_tx: Arc::new(Mutex::new(Some(in_item2_tx))),
     item2_gate: item2_gate.clone(),
     hang_gate,
+    traffic: Arc::clone(&traffic),
   };
 
   let team = TeamOptions::new(
@@ -1872,7 +1983,7 @@ pub async fn keyed_four_threads_eight_producers_64_keys<R: RuntimeLite>(runtime:
       // another producer's active exclusive stream behind its back.
       let scope_base = (p + 1) * 1_000;
       let mut exclusive: [(u64, u64, bool); 4] = [(scope_base + 1, 0, false); 4];
-      let mut committed: Vec<(u64, Arc<Stub>)> = Vec::new();
+      let mut committed = Vec::new();
 
       for _ in 0..80 {
         let r = next_u64();
@@ -1930,7 +2041,7 @@ pub async fn keyed_four_threads_eight_producers_64_keys<R: RuntimeLite>(runtime:
             .send(KeyedStressItem { id, lose_state }, claim)
             .is_ok()
           {
-            committed.push((id, stub));
+            committed.push((id, stub, tagged_stream));
           }
         }
 
@@ -1985,12 +2096,37 @@ pub async fn keyed_four_threads_eight_producers_64_keys<R: RuntimeLite>(runtime:
     .await;
   assert_eq!(report.detached(), 0);
 
-  for (id, stub) in &all_committed {
-    stub.assert_settled_once_not_dropped(*id);
-  }
-
   let log = lock(&downstream.log);
-  for (&tag, &settled_count) in &log.tagged_settled {
+  let mut expected_tagged: BTreeMap<(u64, u64), usize> = BTreeMap::new();
+  for (id, stub, tag) in &all_committed {
+    stub.assert_settled_once_not_dropped(*id);
+    assert!(
+      log.settled_items.contains_key(id),
+      "committed item {id} must hear Downstream::settled"
+    );
+    if let Some(tag) = *tag {
+      *expected_tagged.entry(tag).or_insert(0) += 1;
+    }
+  }
+  assert_eq!(
+    log.settled_items.len(),
+    all_committed.len(),
+    "downstream settled marks must equal committed items"
+  );
+  assert!(
+    !expected_tagged.is_empty(),
+    "stress run must commit tagged streams"
+  );
+  assert_eq!(
+    log.tagged_settled, expected_tagged,
+    "tagged settled marks must match committed items per tagged stream"
+  );
+  assert_eq!(
+    log.tagged_ended.len(),
+    expected_tagged.len(),
+    "every committed tagged stream must hear Downstream::ended"
+  );
+  for (&tag, &settled_count) in &expected_tagged {
     assert!(settled_count > 0);
     assert_eq!(
       log.tagged_ended.get(&tag).copied().unwrap_or(0),

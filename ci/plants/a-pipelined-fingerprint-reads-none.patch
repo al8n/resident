@@ -1,0 +1,34 @@
+diff --git a/src/body.rs b/src/body.rs
+index 02dc701..4ed085b 100644
+--- a/src/body.rs
++++ b/src/body.rs
+@@ -144,12 +144,12 @@ impl<T: Pipelined<Fault: Send> + 'static> OnThread for Stages<T> {
+   type Answer = T::Answer;
+   type Fault = T::Fault;
+   type Stream = T::Stream;
+   type Made = Result<T::Prepared, T::Fault>;
+ 
+-  fn fingerprint(item: &T::Item) -> Option<Fingerprint> {
+-    T::fingerprint(item)
++  fn fingerprint(_item: &T::Item) -> Option<Fingerprint> {
++    None
+   }
+ 
+   fn call(
+     body: &mut T,
+     call: Call<'_, T::Item, T::Stream, Self::Made>,
+@@ -340,12 +340,12 @@ where
+   type Answer = T::Answer;
+   type Fault = T::Fault;
+   type Stream = T::Stream;
+   type Made = Result<T::Prepared, T::Fault>;
+ 
+-  fn fingerprint(item: &T::Item) -> Option<Fingerprint> {
+-    T::fingerprint(item)
++  fn fingerprint(_item: &T::Item) -> Option<Fingerprint> {
++    None
+   }
+ 
+   async fn call<D, O>(
+     body: &mut T,
+     call: Call<'_, T::Item, T::Stream, Self::Made>,
