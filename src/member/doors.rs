@@ -15,9 +15,9 @@ use super::{
   asking::Cleanup,
   hands::{note, withdrawn},
   way::{
-    DoorState, Downward, Filed, Flushed, Out, Parks, Stepped, close_lane, emitted,
+    DoorState, Downward, Filed, Flushed, Out, Parks, Settling, Stepped, close_lane, emitted,
     evict_request_cell, finish_fenced, flush, flush_once, is_lane_closed, raise_flusher,
-    release_park_rejected, settled_mark,
+    release_park_rejected,
   },
 };
 use crate::{
@@ -26,7 +26,7 @@ use crate::{
   after::After,
   catch::{Caught, let_go},
   cell::{Looked, Taken, keep},
-  claim::{Claims, Settlement},
+  claim::Claims,
   fact::Stage,
   heartbeat::{Beat, Heartbeat},
   ledger::{Input, Ledger},
@@ -140,11 +140,20 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
     self.filed.get(at).is_some_and(|filed| filed.first.streamed)
   }
 
-  /// The team gives the item at `at` up, with `outcome`: ONE take of its claim, which is settled
-  /// so through the claims' door; its `settled` mark is told as any settled mark is, from its
-  /// place, and one poll of the flush follows a mark told on the member's clone; and the ledger is
-  /// told that the item left the turn. A take that finds nothing tells nothing: the item was
-  /// settled before.
+  /// One door over these doors' claims, downstream way, deferred stream work, and caught panics.
+  fn settling(&mut self) -> Settling<'_, G, D> {
+    Settling {
+      claims: self.claims,
+      way: self.way,
+      after: self.after.get_mut(),
+      caught: self.caught.get_mut(),
+    }
+  }
+
+  /// The team gives the item at `at` up, with `outcome`: ONE take of its claim, settled through
+  /// [`Settling`], followed by one poll of the flush where the mark ran on the member's clone,
+  /// letting go of any word that closed claims handed back; and the ledger is told that the item
+  /// left the turn. A take that finds nothing tells nothing: the item was settled before.
   ///
   /// A stream's item whose output could not go below gives its stream up too, at the turn's
   /// boundary: what follows it would be emitted past a gap. One that a stop gave up does not: what
@@ -158,26 +167,20 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
     if self.tail {
       return;
     }
-    let Some(claim) = self.claims.take(at) else {
+    let undelivered =
+      self.is_streamed(at) && matches!(outcome, Unanswered::Displaced(Displacement::Undelivered));
+    let Ok((marked, own)) =
+      self
+        .settling()
+        .settle::<_, O>(at, outcome, Outcome::Unanswered, |_| {})
+    else {
       return;
     };
-    if self.is_streamed(at) && matches!(outcome, Unanswered::Displaced(Displacement::Undelivered)) {
+    if undelivered {
       note(&mut self.cause, Displacement::GivenUp);
     }
     let caught = self.caught.get_mut();
-    let Settlement {
-      mark, own, after, ..
-    } = self.claims.settle_taken(
-      at,
-      claim,
-      outcome,
-      Outcome::Unanswered,
-      |_| {},
-      &self.way.record.tally,
-      caught,
-    );
-    self.after.get_mut().join(after);
-    if settled_mark::<G, O, D>(self.way, self.claims, at, mark, caught) {
+    if marked {
       let _ = flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);
     }
     if let Some(own) = own {
@@ -897,10 +900,8 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
 
   /// An item settled already hands its answer back with no heartbeat write. Otherwise the
   /// heartbeat write comes BEFORE the take: a write that meets the fence hands the answer back and
-  /// takes nothing. Then ONE take settles the claim through the claims' own door, which reads once
-  /// whether they were closed since the take; then its `settled` mark is told, or owed to the team
-  /// where the cell holds no clone; and where it was told on this member's clone, one poll of the
-  /// flush follows under `Emitting`.
+  /// takes nothing. Then ONE take settles the claim through [`Settling`], and where its `settled`
+  /// mark ran on this member's clone, one poll of the flush follows under `Emitting`.
   ///
   /// Where the claims were closed, the claim reads the outcome that closed them: the answer is
   /// handed back, and the ledger is told that the team gave the item up, and not that it was
@@ -912,24 +913,16 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
     if self.heartbeat.progress(self.beat).is_err() {
       return Err(AlreadySettled::new(answer));
     }
-    let Some(claim) = self.claims.take(at) else {
-      return Err(AlreadySettled::new(answer));
+    let (marked, own) = match self
+      .settling()
+      .settle::<_, O>(at, answer, Outcome::Answered, |_| {})
+    {
+      Ok(settled) => settled,
+      Err(answer) => return Err(AlreadySettled::new(answer)),
     };
-    let caught = self.caught.get_mut();
-    let Settlement {
-      mark, own, after, ..
-    } = self.claims.settle_taken(
-      at,
-      claim,
-      answer,
-      Outcome::Answered,
-      |_| {},
-      &self.way.record.tally,
-      caught,
-    );
-    self.after.get_mut().join(after);
-    if settled_mark::<G, O, D>(self.way, self.claims, at, mark, caught) {
-      let _ = flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);
+    if marked {
+      let _ =
+        flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, self.caught.get_mut());
     }
     // Empty, and so with nothing allocated: an answer, and an item given up, call for nothing.
     let mut recorded = Vec::new();

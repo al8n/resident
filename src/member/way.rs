@@ -13,11 +13,11 @@ use super::tests;
 #[cfg(test)]
 use crate::Fate;
 use crate::{
-  Activity, CallbackKind, Claim, Downstream, EmitError, Member, Parent, acts,
-  after::{Ending, Position},
+  Activity, CallbackKind, Claim, Downstream, EmitError, Member, Outcome, Parent, Unanswered, acts,
+  after::{After, Ending, Position},
   catch::{Caught, discard, dispose, let_go},
   cell::{Back, DownstreamCell, LateMarks, Moved, Owed, Taken, clone_waker, keep},
-  claim::{Claims, Owing},
+  claim::{Claims, Guarded, Owing, Settlement},
   heartbeat::{Beat, Fenced, Heartbeat},
   ledger::{Input, Ledger},
   record::Record,
@@ -900,5 +900,115 @@ pub(super) fn close_lane(closed: &mut [bool], lane: usize) {
   );
   if let Some(closed) = closed.get_mut(lane) {
     *closed = true;
+  }
+}
+
+/// One door for settling a member's claim, shared by every place that settles a claim in a
+/// member's turn.
+///
+/// The steps stand here in one order:
+/// 1. **words** — take the claim (where the caller does not already hold it), read once whether
+///    the claims were closed, run `blame` under an open reading, tell any stream that its item is
+///    settling, and count the outcome in the tally;
+/// 2. **reply** — settle the claim outside the lock under a catch, leave its mark owed in place,
+///    and join what the stream left for the turn's boundary;
+/// 3. **mark** — tell the item's `settled` mark on the member's downstream clone, or owe it to the
+///    team's late marks;
+/// 4. **drops** — hand back any word that closed claims displaced (so a door that flushes or
+///    returns an answer does so first), or let it go under a catch in the unanswered helpers.
+pub(super) struct Settling<'a, G: Claim, D> {
+  pub(super) claims: &'a Claims<G>,
+  pub(super) way: Downward<'a, D, G::Origin>,
+  pub(super) after: &'a mut After<G::Origin>,
+  pub(super) caught: &'a mut Vec<Caught>,
+}
+
+impl<G: Claim, D> Settling<'_, G, D> {
+  /// Takes the claim at `at` and settles it through [`settle_taken`](Self::settle_taken). Answers
+  /// `Err(own)` where no claim stood at `at`; otherwise whether the `settled` mark was told on the
+  /// member's clone, and any word the claims' close handed back.
+  pub(super) fn settle<T, O>(
+    &mut self,
+    at: usize,
+    own: T,
+    outcome: impl FnOnce(T) -> Outcome<G::Answer, G::Fault>,
+    blame: impl FnOnce(&mut Vec<Caught>),
+  ) -> Result<(bool, Option<T>), T>
+  where
+    D: Downstream<G::Origin, O>,
+  {
+    let Some(claim) = self.claims.take(at) else {
+      return Err(own);
+    };
+    Ok(self.settle_taken::<T, O>(at, claim, own, outcome, blame))
+  }
+
+  /// Settles `claim`, already taken from `at`: words, reply, and mark, in order. Answers whether
+  /// the `settled` mark was told on the member's clone, and any word the claims' close handed
+  /// back.
+  pub(super) fn settle_taken<T, O>(
+    &mut self,
+    at: usize,
+    claim: Guarded<G>,
+    own: T,
+    outcome: impl FnOnce(T) -> Outcome<G::Answer, G::Fault>,
+    blame: impl FnOnce(&mut Vec<Caught>),
+  ) -> (bool, Option<T>)
+  where
+    D: Downstream<G::Origin, O>,
+  {
+    let Settlement {
+      mark, own, after, ..
+    } = self.claims.settle_taken(
+      at,
+      claim,
+      own,
+      outcome,
+      blame,
+      &self.way.record.tally,
+      self.caught,
+    );
+    self.after.join(after);
+    let marked = settled_mark::<G, O, D>(self.way, self.claims, at, mark, self.caught);
+    (marked, own)
+  }
+
+  /// Takes and settles `at` with an unanswered outcome and lets go of any word that closed claims
+  /// handed back, under a catch: words, reply, mark, drops. Answers `None` where no claim stood at
+  /// `at`; otherwise whether the `settled` mark was told on the member's clone.
+  pub(super) fn settle_unanswered<O>(
+    &mut self,
+    at: usize,
+    outcome: Unanswered<G::Fault>,
+    blame: impl FnOnce(&mut Vec<Caught>),
+  ) -> Option<bool>
+  where
+    D: Downstream<G::Origin, O>,
+  {
+    let (marked, own) = self
+      .settle::<_, O>(at, outcome, Outcome::Unanswered, blame)
+      .ok()?;
+    if let Some(own) = own {
+      let_go(own, CallbackKind::Drop, self.caught);
+    }
+    Some(marked)
+  }
+
+  /// Settles `claim`, already taken from `at`, with an unanswered outcome and lets go of any word
+  /// that closed claims handed back, under a catch: words, reply, mark, drops.
+  pub(super) fn settle_taken_unanswered<O>(
+    &mut self,
+    at: usize,
+    claim: Guarded<G>,
+    outcome: Unanswered<G::Fault>,
+  ) -> bool
+  where
+    D: Downstream<G::Origin, O>,
+  {
+    let (marked, own) = self.settle_taken::<_, O>(at, claim, outcome, Outcome::Unanswered, |_| {});
+    if let Some(own) = own {
+      let_go(own, CallbackKind::Drop, self.caught);
+    }
+    marked
   }
 }

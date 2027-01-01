@@ -1,29 +1,46 @@
 diff --git a/src/member/doors.rs b/src/member/doors.rs
 --- a/src/member/doors.rs
 +++ b/src/member/doors.rs
-@@ -911,6 +911,15 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+@@ -916,15 +916,33 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+     if self.heartbeat.progress(self.beat).is_err() {
        return Err(AlreadySettled::new(answer));
+     }
+-    let (marked, own) = match self
+-      .settling()
+-      .settle::<_, O>(at, answer, Outcome::Answered, |_| {})
+-    {
+-      Ok(settled) => settled,
+-      Err(answer) => return Err(AlreadySettled::new(answer)),
++    let Some(claim) = self.claims.take(at) else {
++      return Err(AlreadySettled::new(answer));
      };
-     let caught = self.caught.get_mut();
+-    if marked {
+-      let _ =
+-        flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, self.caught.get_mut());
++    let caught = self.caught.get_mut();
 +    if let Some(filed) = self.filed.get(at) {
-+      mark::<G::Origin, O, D>(
++      crate::member::way::mark::<G::Origin, O, D>(
 +        self.way,
-+        Mark::Settled(crate::Fate::Whole),
++        crate::member::way::Mark::Settled(crate::Fate::Whole),
 +        Some(filed.first),
 +        || filed.parent(),
 +        caught,
 +      );
 +    }
-     let Settlement {
-       mark, own, after, ..
-     } = self.claims.settle_taken(
-@@ -923,7 +923,8 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
-       caught,
-     );
-     self.after.get_mut().join(after);
--    if settled_mark::<G, O, D>(self.way, self.claims, at, mark, caught) {
++    let crate::claim::Settlement {
++      mark, own, after, ..
++    } = self.claims.settle_taken(
++      at,
++      claim,
++      answer,
++      Outcome::Answered,
++      |_| {},
++      &self.way.record.tally,
++      caught,
++    );
++    self.after.get_mut().join(after);
 +    if let crate::claim::Owing::InPlace(_) = mark {
 +      drop(self.claims.take_mark(at));
-       let _ = flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);
++      let _ = flush_once::<G::Origin, O, D>(self.way, self.heartbeat, self.beat, caught);
      }
      // Empty, and so with nothing allocated: an answer, and an item given up, call for nothing.

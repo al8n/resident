@@ -13,8 +13,8 @@ use std::{collections::VecDeque, panic::catch_unwind};
 use packvec::Utf8Bytes;
 
 use super::way::{
-  Downward, Filed, Flushed, Mark, Marked, Out, flush, flush_once, held_mark, mark, owe,
-  raise_flusher, settled_mark,
+  Downward, Filed, Flushed, Mark, Marked, Out, Settling, flush, flush_once, held_mark, mark, owe,
+  raise_flusher,
 };
 #[cfg(test)]
 use super::{doors::MemberDoors, way::DoorState};
@@ -25,7 +25,7 @@ use crate::{
   after::{After, Spent},
   catch::{Caught, discard, dispose, let_go, message},
   cell::{DownstreamCell, LateMarks, Owed, Taken},
-  claim::{Claims, Guarded, LateLends, Settlement},
+  claim::{Claims, Guarded, LateLends},
   entry::Kept,
   envelope::Envelope,
   fact::{Fact, Stage, TurnKind},
@@ -635,6 +635,16 @@ where
     call(self.items.as_slice(), &mut doors.doors)
   }
 
+  /// One door over these hands' claims, downstream way, deferred stream work, and caught panics.
+  fn settling(&mut self) -> Settling<'_, G, D> {
+    Settling {
+      claims: &self.shares.claims,
+      way: self.shares.way(self.member),
+      after: &mut self.after,
+      caught: &mut self.caught,
+    }
+  }
+
   /// The body is not called: the state of the turn's stream could not be made. The turn's one item
   /// is settled `Unopened`, with its mark, and so is its stream interrupted at the boundary. Its
   /// payload goes back to its place, as [`conclude`](Self::conclude) puts it. The ledger is told
@@ -642,30 +652,11 @@ where
   /// blamed, and no recovery is told.
   pub(crate) fn unopened(&mut self) {
     self.back_to_their_places();
-    if let Some(claim) = self.shares.claims.take(0) {
-      let Settlement {
-        mark, own, after, ..
-      } = self.shares.claims.settle_taken(
-        0,
-        claim,
-        Unanswered::Displaced(Displacement::Unopened),
-        Outcome::Unanswered,
-        |_| {},
-        &self.shares.record.tally,
-        &mut self.caught,
-      );
-      self.after.join(after);
-      settled_mark::<G, O, D>(
-        self.shares.way(self.member),
-        &self.shares.claims,
-        0,
-        mark,
-        &mut self.caught,
-      );
-      if let Some(own) = own {
-        let_go(own, CallbackKind::Drop, &mut self.caught);
-      }
-    }
+    let _ = self.settling().settle_unanswered::<O>(
+      0,
+      Unanswered::Displaced(Displacement::Unopened),
+      |_| {},
+    );
     note(&mut self.cause, Displacement::Unopened);
     self.handle(Input::GivenUp(0));
     self.handle(Input::CallReturned(Err(Fault::Recoverable(()))));
@@ -920,30 +911,9 @@ where
       }
     }
     if let Some(outcome) = outcome
-      && let Some(claim) = self.shares.claims.take(at)
+      && let Some(marked) = self.settling().settle_unanswered::<O>(at, outcome, |_| {})
     {
-      let Settlement {
-        mark, own, after, ..
-      } = self.shares.claims.settle_taken(
-        at,
-        claim,
-        outcome,
-        Outcome::Unanswered,
-        |_| {},
-        &self.shares.record.tally,
-        &mut self.caught,
-      );
-      self.after.join(after);
-      self.marked |= settled_mark::<G, O, D>(
-        self.shares.way(self.member),
-        &self.shares.claims,
-        at,
-        mark,
-        &mut self.caught,
-      );
-      if let Some(own) = own {
-        let_go(own, CallbackKind::Drop, &mut self.caught);
-      }
+      self.marked |= marked;
     }
     if let Some(place) = place {
       self.let_go_of(place);
@@ -1024,43 +994,25 @@ where
     let Some(outcome) = self.outcome(kind) else {
       return;
     };
-    let Some(claim) = self.shares.claims.take(at) else {
-      return;
-    };
     let quarantine = &self.shares.quarantine;
     let loss = &self.loss;
     let blamed = &mut self.blamed;
-    let Settlement {
-      mark, own, after, ..
-    } = self.shares.claims.settle_taken(
-      at,
-      claim,
-      outcome,
-      Outcome::Unanswered,
-      |_| {
-        if kind == OutcomeKind::Blamed {
-          *blamed = true;
-          if let Some((_, fingerprint)) = blame
-            && let Some(loss) = loss
-          {
-            quarantine.add(fingerprint, loss.clone());
-          }
+    let mut settling = Settling {
+      claims: &self.shares.claims,
+      way: self.shares.way(self.member),
+      after: &mut self.after,
+      caught: &mut self.caught,
+    };
+    let _ = settling.settle_unanswered::<O>(at, outcome, |_| {
+      if kind == OutcomeKind::Blamed {
+        *blamed = true;
+        if let Some((_, fingerprint)) = blame
+          && let Some(loss) = loss
+        {
+          quarantine.add(fingerprint, loss.clone());
         }
-      },
-      &self.shares.record.tally,
-      &mut self.caught,
-    );
-    self.after.join(after);
-    settled_mark::<G, O, D>(
-      self.shares.way(self.member),
-      &self.shares.claims,
-      at,
-      mark,
-      &mut self.caught,
-    );
-    if let Some(own) = own {
-      let_go(own, CallbackKind::Drop, &mut self.caught);
-    }
+      }
+    });
   }
 
   /// The blamed item's fingerprint, as its claim at rest has it, kept for the settle that blames it.
@@ -1134,28 +1086,9 @@ where
     let (item, claim, origin) = envelope.open();
     if let Some(loss) = self.loss.clone() {
       let displaced = Unanswered::Displaced(Displacement::Lost(loss));
-      let Settlement {
-        mark, own, after, ..
-      } = self.shares.claims.settle_taken(
-        at,
-        claim,
-        displaced,
-        Outcome::Unanswered,
-        |_| {},
-        &self.shares.record.tally,
-        &mut self.caught,
-      );
-      self.after.join(after);
-      settled_mark::<G, O, D>(
-        self.shares.way(self.member),
-        &self.shares.claims,
-        at,
-        mark,
-        &mut self.caught,
-      );
-      if let Some(own) = own {
-        let_go(own, CallbackKind::Drop, &mut self.caught);
-      }
+      self
+        .settling()
+        .settle_taken_unanswered::<O>(at, claim, displaced);
     }
     let_go(item, CallbackKind::Drop, &mut self.caught);
     let_go(origin, CallbackKind::Drop, &mut self.caught);

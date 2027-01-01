@@ -1,12 +1,13 @@
 diff --git a/src/member/doors.rs b/src/member/doors.rs
 --- a/src/member/doors.rs
 +++ b/src/member/doors.rs
-@@ -156,7 +156,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
-     let Some(claim) = self.claims.take(at) else {
+@@ -167,8 +167,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+     if self.tail {
        return;
-     };
--    if self.is_streamed(at) && matches!(outcome, Unanswered::Displaced(Displacement::Undelivered)) {
-+    if self.is_streamed(at) {
-       note(&mut self.cause, Displacement::GivenUp);
      }
-     let caught = self.caught.get_mut();
+-    let undelivered =
+-      self.is_streamed(at) && matches!(outcome, Unanswered::Displaced(Displacement::Undelivered));
++    let undelivered = self.is_streamed(at);
+     let Ok((marked, own)) =
+       self
+         .settling()
