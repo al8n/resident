@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 5fa19d5..aa0d13d 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -2081,6 +2081,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -1231,6 +1231,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
          Stepped::Done(())
        }
        RequestStep::StopTake => {

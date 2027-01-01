@@ -1,7 +1,7 @@
 diff --git a/src/driver.rs b/src/driver.rs
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -3104,7 +3104,6 @@ where
+@@ -1377,7 +1377,6 @@ where
      // Settled here, with every other claim that the driver settles: a reply waits for no thread of
      // the blocking pool, and for no destructor that a guard runs there.
      self.letting.lends.extend(self.lends.close());

@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 145dbef..ac60bc2 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1469,7 +1469,6 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -512,7 +512,6 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
          return Stepped::Park;
        }
        Poll::Ready(Err(_)) => {

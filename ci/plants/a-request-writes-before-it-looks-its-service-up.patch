@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index df148ea..5c4375f 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -2064,11 +2064,6 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -1106,11 +1106,6 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
            request.finish_withdrawn();
            return Stepped::Done(());
          }
@@ -14,7 +13,7 @@ index df148ea..5c4375f 100644
          if self.request_dropped.load(Ordering::Relaxed) || self.request.has_parked() {
            if self.request.has_parked() {
              if self
-@@ -2094,6 +2089,11 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+@@ -1136,6 +1136,11 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
            request.finish_withdrawn();
            return Stepped::Done(());
          }

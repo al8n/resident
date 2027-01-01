@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 90ca8fd..d44f9bd 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1625,10 +1625,9 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -530,10 +530,9 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
        return Stepped::Go;
      }
      // The closure holds the clone, which is vacated on panic, and the output, which the send takes.
@@ -16,7 +15,7 @@ index 90ca8fd..d44f9bd 100644
          self.way.record.sent();
          close_lane(self.closed, parent.lane_index());
          out.refused(caught);
-@@ -1636,17 +1635,6 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+@@ -541,17 +541,6 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
          emit.step = EmitStep::ClosedWrite;
          return Stepped::Go;
        }

@@ -1,8 +1,7 @@
-diff --git a/src/driver.rs b/src/driver.rs
-index 56b6395..267e710 100644
---- a/src/driver.rs
-+++ b/src/driver.rs
-@@ -1306,9 +1306,6 @@ impl<G: Claim, D, E, B> Drop for Guard<G, D, E, B> {
+diff --git a/src/driver/letting.rs b/src/driver/letting.rs
+--- a/src/driver/letting.rs
++++ b/src/driver/letting.rs
+@@ -247,9 +247,6 @@ impl<G: Claim, D, E, B> Drop for Guard<G, D, E, B> {
      for item in caught {
        tell_guard_caught(&self.observer, item);
      }
@@ -12,7 +11,7 @@ index 56b6395..267e710 100644
      for origin in self.letting.origins.drain(..) {
        drop_telling(origin, &self.observer);
      }
-@@ -1322,6 +1319,9 @@ impl<G: Claim, D, E, B> Drop for Guard<G, D, E, B> {
+@@ -263,6 +263,9 @@ impl<G: Claim, D, E, B> Drop for Guard<G, D, E, B> {
      for spent in self.letting.rest.drain(..) {
        spend_telling(spent, &self.observer);
      }

@@ -1,7 +1,7 @@
-diff --git a/src/driver.rs b/src/driver.rs
---- a/src/driver.rs
-+++ b/src/driver.rs
-@@ -1322,14 +1322,14 @@ impl<G: Claim, D, E, B> Drop for Guard<G, D, E, B> {
+diff --git a/src/driver/letting.rs b/src/driver/letting.rs
+--- a/src/driver/letting.rs
++++ b/src/driver/letting.rs
+@@ -242,14 +242,14 @@ impl<G: Claim, D, E, B> Drop for Guard<G, D, E, B> {
    /// value of a caller's; then the rest, each under a catch of its own; the observer goes last. The
    /// stop's report was made before, so what is settled here is counted for nobody.
    fn drop(&mut self) {

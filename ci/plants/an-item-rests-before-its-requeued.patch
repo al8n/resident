@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index cb0d3ef..7652a8c 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -2823,6 +2823,7 @@ where
+diff --git a/src/member/hands.rs b/src/member/hands.rs
+--- a/src/member/hands.rs
++++ b/src/member/hands.rs
+@@ -600,6 +600,7 @@ where
      if !self.shares.claims.holds(0) {
        return None;
      }
@@ -10,7 +9,7 @@ index cb0d3ef..7652a8c 100644
      let marked = mark::<G::Origin, O, D>(
        self.shares.way(self.member),
        Mark::Requeued,
-@@ -2833,7 +2834,6 @@ where
+@@ -610,7 +610,6 @@ where
      if matches!(marked, Marked::Closed) {
        return None;
      }

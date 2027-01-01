@@ -1,7 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1929,9 +1929,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -923,9 +923,7 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
        caught,
      );
      self.after.get_mut().join(after);

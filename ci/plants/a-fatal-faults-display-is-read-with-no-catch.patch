@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 3774a1c..4af4db0 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1533,7 +1533,7 @@ where
+diff --git a/src/member/hands.rs b/src/member/hands.rs
+--- a/src/member/hands.rs
++++ b/src/member/hands.rs
+@@ -761,7 +761,7 @@ where
        Ok(Some(Err(Fault::Fatal(fault)))) => {
          // The closure reads the fault, which stays the hands' to let go, and writes nothing of the
          // crate's: a `Display` that panics costs the loss its text, and nothing else.

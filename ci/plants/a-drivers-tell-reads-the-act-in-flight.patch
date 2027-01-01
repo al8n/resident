@@ -1,8 +1,7 @@
-diff --git a/src/driver.rs b/src/driver.rs
-index 8ff10b6..1ae23f0 100644
---- a/src/driver.rs
-+++ b/src/driver.rs
-@@ -898,6 +898,42 @@ impl<G: Claim, D> Acts<G> for OnDrop<'_, G, D> {
+diff --git a/src/driver/reach.rs b/src/driver/reach.rs
+--- a/src/driver/reach.rs
++++ b/src/driver/reach.rs
+@@ -263,6 +263,42 @@ impl<G: Claim, D> Acts<G> for OnDrop<'_, G, D> {
    }
  }
  
@@ -45,7 +44,7 @@ index 8ff10b6..1ae23f0 100644
  /// What an enlistment answers.
  pub(crate) enum Enlisted {
    /// The team's ways enlisted the member, and then its downstream cell was filled.
-@@ -1135,7 +1171,19 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+@@ -503,7 +503,19 @@ impl<C, G: Claim, D> Reach<C, G, D> {
      let mut owed = Vec::new();
      let closed_with = outcome.clone().unwrap_or(Unanswered::Dropped);
      let answered = self.claims.close(closed_with, &mut owed);

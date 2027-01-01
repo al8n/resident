@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 7647c8a..703d697 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1521,14 +1521,7 @@
+diff --git a/src/member/hands.rs b/src/member/hands.rs
+--- a/src/member/hands.rs
++++ b/src/member/hands.rs
+@@ -1095,14 +1095,7 @@
        // No payload rests at `at`: the take below reads it again, as the defect it is.
        Some(None) | None => Marked::Told,
      };

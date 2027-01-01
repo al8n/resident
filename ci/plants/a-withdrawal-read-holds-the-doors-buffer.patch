@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index c2e7faa..c2ea1a8 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1986,12 +1986,9 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -855,12 +855,9 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
    /// withdrawal through these same doors finds them free.
    fn is_withdrawn(&self, at: usize) -> bool {
      // Empty, and so with nothing allocated, unless a call of the caller's panicked.

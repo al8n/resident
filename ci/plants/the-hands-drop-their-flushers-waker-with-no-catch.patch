@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 1dfbc08..b6660e6 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1024,7 +1024,6 @@
+diff --git a/src/member/hands.rs b/src/member/hands.rs
+--- a/src/member/hands.rs
++++ b/src/member/hands.rs
+@@ -82,7 +82,6 @@
    /// under catches of its own.
    fn drop(&mut self) {
      discard(mem::replace(&mut self.suspects, Box::new(Nowhere)));

@@ -1,8 +1,7 @@
-diff --git a/src/driver.rs b/src/driver.rs
-index 56b6395..d9fbc1f 100644
---- a/src/driver.rs
-+++ b/src/driver.rs
-@@ -1087,8 +1087,8 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+diff --git a/src/driver/reach.rs b/src/driver/reach.rs
+--- a/src/driver/reach.rs
++++ b/src/driver/reach.rs
+@@ -502,8 +502,8 @@ impl<C, G: Claim, D> Reach<C, G, D> {
      // The marks that the close found owed in their places, then those of the claims it settles.
      let mut owed = Vec::new();
      let closed_with = outcome.clone().unwrap_or(Unanswered::Dropped);

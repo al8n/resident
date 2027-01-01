@@ -1,8 +1,7 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 9fdf498..42142d0 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -3077,12 +3077,11 @@ where
+@@ -1463,12 +1463,11 @@ where
        let guard = Arc::new(Mutex::new(Some(guard)));
        let job = Arc::clone(&guard);
        if let Err(payload) = catch_unwind(AssertUnwindSafe(move || {

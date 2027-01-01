@@ -1,5 +1,4 @@
 diff --git a/src/cell.rs b/src/cell.rs
-index 5ab9856..305c4ae 100644
 --- a/src/cell.rs
 +++ b/src/cell.rs
 @@ -487,10 +487,10 @@ fn end_act<D, Origin>(state: &mut Down<D, Origin>, late: &LateMarks<Origin>) ->
@@ -17,11 +16,10 @@ index 5ab9856..305c4ae 100644
      InFlight::Nothing | InFlight::Act(_) => Moved::Nothing,
    }
  }
-diff --git a/src/member.rs b/src/member.rs
-index 1aa5051..bd6aa00 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -565,12 +565,23 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
+diff --git a/src/member/way.rs b/src/member/way.rs
+--- a/src/member/way.rs
++++ b/src/member/way.rs
+@@ -321,12 +321,23 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
          mark,
        }) = self.way.cell.put(clone, parked, self.way.late)
        {

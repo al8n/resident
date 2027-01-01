@@ -1,8 +1,7 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 0fc729e..dbeb85b 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -2271,7 +2271,7 @@ where
+@@ -505,7 +505,7 @@ where
    fn let_timer_go(&mut self, timer: &mut Pinned<'_, R::Sleep>) {
      let mut left = Vec::new();
      timer.let_go_into(&mut left);
@@ -11,7 +10,7 @@ index 0fc729e..dbeb85b 100644
        self.tell_runtime(payload);
      }
    }
-@@ -2394,10 +2394,8 @@ where
+@@ -628,10 +628,8 @@ where
          self.flusher_replaces_in_poll = 0;
        }
  
@@ -24,7 +23,7 @@ index 0fc729e..dbeb85b 100644
        }
  
        let panicked_before = mem::replace(&mut panicked, raced.raced.is_err());
-@@ -2422,9 +2420,7 @@ where
+@@ -656,9 +656,7 @@ where
          }
          Err(payload) => {
            timer_at = None;
@@ -35,11 +34,10 @@ index 0fc729e..dbeb85b 100644
            // The timer may be what panicked: it is not polled again, and the next race has another.
            self.let_timer_go(&mut timer);
            if panicked_before && !yielded {
-diff --git a/src/member.rs b/src/member.rs
-index c2e7faa..fa8d6fb 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -5700,9 +5700,7 @@ fn release_build_future<F>(
+diff --git a/src/member/runners.rs b/src/member/runners.rs
+--- a/src/member/runners.rs
++++ b/src/member/runners.rs
+@@ -612,9 +612,7 @@ fn release_build_future<F>(
    let mut payloads = Vec::new();
    future.let_go_into(&mut payloads);
    for dropped in payloads {
@@ -51,7 +49,6 @@ index c2e7faa..fa8d6fb 100644
  }
  
 diff --git a/src/park.rs b/src/park.rs
-index 1484034..a62e88c 100644
 --- a/src/park.rs
 +++ b/src/park.rs
 @@ -288,11 +288,11 @@ impl<'a, F> Pinned<'a, F> {

@@ -1,7 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1910,24 +1910,16 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -904,24 +904,16 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
      if !self.claims.holds(at) {
        return Err(AlreadySettled::new(answer));
      }

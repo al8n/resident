@@ -1,5 +1,4 @@
 diff --git a/src/body.rs b/src/body.rs
-index 02dc701..8a7d3a8 100644
 --- a/src/body.rs
 +++ b/src/body.rs
 @@ -460,7 +460,9 @@ fn finished(called: Called<()>) -> FinishEnd {
@@ -13,11 +12,10 @@ index 02dc701..8a7d3a8 100644
      Called::Panicked(payload) => CallEnd::Ended(Ended::Panicked(payload)),
      Called::Fenced => CallEnd::Fenced,
    }
-diff --git a/src/member.rs b/src/member.rs
-index 89ebf6e..d62b14e 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -2593,7 +2593,7 @@ pub(crate) enum Lent {
+diff --git a/src/member/hands.rs b/src/member/hands.rs
+--- a/src/member/hands.rs
++++ b/src/member/hands.rs
+@@ -260,7 +260,7 @@ pub(crate) enum Lent {
  /// so that an end dropped with it lets it go under a catch.
  pub(crate) enum Ended<F> {
    /// It returned, with the body's own words.
@@ -26,7 +24,7 @@ index 89ebf6e..d62b14e 100644
    /// It panicked, with this payload.
    Panicked(Held<Box<dyn Any + Send>>),
    /// A `prepare` returned, and the state stands: with a value, where `whole`, or with a fault. The
-@@ -2607,7 +2607,7 @@ pub(crate) enum Ended<F> {
+@@ -274,7 +274,7 @@ pub(crate) enum Ended<F> {
  impl<F> Ended<F> {
    /// The end of a call that returned `returned`.
    pub(crate) const fn returned(returned: Result<(), Fault<F>>) -> Self {
@@ -35,7 +33,7 @@ index 89ebf6e..d62b14e 100644
    }
  
    /// The end of a call that panicked with `payload`.
-@@ -3072,7 +3072,7 @@ where
+@@ -739,7 +739,7 @@ where
    pub(crate) fn conclude(&mut self, ended: Ended<G::Fault>) {
      self.back_to_their_places();
      let ended = match ended {
@@ -44,7 +42,10 @@ index 89ebf6e..d62b14e 100644
        Ended::Panicked(payload) => Err(payload),
        Ended::Made { whole } => {
          // The fault is the item's `advance`'s to read: no claim takes a share of it.
-@@ -4768,7 +4768,7 @@ where
+diff --git a/src/member/steps.rs b/src/member/steps.rs
+--- a/src/member/steps.rs
++++ b/src/member/steps.rs
+@@ -763,7 +763,7 @@ where
        CallEnd::Ended(ended) => {
          self.lost = match &ended {
            Ended::Panicked(_) => true,

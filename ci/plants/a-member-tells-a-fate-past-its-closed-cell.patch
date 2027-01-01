@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 1b02707..6bf27f4 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -531,7 +531,7 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
+diff --git a/src/member/way.rs b/src/member/way.rs
+--- a/src/member/way.rs
++++ b/src/member/way.rs
+@@ -288,7 +288,7 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
        owed,
        way.by,
        way.record,

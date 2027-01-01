@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 1aa5051..b2a40ec 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -565,11 +565,11 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
+diff --git a/src/member/way.rs b/src/member/way.rs
+--- a/src/member/way.rs
++++ b/src/member/way.rs
+@@ -321,11 +321,11 @@ impl<'c, D, Origin> Out<'c, D, Origin> {
          mark,
        }) = self.way.cell.put(clone, parked, self.way.late)
        {

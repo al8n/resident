@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 90ca8fd..7315ed6 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1630,7 +1630,6 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -535,7 +535,6 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
        Ok(Ok(())) => self.way.record.sent(),
        Ok(Err(closed)) => {
          self.way.record.sent();

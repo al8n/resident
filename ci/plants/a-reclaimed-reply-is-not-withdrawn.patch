@@ -1,8 +1,7 @@
-diff --git a/src/driver.rs b/src/driver.rs
-index 56b6395..0aaef0c 100644
---- a/src/driver.rs
-+++ b/src/driver.rs
-@@ -996,8 +996,7 @@ impl<C, G: Claim, D> Reach<C, G, D> {
+diff --git a/src/driver/reach.rs b/src/driver/reach.rs
+--- a/src/driver/reach.rs
++++ b/src/driver/reach.rs
+@@ -408,8 +408,7 @@ impl<C, G: Claim, D> Reach<C, G, D> {
    /// so that its service works no request that nobody waits for; what it holds of a caller's goes
    /// to the lists.
    fn close_request(&self, letting: &mut Letting<G, D>, caught: &mut Vec<Caught>) {

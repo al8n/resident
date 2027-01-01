@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 41b64f3..edabafd 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1527,7 +1527,6 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -1015,7 +1015,6 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
          Stepped::Go
        }
        EmitStep::GiveUpClosed => {
@@ -10,7 +9,7 @@ index 41b64f3..edabafd 100644
          emit.step = EmitStep::Begin;
          Stepped::Done(match emit.output.take() {
            Some(output) => Err(EmitError::Closed(output)),
-@@ -1569,7 +1568,6 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
+@@ -1057,7 +1057,6 @@ impl<O, G: Claim, D: Downstream<G::Origin, O>> Doors<O, G::Answer> for MemberDoo
          Stepped::Go
        }
        EmitStep::GiveUpStopping => {

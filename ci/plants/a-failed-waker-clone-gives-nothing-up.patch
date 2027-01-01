@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 7b31a7e..1679872 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1286,13 +1286,9 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -451,13 +451,9 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
        }
        out.put(caught);
        let stage = self.ledger.stage();

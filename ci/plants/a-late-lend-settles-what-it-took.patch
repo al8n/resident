@@ -1,7 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -2359,20 +2359,12 @@ pub(crate) fn hand_back<G: Claim, D>(
+diff --git a/src/member/hands.rs b/src/member/hands.rs
+--- a/src/member/hands.rs
++++ b/src/member/hands.rs
+@@ -113,20 +113,12 @@ pub(crate) fn hand_back<G: Claim, D>(
    outcome: &Unanswered<core::convert::Infallible>,
    caught: &mut Vec<Caught>,
  ) {
@@ -23,7 +23,7 @@ diff --git a/src/member.rs b/src/member.rs
 +  for guard in guards.drain(..) {
 +    let (owed, _) = guard.settle_for_mark(Outcome::Unanswered(outcome.cast()), &way.record.tally, true, caught);
 +    match way.cell.owe(owed, way.late) {
-+      Ok(moved) => let_go_untold(ended(way, moved, caught), caught),
++      Ok(moved) => super::way::let_go_untold(super::way::ended(way, moved, caught), caught),
 +      Err(owed) => owed.let_go(caught),
      }
    }

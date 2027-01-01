@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 139581c..ed4dd48 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -2827,7 +2827,7 @@ where
+diff --git a/src/member/hands.rs b/src/member/hands.rs
+--- a/src/member/hands.rs
++++ b/src/member/hands.rs
+@@ -485,7 +485,7 @@ where
    /// Nothing is read against an item that a `prepare` began on already: from then on the team works
    /// it to its end, and its body asks by itself whether its caller let go.
    pub(crate) fn begin(&mut self) {

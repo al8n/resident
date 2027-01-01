@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 91397f5..84e6983 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1355,7 +1355,8 @@ where
+diff --git a/src/member/hands.rs b/src/member/hands.rs
+--- a/src/member/hands.rs
++++ b/src/member/hands.rs
+@@ -460,7 +460,8 @@ where
      if self.guards.is_empty() {
        return Lent::Nothing;
      }

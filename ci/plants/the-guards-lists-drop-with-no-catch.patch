@@ -1,7 +1,7 @@
-diff --git a/src/driver.rs b/src/driver.rs
---- a/src/driver.rs
-+++ b/src/driver.rs
-@@ -748,7 +748,7 @@ impl<G: Claim, D> Drop for Letting<G, D> {
+diff --git a/src/driver/letting.rs b/src/driver/letting.rs
+--- a/src/driver/letting.rs
++++ b/src/driver/letting.rs
+@@ -112,7 +112,7 @@ impl<G: Claim, D> Drop for Letting<G, D> {
    fn drop(&mut self) {
      let mut caught = Vec::new();
      self.settle(&Tally::new(), &mut caught);

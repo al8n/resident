@@ -1,8 +1,7 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 9fdf498..631458f 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -3086,10 +3086,7 @@ where
+@@ -1472,10 +1472,7 @@ where
        })) {
          let left = lock(&guard).take();
          match left {

@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 479fc47..7a6c2ac 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1190,7 +1190,7 @@
+diff --git a/src/member/hands.rs b/src/member/hands.rs
+--- a/src/member/hands.rs
++++ b/src/member/hands.rs
+@@ -369,7 +369,7 @@
    match read {
      Ok(withdrawn) => withdrawn == Some(true) && claims.holds(at),
      Err(payload) => {

@@ -18,22 +18,24 @@ use core::{
 };
 use std::{panic::catch_unwind, sync::PoisonError, task::Wake};
 
+use agnostic_lite::{AsyncSpawner, RuntimeLite};
 use futures_channel::mpsc::UnboundedSender;
 
 use crate::{
-  CallbackKind, Claim, Downstream, acts,
-  acts::Acts,
+  CallbackKind, CallbackPanic, Claim, Downstream, Event, Observer,
+  acts::{self, Acts},
   after::Spent,
-  catch::{Caught, discard, let_go},
+  catch::{Caught, discard, dispose, let_go},
   cell::{LateMarks, Owed, clone_waker},
   claim::{LateLends, Lend},
-  driver::send_end,
+  driver::{FlusherDropGuard, drop_on_the_pool, send_end},
+  event::tell_keeping,
   fact::Fact,
   heartbeat::{Run, RunWord},
   held::Held,
-  park::Pinned,
+  park::{self, Pinned},
   record::Record,
-  sync::{AtomicBool, Mutex, Ordering, lock},
+  sync::{Arc, AtomicBool, Mutex, Ordering, lock},
 };
 
 /// The flusher's cell: one lock around the flusher's clone of the downstream, and the generation of
@@ -940,6 +942,106 @@ impl Drop for FlusherGuard {
     };
     send_end(&self.facts, fact);
   }
+}
+
+/// Runs one flusher generation's task: drains owed marks and late lends in rounds until
+/// flushed or ended, forwarding any caught callback panics and offloading drops to the blocking
+/// pool.
+#[allow(
+  clippy::too_many_arguments,
+  reason = "bundles the shared team handles moved into one spawned flusher task"
+)]
+pub(crate) fn spawn_task<R, G, O, D>(
+  flusher: Arc<Flusher<D>>,
+  generation: u64,
+  late: Arc<LateMarks<G::Origin>>,
+  lends: Arc<LateLends<G>>,
+  record: Arc<Record>,
+  facts: UnboundedSender<Fact>,
+  observer: &std::sync::Arc<dyn Observer>,
+) -> Result<<<R as RuntimeLite>::Spawner as AsyncSpawner>::JoinHandle<()>, Box<dyn Any + Send>>
+where
+  R: RuntimeLite,
+  G: Claim,
+  D: Downstream<G::Origin, O>,
+{
+  let guard = FlusherGuard::new(facts, generation);
+  let words = flusher.shared();
+  let inner_observer = Held::new(std::sync::Arc::clone(observer));
+  let outer_observer = Held::new(std::sync::Arc::clone(observer));
+
+  let inner = async move {
+    let mut guard = guard;
+    let observer = inner_observer;
+    let mut lists = RoundLists::<G>::new();
+    let mut caught = Vec::new();
+    loop {
+      let outcome = round::<G, O, D>(
+        &flusher,
+        generation,
+        &late,
+        &lends,
+        &record,
+        &mut lists,
+        &mut caught,
+      );
+      let mut payloads = Vec::new();
+      for item in caught.drain(..) {
+        let call = item.call;
+        let payload = item.into_payload();
+        let panicked = CallbackPanic::read(call, &*payload);
+        payloads.push(payload);
+        if let Some(obs) = observer.get() {
+          tell_keeping(&**obs, &Event::CallbackPanicked(panicked), &mut payloads);
+        }
+      }
+      let spent = mem::take(lists.spent());
+      let rest = mem::take(lists.rest());
+      if !spent.is_empty() || !rest.is_empty() || !payloads.is_empty() {
+        if let Some(obs) = observer.get() {
+          let drop_guard = FlusherDropGuard::new(spent, rest, payloads, std::sync::Arc::clone(obs));
+          drop_on_the_pool::<R, _>(drop_guard, &**obs);
+        } else {
+          spent.into_iter().for_each(discard);
+          drop(rest);
+          payloads.into_iter().for_each(dispose);
+        }
+      }
+      match outcome {
+        Round::Rest => park::rest().await,
+        Round::Flushed => {
+          guard.flushed();
+          break;
+        }
+        Round::Ended => break,
+      }
+    }
+  };
+
+  let attended = attended(words, generation, inner);
+  let flusher_future = async move {
+    let observer = outer_observer;
+    if let Err(payload) = attended.await
+      && let Some(payload) = payload.into_inner()
+    {
+      let mut payloads = Vec::new();
+      let panicked = CallbackPanic::read(CallbackKind::Waker, &*payload);
+      payloads.push(payload);
+      if let Some(obs) = observer.get() {
+        tell_keeping(&**obs, &Event::CallbackPanicked(panicked), &mut payloads);
+        let drop_guard = FlusherDropGuard::<G::Origin>::new(
+          Vec::new(),
+          Vec::new(),
+          payloads,
+          std::sync::Arc::clone(obs),
+        );
+        drop_on_the_pool::<R, _>(drop_guard, &**obs);
+      } else {
+        payloads.into_iter().for_each(dispose);
+      }
+    }
+  };
+  catch_unwind(AssertUnwindSafe(move || R::spawn(flusher_future)))
 }
 
 #[cfg(all(test, not(loom)))]

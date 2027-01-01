@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 479fc47..e3d58b2 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -234,11 +234,7 @@
+diff --git a/src/member/exit.rs b/src/member/exit.rs
+--- a/src/member/exit.rs
++++ b/src/member/exit.rs
+@@ -98,11 +98,7 @@
      let fact = match self.told.take() {
        Some(Told::Stated(fact)) => Some(fact),
        Some(Told::Quiet) => None,

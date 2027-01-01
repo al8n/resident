@@ -1,8 +1,7 @@
 diff --git a/src/driver.rs b/src/driver.rs
-index 9fdf498..09a52aa 100644
 --- a/src/driver.rs
 +++ b/src/driver.rs
-@@ -2109,10 +2109,9 @@ where
+@@ -532,10 +532,9 @@ where
        published.stall_timeout = self.supervisor.stall_timeout();
        published.build_timeout = self.supervisor.build_timeout();
        published.detached = self.supervisor.detached();

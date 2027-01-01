@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 139581c..7b5a73a 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -3405,8 +3405,9 @@ where
+diff --git a/src/member/hands.rs b/src/member/hands.rs
+--- a/src/member/hands.rs
++++ b/src/member/hands.rs
+@@ -1064,8 +1064,9 @@ where
  
    /// The blamed item's fingerprint, as its claim at rest has it, kept for the settle that blames it.
    fn quarantine(&mut self, at: usize) {

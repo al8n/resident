@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index bd74476..e95ee5b 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -4581,7 +4581,6 @@ where
+diff --git a/src/member/steps.rs b/src/member/steps.rs
+--- a/src/member/steps.rs
++++ b/src/member/steps.rs
+@@ -480,7 +480,6 @@ where
            self.phase = Phase::LetGo;
            Ask::Go
          } else {

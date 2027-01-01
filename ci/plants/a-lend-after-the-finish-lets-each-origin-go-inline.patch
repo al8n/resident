@@ -1,7 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -2363,16 +2363,8 @@ pub(crate) fn hand_back<G: Claim, D>(
+diff --git a/src/member/hands.rs b/src/member/hands.rs
+--- a/src/member/hands.rs
++++ b/src/member/hands.rs
+@@ -117,16 +117,8 @@ pub(crate) fn hand_back<G: Claim, D>(
      raise_flusher(way, caught);
    } else {
      // Every claim is settled before the first origin is let go.

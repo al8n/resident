@@ -1,8 +1,7 @@
-diff --git a/src/member.rs b/src/member.rs
-index 41b64f3..9d8ffee 100644
---- a/src/member.rs
-+++ b/src/member.rs
-@@ -1279,19 +1279,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
+diff --git a/src/member/doors.rs b/src/member/doors.rs
+--- a/src/member/doors.rs
++++ b/src/member/doors.rs
+@@ -472,19 +472,7 @@ impl<'t, G: Claim, D> MemberDoors<'t, G, D> {
        return Stepped::Go;
      }
      // The closure holds the clone, which is vacated on panic, and the door's context.
