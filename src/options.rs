@@ -475,7 +475,9 @@ fn owned(label: impl AsRef<str>) -> Utf8Bytes {
 impl TeamOptions {
   /// The options of the team `label`, with its three required decisions: its `width`, and the
   /// team kind's own `stall_timeout` and `build_timeout`, each a time or [`Limit::Unlimited`] by
-  /// name. The two timeouts are their first tier, [`Tier::Default`].
+  /// name. The two timeouts are their first tier, [`Tier::Default`]. See
+  /// [`with_stall_timeout`](Self::with_stall_timeout) on how the stall timeout depends on the
+  /// runtime's timers.
   ///
   /// `label` names the team in its threads' names and in its events. It is any text: a `&str`, a
   /// `String`, or a value of another crate's that reads as one. The team keeps a copy of its own:
@@ -519,6 +521,11 @@ impl TeamOptions {
 
   /// The same options, with `tier`'s word for the stall timeout: how long a member may be silent
   /// before it is acted on. A tier written twice keeps its later word.
+  ///
+  /// The stall timeout is measured by the runtime's timers. On Tokio's multi-thread runtime, a
+  /// task that blocks its thread can stop those timers even while other threads are free, until
+  /// anything else wakes the runtime. Work that blocks belongs on the blocking pool; Tokio has
+  /// `enable_eager_driver_handoff`, behind `tokio_unstable`.
   #[must_use]
   pub fn with_stall_timeout(mut self, tier: Override, timeout: Limit) -> Self {
     self.stall_timeout = self.stall_timeout.with(Tier::from(tier), timeout);
