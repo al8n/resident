@@ -76,6 +76,8 @@ pub(super) enum BuildAct {
   Stall(Gate),
   /// The system gives it no thread.
   NoThread,
+  /// The build panics.
+  Panic,
 }
 
 /// What a hook does.
@@ -139,6 +141,7 @@ pub(super) struct Plan {
   /// Capacity per lane of the simulated service beside the team, if declared.
   pub(super) service_capacity: Option<usize>,
   pub(super) stall_timeout: Duration,
+  pub(super) build_timeout: Limit,
   pub(super) stall_notice: Option<Duration>,
   pub(super) sample_period: Duration,
   pub(super) restart_limit: u32,
@@ -176,6 +179,7 @@ impl Plan {
       panic_limit: None,
       service_capacity: None,
       stall_timeout: Duration::from_secs(60),
+      build_timeout: Limit::Unlimited,
       stall_notice: None,
       sample_period: Duration::from_secs(1),
       restart_limit: 5,
@@ -407,7 +411,7 @@ impl Plan {
       LABEL,
       Width::Fixed(at_least_one(self.width)),
       Limit::After(self.stall_timeout),
-      Limit::Unlimited,
+      self.build_timeout,
     )
     .with_stall_notice(self.stall_notice)
     .with_sample_period(self.sample_period)

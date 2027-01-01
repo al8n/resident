@@ -1,7 +1,10 @@
 use core::time::Duration;
 
 use fairlane::Moment;
-use proptest::{prelude::*, test_runner::RngSeed};
+use proptest::{
+  prelude::*,
+  test_runner::{RngSeed, TestRunner},
+};
 
 use super::super::{
   Sim,
@@ -311,14 +314,74 @@ fn run_drawn_pipelined(
   drawn: &DrawnPipelined,
   kind: MemberKind,
   freeze: Option<(MemberIndex, u64)>,
-) {
+) -> bool {
   let (plan, script) = build_drawn_pipelined(drawn, kind, freeze);
   let label = format!("{kind:?}, {drawn:?}, frozen {freeze:?}");
   if drawn.pinned {
-    let _ = Sim::<WindowField<Pinned>>::run_pipelined(plan, script, drawn.seed, &label);
+    let sim = Sim::<WindowField<Pinned>>::run_pipelined(plan, script, drawn.seed, &label);
+    !sim.frozen_moments().is_empty()
   } else {
-    let _ = Sim::<WindowField<Movable>>::run_pipelined(plan, script, drawn.seed, &label);
+    let sim = Sim::<WindowField<Movable>>::run_pipelined(plan, script, drawn.seed, &label);
+    !sim.frozen_moments().is_empty()
   }
+}
+
+fn drawn_pipelined_freeze_point(
+  drawn: &DrawnPipelined,
+  kind: MemberKind,
+  member: u32,
+  pick: usize,
+) -> (MemberIndex, u64) {
+  let width = u32::try_from(drawn.width).expect("width fits in u32");
+  let (plan, script) = build_drawn_pipelined(drawn, kind, None);
+  let label = format!("{kind:?}, {drawn:?}, traced");
+  if drawn.pinned {
+    let traced = Sim::<WindowField<Pinned>>::run_pipelined_traced(plan, script, drawn.seed, &label);
+    for offset in 0..width {
+      let target = MemberIndex::new((member + offset) % width);
+      let counts = landings(traced.places(target));
+      if !counts.is_empty() {
+        return (target, counts[pick % counts.len()]);
+      }
+    }
+  } else {
+    let traced =
+      Sim::<WindowField<Movable>>::run_pipelined_traced(plan, script, drawn.seed, &label);
+    for offset in 0..width {
+      let target = MemberIndex::new((member + offset) % width);
+      let counts = landings(traced.places(target));
+      if !counts.is_empty() {
+        return (target, counts[pick % counts.len()]);
+      }
+    }
+  }
+  (MemberIndex::new(member % width), 1)
+}
+
+fn check_pipelined_random_freezes(kind: MemberKind) {
+  let mut runner = TestRunner::new(pipelined_properties());
+  let froze = core::cell::Cell::new(0_usize);
+  let total = core::cell::Cell::new(0_usize);
+  let strategy = (drawn_pipelined(false, false), 0..3_u32, any::<usize>());
+  runner
+    .run(&strategy, |(drawn, member, pick)| {
+      total.set(total.get() + 1);
+      let target = drawn_pipelined_freeze_point(&drawn, kind, member, pick);
+      if run_drawn_pipelined(&drawn, kind, Some(target)) {
+        froze.set(froze.get() + 1);
+      }
+      Ok(())
+    })
+    .expect("pipelined random freeze schedule holds");
+  let (froze, total) = (froze.get(), total.get());
+  assert!(
+    froze > 0,
+    "{kind:?}: at least one random-freeze run must freeze (0 of {total} froze)"
+  );
+  assert!(
+    froze * 2 >= total,
+    "{kind:?}: most random-freeze runs must freeze ({froze} of {total} froze)"
+  );
 }
 
 /// A drawn run, and the graceful stop that ends it. Its items share two keys, so that more of its
@@ -399,17 +462,16 @@ fn prepare_acts_rejects_door_acts() {
   let _ = Plan::standing(MemberKind::Thread, 2).prepare_acts(1, &[Act::Emit]);
 }
 
-#[test]
-fn pipelined_same_seed_gives_the_same_run() {
+fn check_pipelined_same_seed(kind: MemberKind) {
   let seeds: &[u64] = if cfg!(miri) {
     &[7]
   } else {
     &[7, 1_234_567, u64::MAX]
   };
   for &seed in seeds {
-    let label = format!("Pipelined Movable seed {seed}");
-    let (p1, s1) = pipelined_reference(MemberKind::Thread);
-    let (p2, s2) = pipelined_reference(MemberKind::Thread);
+    let label = format!("Pipelined {kind:?} Movable seed {seed}");
+    let (p1, s1) = pipelined_reference(kind);
+    let (p2, s2) = pipelined_reference(kind);
     let first = Sim::<WindowField<Movable>>::run_pipelined(p1, s1, seed, &label);
     let second = Sim::<WindowField<Movable>>::run_pipelined(p2, s2, seed, &label);
     assert_eq!(first.events(), second.events(), "{label}");
@@ -419,15 +481,25 @@ fn pipelined_same_seed_gives_the_same_run() {
       assert_eq!(first.outcome(id), second.outcome(id), "{label} item {id}");
     }
 
-    let label = format!("Pipelined Pinned seed {seed}");
-    let (p1, s1) = pipelined_reference(MemberKind::Thread);
-    let (p2, s2) = pipelined_reference(MemberKind::Thread);
+    let label = format!("Pipelined {kind:?} Pinned seed {seed}");
+    let (p1, s1) = pipelined_reference(kind);
+    let (p2, s2) = pipelined_reference(kind);
     let first = Sim::<WindowField<Pinned>>::run_pipelined(p1, s1, seed, &label);
     let second = Sim::<WindowField<Pinned>>::run_pipelined(p2, s2, seed, &label);
     assert_eq!(first.events(), second.events(), "{label}");
     assert_eq!(first.below().sent(), second.below().sent(), "{label}");
     assert_eq!(first.prep_events(), second.prep_events(), "{label}");
   }
+}
+
+#[test]
+fn pipelined_same_seed_gives_the_same_run() {
+  check_pipelined_same_seed(MemberKind::Thread);
+}
+
+#[test]
+fn task_pipelined_same_seed_gives_the_same_run() {
+  check_pipelined_same_seed(MemberKind::Task);
 }
 
 fn pipelined_freeze_sweep<M: Mobility<Trace>>(kind: MemberKind, tag: &str) {
@@ -506,6 +578,12 @@ fn pipelined_one_member_frozen_at_each_instant_of_a_run() {
   pipelined_freeze_sweep::<Pinned>(MemberKind::Thread, "Pinned");
 }
 
+#[test]
+fn task_pipelined_one_member_frozen_at_each_instant_of_a_run() {
+  pipelined_freeze_sweep::<Movable>(MemberKind::Task, "Movable");
+  pipelined_freeze_sweep::<Pinned>(MemberKind::Task, "Pinned");
+}
+
 fn pipelined_properties() -> ProptestConfig {
   if cfg!(miri) {
     ProptestConfig {
@@ -524,7 +602,12 @@ proptest! {
 
   #[test]
   fn pipelined_every_schedule_ends_on_its_oracles(drawn in drawn_pipelined(true, true)) {
-    run_drawn_pipelined(&drawn, MemberKind::Thread, None);
+    let _ = run_drawn_pipelined(&drawn, MemberKind::Thread, None);
+  }
+
+  #[test]
+  fn task_pipelined_every_schedule_ends_on_its_oracles(drawn in drawn_pipelined(true, true)) {
+    let _ = run_drawn_pipelined(&drawn, MemberKind::Task, None);
   }
 
   #[test]
@@ -539,16 +622,16 @@ proptest! {
     };
     run_drawn_pipelined_stop(&drawn, &stop, kind);
   }
+}
 
-  #[test]
-  fn pipelined_freeze_holds_over_random_schedules(
-    drawn in drawn_pipelined(false, false),
-    member in 0..3_u32,
-    count in 1..400_u64,
-  ) {
-    let width = u32::try_from(drawn.width).expect("width fits in u32");
-    run_drawn_pipelined(&drawn, MemberKind::Thread, Some((MemberIndex::new(member % width), count)));
-  }
+#[test]
+fn pipelined_freeze_holds_over_random_schedules() {
+  check_pipelined_random_freezes(MemberKind::Thread);
+}
+
+#[test]
+fn task_pipelined_freeze_holds_over_random_schedules() {
+  check_pipelined_random_freezes(MemberKind::Task);
 }
 
 /// A release, or an item of a later scope, closes a stream whose state rests with a member that
@@ -596,7 +679,9 @@ fn a_closed_stream_leaves_the_lists_with_its_lost_member() {
   );
   let superseded = closed_by(vec![item(2, None, 4), item(1, None, 0), later], Vec::new());
   for drawn in [released, superseded] {
-    both(|kind| run_drawn_pipelined(&drawn, kind, None));
+    both(|kind| {
+      let _ = run_drawn_pipelined(&drawn, kind, None);
+    });
   }
 }
 

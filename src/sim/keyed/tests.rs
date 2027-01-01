@@ -2,7 +2,10 @@ use core::{cell::Cell, time::Duration};
 use std::{rc::Rc, sync::Arc};
 
 use fairlane::Moment;
-use proptest::{prelude::*, test_runner::RngSeed};
+use proptest::{
+  prelude::*,
+  test_runner::{RngSeed, TestRunner},
+};
 
 use super::super::{
   Sim,
@@ -12,7 +15,8 @@ use super::super::{
   run::{Draw, DrawnStop, Script, Timed, drawn_stop},
 };
 use crate::{
-  Displacement, Event, Fate, MemberIndex, OutcomeKind, Priority, Refused, Stopping, Unanswered,
+  Displacement, Event, Fate, Generation, Member, MemberIndex, OutcomeKind, Priority, Refused,
+  Stopping, Unanswered,
   entry::tests::at_the_count,
   fixtures::Entry as Logged,
   keyed::{Mobility, Movable, Pinned},
@@ -924,24 +928,43 @@ fn road_l_prime_take_races_with_pass_over() {
   sim.release(m1);
   sim.settle();
 
-  // Hold m0, wake it with item 2, advance one sample period, then release m0 right beside the
-  // second sample period's pass-over.
+  // Hold m0 and m1, wake m0 with item 2, and advance two sample periods so `pass_over` runs
+  // and hands off m0's ready stream while both members are held; then release both beside item 3
+  // so m0's woken take races directly with the handoff.
   sim.hold(m0);
+  sim.hold(m1);
   sim.send(Priority::Batch, 2);
   sim.advance(SECOND);
-  sim.release(m0);
-  sim.send(Priority::Batch, 3);
+  assert_eq!(sim.outcome(2), None);
   sim.advance(Duration::from_secs(2));
+  let handed_off = sim.events().iter().any(|(_, event)| {
+    matches!(
+      event,
+      Event::Reassigned(r)
+        if r.member() == Member::new(m0, Generation::new(0))
+          && r.handed_off() == 1
+          && r.displaced() == 0
+    )
+  });
+  assert!(
+    handed_off,
+    "pass_over must run and hand off m0's ready stream: {:?}",
+    sim.events()
+  );
+
+  sim.release(m0);
+  sim.release(m1);
+  sim.send(Priority::Batch, 3);
+  sim.settle();
 
   assert_eq!(sim.outcome(2), Some(Ok(2)));
   assert_eq!(sim.outcome(3), Some(Ok(3)));
   let s1 = sim.stream_of(1).expect("s1");
-  let seen: Vec<u64> = sim
-    .seen_by_stream(s1)
-    .into_iter()
-    .map(|(id, ..)| id)
-    .collect();
-  assert_eq!(seen, [1, 2, 3]);
+  let seen = sim.seen_by_stream(s1);
+  let ids: Vec<u64> = seen.iter().map(|&(id, ..)| id).collect();
+  assert_eq!(ids, [1, 2, 3]);
+  assert_eq!(seen[0].2, seen[1].2, "stream state stays whole across race");
+  assert_eq!(seen[1].2, seen[2].2, "stream state stays whole across race");
   end(&mut sim);
 }
 
@@ -2395,14 +2418,77 @@ fn build_drawn_keyed(
   (plan, script)
 }
 
-fn run_drawn_keyed(drawn: &DrawnKeyed, kind: MemberKind, freeze: Option<(MemberIndex, u64)>) {
+fn run_drawn_keyed(
+  drawn: &DrawnKeyed,
+  kind: MemberKind,
+  freeze: Option<(MemberIndex, u64)>,
+) -> bool {
   let (plan, script) = build_drawn_keyed(drawn, kind, freeze);
   let label = format!("{kind:?}, {drawn:?}, frozen {freeze:?}");
   if drawn.pinned {
-    let _ = Sim::<KeyedField<Pinned>>::run_keyed(plan, script, drawn.seed, &label);
+    let sim = Sim::<KeyedField<Pinned>>::run_keyed(plan, script, drawn.seed, &label);
+    !sim.frozen_moments().is_empty()
   } else {
-    let _ = Sim::<KeyedField<Movable>>::run_keyed(plan, script, drawn.seed, &label);
+    let sim = Sim::<KeyedField<Movable>>::run_keyed(plan, script, drawn.seed, &label);
+    !sim.frozen_moments().is_empty()
   }
+}
+
+fn drawn_keyed_freeze_point(
+  drawn: &DrawnKeyed,
+  kind: MemberKind,
+  member: u32,
+  pick: usize,
+) -> (MemberIndex, u64) {
+  let width = u32::try_from(drawn.width).expect("width fits in u32");
+  let (plan, script) = build_drawn_keyed(drawn, kind, None);
+  let label = format!("{kind:?}, {drawn:?}, traced");
+  if drawn.pinned {
+    let traced = Sim::<KeyedField<Pinned>>::run_keyed_traced(plan, script, drawn.seed, &label);
+    for offset in 0..width {
+      let target = MemberIndex::new((member + offset) % width);
+      let counts = landings(traced.places(target));
+      if !counts.is_empty() {
+        return (target, counts[pick % counts.len()]);
+      }
+    }
+  } else {
+    let traced = Sim::<KeyedField<Movable>>::run_keyed_traced(plan, script, drawn.seed, &label);
+    for offset in 0..width {
+      let target = MemberIndex::new((member + offset) % width);
+      let counts = landings(traced.places(target));
+      if !counts.is_empty() {
+        return (target, counts[pick % counts.len()]);
+      }
+    }
+  }
+  (MemberIndex::new(member % width), 1)
+}
+
+fn check_keyed_random_freezes(kind: MemberKind) {
+  let mut runner = TestRunner::new(keyed_properties());
+  let froze = Cell::new(0_usize);
+  let total = Cell::new(0_usize);
+  let strategy = (drawn_keyed(false, false), 0..3_u32, any::<usize>());
+  runner
+    .run(&strategy, |(drawn, member, pick)| {
+      total.set(total.get() + 1);
+      let target = drawn_keyed_freeze_point(&drawn, kind, member, pick);
+      if run_drawn_keyed(&drawn, kind, Some(target)) {
+        froze.set(froze.get() + 1);
+      }
+      Ok(())
+    })
+    .expect("keyed random freeze schedule holds");
+  let (froze, total) = (froze.get(), total.get());
+  assert!(
+    froze > 0,
+    "{kind:?}: at least one random-freeze run must freeze (0 of {total} froze)"
+  );
+  assert!(
+    froze * 2 >= total,
+    "{kind:?}: most random-freeze runs must freeze ({froze} of {total} froze)"
+  );
 }
 
 /// A drawn run, and the graceful stop that ends it. Its items share two keys, so that more of its
@@ -2598,17 +2684,7 @@ proptest! {
 
   #[test]
   fn keyed_every_schedule_ends_on_its_oracles(drawn in drawn_keyed(true, true)) {
-    run_drawn_keyed(&drawn, MemberKind::Thread, None);
-  }
-
-  #[test]
-  fn keyed_freeze_holds_over_random_schedules(
-    drawn in drawn_keyed(false, false),
-    member in 0..3_u32,
-    count in 1..400_u64,
-  ) {
-    let width = u32::try_from(drawn.width).expect("width fits in u32");
-    run_drawn_keyed(&drawn, MemberKind::Thread, Some((MemberIndex::new(member % width), count)));
+    let _ = run_drawn_keyed(&drawn, MemberKind::Thread, None);
   }
 
   #[test]
@@ -2618,23 +2694,23 @@ proptest! {
 
   #[test]
   fn task_keyed_every_schedule_ends_on_its_oracles(drawn in drawn_keyed(true, true)) {
-    run_drawn_keyed(&drawn, MemberKind::Task, None);
+    let _ = run_drawn_keyed(&drawn, MemberKind::Task, None);
   }
 
   #[test]
   fn task_keyed_a_graceful_stop_ends_whatever_is_held((drawn, stop) in drawn_keyed_stop()) {
     run_drawn_keyed_stop(&drawn, &stop, MemberKind::Task);
   }
+}
 
-  #[test]
-  fn task_keyed_freeze_holds_over_random_schedules(
-    drawn in drawn_keyed(false, false),
-    member in 0..3_u32,
-    count in 1..400_u64,
-  ) {
-    let width = u32::try_from(drawn.width).expect("width fits in u32");
-    run_drawn_keyed(&drawn, MemberKind::Task, Some((MemberIndex::new(member % width), count)));
-  }
+#[test]
+fn keyed_freeze_holds_over_random_schedules() {
+  check_keyed_random_freezes(MemberKind::Thread);
+}
+
+#[test]
+fn task_keyed_freeze_holds_over_random_schedules() {
+  check_keyed_random_freezes(MemberKind::Task);
 }
 
 #[test]
@@ -3055,4 +3131,111 @@ fn a_later_item_is_filed_under_the_lane_its_stream_was_opened_in() {
   });
   assert_eq!(item2_lane, Some(fairlane::Lane::index(Priority::Batch)));
   end(&mut sim);
+}
+
+#[test]
+fn reassigned_event_reports_handed_off_and_displaced_streams() {
+  for kind in [MemberKind::Thread, MemberKind::Task] {
+    let m0 = MemberIndex::new(0);
+    let m1 = MemberIndex::new(1);
+    let gen0 = Member::new(m0, Generation::new(0));
+
+    // Movable reclaim hands off the surviving stream resting on the lost member.
+    {
+      let plan = Plan::standing(kind, 2)
+        .address(1, 10, None, false)
+        .address(2, 20, None, false)
+        .address(3, 10, None, true)
+        .address(4, 20, None, true)
+        .acts(3, &[Act::Lose]);
+      let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+      sim.launch();
+      sim.hold(m1);
+      sim.send(Priority::Batch, 1);
+      sim.send(Priority::Batch, 2);
+      sim.settle();
+      sim.release(m1);
+      sim.send(Priority::Batch, 3);
+      sim.settle();
+
+      assert!(
+        sim.events().iter().any(|(_, e)| {
+          matches!(
+            e,
+            Event::Reassigned(r)
+              if r.member() == gen0 && r.handed_off() == 1 && r.displaced() == 0
+          )
+        }),
+        "{kind:?} movable reclaim must report Event::Reassigned(handed_off=1): {:?}",
+        sim.events()
+      );
+      sim.send(Priority::Batch, 4);
+      sim.settle();
+      assert_eq!(sim.outcome(4), Some(Ok(4)));
+      end(&mut sim);
+    }
+
+    // Pinned reclaim displaces the other open stream resting on the lost member.
+    {
+      let plan = Plan::standing(kind, 2)
+        .address(1, 10, None, false)
+        .address(2, 20, None, false)
+        .address(3, 10, None, true)
+        .acts(3, &[Act::Lose]);
+      let mut sim = Sim::<KeyedField<Pinned>>::keyed(plan);
+      sim.launch();
+      sim.hold(m1);
+      sim.send(Priority::Batch, 1);
+      sim.send(Priority::Batch, 2);
+      sim.settle();
+      sim.release(m1);
+      sim.send(Priority::Batch, 3);
+      sim.settle();
+
+      assert!(
+        sim.events().iter().any(|(_, e)| {
+          matches!(
+            e,
+            Event::Reassigned(r)
+              if r.member() == gen0 && r.handed_off() == 0 && r.displaced() == 1
+          )
+        }),
+        "{kind:?} pinned reclaim must report Event::Reassigned(displaced=1): {:?}",
+        sim.events()
+      );
+      end(&mut sim);
+    }
+
+    // Pass-over hands off a starved member's movable stream and reports Event::Reassigned.
+    {
+      let plan = Plan::standing(kind, 2)
+        .address(1, 10, None, false)
+        .address(2, 10, None, true);
+      let mut sim = Sim::<KeyedField<Movable>>::keyed(plan);
+      sim.launch();
+      sim.hold(m1);
+      sim.send(Priority::Batch, 1);
+      sim.settle();
+      sim.release(m1);
+      sim.settle();
+
+      sim.hold(m0);
+      sim.send(Priority::Batch, 2);
+      sim.advance(Duration::from_secs(2));
+      assert!(
+        sim.events().iter().any(|(_, e)| {
+          matches!(
+            e,
+            Event::Reassigned(r)
+              if r.member() == gen0 && r.handed_off() == 1 && r.displaced() == 0
+          )
+        }),
+        "{kind:?} pass-over must report Event::Reassigned(handed_off=1): {:?}",
+        sim.events()
+      );
+      assert_eq!(sim.outcome(2), Some(Ok(2)));
+      sim.release(m0);
+      end(&mut sim);
+    }
+  }
 }
